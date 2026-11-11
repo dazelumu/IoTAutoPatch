@@ -42,7 +42,20 @@ DIR825_B_2_03 = DeviceProfile(
     firmware_version="2.03",
 )
 
-_PROFILES = (DIR825_B_2_03,)
+GO_RT_AC750_A1_1_01B03 = DeviceProfile(
+    name="dlink/go-rt-ac750-reva-1.01b03",
+    aliases=("go-rt-ac750", "gort-ac750"),
+    runtime="native-proot-mips32be",
+    architecture="mips32be",
+    protocol="http-ascii-hnap-soapaction-port80",
+    target="htdocs/cgibin",
+    supervisor_module="repair_tool.firmware.profiles.dlink.go_rt_ac750_1_01b03.device_supervisor",
+    brand="dlink",
+    model="go-rt-ac750",
+    firmware_version="1.01b03",
+)
+
+_PROFILES = (DIR825_B_2_03, GO_RT_AC750_A1_1_01B03)
 _BY_NAME = {profile.name: profile for profile in _PROFILES}
 _BY_ALIAS = {
     alias: profile

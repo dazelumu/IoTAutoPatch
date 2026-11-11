@@ -227,20 +227,110 @@ def test_firmae_execute_cli_returns_nonzero_for_tool_failure(
     assert json.loads(capsys.readouterr().out)["status"] == "firmae_nonzero_exit"
 
 
-def test_greenhouse_execute_is_not_yet_exposed(
+def test_greenhouse_execute_is_exposed_with_rehost_mode(
         tmp_path, monkeypatch, capsys) -> None:
+    from repair_tool.firmware import triage
+
     monkeypatch.setenv("REPAIR_GLOBAL_CONFIG", "")
     case = write_case(tmp_path, [])
     firmware = tmp_path / "firmware.bin"
     firmware.write_bytes(b"firmware image")
+    calls = []
+
+    def fake_run(cfg, firmware_value, *, service, brand, mode):
+        calls.append({"firmware": firmware_value, "service": service,
+                      "brand": brand,
+                      "mode": mode})
+        return {"status": "diagnostics_generated"}
+
+    monkeypatch.setattr(triage, "run_greenhouse_triage", fake_run)
     assert main([
         "triage", "--config", str(case), "--backend", "greenhouse",
         "--firmware", str(firmware), "--brand", "dlink",
-    ]) == 2
-    error = json.loads(capsys.readouterr().err)
-    assert error["status"] == "preparation_failed"
-    assert "requires --backend firmae" in error["error"]
+        "--service", "sbin/httpd",
+    ]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "diagnostics_generated"
+    assert calls == [{"firmware": str(firmware), "service": "sbin/httpd",
+                      "brand": "dlink", "mode": "rehost"}]
 
+
+def test_rehost_cli_chains_cascade_intake_and_doctor(
+        tmp_path, monkeypatch, capsys) -> None:
+    from repair_tool.firmware import triage
+
+    monkeypatch.setenv("REPAIR_GLOBAL_CONFIG", "")
+    firmware = tmp_path / "firmware.bin"
+    firmware.write_bytes(b"firmware image")
+    generated_case = tmp_path / "generated-case" / "case.generated.yaml"
+    selection = {
+        "schema": "rehost-selection-v1", "status": "rehost_selected",
+        "selected_backend": "firmwell",
+        "selected_output": str(tmp_path / "triage-run"),
+    }
+    intake = {
+        "schema": "firmware-intake-v1", "status": "intake_ready",
+        "generated_case": str(generated_case),
+    }
+    calls = []
+
+    def fake_workflow(cfg, firmware_value, *, brand, service, output_root):
+        calls.append({"firmware": firmware_value, "brand": brand,
+                      "service": service, "output_root": output_root})
+        return {"schema": "auto-rehost-workflow-v1", "status": "intake_ready",
+                "selection": selection, "intake": intake,
+                "generated_case": str(generated_case)}
+
+    monkeypatch.setattr("repair_tool.config.load_intake_config",
+                        lambda path: {"firmware": {"adapter": "dir825"}})
+    monkeypatch.setattr("repair_tool.config.load_config",
+                        lambda path: {"firmware": {"mode": True}})
+    monkeypatch.setattr("repair_tool.firmware.case.firmware_doctor",
+                        lambda cfg: {"status": "ready"})
+    monkeypatch.setattr(triage, "run_auto_rehost_workflow", fake_workflow)
+
+    assert main([
+        "rehost", "--config", str(tmp_path / "intake.yaml"),
+        "--firmware", str(firmware),
+        "--output-root", str(tmp_path / "generated-case"),
+    ]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "ready_for_repair_run"
+    assert report["doctor"]["status"] == "ready"
+    assert calls == [{
+        "firmware": str(firmware), "brand": "dlink",
+        "service": "sbin/httpd",
+        "output_root": str(tmp_path / "generated-case"),
+    }]
+
+
+def test_rehost_cli_reports_adaptation_required(
+        tmp_path, monkeypatch, capsys) -> None:
+    from repair_tool.firmware import triage
+
+    monkeypatch.setenv("REPAIR_GLOBAL_CONFIG", "")
+    firmware = tmp_path / "firmware.bin"
+    firmware.write_bytes(b"firmware image")
+    failures = [
+        {"backend": "firmae", "status": "firmae_not_configured",
+         "failure_reason": "disabled"},
+    ]
+    monkeypatch.setattr("repair_tool.config.load_intake_config",
+                        lambda path: {"firmware": {"adapter": "dir825"}})
+    monkeypatch.setattr(
+        triage, "run_auto_rehost_workflow",
+        lambda *args, **kwargs: {
+            "schema": "rehost-selection-v1", "status": "adaptation_required",
+            "failures": failures,
+        })
+
+    assert main([
+        "rehost", "--config", str(tmp_path / "intake.yaml"),
+        "--firmware", str(firmware),
+        "--output-root", str(tmp_path / "generated-case"),
+    ]) == 3
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "adaptation_required"
+    assert report["failures"] == failures
 
 def test_import_only_rejects_execute_arguments(
         tmp_path, monkeypatch, capsys) -> None:

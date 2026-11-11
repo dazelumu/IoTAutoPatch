@@ -10,6 +10,7 @@ from __future__ import annotations
 from types import MappingProxyType
 from typing import Protocol
 from urllib.parse import quote
+from xml.etree import ElementTree
 
 from ..config import RepairError
 
@@ -17,11 +18,16 @@ from ..config import RepairError
 PROTOCOL_CAPABILITY_SCHEMA = "protocol-capability-v1"
 HTTP_ASCII_GET_HEAD_PORT80 = "http-ascii-get-head-port80"
 HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80 = "http-ascii-auth-form-multi-step-port80"
+HTTP_ASCII_HNAP_SOAPACTION_PORT80 = "http-ascii-hnap-soapaction-port80"
 FORM_CONTENT_TYPE = "application/x-www-form-urlencoded"
+HNAP_CONTENT_TYPE = "text/xml"
+HNAP_PATH = "/HNAP1"
 MAX_FORM_FIELDS = 32
 MAX_FORM_BODY_BYTES = 16384
 MAX_FORM_VALUE_BYTES = 4096
 MAX_COOKIE_PAIRS = 16
+MAX_SOAP_ACTION_BYTES = 4096
+MAX_XML_BODY_BYTES = 16384
 
 
 class ProtocolDriver(Protocol):
@@ -253,10 +259,159 @@ HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80_DRIVER = (
     HttpAsciiAuthFormMultiStepPort80Driver())
 
 
+class HttpAsciiHnapSoapActionPort80Driver:
+    """A closed HNAP CGI request contract.
+
+    GO-RT's vulnerable input is the SOAPAction URI.  This driver exposes only
+    that field (optionally as a compact bounded repeat) and a bounded
+    well-formed XML body, never arbitrary HTTP headers or raw bodies.
+    """
+
+    name = HTTP_ASCII_HNAP_SOAPACTION_PORT80
+
+    def capability_report(self) -> dict:
+        return {
+            "schema": PROTOCOL_CAPABILITY_SCHEMA,
+            "protocol": "http",
+            "methods": ["POST"],
+            "paths": [HNAP_PATH],
+            "ascii_path_only": True,
+            "body": "xml",
+            "xml_body_optional": True,
+            "max_xml_body_bytes": MAX_XML_BODY_BYTES,
+            "content_types": [HNAP_CONTENT_TYPE],
+            "ports": [80],
+            "multi_step": False,
+            "soap_action": "bounded-ascii",
+            "soap_action_compact_repeat": True,
+            "max_soap_action_bytes": MAX_SOAP_ACTION_BYTES,
+            "raw_tcp": False,
+        }
+
+    @staticmethod
+    def _host(request: dict) -> str:
+        host = request.get("host", "router")
+        if (not isinstance(host, str) or not host or len(host) > 256
+                or any(ord(char) <= 32 or ord(char) >= 127 for char in host)):
+            raise RepairError(
+                "preparation_failed",
+                "Host must be bounded ASCII without whitespace/control bytes")
+        return host
+
+    @staticmethod
+    def _soap_action(value) -> str:
+        if isinstance(value, dict):
+            if set(value) not in ({"text", "count"},
+                                  {"prefix", "text", "count"}):
+                raise RepairError(
+                    "preparation_failed",
+                    "soap_action repeat requires text/count and optional prefix")
+            prefix = value.get("prefix", "")
+            text, count = value["text"], value["count"]
+            if (not isinstance(text, str) or isinstance(count, bool)
+                    or not isinstance(prefix, str)
+                    or not isinstance(count, int)
+                    or not 1 <= count <= MAX_SOAP_ACTION_BYTES):
+                raise RepairError(
+                    "preparation_failed",
+                    "soap_action repeat text/count is invalid")
+            value = prefix + text * count
+        if not isinstance(value, str) or not value:
+            raise RepairError("preparation_failed", "soap_action is required")
+        try:
+            encoded = value.encode("ascii", "strict")
+        except UnicodeEncodeError as exc:
+            raise RepairError(
+                "preparation_failed",
+                "soap_action must be ASCII without whitespace/control bytes") from exc
+        if not 1 <= len(encoded) <= MAX_SOAP_ACTION_BYTES:
+            raise RepairError(
+                "preparation_failed",
+                f"soap_action must be 1..{MAX_SOAP_ACTION_BYTES} ASCII bytes")
+        if any(byte <= 0x20 or byte >= 0x7f for byte in encoded):
+            raise RepairError(
+                "preparation_failed",
+                "soap_action must be ASCII without whitespace/control bytes")
+        return value
+
+    @staticmethod
+    def _xml_body(value) -> bytes:
+        if value is None:
+            return b""
+        if not isinstance(value, str):
+            raise RepairError("preparation_failed", "xml_body must be a string")
+        try:
+            encoded = value.encode("ascii", "strict")
+        except UnicodeEncodeError as exc:
+            raise RepairError(
+                "preparation_failed", "xml_body must be ASCII") from exc
+        if len(encoded) > MAX_XML_BODY_BYTES:
+            raise RepairError(
+                "preparation_failed",
+                f"xml_body exceeds {MAX_XML_BODY_BYTES} bytes")
+        if not encoded:
+            return encoded
+        if b"<!DOCTYPE" in encoded.upper() or b"<!ENTITY" in encoded.upper():
+            raise RepairError(
+                "preparation_failed", "xml_body cannot contain DTD or entities")
+        try:
+            ElementTree.fromstring(encoded)
+        except ElementTree.ParseError as exc:
+            raise RepairError(
+                "preparation_failed", "xml_body must be well-formed XML") from exc
+        return encoded
+
+    def validate_request(self, request: dict) -> None:
+        if not isinstance(request, dict) or set(request) - {
+                "method", "path", "host", "port", "soap_action", "xml_body"}:
+            raise RepairError("preparation_failed", "Invalid request fields")
+        if request.get("method", "POST") != "POST":
+            raise RepairError("preparation_failed", "HNAP requests require POST")
+        if request.get("path", HNAP_PATH) != HNAP_PATH:
+            raise RepairError(
+                "preparation_failed", f"HNAP requests require path {HNAP_PATH}")
+        self._host(request)
+        if isinstance(request.get("port"), bool) or \
+                not isinstance(request.get("port", 80), int):
+            raise RepairError("preparation_failed", "port must be an integer")
+        port = request.get("port", 80)
+        if not 1 <= port <= 65535:
+            raise RepairError("preparation_failed", "port must be in 1..65535")
+        if port != 80:
+            raise RepairError(
+                "preparation_failed",
+                "The current firmware HTTP transport supports port 80 only")
+        self._soap_action(request.get("soap_action"))
+        self._xml_body(request.get("xml_body"))
+
+    def encode_request(self, request: dict) -> bytes:
+        self.validate_request(request)
+        action = self._soap_action(request["soap_action"])
+        body = self._xml_body(request.get("xml_body"))
+        return (
+            f"POST {HNAP_PATH} HTTP/1.1\r\n"
+            f"Host: {request.get('host', 'router')}\r\n"
+            f"SOAPAction: {action}\r\n"
+            f"Content-Type: {HNAP_CONTENT_TYPE}\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii") + body
+
+    def parse_response(self, raw: bytes, method: str = "POST"):
+        from .http import parse_response
+        return parse_response(raw, method)
+
+
+HTTP_ASCII_HNAP_SOAPACTION_PORT80_DRIVER = (
+    HttpAsciiHnapSoapActionPort80Driver())
+
+
 PROTOCOL_DRIVERS: MappingProxyType[str, ProtocolDriver] = MappingProxyType({
     HTTP_ASCII_GET_HEAD_PORT80_DRIVER.name: HTTP_ASCII_GET_HEAD_PORT80_DRIVER,
     HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80_DRIVER.name:
         HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80_DRIVER,
+    HTTP_ASCII_HNAP_SOAPACTION_PORT80_DRIVER.name:
+        HTTP_ASCII_HNAP_SOAPACTION_PORT80_DRIVER,
 })
 
 

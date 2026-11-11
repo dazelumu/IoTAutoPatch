@@ -7,13 +7,22 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 SOURCE_ROOT=${1:-"$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"}
-SOURCE_FIRMAE=${FIRMAE_SOURCE:-"/home/lumu/tools/FirmAE"}
+TARGET_USER=${FIRMAE_TARGET_USER:-"${SUDO_USER:-}"}
+if [ -z "$TARGET_USER" ] || [ "$TARGET_USER" = root ]; then
+    echo "install_firmae_root_wrapper.sh requires a non-root invoking user" >&2
+    exit 2
+fi
+TARGET_HOME=$(getent passwd "$TARGET_USER" | cut -d: -f6)
+if [ -z "$TARGET_HOME" ] || [ ! -d "$TARGET_HOME" ]; then
+    echo "invalid target user or home directory: $TARGET_USER" >&2
+    exit 2
+fi
+SOURCE_FIRMAE=${FIRMAE_SOURCE:-"$TARGET_HOME/tools/FirmAE"}
 SOURCE_WRAPPER="$SOURCE_ROOT/scripts/firmae_root_wrapper.py"
 SECURE_ROOT=/usr/local/lib/firmae-controller
 ROOT_WRAPPER="$SECURE_ROOT/firmae-root-wrapper"
-USER_WRAPPER=/home/lumu/tools/firmae-controller/firmae-wrapper
+USER_WRAPPER="$TARGET_HOME/tools/firmae-controller/firmae-wrapper"
 SUDOERS=/etc/sudoers.d/firmae-controller
-TARGET_USER=lumu
 
 reject_external_symlinks() {
     root_real=$(realpath -e "$1")

@@ -325,12 +325,21 @@ def firmware_doctor(cfg: dict) -> dict:
     checks["firmware"].update({
         "adapter": fw["adapter"],
         "profile": profile.name,
+        "supervisor_module": profile.supervisor_module,
+        "supervisor_import": False,
         "rootfs": str(rootfs),
         "rootfs_present": rootfs.is_dir(),
         "target": fw["target"],
         "target_present": (rootfs / fw["target"]).is_file(),
         "target_elf_valid": False,
     })
+    try:
+        import importlib
+        importlib.import_module(profile.supervisor_module)
+        checks["firmware"]["supervisor_import"] = True
+    except (ImportError, AttributeError, TypeError, ValueError) as exc:
+        checks["firmware"]["supervisor_import_error"] = str(exc)[:500]
+        status = "not_ready"
     if not checks["firmware"]["rootfs_present"] or not checks["firmware"]["target_present"]:
         status = "not_ready"
     else:

@@ -1,7 +1,7 @@
 """Firmware diagnostics triage.
 
-Import mode deliberately does not launch FirmAE/Greenhouse and does not call
-the repair model.  The explicit FirmAE/Greenhouse execute entry points below
+Import mode deliberately does not launch FirmAE/Greenhouse/Firmwell and does not call
+the repair model.  The explicit backend execute entry points below
 are controlled by the controller, never by the model, and remain
 diagnostic-only.
 """
@@ -15,6 +15,7 @@ from pathlib import Path
 from ..config import RepairError
 from ..storage import sha
 from .diagnostics_intake import (FIRMAE_REPORT_SCHEMA, GREENHOUSE_REPORT_SCHEMA,
+                                 FIRMWELL_REPORT_SCHEMA,
                                  copy_report_snapshot, load_report)
 from .diagnostics_ledger import DiagnosticsLedger
 
@@ -22,6 +23,7 @@ from .diagnostics_ledger import DiagnosticsLedger
 _FORMATS = {
     "firmae": FIRMAE_REPORT_SCHEMA,
     "greenhouse": GREENHOUSE_REPORT_SCHEMA,
+    "firmwell": FIRMWELL_REPORT_SCHEMA,
 }
 
 
@@ -56,7 +58,7 @@ def _validate_output_layout(cfg: dict, output_root: Path) -> None:
     triage = cfg.get("triage", {})
     if not isinstance(triage, dict):
         return
-    for backend in ("firmae", "greenhouse"):
+    for backend in ("firmae", "greenhouse", "firmwell"):
         values = triage.get(backend, {})
         if not isinstance(values, dict):
             continue
@@ -118,7 +120,7 @@ def _redact_config(cfg: dict) -> dict:
                 item["path"] = "<case-relative-or-absolute-path>"
     triage = redacted.get("triage", {})
     if isinstance(triage, dict):
-        for backend in ("firmae", "greenhouse"):
+        for backend in ("firmae", "greenhouse", "firmwell"):
             values = triage.get(backend, {})
             if isinstance(values, dict):
                 values["executable"] = "<configured-or-null>"
@@ -146,7 +148,7 @@ def _imports(cfg: dict, backend_filter: str | None) -> list[dict]:
                               f"{label} missing fields: {sorted(missing)}")
         if item["backend"] not in _FORMATS:
             raise RepairError("preparation_failed",
-                              f"{label}.backend must be firmae or greenhouse")
+                              f"{label}.backend must be firmae, greenhouse or firmwell")
         if item["format"] != _FORMATS[item["backend"]]:
             raise RepairError("preparation_failed",
                               f"{label}.format does not match backend")
@@ -165,7 +167,7 @@ def run_import_triage(cfg: dict, *, backend: str | None = None) -> dict:
     """Import configured reports and return an in-memory triage report."""
     if backend is not None and backend not in _FORMATS:
         raise RepairError("preparation_failed",
-                          "triage backend must be firmae or greenhouse")
+                          "triage backend must be firmae, greenhouse or firmwell")
     config_path = Path(cfg.get("config_path", ".")).resolve()
     configured = _imports(cfg, backend)
     diagnostics = cfg.get("firmware", {}).get("diagnostics", {})
@@ -294,7 +296,7 @@ def run_firmae_triage(cfg: dict, firmware: Path | str, *,
 
 
 def run_greenhouse_triage(cfg: dict, firmware: Path | str, *,
-                          service: str, mode: str = "rehost",
+                          service: str, brand: str, mode: str = "rehost",
                           replay_input: Path | str | None = None,
                           fuzz_seconds: int | None = None) -> dict:
     """Execute diagnostic-only Greenhouse triage and persist observations."""
@@ -312,7 +314,8 @@ def run_greenhouse_triage(cfg: dict, firmware: Path | str, *,
         if not replay_path.is_absolute():
             replay_path = config_path.parent / replay_path
         replay_path = replay_path.resolve()
-    adapter.validate_execution(firmware_path, service=service, mode=mode,
+    adapter.validate_execution(firmware_path, service=service, brand=brand,
+                               mode=mode,
                                replay_input=replay_path,
                                fuzz_seconds=fuzz_seconds)
 
@@ -328,6 +331,121 @@ def run_greenhouse_triage(cfg: dict, firmware: Path | str, *,
         json.dumps(_redact_config(cfg), ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8")
     return adapter.execute(firmware_path, output=output, run_id=run_id,
-                           service=service, mode=mode,
+                           service=service, brand=brand, mode=mode,
                            replay_input=replay_path,
                            fuzz_seconds=fuzz_seconds)
+
+
+def run_firmwell_triage(cfg: dict, firmware: Path | str, *,
+                        brand: str, service: str) -> dict:
+    """Execute the controlled diagnostic-only Firmwell rehost adapter."""
+    from .triage_adapters.firmwell import FirmwellAdapter
+
+    adapter = FirmwellAdapter.from_config(cfg)
+    config_path = Path(cfg.get("config_path", ".")).resolve()
+    firmware_path = Path(firmware)
+    if not firmware_path.is_absolute():
+        firmware_path = config_path.parent / firmware_path
+    firmware_path = firmware_path.resolve()
+    adapter.validate_execution(firmware_path, brand=brand, service=service)
+    output_root = _output_root(cfg, config_path)
+    _validate_output_layout(cfg, output_root)
+    run_id = f"triage-{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 10000:04d}"
+    output = output_root / run_id
+    if output.exists():
+        raise RepairError("preparation_failed",
+                          f"Triage output already exists: {output}")
+    output.mkdir(parents=True)
+    (output / "config-redacted.json").write_text(
+        json.dumps(_redact_config(cfg), ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8")
+    return adapter.execute(firmware_path, output=output, run_id=run_id,
+                           brand=brand, service=service)
+
+
+REHOST_BACKEND_ORDER = ("firmae", "greenhouse", "firmwell")
+
+
+def _failure_reason(report: dict) -> str | None:
+    execution = report.get("execution")
+    if report.get("not_configured_reason") is not None:
+        return report["not_configured_reason"]
+    if report.get("normalization_error") is not None:
+        return report["normalization_error"]
+    if isinstance(execution, dict):
+        if execution.get("error") is not None:
+            return execution["error"]
+        if execution.get("returncode") is not None:
+            return f"official_returncode={execution['returncode']}"
+    return None
+
+
+def run_rehost_cascade(cfg: dict, firmware: Path | str, *,
+                       brand: str, service: str) -> dict:
+    """Try configured rehost backends in the project's fixed order."""
+    attempts: list[dict] = []
+    selected: dict | None = None
+    for backend in REHOST_BACKEND_ORDER:
+        if backend == "firmae":
+            report = run_firmae_triage(cfg, firmware, mode="analysis", brand=brand)
+        elif backend == "greenhouse":
+            report = run_greenhouse_triage(cfg, firmware, service=service,
+                                            brand=brand,
+                                            mode="rehost")
+        else:
+            report = run_firmwell_triage(cfg, firmware, brand=brand,
+                                          service=service)
+        attempt = {"backend": backend, "status": report.get("status"),
+                   "run_id": report.get("run_id"),
+                   "output": report.get("output")}
+        if report.get("status") != "diagnostics_generated":
+            attempt["failure_reason"] = _failure_reason(report)
+            attempts.append(attempt)
+            continue
+        attempts.append(attempt)
+        if report.get("status") == "diagnostics_generated":
+            selected = report
+            break
+
+    config_path = Path(cfg.get("config_path", ".")).resolve()
+    output_root = _output_root(cfg, config_path)
+    run_id = f"rehost-{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 10000:04d}"
+    output = output_root / run_id
+    output.mkdir(parents=True, exist_ok=False)
+    result = {
+        "schema": "rehost-selection-v1",
+        "status": "rehost_selected" if selected else "adaptation_required",
+        "run_id": run_id,
+        "order": list(REHOST_BACKEND_ORDER),
+        "attempts": attempts,
+        "selected_backend": selected.get("backend") if selected else None,
+        "selected_output": selected.get("output") if selected else None,
+        "failures": [attempt for attempt in attempts
+                     if attempt.get("status") != "diagnostics_generated"],
+        "next_action": ("continue_with_selected_rehost" if selected else
+                        "create_declarative_profile_then_custom_adapter_if_required"),
+        "output": str(output),
+    }
+    (output / "report.json").write_text(
+        json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return result
+
+
+def run_auto_rehost_workflow(cfg: dict, firmware: Path | str, *,
+                             brand: str, service: str,
+                             output_root: Path | str) -> dict:
+    """Run the fixed rehost cascade and dispatch intake for its result."""
+    from .intake import run_intake
+
+    selection = run_rehost_cascade(cfg, firmware, brand=brand, service=service)
+    if selection.get("status") != "rehost_selected":
+        return selection
+    intake = run_intake(cfg, selection["selected_output"], output_root)
+    return {
+        "schema": "auto-rehost-workflow-v1",
+        "status": intake["status"],
+        "selection": selection,
+        "intake": intake,
+        "generated_case": intake["generated_case"],
+        "next_action": "run repair doctor, then explicitly run repair run",
+    }

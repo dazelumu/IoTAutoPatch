@@ -142,6 +142,153 @@ def test_diagnostic_queries_are_bounded_untrusted_and_audited(tmp_path) -> None:
     assert all(item["authoritative"] is False for item in evidence)
 
 
+def test_controller_seed_is_audited_separately_from_model_queries(
+        tmp_path) -> None:
+    session = query_session(tmp_path, [])
+    session.analysis = SimpleNamespace(
+        ascii_matches=lambda text: [0x462844])
+
+    answer = session.controller_seed({
+        "op": "ascii_search", "text": "countdown_time", "limit": 20})
+
+    assert answer["matches"] == [{"address": 0x462844,
+                                  "address_hex": "0x00462844"}]
+    assert session.answers[-1]["origin"] == "controller"
+    entry = session.ledger.by_kind("controller_query")[0]
+    assert entry["annotation"] == (
+        "controller-issued bounded heuristic ELF query")
+    assert session.ledger.by_kind("model_query") == []
+
+
+def test_request_source_dataflow_is_bounded_audited_and_prompt_visible(
+        tmp_path) -> None:
+    session = query_session(tmp_path, [])
+    result = {
+        "op": "request_source_dataflow",
+        "field": "HTTP_SOAPACTION",
+        "decision": "direct_source_available",
+        "literal_matches": [{"address": 0x421C34}],
+        "input_lookups": [{"site": 0x411F8C, "callee": "getenv"}],
+        "direct_source_consumers": [{
+            "site": 0x412000, "callee": "strlen",
+            "origin_class": "direct",
+        }],
+        "derived_source_consumers": [{
+            "site": 0x4122E0, "callee": "sprintf",
+            "origin_class": "derived",
+        }],
+        "candidate_source_normalizers": [{
+            "site": 0x412000, "callee": "strlen",
+            "basis": "earliest_direct_request_source_argument",
+        }],
+        "warnings": [
+            "derived_source_arguments_do_not_prove_ownership_of_the_"
+            "original_input_buffer"
+        ],
+    }
+    session.analysis = SimpleNamespace(
+        request_source_dataflow=lambda field: result if field ==
+        "HTTP_SOAPACTION" else {})
+
+    answer = session.handle({
+        "op": "request_source_dataflow", "field": "HTTP_SOAPACTION"})
+    vocabulary = EvidenceSession.describe_static()
+
+    assert answer["decision"] == "direct_source_available"
+    assert answer["candidate_source_normalizers"][0]["callee"] == "strlen"
+    assert any(item["op"] == "request_source_dataflow"
+               for item in vocabulary)
+    assert session.ledger.by_kind("model_query")[0]["query"] == {
+        "op": "request_source_dataflow", "field": "HTTP_SOAPACTION"}
+    large_result = {
+        **result,
+        # Force the historical-answer size ceiling without obscuring the
+        # provenance fields that must remain visible after compaction.
+        "unknown_redirectable_consumers": [
+            {"site": 0x400000 + index, "padding": "x" * 32}
+            for index in range(1000)
+        ],
+    }
+    compact = EvidenceSession._compact_answer(
+        large_result, keep_complete=False)
+    assert compact["candidate_source_normalizers"]
+    assert compact["truncated"] is True
+
+
+def test_argument_flow_is_read_only_and_never_authorizes_writes(
+        tmp_path) -> None:
+    session = query_session(tmp_path, [])
+    result = {
+        "site": 0x413B38,
+        "field": "HTTP_SOAPACTION",
+        "call_sequence": "direct_jal",
+        "callee": None,
+        "function": {"start": 0x413AE8, "end": 0x413BBC},
+        "arguments": [{"register": 4, "name": "$a0",
+                       "kind": "callee_return", "callee": "getenv",
+                       "request_source_class": "direct"}],
+        "request_source_decision": "direct_source_available",
+        "request_source_warnings": [],
+        "normalization": {
+            "ownership": "request_owned_pointer_candidate",
+            "capacity": "not_established",
+            "safe_to_write": False,
+        },
+        "capacity": {"decision": "not_established"},
+    }
+    session.analysis = SimpleNamespace(
+        argument_flow=lambda site, field, max_instructions=120:
+        result if site == 0x413B38 and field == "HTTP_SOAPACTION" else {})
+
+    answer = session.handle({
+        "op": "argument_flow", "site": 0x413B38,
+        "field": "HTTP_SOAPACTION"})
+    compact = EvidenceSession._compact_answer(
+        {**answer, "helper_reads": [{"padding": "x" * 8192}],
+         "arguments": [{"padding": "y" * 8192}]},
+        keep_complete=False)
+
+    assert answer["normalization"]["safe_to_write"] is False
+    assert answer["capacity"]["decision"] == "not_established"
+    assert compact["op"] == "argument_flow"
+    assert compact["normalization"] == answer["normalization"]
+    assert compact["capacity"] == answer["capacity"]
+    assert "helper_reads" not in compact
+    assert "propagation" not in compact
+    assert any(item["op"] == "argument_flow"
+               for item in EvidenceSession.describe_static())
+    assert session.ledger.by_kind("model_query")[0]["query"] == {
+        "op": "argument_flow", "site": 0x413B38,
+        "field": "HTTP_SOAPACTION"}
+
+
+def test_compact_history_preserves_redirectable_direct_jal() -> None:
+    filler_calls = [
+        {"vaddr": 0x400000 + index, "callee": "render",
+         "redirectable": True}
+        for index in range(0, 400, 4)
+    ]
+    direct_call = {
+        "vaddr": 0x413B38, "kind": "direct_jal",
+        "target": 0x413A64, "redirectable": True,
+    }
+    history = [
+        {"query": {"op": "function_calls", "address": 0x413AE8},
+         "answer": {"op": "function_calls",
+                    "calls": filler_calls + [direct_call]},
+         "target_kind": "baseline", "target_sha256": "a" * 64},
+    ] * 4
+
+    compact = EvidenceSession.compact_answers(
+        history, max_entries=2, max_bytes=4096)
+
+    answers = [item["answer"] for item in compact]
+    assert any(
+        call == direct_call
+        for answer in answers
+        for call in answer.get("calls", []))
+
+
 def test_diagnostic_summary_truncates_external_strings_and_pages_in_ledger(
         tmp_path) -> None:
     first = diagnostic_record()
@@ -439,6 +586,27 @@ def test_localize_and_relocalize_can_query_diagnostics_but_need_fresh_site(
                       if call["stage"] == "localize"]
     assert localize_calls[1]["localization_budget"]["queries_used"] == 1
     assert first_call["diagnostics"]["untrusted"] is True
+    assert first_call["diagnostics"]["bound_crash_contexts"][0]["pc_static"] == (
+        "0x00407e88")
+    assert first_call["diagnostics"]["bound_crash_contexts"][0]["authoritative"] is False
+    strategy = first_call["crash_localization_strategy"]["suggested_readonly_path"]
+    assert "static PC/RA" in strategy[0]
+    assert "candidate route evidence" in strategy[1]
+    assert "call_arguments" in strategy[2]
+    assert any("inline_copy_sequence" in item for item in strategy)
+    assert "second CGI dispatch table" in strategy[4]
+    assert "batch sink-filtered function_calls" in strategy[7]
+    assert "request-field/table tracing" in strategy[8]
+    assert "neutral first read-only query points" in first_call["instruction"]
+    assert "site_rejection_strategy" not in first_call
+    rejection_strategy = retry_call["site_rejection_strategy"][
+        "suggested_readonly_path"]
+    assert "first run containing_function on that address" in (
+        rejection_strategy[0])
+    assert "compare every same-callee or nearby copy/format call" in (
+        rejection_strategy[1])
+    assert any("within four table words" in item for item in first_call[
+        "crash_localization_strategy"]["suggested_readonly_path"])
     assert retry_call["diagnostics"]["untrusted"] is True
     assert "diagnostic_list" in first_call["instruction"]
     assert "diagnostic_detail" in first_call["instruction"]

@@ -67,27 +67,34 @@ def test_non_string_yaml_keys_fail_cleanly(tmp_path) -> None:
         load_triage_config(path)
 
 
-def test_nested_backend_types_are_rejected(tmp_path) -> None:
+def test_case_rehost_backend_schema_is_still_validated(
+        tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("REPAIR_GLOBAL_CONFIG", "")
     path = write_case(
         tmp_path,
         triage={"firmae": {"timeout_seconds": True}},
         complete=True)
-    with pytest.raises(RepairError,
-                       match="triage.firmae.timeout_seconds must be an integer"):
+    with pytest.raises(RepairError, match="triage.firmae.timeout_seconds"):
         load_config(path)
 
 
-def test_triage_work_roots_may_not_overlap_source_rootfs(tmp_path) -> None:
+def test_triage_work_roots_may_not_overlap_source_rootfs(
+        tmp_path, monkeypatch) -> None:
+    global_config = tmp_path / "global.yaml"
+    global_config.write_text(yaml.safe_dump({
+        "triage": {"firmae": {"work_root": str(tmp_path / "rootfs" / "firmae")}},
+    }), encoding="utf-8")
+    monkeypatch.setenv("REPAIR_GLOBAL_CONFIG", str(global_config))
     path = write_case(
         tmp_path,
-        triage={"output_root": str(tmp_path / "triage-results"),
-                "firmae": {"work_root": str(tmp_path / "rootfs" / "firmae")}},
+        triage={"output_root": str(tmp_path / "triage-results")},
         complete=True)
     with pytest.raises(RepairError, match="firmware.rootfs"):
         load_config(path)
 
 
-def test_import_only_config_does_not_require_model_or_poc(tmp_path) -> None:
+def test_import_only_config_does_not_require_model_or_poc(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("REPAIR_GLOBAL_CONFIG", "")
     path = write_case(tmp_path, triage={"output_root": "triage-results"})
     cfg = load_triage_config(path)
     assert cfg["model"]["name"] is None
@@ -107,3 +114,78 @@ def test_import_only_default_output_may_not_overlap_source_rootfs(tmp_path) -> N
     }), encoding="utf-8")
     with pytest.raises(RepairError, match="firmware.rootfs"):
         load_triage_config(path)
+
+
+def test_rehost_triage_defaults_come_from_global_config(tmp_path, monkeypatch) -> None:
+    global_config = tmp_path / "global.yaml"
+    executable = tmp_path / "tools" / "firmwell-wrapper"
+    work_root = tmp_path / "rehost-work" / "firmwell"
+    global_config.write_text(yaml.safe_dump({
+        "triage": {
+            "firmwell": {
+                "enabled": True,
+                "executable": str(executable),
+                "work_root": str(work_root),
+                "timeout_seconds": 7200,
+            },
+        },
+    }), encoding="utf-8")
+    monkeypatch.setenv("REPAIR_GLOBAL_CONFIG", str(global_config))
+
+    path = write_case(tmp_path)
+    cfg = load_triage_config(path)
+    assert cfg["triage"]["firmwell"] == {
+        "enabled": True,
+        "executable": str(executable),
+        "work_root": str(work_root),
+        "timeout_seconds": 7200,
+        "required": False,
+    }
+
+    override_root = tmp_path / "override-case"
+    override_root.mkdir()
+    path = write_case(
+        override_root,
+        triage={"firmwell": {"work_root": str(override_root / "firmwell")}})
+    cfg = load_triage_config(path)
+    assert cfg["triage"]["firmwell"]["work_root"] == str(
+        override_root / "firmwell")
+    assert cfg["triage"]["firmwell"]["executable"] == str(executable)
+    assert cfg["triage"]["firmwell"]["timeout_seconds"] == 7200
+
+
+def test_partial_case_triage_keeps_unrelated_global_backends(
+        tmp_path, monkeypatch) -> None:
+    global_config = tmp_path / "global.yaml"
+    firmae_executable = tmp_path / "tools" / "firmae-wrapper"
+    greenhouse_executable = tmp_path / "tools" / "greenhouse-wrapper"
+    global_config.write_text(yaml.safe_dump({
+        "triage": {
+            "firmae": {"enabled": True,
+                       "executable": str(firmae_executable),
+                       "work_root": str(tmp_path / "work" / "firmae")},
+            "greenhouse": {"enabled": True,
+                           "executable": str(greenhouse_executable),
+                           "work_root": str(tmp_path / "work" / "greenhouse")},
+        },
+    }), encoding="utf-8")
+    monkeypatch.setenv("REPAIR_GLOBAL_CONFIG", str(global_config))
+
+    path = write_case(
+        tmp_path,
+        triage={"firmae": {"timeout_seconds": 1800},
+                "output_root": str(tmp_path / "case-triage")},
+        complete=True)
+    cfg = load_config(path)
+
+    assert cfg["triage"]["output_root"] == str(tmp_path / "case-triage")
+    assert cfg["triage"]["firmae"] == {
+        "enabled": True,
+        "executable": str(firmae_executable),
+        "work_root": str(tmp_path / "work" / "firmae"),
+        "timeout_seconds": 1800,
+        "required": False,
+    }
+    assert cfg["triage"]["greenhouse"]["enabled"] is True
+    assert cfg["triage"]["greenhouse"]["executable"] == str(
+        greenhouse_executable)

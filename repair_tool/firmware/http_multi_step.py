@@ -18,6 +18,7 @@ from typing import Iterable
 from ..config import RepairError
 from ..storage import save_json
 from .http import parse_response
+from .rehost import deliver_request
 from .protocol import (FORM_CONTENT_TYPE,
                        HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
                        MAX_FORM_FIELDS, MAX_FORM_VALUE_BYTES,
@@ -28,6 +29,7 @@ MAX_CAPTURE_FIELDS = 16
 MAX_COOKIE_PAIRS = 16
 MAX_MARKER_PATH_CHARS = 128
 MAX_CONTAINS_BYTES = 4096
+MAX_REPEAT_TEXT_BYTES = 128
 COMPLETE_RECEIVE_STATES = frozenset({"eof", "response", "complete", "timeout"})
 
 
@@ -92,8 +94,32 @@ def _form_value(value: object, captures: set[str]) -> str | dict:
                 "preparation_failed",
                 f"Form references uncaptured field {name!r}")
         return value
+    if isinstance(value, dict) and set(value) == {"text", "count"}:
+        text = value.get("text")
+        count = value.get("count")
+        if (not isinstance(text, str) or not text
+                or len(text.encode("utf-8")) > MAX_REPEAT_TEXT_BYTES
+                or any(ord(char) <= 32 or ord(char) >= 127 for char in text)):
+            raise RepairError("preparation_failed",
+                              "Repeated form text must be bounded ASCII")
+        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+            raise RepairError("preparation_failed",
+                              "Repeat count must be a positive integer")
+        if len(text.encode("utf-8")) * count > MAX_FORM_VALUE_BYTES:
+            raise RepairError("preparation_failed",
+                              "Expanded form value is too long")
+        return value
     raise RepairError("preparation_failed",
-                      "Form values must be text or {'capture': name}")
+                      "Form values must be text, {'capture': name}, or "
+                      "{'text': text, 'count': count}")
+
+
+def _expanded_form_value(value: str | dict) -> str:
+    if not isinstance(value, dict):
+        return value
+    if set(value) == {"text", "count"}:
+        return value["text"] * value["count"]
+    return ""
 
 
 def validate_marker(marker: object) -> str:
@@ -153,7 +179,7 @@ def validate_steps(steps: object, *, protocol: str) -> list[dict]:
         }
         if form:
             request["form"] = {
-                name: "" if isinstance(value, dict) else value
+                name: _expanded_form_value(value)
                 for name, value in form.items()
             }
             request["content_type"] = step.get("content_type", FORM_CONTENT_TYPE)
@@ -171,7 +197,7 @@ def validate_steps(steps: object, *, protocol: str) -> list[dict]:
                 "preparation_failed",
                 "accept_timeout requires explicit statuses and contains")
         if step.get("expect", "response") not in {
-                "response", "marker_created", "marker_absent"}:
+                "response", "fatal_exit", "marker_created", "marker_absent"}:
             raise RepairError("preparation_failed", "Invalid step expectation")
         contains = step.get("contains", "")
         _contains(contains)
@@ -279,6 +305,9 @@ def _resolve_form(spec: dict, state: StepState) -> dict[str, str]:
     resolved: dict[str, str] = {}
     for name, value in spec.items():
         if isinstance(value, dict):
+            if set(value) == {"text", "count"}:
+                resolved[name] = value["text"] * value["count"]
+                continue
             try:
                 value = state.captures[value["capture"]]
             except KeyError as exc:
@@ -308,9 +337,9 @@ def execute_steps(control, steps: object, *, protocol: str,
                   deadline: float | None = None) -> dict:
     """Execute a bounded scenario and return observation records.
 
-    In ``baseline`` phase, a step may expect ``marker_created``.  In
-    ``candidate`` and ``fixed`` phases every step must respond and the marker
-    must remain absent after every request.
+    In ``baseline`` phase, a step may expect ``marker_created`` or an
+    attributable ``fatal_exit``.  In ``candidate`` and ``fixed`` phases every
+    step must respond; both former side effects must disappear.
     """
     from .tests import _observe_exits
 
@@ -342,9 +371,9 @@ def execute_steps(control, steps: object, *, protocol: str,
             if state.cookies:
                 request["cookies"] = dict(sorted(state.cookies.items()))
             exits_before = len(control.target_exits())
-            delivery = control.deliver(
-                request, timeout=max(0.0, float(exit_timeout)),
-                protocol=protocol)
+            delivery = deliver_request(
+                control, request, protocol=protocol,
+                timeout=max(0.0, float(exit_timeout)))
             new_exits = _observe_exits(
                 control, exits_before, exit_timeout, deadline=deadline)
             response = bytes.fromhex(delivery.get("response_hex", ""))
@@ -364,7 +393,21 @@ def execute_steps(control, steps: object, *, protocol: str,
             if marker is not None:
                 record["marker_after"] = observe_marker(control.session, marker)
             if new_exits:
-                results.append(_step_failed(record, "target_exited"))
+                last_exit = new_exits[-1]
+                attributable = (
+                    phase == "baseline"
+                    and item.get("expect") == "fatal_exit"
+                    and last_exit.get("pid") == target_start.get("pid")
+                    and last_exit.get("sha256") == target_start.get("sha256")
+                    and last_exit.get("intentional") is not True
+                    and last_exit.get("signal_name") in {
+                        "SIGSEGV", "SIGBUS", "SIGILL", "SIGABRT", "SIGFPE"})
+                if attributable:
+                    record.update(status="fault_confirmed", reason=None,
+                                  exit_record=last_exit)
+                    results.append(record)
+                else:
+                    results.append(_step_failed(record, "target_exited"))
                 break
             statuses = item.get("statuses")
             contains = item.get("contains", "")

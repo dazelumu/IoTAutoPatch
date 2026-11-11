@@ -34,9 +34,10 @@ _REPORT_BEGIN = b"-----BEGIN GREENHOUSE REPORT-----"
 _REPORT_END = b"-----END GREENHOUSE REPORT-----"
 _ARGV_CONTRACT = [
     "diagnostic-only", "--mode", "<rehost|replay|fuzz>",
-    "--firmware", "<isolated-firmware-copy>", "--service", "<selected-service>",
+    "--firmware", "<isolated-firmware-copy>", "--brand", "<selected-brand>",
+    "--service", "<selected-service>",
 ]
-_REAL_CLI_NOTE = "Real Greenhouse CLI compatibility is unverified"
+_REAL_CLI_NOTE = "Controlled official-image wrapper is installed; real firmware compatibility is unverified"
 
 
 def _output_bytes(value: Any) -> bytes:
@@ -109,9 +110,12 @@ class GreenhouseAdapter:
             path = Path(value)
             return (path if path.is_absolute() else config_path.parent / path).resolve()
 
-        peer_value = triage.get("firmae", {}).get("work_root") \
-            if isinstance(triage.get("firmae"), dict) else None
-        peer_work_root = configured_path(peer_value)
+        peer_work_roots = tuple(
+            path for backend in ("firmae", "firmwell")
+            if isinstance(triage.get(backend), dict)
+            for path in (configured_path(triage[backend].get("work_root")),)
+            if path is not None
+        )
         diagnostics = cfg.get("firmware", {}).get("diagnostics", {})
         if not isinstance(diagnostics, dict) or not isinstance(
                 diagnostics.get("expose_to_model", False), bool):
@@ -125,7 +129,7 @@ class GreenhouseAdapter:
             enabled=values.get("enabled", False),
             required=values.get("required", False),
             expose_to_model=diagnostics.get("expose_to_model", False),
-            peer_work_roots=() if peer_work_root is None else (peer_work_root,),
+            peer_work_roots=peer_work_roots,
         )
 
     def configuration_status(self) -> tuple[bool, str]:
@@ -142,6 +146,7 @@ class GreenhouseAdapter:
         return True, "configured"
 
     def validate_execution(self, firmware: Path, *, service: str, mode: str,
+                           brand: str | None = None,
                            replay_input: Path | None = None,
                            fuzz_seconds: int | None = None) -> None:
         if mode not in {"rehost", "replay", "fuzz"}:
@@ -151,6 +156,9 @@ class GreenhouseAdapter:
             raise RepairError(
                 "preparation_failed",
                 "Greenhouse service must be a short printable identifier")
+        if not isinstance(brand, str) or not brand or len(brand) > 32:
+            raise RepairError("preparation_failed",
+                              "Greenhouse brand is required")
         if replay_input is not None and mode != "replay":
             raise RepairError("preparation_failed",
                               "replay_input is valid only in Greenhouse replay mode")
@@ -311,12 +319,12 @@ class GreenhouseAdapter:
                 if _contains_or_equals(left, right):
                     raise RepairError(
                         "preparation_failed",
-                        "FirmAE and Greenhouse work directories must not contain each other")
+                        "Rehost backend work directories must not contain each other")
             if _contains_or_equals(left, output) or \
                     _contains_or_equals(left, output_root):
                 raise RepairError(
                     "preparation_failed",
-                    "FirmAE/Greenhouse work and triage output directories "
+                    "Rehost backend work and triage output directories "
                     "must not contain each other")
             if any(_contains_or_equals(left, path) or
                    _contains_or_equals(path, left) for path in protected):
@@ -368,11 +376,12 @@ class GreenhouseAdapter:
         return report
 
     def execute(self, firmware: Path, *, output: Path, run_id: str,
-                service: str, mode: str = "rehost",
+                service: str, brand: str, mode: str = "rehost",
                 replay_input: Path | None = None,
                 fuzz_seconds: int | None = None) -> dict:
         firmware = Path(firmware).resolve()
         self.validate_execution(firmware, service=service, mode=mode,
+                                brand=brand,
                                 replay_input=replay_input,
                                 fuzz_seconds=fuzz_seconds)
         for directory in ("raw", "stdout", "stderr", "normalized"):
@@ -402,6 +411,7 @@ class GreenhouseAdapter:
         report["firmware"]["copy_sha256"] = copy_sha256
         if copy_sha256 != firmware_sha256:
             report["firmware"]["copy_integrity"] = False
+            report["firmware"]["copy_unchanged"] = False
             report["status"] = "greenhouse_copy_integrity_failed"
             report["execution"] = {
                 "command": None,
@@ -415,6 +425,7 @@ class GreenhouseAdapter:
             }
             return self._finish(output, report)
         report["firmware"]["copy_integrity"] = True
+        report["firmware"]["copy_unchanged"] = True
         replay_sha256 = (
             sha(replay_input) if replay_input is not None else None
         )
@@ -424,6 +435,7 @@ class GreenhouseAdapter:
             "diagnostic-only",
             "--mode", mode,
             "--firmware", str(firmware_copy),
+            "--brand", brand,
             "--service", service,
         ]
         replay_copy: Path | None = None
@@ -540,6 +552,7 @@ class GreenhouseAdapter:
                     report["counts"] = ledger.document()["counts"]
                     report["greenhouse"] = {
                         "tool": raw_report.get("tool", {}),
+                        "results": raw_report.get("results", {}),
                         "interventions": raw_report.get("interventions", []),
                         "crashes": raw_report.get("crashes", []),
                         "patch_suggestions": raw_report.get("patch_suggestions", []),
@@ -557,5 +570,8 @@ class GreenhouseAdapter:
             else:
                 report["status"] = "greenhouse_normalization_failed"
             return self._finish(output, report)
-        report["status"] = "diagnostics_generated"
+        results = report["greenhouse"]["results"]
+        rehost = results.get("rehost") if isinstance(results, dict) else None
+        report["status"] = ("diagnostics_generated" if rehost == "success"
+                            else "greenhouse_rehost_failed")
         return self._finish(output, report)

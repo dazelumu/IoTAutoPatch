@@ -8,7 +8,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from .config import model_secret, RepairError, load_config
+from .config import load_config, load_intake_config, model_secret, RepairError
 
 
 def doctor(cfg: dict) -> dict:
@@ -51,7 +51,8 @@ def exit_code(status: str) -> int:
     if status in {"adaptation_failed", "adapter_execution_failed", "reproduction_failed",
                   "localization_failed",
                   "functional_failed", "contract_information_required",
-                  "verification_failed", "baseline_oracle_failed"}:
+                  "verification_failed", "baseline_oracle_failed",
+                  "adaptation_required"}:
         return 3
     return 2
 
@@ -66,20 +67,33 @@ def main(argv=None) -> int:
     triage.add_argument("--config", required=True)
     triage.add_argument("--import-only", action="store_true",
                         help="Import configured reports without launching external tools")
-    triage.add_argument("--backend", choices=("firmae", "greenhouse"),
-                        help="Import backend filter, or firmae execute backend")
-    triage.add_argument("--mode", choices=("compatibility", "analysis"),
-                        help="FirmAE diagnostic mode (run is intentionally unavailable)")
+    triage.add_argument("--backend", choices=("auto", "firmae", "greenhouse", "firmwell"),
+                        help="Rehost backend; auto uses firmae, greenhouse, firmwell order")
+    triage.add_argument("--mode", choices=("compatibility", "analysis", "rehost"),
+                        help="Explicit backend diagnostic mode")
     triage.add_argument("--firmware",
                         help="Case-relative or absolute firmware image for FirmAE execute")
     triage.add_argument("--brand",
-                        help="FirmAE brand identifier passed to the configured wrapper")
+                        help="Firmware brand for FirmAE/Firmwell")
+    triage.add_argument("--service",
+                        help="Rootfs-relative service path for Greenhouse/Firmwell")
     intake = sub.add_parser("intake")
     intake.add_argument("--config", required=True,
                         help="Intake template before firmware.rootfs exists")
     intake.add_argument("--triage-run", required=True,
-                        help="Absolute FirmAE analysis triage run directory")
+                        help="Absolute successful triage run directory")
     intake.add_argument("--output-root", required=True,
+                        help="New or empty independent generated-case directory")
+    rehost = sub.add_parser("rehost")
+    rehost.add_argument("--config", required=True,
+                        help="Intake template before firmware.rootfs exists")
+    rehost.add_argument("--firmware", required=True,
+                        help="Case-relative or absolute firmware image")
+    rehost.add_argument("--brand",
+                        help="Firmware brand; defaults to the configured profile brand")
+    rehost.add_argument("--service",
+                        help="Rootfs-relative service; defaults to the configured profile target")
+    rehost.add_argument("--output-root", required=True,
                         help="New or empty independent generated-case directory")
     boot_plan = sub.add_parser("boot-plan")
     boot_plan.add_argument("--rootfs", required=True,
@@ -90,38 +104,80 @@ def main(argv=None) -> int:
         command = sub.add_parser(action)
         command.add_argument("--run", required=True, help="Run ID or absolute run directory")
         command.add_argument("--output", default="./repair-results", help="Run parent directory when using ID")
+    probe = sub.add_parser("probe-site")
+    probe.add_argument("--config", required=True)
+    probe.add_argument("--site", required=True, help="Decimal or 0x-prefixed call-site address")
+    probe.add_argument("--expected-hex",
+                       help="Optional compatibility check; omitted means read the exact baseline site bytes")
+    probe.add_argument("--plan", required=True,
+                       help="plan.json from a run whose fault reproduction was confirmed")
+    source_probe = sub.add_parser("probe-source")
+    source_probe.add_argument("--config", required=True)
+    source_probe.add_argument("--plan", required=True,
+                              help="plan.json from a run whose fault reproduction was confirmed")
+    source_probe.add_argument("--evidence",
+                              help="historical evidence-ledger.json; defaults to the ledger beside --plan's run")
     args = parser.parse_args(argv)
     try:
         if args.action == "triage":
-            from .config import load_firmae_execute_config, load_triage_config
-            cfg = (load_firmae_execute_config(args.config)
-                   if not args.import_only and args.backend == "firmae"
+            from .config import load_rehost_execute_config, load_triage_config
+            cfg = (load_rehost_execute_config(args.config)
+                   if not args.import_only
                    else load_triage_config(args.config))
             if not cfg["firmware"]["mode"]:
                 raise RepairError("preparation_failed",
                                   "repair triage requires firmware.mode=true")
             if args.import_only:
                 if args.firmware is not None or args.brand is not None \
-                        or args.mode is not None:
+                        or args.service is not None or args.mode is not None:
                     raise RepairError("preparation_failed",
-                                      "--firmware/--brand/--mode require FirmAE execute mode; "
+                                      "--firmware/--brand/--service/--mode require execute mode; "
                                       "remove --import-only")
                 from .firmware.triage import run_import_triage
                 report = run_import_triage(cfg, backend=args.backend)
             else:
-                if args.backend != "firmae":
+                if not args.backend or not args.firmware:
                     raise RepairError("preparation_failed",
-                                      "non-import triage currently requires --backend firmae")
-                if not args.firmware or not args.brand:
-                    raise RepairError("preparation_failed",
-                                      "FirmAE execute requires --firmware and --brand")
-                mode = args.mode or "compatibility"
-                from .firmware.triage import run_firmae_triage
-                report = run_firmae_triage(cfg, args.firmware, mode=mode,
-                                           brand=args.brand)
+                                      "execute triage requires --backend and --firmware")
+                from .firmware.triage import (run_firmae_triage,
+                                              run_firmwell_triage,
+                                              run_greenhouse_triage,
+                                              run_rehost_cascade)
+                service = args.service or cfg["firmware"].get("target") or "sbin/httpd"
+                if args.backend == "auto":
+                    if not args.brand:
+                        raise RepairError("preparation_failed",
+                                          "auto rehost requires --brand")
+                    report = run_rehost_cascade(cfg, args.firmware,
+                                                brand=args.brand, service=service)
+                elif args.backend == "firmae":
+                    if not args.brand:
+                        raise RepairError("preparation_failed",
+                                          "FirmAE execute requires --brand")
+                    report = run_firmae_triage(
+                        cfg, args.firmware, mode=args.mode or "compatibility",
+                        brand=args.brand)
+                elif args.backend == "greenhouse":
+                    if args.mode not in (None, "rehost"):
+                        raise RepairError("preparation_failed",
+                                          "Greenhouse CLI execute supports rehost mode here")
+                    if not args.brand:
+                        raise RepairError("preparation_failed",
+                                          "Greenhouse execute requires --brand")
+                    report = run_greenhouse_triage(cfg, args.firmware,
+                                                   service=service,
+                                                   brand=args.brand,
+                                                   mode="rehost")
+                else:
+                    if not args.brand or args.mode not in (None, "rehost"):
+                        raise RepairError("preparation_failed",
+                                          "Firmwell execute requires --brand and rehost mode")
+                    report = run_firmwell_triage(cfg, args.firmware,
+                                                 brand=args.brand, service=service)
             print(json.dumps(report, ensure_ascii=False, indent=2))
             return 0 if report["status"] in {
-                "diagnostics_generated", "diagnostics_only"} else exit_code(report["status"])
+                "diagnostics_generated", "diagnostics_only", "rehost_selected"} \
+                else exit_code(report["status"])
         if args.action in {"doctor", "run"}:
             cfg = load_config(args.config)
             if cfg["firmware"]["mode"]:
@@ -147,17 +203,72 @@ def main(argv=None) -> int:
             report = Workflow(cfg).run()
             return exit_code(report["status"])
         if args.action == "intake":
-            from .config import load_intake_config
-            from .firmware.intake import run_firmae_intake
-            cfg = load_intake_config(args.config)
-            report = run_firmae_intake(cfg, args.triage_run, args.output_root)
+            from .config import load_intake_config as _load_intake_config
+            from .firmware.intake import run_intake
+            cfg = _load_intake_config(args.config)
+            report = run_intake(cfg, args.triage_run, args.output_root)
             print(json.dumps(report, ensure_ascii=False, indent=2))
             return 0 if report["status"] == "intake_ready" else 2
+        if args.action == "rehost":
+            from .config import load_config as _load_generated_config
+            from .config import load_intake_config as _load_intake_config
+            from .firmware.case import firmware_doctor
+            from .firmware.profiles.registry import resolve_profile
+            from .firmware.triage import run_auto_rehost_workflow
+            cfg = _load_intake_config(args.config)
+            profile = resolve_profile(cfg["firmware"]["adapter"])
+            brand = args.brand or profile.brand
+            service = args.service or profile.target
+            report = run_auto_rehost_workflow(
+                cfg, args.firmware, brand=brand, service=service,
+                output_root=args.output_root)
+            if report.get("status") == "intake_ready":
+                generated_cfg = _load_generated_config(report["generated_case"])
+                doctor = firmware_doctor(generated_cfg)
+                report["doctor"] = doctor
+                if doctor.get("status") == "ready":
+                    report["status"] = "ready_for_repair_run"
+                else:
+                    report["status"] = "doctor_not_ready"
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            if report.get("status") == "adaptation_required":
+                return exit_code("adaptation_required")
+            return 0 if report.get("status") == "ready_for_repair_run" else 2
         if args.action == "boot-plan":
             from .firmware.profiles.boot_plan import infer_boot_plan
             report = infer_boot_plan(args.rootfs, tuple(args.target))
             print(json.dumps(report, ensure_ascii=False, indent=2))
             return 0 if report["status"] == "candidates_found" else 2
+        if args.action == "probe-site":
+            cfg = load_config(args.config)
+            if not cfg["firmware"]["mode"]:
+                raise RepairError("preparation_failed", "probe-site requires firmware.mode=true")
+            from .firmware.case import firmware_doctor
+            checks = firmware_doctor(cfg)
+            if checks["status"] != "ready":
+                print(json.dumps(checks, ensure_ascii=False, indent=2))
+                return 2
+            from .firmware.loop import run_firmware_patch_site_hit_probe
+            report = run_firmware_patch_site_hit_probe(
+                cfg, site=int(args.site, 0), expected_hex=args.expected_hex,
+                plan_path=Path(args.plan))
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0
+        if args.action == "probe-source":
+            cfg = load_config(args.config)
+            if not cfg["firmware"]["mode"]:
+                raise RepairError("preparation_failed", "probe-source requires firmware.mode=true")
+            from .firmware.case import firmware_doctor
+            from .firmware.loop import run_firmware_source_boundary_probe
+            checks = firmware_doctor(cfg)
+            if checks["status"] != "ready":
+                print(json.dumps(checks, ensure_ascii=False, indent=2))
+                return 2
+            report = run_firmware_source_boundary_probe(
+                cfg, plan_path=Path(args.plan),
+                evidence_path=Path(args.evidence) if args.evidence else None)
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0
         root = resolve_run(args.run, args.output)
         if args.action == "inspect":
             print((root / "report.json").read_text(encoding="utf-8"))
@@ -165,7 +276,10 @@ def main(argv=None) -> int:
         report = json.loads((root / "report.json").read_text(encoding="utf-8"))
         if report.get("kind") == "firmware":
             from .firmware.loop import verify_firmware_run
-            result = verify_firmware_run(root)
+            def verification_event(stage: str) -> None:
+                print(f"[{root.name}] {stage}", flush=True)
+
+            result = verify_firmware_run(root, event=verification_event)
         else:
             from .workflow import verify_run
             result = verify_run(root)

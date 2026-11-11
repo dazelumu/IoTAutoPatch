@@ -15,7 +15,11 @@ if sys.platform.startswith("win"):
     sys.modules.setdefault("fcntl", _fcntl)
 
 from repair_tool.config import RepairError
-from repair_tool.firmware.http_multi_step import observe_marker, validate_marker
+from repair_tool.firmware.http_multi_step import (
+    observe_marker,
+    validate_marker,
+    validate_steps,
+)
 
 
 HTTP_PROTOCOL = "http-ascii-auth-form-multi-step-port80"
@@ -23,7 +27,10 @@ HTTP_PROTOCOL = "http-ascii-auth-form-multi-step-port80"
 
 from repair_tool.firmware.plan import validate_plan  # noqa: E402
 from repair_tool.firmware.reproduce import reproduce_and_report  # noqa: E402
-from repair_tool.firmware.tests import run_one_test  # noqa: E402
+from repair_tool.firmware.tests import (  # noqa: E402
+    required_trigger_scenarios,
+    run_one_test,
+)
 from repair_tool.firmware.verify import replay_plan, run_fixed_checks  # noqa: E402
 
 
@@ -231,3 +238,190 @@ def test_marker_path_safety_rejects_escape_and_non_files(tmp_path):
     (session / "rootfs" / "dir").mkdir(parents=True)
     with pytest.raises(RepairError, match="not a symlink or directory"):
         observe_marker(session, "/dir")
+
+
+class StatefulCrashControl:
+    def __init__(self, session: Path, *, vulnerable: bool = True):
+        self.session = session
+        self.rootfs = session / "rootfs"
+        self.rootfs.mkdir(parents=True)
+        self.vulnerable = vulnerable
+        self.target = {"pid": 1042, "sha256": "d" * 64}
+        self.exits: list[dict] = []
+        self.pending_exit: list[dict] = []
+        self.dead = False
+        self.countdown = ""
+
+    def current_target(self):
+        if self.dead:
+            return {"state": "exited"}
+        return dict(self.target)
+
+    def target_exits(self):
+        return list(self.exits)
+
+    def _response(self, body: bytes) -> dict:
+        raw = (b"HTTP/1.0 200 OK\r\n"
+               + f"Content-Length: {len(body)}\r\n\r\n".encode()
+               + body)
+        return {"receive": "eof", "response_hex": raw.hex(),
+                "bytes": len(raw), "sha256": "e" * 64,
+                "http_complete": True, "protocol": HTTP_PROTOCOL}
+
+    def deliver(self, request, timeout=6.0, *, protocol=None):
+        assert protocol == HTTP_PROTOCOL
+        path = request["path"]
+        if path == "/":
+            return self._response(
+                b'<input name="html_response_page" value="index.asp">'
+                b'<input name="graph_id" value="7">'
+                b'<input name="alert_id" value="0">')
+        if path == "/login.cgi":
+            return self._response(b"ok")
+        if path == "/lan.asp":
+            return self._response(b'login_who="admin"')
+        if path == "/dhcp_release.cgi":
+            self.countdown = request["form"]["countdown_time"]
+            return self._response(b"saved")
+        assert path == "/restore_default_wireless.cgi"
+        if self.vulnerable and len(self.countdown) >= 2048:
+            self.pending_exit.append({
+                **self.target, "signal_name": "SIGSEGV",
+                "intentional": False})
+            return {"receive": "eof", "response_hex": "", "bytes": 286,
+                    "sha256": "f" * 64, "http_complete": False,
+                    "protocol": HTTP_PROTOCOL}
+        return self._response(b"rendered")
+
+
+def fatal_step_plan() -> dict:
+    return validate_plan({
+        "analysis": "long countdown state reaches a formatter crash",
+        "protocol": HTTP_PROTOCOL,
+        "outcome": "fatal_exit",
+        "requests": [
+            {"id": "home", "method": "GET", "path": "/",
+             "capture_fields": ["html_response_page", "graph_id", "alert_id"],
+             "statuses": [200]},
+            {"id": "login", "method": "POST", "path": "/login.cgi",
+             "form": {
+                 "login_name": "YWRtaW4=", "login_n": "YWRtaW4=",
+                 "login_pass": "", "log_pass": "", "graph_code": "",
+                 "login": "Log In",
+                 "html_response_page": {"capture": "html_response_page"},
+                 "graph_id": {"capture": "graph_id"},
+                 "alert_id": {"capture": "alert_id"},
+             }, "statuses": [200]},
+            {"id": "auth", "method": "GET", "path": "/lan.asp",
+             "contains": 'login_who="admin"', "statuses": [200]},
+            {"id": "write_control", "method": "POST",
+             "path": "/dhcp_release.cgi",
+             "form": {"countdown_time": "A" * 40}, "statuses": [200]},
+            {"id": "render_control", "method": "POST",
+             "path": "/restore_default_wireless.cgi",
+             "form": {"html_response_page": "reboot.asp",
+                      "html_response_return_page": "reboot.asp",
+                      "reboot_type": "none"}, "statuses": [200]},
+            {"id": "write_trigger", "method": "POST",
+             "path": "/dhcp_release.cgi",
+             "form": {"countdown_time": {"text": "A", "count": 4096}},
+             "statuses": [200]},
+            {"id": "render_trigger", "method": "POST",
+             "path": "/restore_default_wireless.cgi",
+             "form": {"html_response_page": "reboot.asp",
+                      "html_response_return_page": "reboot.asp",
+                      "reboot_type": "none"},
+             "expect": "fatal_exit"},
+        ],
+        "confirmations": ["render_trigger"],
+    })
+
+
+def test_repeated_form_value_stays_compact_until_delivery():
+    plan = fatal_step_plan()
+    trigger = next(item for item in plan["requests"]
+                   if item["id"] == "write_trigger")
+    assert trigger["form"]["countdown_time"] == {"text": "A", "count": 4096}
+
+    clean = validate_steps(plan["requests"], protocol=HTTP_PROTOCOL)
+    compact = next(item for item in clean if item["id"] == "write_trigger")
+    assert compact["form"]["countdown_time"] == {"text": "A", "count": 4096}
+
+    invalid = [{**trigger, "form": {"countdown_time": {
+        "text": "A", "count": 4097}}}]
+    with pytest.raises(RepairError, match="Expanded form value"):
+        validate_steps(invalid, protocol=HTTP_PROTOCOL)
+
+
+def test_fatal_step_plan_reproduces_stateful_crash(tmp_path, monkeypatch):
+    import repair_tool.firmware.tests as firmware_tests
+
+    control = StatefulCrashControl(tmp_path / "session")
+
+    def observe_exits(session, before, timeout, **kwargs):
+        records = session.pending_exit
+        session.pending_exit = []
+        session.exits.extend(records)
+        session.dead = bool(records)
+        return records
+
+    monkeypatch.setattr(firmware_tests, "_observe_exits", observe_exits)
+    reproduction = reproduce_and_report(
+        control, fatal_step_plan(), tmp_path / "reproduce", exit_timeout=0)
+
+    assert reproduction["confirmed"] is True
+    assert reproduction["confirmed_ids"] == ["render_trigger"]
+    assert reproduction["outcome"] == "fatal_exit"
+    summary = json.loads((tmp_path / "reproduce" / "fault-summary.json").read_text())
+    assert summary["signal"] == "SIGSEGV"
+    assert summary["scenario"][0]["id"] == "home"
+    assert all("cookies" not in item["request"] for item in summary["scenario"])
+
+
+def test_fatal_step_candidate_replay_and_test_survive(tmp_path):
+    control = StatefulCrashControl(tmp_path / "session", vulnerable=False)
+    plan = fatal_step_plan()
+    replay = replay_plan(control, plan, tmp_path / "replay", exit_timeout=0)
+
+    assert replay["violations"] == []
+    assert replay["stable_identity"] is True
+
+    test = {
+        "id": "countdown-crash", "kind": "vulnerability",
+        "expect": "fatal_exit", "protocol": HTTP_PROTOCOL,
+        "steps": plan["requests"],
+    }
+    candidate = run_one_test(control, test, phase="candidate", exit_timeout=0)
+    assert candidate["passed"] is True
+
+
+def test_fatal_step_generated_test_uses_complete_scenario(tmp_path, monkeypatch):
+    import repair_tool.firmware.tests as firmware_tests
+
+    control = StatefulCrashControl(tmp_path / "session")
+
+    def observe_exits(session, before, timeout, **kwargs):
+        records = session.pending_exit
+        session.pending_exit = []
+        session.exits.extend(records)
+        session.dead = bool(records)
+        return records
+
+    monkeypatch.setattr(firmware_tests, "_observe_exits", observe_exits)
+    plan = fatal_step_plan()
+    reproduction = reproduce_and_report(
+        control, plan, tmp_path / "reproduce", exit_timeout=0)
+    scenarios = required_trigger_scenarios(reproduction, plan)
+
+    assert len(scenarios) == 1
+    assert scenarios[0]["protocol"] == HTTP_PROTOCOL
+    assert scenarios[0]["steps"][-1]["id"] == "render_trigger"
+    test = {
+        "id": "required-countdown-crash", "kind": "vulnerability",
+        "expect": "fatal_exit", "protocol": HTTP_PROTOCOL,
+        "steps": scenarios[0]["steps"],
+    }
+    baseline = run_one_test(
+        StatefulCrashControl(tmp_path / "baseline"), test,
+        phase="baseline", exit_timeout=0)
+    assert baseline["passed"] is True

@@ -49,6 +49,7 @@ def make_config(tmp_path: Path, *, enabled: bool = True,
 def fake_report(firmware: Path) -> dict:
     report = json.loads(FIXTURE.read_text(encoding="utf-8"))
     report["input"]["firmware_sha256"] = file_sha256(firmware)
+    report["results"] = {"rehost": "success"}
     return report
 
 
@@ -149,7 +150,7 @@ def test_greenhouse_success_persists_all_diagnostic_outputs(
     calls = patch_execution(monkeypatch, stdout=stdout,
                             stderr=b"greenhouse warning")
 
-    result = run_greenhouse_triage(cfg, firmware, service="/sbin/httpd")
+    result = run_greenhouse_triage(cfg, firmware, service="/sbin/httpd", brand="dlink")
     output = Path(result["output"])
     assert result["status"] == "diagnostics_generated"
     assert result["backend"] == "greenhouse"
@@ -158,6 +159,7 @@ def test_greenhouse_success_persists_all_diagnostic_outputs(
     assert result["compatibility"]["real_cli_verified"] is False
     assert result["compatibility"]["argv_contract"] == \
         greenhouse_adapter._ARGV_CONTRACT
+    assert result["firmware"]["copy_unchanged"] is True
     assert result["greenhouse"]["interventions"] == report_input["interventions"]
     assert result["greenhouse"]["crashes"] == report_input["crashes"]
     assert result["greenhouse"]["patch_suggestions"] == \
@@ -169,7 +171,8 @@ def test_greenhouse_success_persists_all_diagnostic_outputs(
     executable = Path(cfg["triage"]["greenhouse"]["executable"])
     assert command == [
         str(executable), "diagnostic-only", "--mode", "rehost",
-        "--firmware", str(firmware_copy), "--service", "/sbin/httpd",
+        "--firmware", str(firmware_copy), "--brand", "dlink",
+        "--service", "/sbin/httpd",
     ]
     assert firmware_copy.is_relative_to(Path(cfg["triage"]["greenhouse"]["work_root"]))
     assert firmware != firmware_copy
@@ -201,11 +204,24 @@ def test_greenhouse_success_persists_all_diagnostic_outputs(
     assert capability["capabilities"]["authoritative_verification"] is False
 
 
+def test_greenhouse_diagnostics_without_confirmed_rehost_is_not_success(
+        tmp_path, monkeypatch) -> None:
+    cfg, firmware, report_input = setup_success(tmp_path)
+    report_input.pop("results", None)
+    patch_execution(monkeypatch, stdout=report_bytes(report_input))
+
+    result = run_greenhouse_triage(cfg, firmware, service="httpd", brand="dlink")
+
+    assert result["status"] == "greenhouse_rehost_failed"
+    assert result["greenhouse"]["results"] == {}
+    assert (Path(result["output"]) / "diagnostics-ledger.json").is_file()
+
+
 def test_expose_to_model_false_marks_every_record_filtered(
         tmp_path, monkeypatch) -> None:
     cfg, firmware, report_input = setup_success(tmp_path, expose_to_model=False)
     patch_execution(monkeypatch, stdout=report_bytes(report_input))
-    result = run_greenhouse_triage(cfg, firmware, service="httpd")
+    result = run_greenhouse_triage(cfg, firmware, service="httpd", brand="dlink")
     ledger = json.loads(
         (Path(result["output"]) / "diagnostics-ledger.json").read_text(
             encoding="utf-8"))
@@ -235,7 +251,7 @@ def test_not_configured_never_launches_subprocess(
 
     monkeypatch.setattr(greenhouse_adapter.GreenhouseAdapter, "_execute_process",
                         fail_execute)
-    result = run_greenhouse_triage(cfg, firmware, service="httpd")
+    result = run_greenhouse_triage(cfg, firmware, service="httpd", brand="dlink")
     assert result["status"] == "greenhouse_not_configured"
     assert result["not_configured_reason"] == reason
     assert result["execution"] is None
@@ -250,7 +266,7 @@ def test_missing_tool_returns_not_configured_without_subprocess(
     cfg = make_config(tmp_path, executable=tmp_path / "missing-greenhouse",
                       work_root=tmp_path / "work")
     calls = patch_execution(monkeypatch)
-    result = run_greenhouse_triage(cfg, firmware, service="httpd")
+    result = run_greenhouse_triage(cfg, firmware, service="httpd", brand="dlink")
     assert result["not_configured_reason"] == "executable_missing"
     assert calls == []
     assert not (Path(result["output"]) / "diagnostics-ledger.json").exists()
@@ -261,7 +277,7 @@ def test_timeout_preserves_partial_output_and_does_not_import(
     cfg, firmware, _ = setup_success(tmp_path)
     patch_execution(monkeypatch, stdout=b"partial stdout",
                     stderr=b"partial stderr", returncode=None, timed_out=True)
-    result = run_greenhouse_triage(cfg, firmware, service="httpd")
+    result = run_greenhouse_triage(cfg, firmware, service="httpd", brand="dlink")
     output = Path(result["output"])
     assert result["status"] == "greenhouse_timeout"
     assert result["execution"]["timed_out"] is True
@@ -277,7 +293,7 @@ def test_output_limit_preserves_partial_output_and_does_not_import(
     cfg, firmware, report_input = setup_success(tmp_path)
     patch_execution(monkeypatch, stdout=report_bytes(report_input) + b"x" * 32,
                     output_limited=True)
-    result = run_greenhouse_triage(cfg, firmware, service="httpd")
+    result = run_greenhouse_triage(cfg, firmware, service="httpd", brand="dlink")
     output = Path(result["output"])
     assert result["execution"]["output_limited"] is True
     assert result["execution"]["failure_reason"] == "output_limit"
@@ -290,7 +306,7 @@ def test_nonzero_exit_is_recorded_without_import(tmp_path, monkeypatch) -> None:
     cfg, firmware, report_input = setup_success(tmp_path)
     patch_execution(monkeypatch, stdout=report_bytes(report_input),
                     stderr=b"failed", returncode=3)
-    result = run_greenhouse_triage(cfg, firmware, service="httpd")
+    result = run_greenhouse_triage(cfg, firmware, service="httpd", brand="dlink")
     output = Path(result["output"])
     assert result["status"] == "greenhouse_nonzero_exit"
     assert result["execution"]["returncode"] == 3
@@ -303,7 +319,7 @@ def test_empty_stdout_is_not_treated_as_generated_diagnostics(
         tmp_path, monkeypatch) -> None:
     cfg, firmware, _ = setup_success(tmp_path)
     patch_execution(monkeypatch, stdout=b"")
-    result = run_greenhouse_triage(cfg, firmware, service="httpd")
+    result = run_greenhouse_triage(cfg, firmware, service="httpd", brand="dlink")
     assert result["status"] == "greenhouse_report_invalid"
     assert "output is empty" in result["normalization_error"]
     assert not (Path(result["output"]) / "diagnostics-ledger.json").exists()
@@ -313,7 +329,7 @@ def test_report_identity_mismatch_is_not_imported(tmp_path, monkeypatch) -> None
     cfg, firmware, report_input = setup_success(tmp_path)
     report_input["input"]["firmware_sha256"] = "0" * 64
     patch_execution(monkeypatch, stdout=report_bytes(report_input))
-    result = run_greenhouse_triage(cfg, firmware, service="httpd")
+    result = run_greenhouse_triage(cfg, firmware, service="httpd", brand="dlink")
     output = Path(result["output"])
     assert "identity does not match" in result["normalization_error"]
     assert (output / "raw" / "greenhouse-report-v1.json").is_file()
@@ -327,7 +343,7 @@ def test_original_firmware_mutation_is_detected(tmp_path, monkeypatch) -> None:
         firmware.write_bytes(b"unexpected original mutation")
 
     patch_execution(monkeypatch, side_effect=mutate_original)
-    result = run_greenhouse_triage(cfg, firmware, service="httpd")
+    result = run_greenhouse_triage(cfg, firmware, service="httpd", brand="dlink")
     assert result["firmware"]["original_unchanged"] is False
     assert "Original firmware changed" in result["execution"]["error"]
     assert not (Path(result["output"]) / "diagnostics-ledger.json").exists()
@@ -343,7 +359,7 @@ def test_original_replay_input_mutation_is_detected(tmp_path, monkeypatch) -> No
 
     patch_execution(monkeypatch, stdout=report_bytes(report_input),
                     side_effect=mutate_replay)
-    result = run_greenhouse_triage(cfg, firmware, service="httpd",
+    result = run_greenhouse_triage(cfg, firmware, service="httpd", brand="dlink",
                                    mode="replay", replay_input=replay)
     assert result["status"] == "greenhouse_input_changed"
     assert result["execution"]["replay_original_unchanged"] is False
@@ -359,7 +375,7 @@ def test_corrupt_firmware_copy_is_never_executed(tmp_path, monkeypatch) -> None:
 
     calls = patch_execution(monkeypatch)
     monkeypatch.setattr(greenhouse_adapter.shutil, "copyfile", corrupt_copy)
-    result = run_greenhouse_triage(cfg, firmware, service="httpd")
+    result = run_greenhouse_triage(cfg, firmware, service="httpd", brand="dlink")
     assert result["firmware"]["copy_integrity"] is False
     assert result["execution"]["command"] is None
     assert "does not match" in result["execution"]["error"]
@@ -371,7 +387,7 @@ def test_unknown_greenhouse_config_fields_are_rejected(tmp_path) -> None:
     cfg, firmware, _ = setup_success(tmp_path)
     cfg["triage"]["greenhouse"]["replay_input"] = "controller-supplied"
     with pytest.raises(RepairError, match="Unexpected triage.greenhouse fields"):
-        run_greenhouse_triage(cfg, firmware, service="httpd")
+        run_greenhouse_triage(cfg, firmware, service="httpd", brand="dlink")
 
 
 def test_greenhouse_work_output_overlap_is_rejected(tmp_path) -> None:
@@ -385,7 +401,8 @@ def test_greenhouse_work_output_overlap_is_rejected(tmp_path) -> None:
     output = tmp_path / "work" / "greenhouse" / "run"
     output.mkdir(parents=True)
     with pytest.raises(RepairError, match="must not contain each other"):
-        adapter.execute(firmware, output=output, run_id="run", service="httpd")
+        adapter.execute(firmware, output=output, run_id="run",
+                        service="httpd", brand="dlink")
 
 
 def test_firmae_work_output_overlap_is_also_rejected(tmp_path) -> None:
@@ -400,7 +417,8 @@ def test_firmae_work_output_overlap_is_also_rejected(tmp_path) -> None:
     output = tmp_path / "work" / "firmae" / "run"
     output.mkdir(parents=True)
     with pytest.raises(RepairError, match="must not contain each other"):
-        adapter.execute(firmware, output=output, run_id="run", service="httpd")
+        adapter.execute(firmware, output=output, run_id="run",
+                        service="httpd", brand="dlink")
 
 
 def test_work_directory_under_output_root_is_rejected(tmp_path) -> None:
@@ -415,7 +433,8 @@ def test_work_directory_under_output_root_is_rejected(tmp_path) -> None:
     output = tmp_path / "triage-results" / "run"
     output.mkdir(parents=True)
     with pytest.raises(RepairError, match="must not contain each other"):
-        adapter.execute(firmware, output=output, run_id="run", service="httpd")
+        adapter.execute(firmware, output=output, run_id="run",
+                        service="httpd", brand="dlink")
 
 
 def test_work_directory_may_not_contain_original_inputs_or_executable(
@@ -436,12 +455,13 @@ def test_work_directory_may_not_contain_original_inputs_or_executable(
         executable, firmware.parent, timeout_seconds=5)
     with pytest.raises(RepairError, match="configured inputs"):
         adapter.execute(firmware, output=output, run_id="run", service="httpd",
-                        mode="replay", replay_input=replay)
+                        brand="dlink", mode="replay", replay_input=replay)
 
     adapter = greenhouse_adapter.GreenhouseAdapter(
         executable, executable.parent, timeout_seconds=5)
     with pytest.raises(RepairError, match="executable"):
-        adapter.execute(firmware, output=output, run_id="run", service="httpd")
+        adapter.execute(firmware, output=output, run_id="run",
+                        service="httpd", brand="dlink")
 
 
 def test_replay_and_fuzz_arguments_are_explicit_and_bounded(
@@ -450,24 +470,24 @@ def test_replay_and_fuzz_arguments_are_explicit_and_bounded(
     replay = tmp_path / "replay.bin"
     replay.write_bytes(b"replay bytes")
     calls = patch_execution(monkeypatch, stdout=report_bytes(report_input))
-    result = run_greenhouse_triage(cfg, firmware, service="httpd",
+    result = run_greenhouse_triage(cfg, firmware, service="httpd", brand="dlink",
                                    mode="replay", replay_input=replay)
     assert result["status"] == "diagnostics_generated"
-    replay_copy = Path(calls[0]["command"][9])
+    replay_copy = Path(calls[0]["command"][11])
     assert calls[0]["command"][-2:] == ["--replay-input", str(replay_copy)]
     assert replay_copy.read_bytes() == replay.read_bytes()
 
     calls = patch_execution(monkeypatch, stdout=report_bytes(report_input))
-    result = run_greenhouse_triage(cfg, firmware, service="httpd",
+    result = run_greenhouse_triage(cfg, firmware, service="httpd", brand="dlink",
                                    mode="fuzz", fuzz_seconds=8)
     assert result["status"] == "diagnostics_generated"
     assert calls[0]["command"][-2:] == ["--fuzz-seconds", "8"]
 
     with pytest.raises(RepairError, match="fuzz_seconds"):
-        run_greenhouse_triage(cfg, firmware, service="httpd", mode="fuzz",
+        run_greenhouse_triage(cfg, firmware, service="httpd", brand="dlink", mode="fuzz",
                               fuzz_seconds=greenhouse_adapter.MAX_FUZZ_SECONDS + 1)
     with pytest.raises(RepairError, match="shorter than timeout_seconds"):
-        run_greenhouse_triage(cfg, firmware, service="httpd", mode="fuzz",
+        run_greenhouse_triage(cfg, firmware, service="httpd", brand="dlink", mode="fuzz",
                               fuzz_seconds=19)
 
 
@@ -478,8 +498,7 @@ def test_direct_sudo_is_rejected(tmp_path) -> None:
     executable.write_text("#!/bin/sh\n", encoding="ascii")
     cfg = make_config(tmp_path, executable=executable, work_root=tmp_path / "work")
     with pytest.raises(RepairError, match="may not invoke sudo"):
-        run_greenhouse_triage(cfg, firmware, service="httpd")
-
+        run_greenhouse_triage(cfg, firmware, service="httpd", brand="dlink")
 
 def test_resolved_sudo_is_rejected(tmp_path, monkeypatch) -> None:
     sudo = tmp_path / "sudo"
@@ -495,4 +514,4 @@ def test_resolved_sudo_is_rejected(tmp_path, monkeypatch) -> None:
     firmware = tmp_path / "firmware.bin"
     firmware.write_bytes(b"firmware")
     with pytest.raises(RepairError, match="may not invoke sudo"):
-        run_greenhouse_triage(cfg, firmware, service="httpd")
+        run_greenhouse_triage(cfg, firmware, service="httpd", brand="dlink")

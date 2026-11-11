@@ -20,10 +20,11 @@ from typing import Any
 import yaml
 
 from ..arch.names import MIPS32BE
-from ..config import RepairError, load_config
+from ..config import RepairError, case_triage_overrides, load_config
 from ..storage import save_json
 from .case import _architecture_facts
-from .diagnostics_intake import FIRMAE_REPORT_SCHEMA
+from .diagnostics_intake import FIRMAE_REPORT_SCHEMA, GREENHOUSE_REPORT_SCHEMA, \
+    FIRMWELL_REPORT_SCHEMA
 from .profiles.registry import resolve_profile
 from .runtime import capability_report as runtime_capability_report
 
@@ -38,11 +39,26 @@ MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
 MAX_SYMLINKS = 4_096
 MAX_PATH_LENGTH = 4_096
 MAX_FILE_LIST_BYTES = 16 * 1024 * 1024
+MAX_REHOST_RUNTIME_PATHS = 4_096
 REQUIRED_ARTIFACTS = (
     "image.raw", "fileList", "architecture", "brand", "ip",
     "kernelVersion", "run.sh",
 )
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_REHOST_REPORT_SCHEMAS = {
+    "greenhouse": GREENHOUSE_REPORT_SCHEMA,
+    "firmwell": FIRMWELL_REPORT_SCHEMA,
+}
+_REHOST_RUNTIME_PATH_PART_NAMES = {
+    "greenhouse",
+    "ghetc", "gh_nvram", "ghdev", "ghproc", "ghtmp",
+}
+_REHOST_RUNTIME_FILE_NAMES = {
+    "qemu-mips-static", "qemu_run.sh", "run.sh", "run_background.sh",
+    "run_clean.sh", "run_debug.sh", "run_setup.sh", "fw.sh", "init.sh",
+    "wrap_init", "nvram.ini", "target_urls", "target_ports", "cwd.log",
+    "qemu.final.serial.log", "EXECVE_TRACE", "execve_debug",
+}
 
 
 def _contains_or_equals(left: Path, right: Path) -> bool:
@@ -219,7 +235,7 @@ def _file_list_paths(path: Path) -> set[str]:
     return result
 
 
-def _scan_materialized(root: Path) -> dict:
+def _scan_materialized(root: Path, *, enforce_hardlink_limit: bool = True) -> dict:
     file_count = 0
     total_bytes = 0
     symlink_count = 0
@@ -262,7 +278,7 @@ def _scan_materialized(root: Path) -> dict:
             if mode & (stat.S_ISUID | stat.S_ISGID):
                 raise RepairError("preparation_failed",
                                   f"Setuid/setgid mode is not allowed: {relative}")
-            if metadata.st_nlink != 1:
+            if enforce_hardlink_limit and metadata.st_nlink != 1:
                 raise RepairError("preparation_failed",
                                   f"Hard-linked archive entry is not allowed: {relative}")
             file_count += 1
@@ -507,23 +523,28 @@ def _validate_generated_case(path: Path) -> dict:
 
 
 def _write_generated_case(cfg: dict, output_root: Path, rootfs: Path,
-                          raw_report: Path, run_id: str) -> Path:
+                          raw_report: Path, run_id: str,
+                          backend: str = "firmae") -> Path:
     generated = copy.deepcopy({key: value for key, value in cfg.items()
                                if key in {"project", "poc", "tests", "firmware",
-                                          "triage", "build", "model", "repair",
+                                          "build", "model", "repair",
                                           "validation", "execution", "output"}})
     generated["firmware"]["rootfs"] = str(rootfs)
     generated["output"]["directory"] = str(output_root / "repair-results")
+    triage_overrides = case_triage_overrides(cfg)
+    if triage_overrides:
+        generated["triage"] = triage_overrides
     # Never persist a key in the generated case.  Omitting the key (instead of
     # writing null) also lets the software-level model layer keep supplying it.
     generated["model"].pop("api_key", None)
     diagnostics = generated["firmware"].setdefault("diagnostics", {})
     imports = diagnostics.setdefault("imports", [])
     item = {
-        "id": f"firmae-intake-{run_id}",
+        "id": f"{backend}-intake-{run_id}",
         "path": str(raw_report),
-        "backend": "firmae",
-        "format": FIRMAE_REPORT_SCHEMA,
+        "backend": backend,
+        "format": (FIRMAE_REPORT_SCHEMA if backend == "firmae"
+                   else _REHOST_REPORT_SCHEMAS[backend]),
         "required": True,
     }
     if not any(isinstance(existing, dict) and existing.get("path") == item["path"]
@@ -646,3 +667,250 @@ def run_firmae_intake(cfg: dict, triage_run: Path | str,
         if rootfs_candidate.exists():
             shutil.rmtree(rootfs_candidate, ignore_errors=True)
         raise
+
+
+def _validate_rehost_run(cfg: dict, triage_run: Path) -> tuple[dict, dict, Path, Path]:
+    if not triage_run.is_dir():
+        raise RepairError("preparation_failed",
+                          f"Rehost triage run not found: {triage_run}")
+    report = _read_json(triage_run / "report.json", "Rehost triage report")
+    backend = report.get("backend")
+    if report.get("schema") != "triage-report-v1" or \
+            report.get("kind") != "firmware-triage" or \
+            backend not in _REHOST_REPORT_SCHEMAS:
+        raise RepairError("preparation_failed",
+                          "Unexpected rehost triage report schema/backend")
+    if report.get("mode") != "rehost":
+        raise RepairError("preparation_failed",
+                          "Rehost intake requires mode=rehost")
+    if report.get("status") != "diagnostics_generated":
+        raise RepairError("preparation_failed",
+                          f"Rehost triage run is not successful: "
+                          f"{report.get('status')!r}")
+    execution = report.get("execution")
+    firmware_info = report.get("firmware")
+    if not isinstance(execution, dict) or \
+            execution.get("returncode") not in (0, 1):
+        raise RepairError("preparation_failed",
+                          "Rehost triage execution did not produce a usable result")
+    if not isinstance(firmware_info, dict) or \
+            firmware_info.get("original_unchanged") is not True or \
+            (firmware_info.get("copy_unchanged") is not True and
+             firmware_info.get("copy_integrity") is not True):
+        raise RepairError("preparation_failed",
+                          "Firmware input or controller copy changed during rehost")
+    run_id = report.get("run_id")
+    if not isinstance(run_id, str) or not run_id or Path(run_id).name != run_id:
+        raise RepairError("preparation_failed", "Rehost triage run_id is invalid")
+    configured_output = Path(cfg["triage"]["output_root"]).resolve()
+    if triage_run.parent != configured_output or triage_run.name != run_id:
+        raise RepairError("preparation_failed",
+                          "Rehost triage run is outside triage.output_root")
+    work_root = Path(cfg["triage"][backend]["work_root"]).resolve()
+    expected_work_run = work_root / run_id
+    if not expected_work_run.is_dir():
+        raise RepairError("preparation_failed",
+                          f"Rehost work run is missing: {expected_work_run}")
+    raw_path = triage_run / "raw" / (_REHOST_REPORT_SCHEMAS[backend] + ".json")
+    raw = _read_json(raw_path, "Rehost raw report")
+    if raw.get("schema") != _REHOST_REPORT_SCHEMAS[backend]:
+        raise RepairError("preparation_failed",
+                          f"Unexpected {backend} raw report schema")
+    claimed = raw.get("input", {}).get("firmware_sha256")
+    firmware_sha256 = firmware_info.get("sha256")
+    if claimed != firmware_sha256 or not isinstance(firmware_sha256, str) or \
+            not _SHA256.fullmatch(firmware_sha256):
+        raise RepairError("preparation_failed",
+                          "Rehost report firmware identity mismatch")
+    raw_results = raw.get("results")
+    if not isinstance(raw_results, dict) or raw_results.get("rehost") != "success" \
+            or raw_results.get("exported") is not True:
+        raise RepairError("preparation_failed",
+                          "Rehost raw report does not confirm exported success")
+    return report, raw, raw_path, expected_work_run / "export"
+
+
+def _rehost_runtime_paths(root: Path) -> list[dict]:
+    known: list[dict] = []
+    for path in root.rglob("*"):
+        relative = path.relative_to(root).as_posix()
+        parts = path.relative_to(root).parts
+        if (any(part in _REHOST_RUNTIME_PATH_PART_NAMES for part in parts)
+                or path.name in _REHOST_RUNTIME_FILE_NAMES):
+            try:
+                metadata = path.lstat()
+            except OSError as exc:
+                raise RepairError("preparation_failed",
+                                  f"Cannot inspect rehost runtime path {relative}: {exc}")
+            known.append({"path": relative,
+                          "type": "directory" if path.is_dir() else
+                          "symlink" if path.is_symlink() else "file",
+                          "size": 0 if path.is_dir() else metadata.st_size})
+        if len(known) > MAX_REHOST_RUNTIME_PATHS:
+            raise RepairError("preparation_failed",
+                              "Too many recognized rehost runtime paths")
+    return sorted(known, key=lambda item: item["path"])
+
+
+def _normalize_export_symlinks(root: Path) -> list[dict]:
+    """Convert absolute guest links to chroot-equivalent relative links."""
+    normalizations: list[dict] = []
+    for path in root.rglob("*"):
+        if not path.is_symlink():
+            continue
+        target = os.readlink(path)
+        target_path = Path(target)
+        if not target_path.is_absolute():
+            continue
+        relative = path.relative_to(root).as_posix()
+        inside = _safe_archive_path(target.lstrip("/"))
+        destination = root / inside
+        normalized = os.path.relpath(destination, path.parent)
+        resolved = (path.parent / Path(normalized)).resolve(strict=False)
+        if root.resolve() not in resolved.parents and resolved != root.resolve():
+            raise RepairError("preparation_failed",
+                              f"Export symlink escapes rootfs: {relative}")
+        path.unlink()
+        os.symlink(normalized, path)
+        normalizations.append({
+            "path": relative,
+            "original": target,
+            "materialized": normalized,
+            "reason": "chroot-equivalent-relative-link",
+        })
+        if len(normalizations) > MAX_SYMLINKS:
+            raise RepairError("preparation_failed",
+                              f"Export symlink count exceeds {MAX_SYMLINKS}")
+    return normalizations
+
+
+def _materialize_rehost_rootfs(source_root: Path, export_root: Path,
+                               target: str, output_root: Path) -> tuple[Path, dict]:
+    source_root = source_root.resolve()
+    export_root = export_root.resolve()
+    if not source_root.is_dir() or source_root.is_symlink() or \
+            export_root not in source_root.parents:
+        raise RepairError("preparation_failed",
+                          "Rehost rootfs must be a real directory below its export")
+    target_path = _safe_archive_path(target)
+    if (source_root / target_path).is_symlink() or \
+            not (source_root / target_path).is_file():
+        raise RepairError("preparation_failed",
+                          "Exported rehost rootfs lacks a regular target")
+    stage = output_root.parent / f".{output_root.name}.stage-{os.getpid()}"
+    if stage.exists():
+        raise RepairError("preparation_failed",
+                          "Rehost rootfs staging directory already exists")
+    try:
+        shutil.copytree(source_root, stage, symlinks=True)
+        normalized_symlinks = _normalize_export_symlinks(stage)
+        facts = _scan_materialized(stage, enforce_hardlink_limit=False)
+        target_sha256, elf = _validate_target(stage, target_path)
+        os.replace(stage, output_root)
+        return output_root, {
+            **facts,
+            "target_sha256": target_sha256,
+            "normalized_absolute_symlinks": normalized_symlinks,
+            "rehost_runtime_paths": _rehost_runtime_paths(output_root),
+        }
+    except Exception:
+        if stage.exists():
+            shutil.rmtree(stage, ignore_errors=True)
+        if output_root.exists() and output_root.is_dir():
+            shutil.rmtree(output_root, ignore_errors=True)
+        raise
+
+
+def run_rehost_intake(cfg: dict, triage_run: Path | str,
+                      output_root: Path | str) -> dict:
+    """Materialize one successful Greenhouse/Firmwell rehost and generate a case."""
+    triage_run = Path(triage_run).resolve()
+    report, raw, raw_report, export_root = _validate_rehost_run(cfg, triage_run)
+    backend = report["backend"]
+    profile = resolve_profile(cfg["firmware"]["adapter"])
+    firmware_sha256 = report["firmware"]["sha256"]
+    if raw.get("input", {}).get("brand") not in (None, "", profile.brand):
+        raise RepairError("preparation_failed",
+                          f"Rehost brand does not match profile {profile.name}")
+    work_root = Path(cfg["triage"][backend]["work_root"]).resolve()
+    output_root = _prepare_output_root(
+        output_root, (triage_run, work_root, export_root))
+    try:
+        work = output_root / "work"
+        work.mkdir()
+        source_root = export_root / "firmware" / "minimal" / "fs"
+        if not source_root.is_dir():
+            matches = [path for path in export_root.glob("*/minimal/fs")
+                       if path.is_dir() and not path.is_symlink()]
+            if len(matches) != 1:
+                raise RepairError("preparation_failed",
+                                  "Rehost export does not contain one minimal/fs rootfs")
+            source_root = matches[0]
+        rootfs, materialized = _materialize_rehost_rootfs(
+            source_root, export_root, cfg["firmware"]["target"],
+            work / f"rootfs-{backend}")
+        target_sha256, elf = _validate_target(rootfs, cfg["firmware"]["target"])
+        case_path = _write_generated_case(
+            cfg, output_root, rootfs, raw_report, report["run_id"], backend)
+        result = {
+            "schema": INTAKE_SCHEMA,
+            "status": "intake_ready",
+            "source_firmware": {
+                "sha256": firmware_sha256,
+                "brand": raw.get("input", {}).get("brand"),
+            },
+            backend: {
+                "triage_run": str(triage_run),
+                "run_id": report["run_id"],
+                "export": str(export_root),
+                "rootfs_variant": "minimal",
+                "official_returncode": report.get("execution", {}).get("returncode"),
+            },
+            "materialized_rootfs": {
+                "path": str(rootfs),
+                "origin": f"{backend}-rehost-export",
+                "not_original_pristine_rootfs": True,
+                **{key: value for key, value in materialized.items()
+                   if key != "target_sha256"},
+            },
+            "target": {
+                "path": cfg["firmware"]["target"],
+                "sha256": target_sha256,
+                "elf": elf,
+                "architecture": MIPS32BE,
+            },
+            "runtime": {
+                "name": profile.runtime,
+                "authoritative_verification": True,
+                "architecture": MIPS32BE,
+                "protocol": cfg["firmware"].get(
+                    "protocol", profile.protocol),
+                "supported_protocols": list(profile.supported_protocols()),
+                "capabilities": runtime_capability_report(
+                    profile.runtime)["capabilities"],
+            },
+            "generated_case": str(case_path),
+            "diagnostic_import": str(raw_report),
+            "execution_policy": "rehost runtime files inventoried; no export scripts executed",
+        }
+        save_json(work / "intake-manifest.json", result)
+        return result
+    except Exception:
+        rootfs_candidate = output_root / "work" / f"rootfs-{backend}"
+        if rootfs_candidate.exists():
+            shutil.rmtree(rootfs_candidate, ignore_errors=True)
+        raise
+
+
+def run_intake(cfg: dict, triage_run: Path | str,
+               output_root: Path | str) -> dict:
+    """Dispatch intake by the successful triage report backend."""
+    report_path = Path(triage_run).resolve() / "report.json"
+    report = _read_json(report_path, "Triage report")
+    backend = report.get("backend")
+    if backend == "firmae":
+        return run_firmae_intake(cfg, triage_run, output_root)
+    if backend in _REHOST_REPORT_SCHEMAS:
+        return run_rehost_intake(cfg, triage_run, output_root)
+    raise RepairError("preparation_failed",
+                      f"Intake does not support backend {backend!r}")

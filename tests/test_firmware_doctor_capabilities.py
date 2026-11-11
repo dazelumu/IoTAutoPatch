@@ -102,11 +102,12 @@ def test_doctor_lists_registries_and_supports_current_dir825_case(
 
     assert [item["runtime"] for item in
             capabilities["registered_runtimes"]] == [
-        "native-proot-mips32be", "firmae", "greenhouse"]
+        "native-proot-mips32be", "firmae", "greenhouse", "firmwell"]
     assert capabilities["registered_architectures"] == ["mips32be"]
     assert capabilities["registered_protocols"] == [
         "http-ascii-get-head-port80",
-        "http-ascii-auth-form-multi-step-port80"]
+        "http-ascii-auth-form-multi-step-port80",
+        "http-ascii-hnap-soapaction-port80"]
     assert capabilities["case"]["status"] == "supported"
     assert capabilities["case"]["runtime"] == {
         "selected": "native-proot-mips32be", "registered": True,
@@ -115,6 +116,7 @@ def test_doctor_lists_registries_and_supports_current_dir825_case(
     }
     assert capabilities["case"]["architecture"]["selected"] == "mips32be"
     assert capabilities["case"]["protocol"]["supported"] is True
+    assert result["firmware"]["supervisor_import"] is True
 
 
 def test_doctor_explicitly_rejects_unregistered_architecture(

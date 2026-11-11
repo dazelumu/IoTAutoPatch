@@ -22,6 +22,8 @@
 |---|---|---|---|
 | [dlink/dir825b-2.03/cve-2025-6291/](dlink/dir825b-2.03/cve-2025-6291/README.md) | D-Link DIR-825 B 2.03 / CVE-2025-6291 | `validated` | 0.3.0 真实路线 A 已达到 `validated_candidate` |
 | [dlink/dir825b-2.03/cve-2024-57595/](dlink/dir825b-2.03/cve-2024-57595/README.md) | D-Link DIR-825 B 2.03 / CVE-2024-57595 | `validated` | 0.3.0 真实模型定位 + wrapper 修复达到 `validated_candidate`，独立 verify 为 `verified_with_cleanup_warnings` |
+| [dlink/dir825b1-2.09eu/cve-2025-10666/](dlink/dir825b1-2.09eu/cve-2025-10666/README.md) | D-Link DIR-825 B1 2.09EU / CVE-2025-10666 | `validated` | 0.3.2 定位 `0x00410618` 状态写入点并用 wrapper 阻断异常 `countdown_time`，独立 verify 为 `verified_with_cleanup_warnings` |
+| [dlink/go-rt-ac750-a1-1.01b03/cve-2024-27683/](dlink/go-rt-ac750-a1-1.01b03/cve-2024-27683/README.md) | D-Link GO-RT-AC750 A1 1.01b03 / CVE-2024-27683 | `validated` | 0.3.2 在 `0x00411f8c` 的 HNAP 输入返回边界生成 `return_normalization`，3/3 测试通过，独立 verify 为 `verified` |
 
 ## 案例卡写作规范
 

@@ -6,6 +6,7 @@ import pytest
 from repair_tool.config import RepairError
 from repair_tool.firmware.protocol import (HTTP_ASCII_GET_HEAD_PORT80,
                                            HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
+                                           HTTP_ASCII_HNAP_SOAPACTION_PORT80,
                                            PROTOCOL_CAPABILITY_SCHEMA,
                                            capability_report,
                                            protocol_driver, protocol_names,
@@ -15,11 +16,13 @@ from repair_tool.firmware.protocol import (HTTP_ASCII_GET_HEAD_PORT80,
 
 DRIVER = protocol_driver(HTTP_ASCII_GET_HEAD_PORT80)
 FORM_DRIVER = protocol_driver(HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80)
+HNAP_DRIVER = protocol_driver(HTTP_ASCII_HNAP_SOAPACTION_PORT80)
 
 
-def test_registry_contains_exactly_the_two_http_drivers() -> None:
+def test_registry_contains_exactly_the_three_http_drivers() -> None:
     assert protocol_names() == (
-        HTTP_ASCII_GET_HEAD_PORT80, HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80)
+        HTTP_ASCII_GET_HEAD_PORT80, HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
+        HTTP_ASCII_HNAP_SOAPACTION_PORT80)
     assert supports_protocol(HTTP_ASCII_GET_HEAD_PORT80)
     assert not supports_protocol(None)
     assert not supports_protocol("http-with-body")
@@ -33,7 +36,8 @@ def test_registry_is_closed_for_mutation() -> None:
     with pytest.raises(TypeError):
         PROTOCOL_DRIVERS["udp"] = object()
     assert protocol_names() == (
-        HTTP_ASCII_GET_HEAD_PORT80, HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80)
+        HTTP_ASCII_GET_HEAD_PORT80, HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
+        HTTP_ASCII_HNAP_SOAPACTION_PORT80)
 
 
 def test_capability_report_declares_exact_phase_one_boundaries() -> None:
@@ -187,6 +191,89 @@ def test_form_driver_rejects_unapproved_shapes(invalid_request: dict,
                                                 message: str) -> None:
     with pytest.raises(RepairError) as caught:
         FORM_DRIVER.validate_request(invalid_request)
+
+    assert caught.value.status == "preparation_failed"
+    assert message in str(caught.value)
+
+
+def test_hnap_driver_capability_is_closed_to_soapaction() -> None:
+    report = capability_report(HTTP_ASCII_HNAP_SOAPACTION_PORT80)
+
+    assert report == {
+        "schema": PROTOCOL_CAPABILITY_SCHEMA,
+        "protocol": "http",
+        "methods": ["POST"],
+        "paths": ["/HNAP1"],
+        "ascii_path_only": True,
+        "body": "xml",
+        "xml_body_optional": True,
+        "max_xml_body_bytes": 16384,
+        "content_types": ["text/xml"],
+        "ports": [80],
+        "multi_step": False,
+        "soap_action": "bounded-ascii",
+        "soap_action_compact_repeat": True,
+        "max_soap_action_bytes": 4096,
+        "raw_tcp": False,
+    }
+
+
+def test_hnap_soapaction_is_deterministically_encoded() -> None:
+    request = {
+        "soap_action": "http://purenetworks.com/HNAP1/GetDeviceSettings",
+        "xml_body": "<GetDeviceSettings/>",
+    }
+    body = b"<GetDeviceSettings/>"
+
+    assert HNAP_DRIVER.encode_request(request) == (
+        b"POST /HNAP1 HTTP/1.1\r\n"
+        b"Host: router\r\n"
+        b"SOAPAction: http://purenetworks.com/HNAP1/GetDeviceSettings\r\n"
+        b"Content-Type: text/xml\r\n"
+        b"Content-Length: " + str(len(body)).encode("ascii") + b"\r\n" +
+        b"Connection: close\r\n\r\n"
+        + body
+    )
+
+
+def test_hnap_compact_repeat_expands_to_a_bounded_action() -> None:
+    request = {"soap_action": {
+        "prefix": "http://purenetworks.com/HNAP1/GetDeviceSettings/",
+        "text": "A", "count": 4000,
+    }}
+
+    raw = HNAP_DRIVER.encode_request(request)
+    action = (b"http://purenetworks.com/HNAP1/GetDeviceSettings/"
+              + b"A" * 4000)
+    header = b"SOAPAction: " + action + b"\r\n"
+
+    assert header in raw
+    assert len(action) <= 4096
+
+
+@pytest.mark.parametrize("invalid_request,message", [
+    ({"method": "GET", "soap_action": "A"}, "HNAP requests require POST"),
+    ({"path": "/", "soap_action": "A"}, "HNAP requests require path /HNAP1"),
+    ({"soap_action": "A", "port": 8080},
+     "The current firmware HTTP transport supports port 80 only"),
+    ({"soap_action": "A B"}, "soap_action must be ASCII"),
+    ({"soap_action": "A\r\nX: y"}, "soap_action must be ASCII"),
+    ({"soap_action": "A" * 4097},
+     "soap_action must be 1..4096 ASCII bytes"),
+    ({"soap_action": {"text": "A", "count": 4097}},
+     "soap_action repeat text/count is invalid"),
+    ({"soap_action": {"prefix": "x/", "text": "A", "count": 4096}},
+     "soap_action must be 1..4096 ASCII bytes"),
+    ({"soap_action": "A", "xml_body": "<not-xml>"},
+     "xml_body must be well-formed XML"),
+    ({"soap_action": "A", "xml_body": "<!DOCTYPE x [<!ENTITY a " +
+     "'b'>]><x/>"}, "xml_body cannot contain DTD or entities"),
+    ({"soap_action": "A", "extra": True}, "Invalid request fields"),
+])
+def test_hnap_driver_rejects_arbitrary_http_surface(invalid_request: dict,
+                                                    message: str) -> None:
+    with pytest.raises(RepairError) as caught:
+        HNAP_DRIVER.validate_request(invalid_request)
 
     assert caught.value.status == "preparation_failed"
     assert message in str(caught.value)

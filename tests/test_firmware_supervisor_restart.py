@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 import signal
 import sys
 from types import SimpleNamespace
@@ -15,6 +16,177 @@ from repair_tool.firmware.profiles.dlink.dir825b_2_03.device_supervisor import (
     TargetCleanupError,
     TargetStartError,
 )
+
+
+def test_default_lan_bridge_uses_safe_firmware_value(tmp_path: Path):
+    nvram = tmp_path / "etc/nvram.default"
+    nvram.parent.mkdir(parents=True)
+    nvram.write_text("lan_ifnames=eth0 eth1\nlan_bridge=br1\n", encoding="utf-8")
+
+    assert supervisor_module.default_lan_bridge(tmp_path) == "br1"
+
+
+def test_default_lan_bridge_falls_back_on_missing_or_unsafe_value(tmp_path: Path):
+    assert supervisor_module.default_lan_bridge(tmp_path) == "br0"
+
+    (tmp_path / "etc").mkdir()
+    (tmp_path / "etc/nvram.default").write_text(
+        "lan_bridge=bad bridge;command\n", encoding="utf-8")
+    assert supervisor_module.default_lan_bridge(tmp_path) == "br0"
+
+
+def test_ensure_lan_bridge_is_idempotent(tmp_path: Path, monkeypatch):
+    calls = []
+
+    def fake_run(args, **kwargs):
+        calls.append(list(args))
+        if args[:3] == ["ip", "link", "show"]:
+            return subprocess.CompletedProcess(args, 1)
+        if args[:3] == ["ip", "addr", "add"]:
+            return subprocess.CompletedProcess(
+                args, 2, stderr="RTNETLINK answers: File exists")
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(supervisor_module.subprocess, "run", fake_run)
+
+    supervisor_module.ensure_lan_bridge("br0")
+
+    assert calls == [
+        ["ip", "link", "show", "dev", "br0"],
+        ["ip", "link", "add", "br0", "type", "bridge"],
+        ["ip", "addr", "add", "192.168.0.1/24", "dev", "br0"],
+        ["ip", "link", "set", "br0", "up"],
+    ]
+
+
+def test_start_reuses_ready_rc_httpd(tmp_path: Path, monkeypatch):
+    instance = Dir825Supervisor.__new__(Dir825Supervisor)
+    instance.out = tmp_path
+    instance.runtime = tmp_path / "runtime"
+    instance.root = tmp_path / "rootfs"
+    instance.evidence = tmp_path / "wireless"
+    instance.processes = []
+    instance.target = None
+    instance.pending_target = None
+    instance.backend = None
+    instance.tunnel = None
+    calls = []
+    events = []
+
+    monkeypatch.setattr(
+        supervisor_module, "default_lan_bridge", lambda root: "br0")
+    monkeypatch.setattr(supervisor_module, "ensure_lan_bridge", lambda bridge: None)
+    monkeypatch.setattr(
+        supervisor_module.subprocess, "run",
+        lambda args, **kwargs: subprocess.CompletedProcess(args, 0))
+    monkeypatch.setattr(
+        supervisor_module.WirelessControlBackend,
+        "__init__", lambda self, socket, evidence: None)
+    monkeypatch.setattr(
+        supervisor_module.WirelessControlBackend, "start", lambda self: None)
+    monkeypatch.setattr(instance, "launch", lambda args, label: calls.append(label))
+    monkeypatch.setattr(instance, "guest_pid", lambda name: 132)
+    monkeypatch.setattr(
+        supervisor_module, "_is_httpd_process", lambda pid: pid == 132)
+    monkeypatch.setattr(instance, "ready", lambda attempt=None: 132)
+
+    def register_target(pid, label, attempt=None):
+        instance.target = {"pid": pid, "label": label}
+        calls.append(("register", pid, label))
+
+    monkeypatch.setattr(instance, "register_target", register_target)
+    monkeypatch.setattr(
+        supervisor_module, "remove_socket_path", lambda path: calls.append("socket"))
+    monkeypatch.setattr(
+        supervisor_module, "isolated_http_tunnel", lambda path: object())
+    monkeypatch.setattr(instance, "event",
+                        lambda name, **fields: events.append((name, fields)))
+    monkeypatch.setattr(instance, "stop_target",
+                        lambda: calls.append("stopped"))
+    monkeypatch.setattr(instance, "start_target",
+                        lambda: calls.append("manual_start"))
+
+    instance.start()
+
+    assert calls == ["rc", ("register", 132, "rc"), "socket"]
+    assert events[-1] == (
+        "session_ready", {"target_pid": 132, "source": "rc"})
+
+
+def test_restart_restores_session_ready_nvram(tmp_path: Path, monkeypatch):
+    instance = Dir825Supervisor.__new__(Dir825Supervisor)
+    instance.runtime = tmp_path / "runtime"
+    nvram = instance.runtime / "etc/nvram.conf"
+    nvram.parent.mkdir(parents=True)
+    snapshot = b"countdown_time=40\n"
+    nvram.write_bytes(snapshot)
+    instance.initial_nvram = snapshot
+    calls = []
+
+    monkeypatch.setattr(instance, "stop_target", lambda: calls.append("stop"))
+    monkeypatch.setattr(instance, "_start_target_via_rc",
+                        lambda: calls.append("rc-start") or True)
+    monkeypatch.setattr(instance, "guest_pid", lambda name: 133)
+    monkeypatch.setattr(Dir825Supervisor, "event",
+                        lambda self, name, **fields: calls.append(name))
+
+    nvram.write_bytes(b"countdown_time=" + b"A" * 4096 + b"\n")
+    instance.restart()
+
+    assert nvram.read_bytes() == snapshot
+    assert calls == ["stop", "runtime_state_restored", "rc-start", "restart"]
+
+
+def test_rc_restart_polls_for_delayed_httpd_before_failing(tmp_path, monkeypatch):
+    instance = Dir825Supervisor.__new__(Dir825Supervisor)
+    instance.processes = []
+    events = []
+    launches = []
+    sleeps = []
+    clock = iter([0.0, 0.0, 0.1, 0.2])
+
+    monkeypatch.setattr(instance, "launch", lambda args, label: (
+        instance.processes.append({"label": label, "process": FakeProcess()}),
+        launches.append(label))[1])
+    monkeypatch.setattr(instance, "guest_pid",
+                        lambda name: 44 if len(launches) else None)
+    monkeypatch.setattr(instance, "ready", lambda attempt=None: 44)
+    monkeypatch.setattr(instance, "register_target",
+                        lambda pid, label, attempt=None: events.append(
+                            ("registered", pid, label)))
+    monkeypatch.setattr(instance, "event",
+                        lambda name, **fields: events.append((name, fields)))
+    monkeypatch.setattr(supervisor_module, "_is_httpd_process",
+                        lambda pid: True)
+    monkeypatch.setattr(supervisor_module.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(supervisor_module.time, "sleep", sleeps.append)
+
+    assert instance._start_target_via_rc() is True
+    assert launches == ["rc-restart-0"]
+    assert ("registered", 44, "rc-restart-0") in events
+    assert "rc_restart_httpd_not_found" not in [item[0] for item in events]
+
+
+def test_restart_retries_rc_before_direct_httpd_fallback(tmp_path, monkeypatch):
+    instance = Dir825Supervisor.__new__(Dir825Supervisor)
+    calls = []
+
+    monkeypatch.setattr(instance, "stop_target", lambda: calls.append("stop"))
+    rc_attempts = 0
+
+    def fake_rc_start() -> bool:
+        nonlocal rc_attempts
+        rc_attempts += 1
+        calls.append("rc")
+        return rc_attempts == 2
+
+    monkeypatch.setattr(instance, "_start_target_via_rc", fake_rc_start)
+    monkeypatch.setattr(instance, "guest_pid", lambda name: 55)
+    monkeypatch.setattr(Dir825Supervisor, "event", lambda self, *_args, **_fields: None)
+
+    instance.restart()
+
+    assert calls == ["stop", "rc", "rc"]
 
 
 class FakeProcess:

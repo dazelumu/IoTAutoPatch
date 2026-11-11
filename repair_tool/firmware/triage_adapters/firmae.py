@@ -104,9 +104,12 @@ class FirmAEAdapter:
             path = Path(value)
             return (path if path.is_absolute() else config_path.parent / path).resolve()
 
-        peer_value = triage.get("greenhouse", {}).get("work_root") \
-            if isinstance(triage.get("greenhouse"), dict) else None
-        peer_work_root = configured_path(peer_value)
+        peer_work_roots = tuple(
+            path for backend in ("greenhouse", "firmwell")
+            if isinstance(triage.get(backend), dict)
+            for path in (configured_path(triage[backend].get("work_root")),)
+            if path is not None
+        )
 
         diagnostics = cfg.get("firmware", {}).get("diagnostics", {})
         if not isinstance(diagnostics, dict) or not isinstance(
@@ -120,7 +123,7 @@ class FirmAEAdapter:
             enabled=values.get("enabled", False),
             required=values.get("required", False),
             expose_to_model=diagnostics.get("expose_to_model", False),
-            peer_work_roots=() if peer_work_root is None else (peer_work_root,),
+            peer_work_roots=peer_work_roots,
         )
 
     def configuration_status(self) -> tuple[bool, str]:
@@ -188,12 +191,12 @@ class FirmAEAdapter:
                 if _contains_or_equals(left, right):
                     raise RepairError(
                         "preparation_failed",
-                        "FirmAE and Greenhouse work directories must not contain each other")
+                        "Rehost backend work directories must not contain each other")
             if _contains_or_equals(left, output) or \
                     _contains_or_equals(left, output_root):
                 raise RepairError(
                     "preparation_failed",
-                    "FirmAE/Greenhouse work and triage output directories "
+                    "Rehost backend work and triage output directories "
                     "must not contain each other")
             if any(_contains_or_equals(left, path) or
                    _contains_or_equals(path, left) for path in protected):

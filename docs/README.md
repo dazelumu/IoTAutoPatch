@@ -9,7 +9,8 @@
 3. [架构说明](ARCHITECTURE.md)：控制器如何约束执行、证据、模型和验证；
 4. [已验证固件清单](SUPPORTED_FIRMWARE.md)：真实闭环证据的唯一入口；
 5. [路线图](ROADMAP.md)：通用化计划、阶段边界和完成标准；
-6. [案例规范](../cases/README.md)：实验结束后如何归档可分享证据。
+6. [修复规划设计](REPAIR_PLANNING.md)：多阶段字符串传播漏洞的策略搜索、Repair IR 和性质探测；
+7. [案例规范](../cases/README.md)：实验结束后如何归档可分享证据。
 
 ## 文档职责
 
@@ -20,6 +21,8 @@
 | `ARCHITECTURE.md` | 开发者 | 说明模块边界、信任模型、数据流和扩展点 |
 | `SUPPORTED_FIRMWARE.md` | 所有读者 | 只登记真实闭环组合；新增行必须满足入库标准 |
 | `ROADMAP.md` | 维护者和合作方 | 区分已实现、已验证、规划和未验证 |
+| `REPAIR_PLANNING.md` | 修复算法开发者 | 定义修复规划图、Repair IR、property probe 和策略树边界 |
+| `workpackages/REPAIR_PLANNING_PHASES.md` | 实施者 | 分阶段任务、交付物、验收和真实模型入口条件 |
 | `../cases/README.md` | 实验执行者 | 定义案例卡、PoC、补丁和脱敏结果的归档契约 |
 | `CONTRIBUTING.md` | 贡献者 | 开发环境、测试策略、证据语言和 PR 检查单 |
 | `SECURITY.md` | 所有用户和漏洞报告者 | 说明隔离边界、数据外发和报告流程 |

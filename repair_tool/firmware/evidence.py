@@ -60,6 +60,43 @@ class EvidenceLedger:
     def by_kind(self, kind: str) -> list[dict]:
         return [e for e in self.entries if e["kind"] == kind]
 
+    def append_probe_refinement(self, probe_evidence: str, payload: dict) -> str:
+        """Refine a probe claim without rewriting the original observation."""
+        probe = self.get(probe_evidence)
+        if probe is None or probe.get("kind") != "patch_site_probe":
+            raise ValueError("A probe refinement requires patch_site_probe evidence")
+        return self.add("patch_site_probe_refinement", {
+            "probe": probe_evidence,
+            "site": probe.get("site"),
+            "site_hex": probe.get("site_hex"),
+            **payload,
+        })
+
+    def effective_patch_site_probes(self) -> list[dict]:
+        """Return probes with later refinements applied for site arbitration.
+
+        An append-only ledger must still answer questions as of the latest
+        controller diagnosis.  A refinement never changes the raw observation;
+        it separates a controller/probe failure from a fact about the original
+        call site.
+        """
+        refined = {
+            entry.get("probe"): entry
+            for entry in self.by_kind("patch_site_probe_refinement")
+        }
+        probes = []
+        for entry in self.by_kind("patch_site_probe"):
+            item = dict(entry)
+            update = refined.get(entry.get("id"))
+            if update is not None:
+                item.update({
+                    key: value for key, value in update.items()
+                    if key not in {"id", "kind", "time", "probe"}
+                })
+                item["refined_by"] = update.get("id")
+            probes.append(item)
+        return probes
+
     def ids(self) -> list[str]:
         return [e["id"] for e in self.entries]
 
@@ -110,16 +147,87 @@ def register_model_code_site(ledger: EvidenceLedger, analysis: ElfAnalysis,
     bytes at that address form a redirectable indirect call sequence.
     """
     call = analysis.indirect_call_at(site)
+    recovered_function = (
+        analysis.containing_function(site)
+        if callable(getattr(analysis, "containing_function", None)) else None)
     return ledger.add("model_code_site", {
         "annotation": "model-supplied address; redirectable call shape verified",
         "nomination_status": "pending",
         "site": call["vaddr"],
         "bytes_hex": call["bytes_hex"],
+        "sequence": call.get("sequence", "canonical_16_byte"),
+        "redirect_vaddr": call.get("redirect_vaddr"),
+        "redirect_span": call.get("redirect_span"),
+        "replayed_gap_hex": call.get("replayed_gap_hex", ""),
+        "replayed_delay_hex": call.get("replayed_delay_hex", ""),
+        "preserved_delay_hex": call.get("preserved_delay_hex", ""),
         "function": containing_function(analysis, site),
-        "callee": call["callee"],
-        "got_vaddr": call["got_vaddr"],
-        "got_value": call["got_value"],
-        "delay_slot_hex": call["delay_slot_hex"],
+        "function_recovery": recovered_function,
+        "callee": call.get("callee"),
+        "target": call.get("target"),
+        "target_hex": call.get("target_hex"),
+        "got_vaddr": call.get("got_vaddr"),
+        "got_value": call.get("got_value"),
+        "delay_slot_hex": call.get("delay_slot_hex"),
+    })
+
+
+def register_controller_code_site(
+        ledger: EvidenceLedger, analysis: ElfAnalysis, site: int, *,
+        source_evidence: str, capacity_evidence: str,
+        dominance_evidence: str, source_field: str,
+        argument_index: int | None, origin_class: str = "direct") -> str:
+    """Register a controller-proven source boundary execution anchor.
+
+    This anchor does not replace a model nomination.  It authorizes only a
+    controller-generated structured plan after the same ELF call-shape check,
+    and carries the provenance needed to distinguish the raw request source
+    from derived pointer consumers.
+    """
+    if not all(isinstance(item, str) and item for item in (
+            source_evidence, capacity_evidence, dominance_evidence,
+            source_field)):
+        raise ValueError("controller code-site provenance must be evidence ids")
+    if origin_class not in {"direct", "input_lookup"}:
+        raise ValueError("controller source anchor origin is unsupported")
+    if origin_class == "direct":
+        if type(argument_index) is not int or not 0 <= argument_index <= 3:
+            raise ValueError(
+                "direct controller source anchor must be argument-bound")
+    elif argument_index is not None:
+        raise ValueError(
+            "input-lookup controller source anchor is return-value-bound")
+    call = analysis.indirect_call_at(site)
+    recovered_function = (
+        analysis.containing_function(site)
+        if callable(getattr(analysis, "containing_function", None)) else None)
+    return ledger.add("controller_code_site", {
+        "annotation": (
+            "controller-proven request-source lookup return boundary; "
+            "the original lookup result is normalized after the call"
+            if origin_class == "input_lookup" else
+            "controller-proven direct request-source consumer; "
+            "redirectable call shape re-read from the current baseline"),
+        "nomination_status": "accepted_for_controller_plan",
+        "site": call["vaddr"],
+        "bytes_hex": call["bytes_hex"],
+        "sequence": call.get("sequence", "canonical_16_byte"),
+        "redirect_vaddr": call.get("redirect_vaddr"),
+        "redirect_span": call.get("redirect_span"),
+        "function": containing_function(analysis, site),
+        "function_recovery": recovered_function,
+        "callee": call.get("callee"),
+        "target": call.get("target"),
+        "target_hex": call.get("target_hex"),
+        "got_vaddr": call.get("got_vaddr"),
+        "got_value": call.get("got_value"),
+        "delay_slot_hex": call.get("delay_slot_hex"),
+        "source_evidence": source_evidence,
+        "capacity_evidence": capacity_evidence,
+        "dominance_evidence": dominance_evidence,
+        "source_field": source_field,
+        "argument_index": argument_index,
+        "origin_class": origin_class,
     })
 
 

@@ -2,7 +2,7 @@
 decide.
 
 A proposal is a list of edits. Each edit must cite code-site evidence, place
-its site on the exact 16-byte sequence recorded in that evidence, and match
+its site on the exact call sequence recorded in that evidence, and match
 the recorded bytes (expected_hex) -- fabricating an address or bytes is
 structurally impossible. ``model_code_site`` records a location selected through
 the model's own investigation. A normal edit is a C leaf function. A wrapper
@@ -24,10 +24,30 @@ MAX_REJECTION_REASON_CHARS = 2000
 
 CONTRACT_FIELDS = {"abi": r".{1,800}", "bounds": r".{1,800}",
                    "preserve": r".{1,800}", "invalid": r".{1,800}"}
+STRUCTURED_EFFECT_FIELDS = {
+    "bounded_normalization": {
+        "kind", "argument", "max_offset", "termination", "fallback",
+        "evidence"},
+    "capacity_guard": {
+        "kind", "argument", "max_offset", "fallback", "evidence"},
+    "bounded_copy": {
+        "kind", "source", "destination", "max_bytes", "termination",
+        "evidence"},
+    "allocation_expansion": {
+        "kind", "argument", "old_size", "new_size", "evidence"},
+    "return_normalization": {
+        "kind", "max_offset", "termination", "fallback", "evidence"},
+}
+STRUCTURED_EFFECT_KINDS_REQUIRING_AUTHORIZATION = {
+    "capacity_guard", "bounded_copy", "allocation_expansion",
+    "return_normalization",
+}
 
 
-def _hex16(text) -> bool:
-    return isinstance(text, str) and re.fullmatch(r"[0-9a-fA-F]{32}", text) is not None
+def _site_hex(text) -> bool:
+    return (isinstance(text, str)
+            and re.fullmatch(r"[0-9a-fA-F]{24,}", text) is not None
+            and len(text) % 2 == 0)
 
 
 def _contains_local_path(text: str) -> bool:
@@ -71,17 +91,30 @@ def _validate_semantic_rejection(proposal: dict) -> dict:
     return clean
 
 
-def validate_proposal(proposal, ledger: EvidenceLedger, *, target_sha: str | None = None) -> dict:
+def _runtime_hit_for_site(ledger: EvidenceLedger, site: int) -> dict | None:
+    probes = (ledger.effective_patch_site_probes()
+              if hasattr(ledger, "effective_patch_site_probes")
+              else ledger.by_kind("patch_site_probe"))
+    return next((entry for entry in reversed(probes)
+                 if entry.get("site") == site), None)
+
+
+def validate_proposal(proposal, ledger: EvidenceLedger, *,
+                      target_sha: str | None = None,
+                      require_runtime_hit: bool = False,
+                      authorized_effects: set[str] | None = None) -> dict:
     """Validate one model proposal against the ledger. Returns the sanitized
     proposal or raises with a machine-readable reason. Explanatory keys the
     model sometimes adds (analysis/notes/explanation) are tolerated -- they
     are dropped from the sanitized result."""
+    allowed_effects = set() if authorized_effects is None else {
+        item for item in authorized_effects if isinstance(item, str)}
     if not isinstance(proposal, dict):
         raise RepairError("model_output_invalid",
                           "Proposal must contain exactly edits (+ optional rationale)")
     explanatory = {"analysis", "notes", "explanation", "comment", "comments"}
     semantic_keys = {"rejection_reason", "retry_scope"}
-    extra = (set(proposal) - {"edits", "rationale"} - semantic_keys
+    extra = (set(proposal) - {"edits", "rationale", "plan_id"} - semantic_keys
              - explanatory)
     if extra:
         raise RepairError("model_output_invalid",
@@ -101,12 +134,21 @@ def validate_proposal(proposal, ledger: EvidenceLedger, *, target_sha: str | Non
                           "Evidence ledger belongs to a different target build")
     clean = []
     for edit in edits:
+        misplaced_contract_fields = set(edit) & (
+            set(CONTRACT_FIELDS) - {"contract"})
+        if isinstance(edit, dict) and misplaced_contract_fields:
+            misplaced = sorted(misplaced_contract_fields)
+            raise RepairError(
+                "model_output_invalid",
+                f"contract fields {misplaced} must be placed inside "
+                "edit.contract, not at edit/proposal top level")
         if not isinstance(edit, dict) or set(edit) - {"site", "expected_hex",
                                                       "evidence", "contract",
-                                                      "source", "mode"}:
+                                                      "source", "mode",
+                                                      "effect"}:
             raise RepairError("model_output_invalid",
                               "Edit fields: site, expected_hex, evidence, "
-                              "contract, source, mode")
+                              "contract, source, mode, effect")
         mode = edit.get("mode", "leaf")
         if mode not in {"leaf", "wrapper"}:
             raise RepairError("model_output_invalid",
@@ -117,9 +159,9 @@ def validate_proposal(proposal, ledger: EvidenceLedger, *, target_sha: str | Non
                               "site must be a word-aligned 32-bit virtual address")
         if any(abs(e["site"] - site) < 16 for e in clean):
             raise RepairError("model_output_invalid", "Duplicate or overlapping edit sites")
-        if not _hex16(edit.get("expected_hex")):
+        if not _site_hex(edit.get("expected_hex")):
             raise RepairError("model_output_invalid",
-                              "expected_hex must be 16 bytes hex (the site sequence)")
+                              "expected_hex must be complete site bytes in hex")
         cited = edit.get("evidence")
         if not isinstance(cited, list) or not cited \
                 or not all(isinstance(e, str) for e in cited):
@@ -146,39 +188,155 @@ def validate_proposal(proposal, ledger: EvidenceLedger, *, target_sha: str | Non
             raise RepairError("model_output_invalid",
                               "site/expected_hex do not match any cited evidence "
                               "(fabricated or stale edit)")
+        if require_runtime_hit:
+            probe = _runtime_hit_for_site(ledger, site)
+            if probe is None or probe.get("outcome") != "hit":
+                controller_failure = bool(
+                    probe is not None
+                    and probe.get("claim_kind") == "controller_probe_failure")
+                error = RepairError(
+                    "model_output_invalid",
+                    f"Patch site {site:#x} has no confirmed runtime hit; "
+                    + ("the last probe was a controller failure, so this site "
+                       "is unproven rather than rejected"
+                       if controller_failure else
+                       "localization must select a site executed by the trigger"))
+                error.details = {
+                    "category": "runtime_gate_rejected",
+                    "site": site,
+                    "runtime_probe": {
+                        "evidence": probe.get("id") if probe else None,
+                        "site": probe.get("site") if probe else site,
+                        "site_hex": probe.get("site_hex")
+                                    if probe else f"0x{site:08x}",
+                        "outcome": probe.get("outcome") if probe else None,
+                        "failure_kind": probe.get("failure_kind")
+                                        if probe else None,
+                        "claim_kind": probe.get("claim_kind",
+                                                "site_observation"),
+                        "affects_site_fact": probe.get(
+                            "affects_site_fact", True),
+                    },
+                    "retry_scope": "relocalize",
+                }
+                raise error
         contract = edit.get("contract")
-        if not isinstance(contract, dict) or set(contract) - set(CONTRACT_FIELDS):
-            raise RepairError("model_output_invalid",
-                              "contract requires fields: " + ", ".join(CONTRACT_FIELDS))
+        if not isinstance(contract, dict):
+            raise RepairError(
+                "model_output_invalid",
+                "edit.contract must be an object containing exactly "
+                "abi, bounds, preserve, invalid; contract fields are "
+                "never top-level")
+        unexpected = sorted(set(contract) - set(CONTRACT_FIELDS))
+        missing = sorted(set(CONTRACT_FIELDS) - set(contract))
+        if unexpected or missing:
+            raise RepairError(
+                "model_output_invalid",
+                "edit.contract requires exactly abi, bounds, preserve, "
+                f"invalid; unexpected={unexpected}, missing={missing}")
         for field, pattern in CONTRACT_FIELDS.items():
             value = contract.get(field)
             if not isinstance(value, str) or not re.fullmatch(pattern, value, re.DOTALL):
                 raise RepairError("model_output_invalid",
                                   f"contract.{field} must be 1..800 chars")
-        source = edit.get("source")
-        if not isinstance(source, str) or not 16 <= len(source) <= MAX_SOURCE_BYTES:
+        effect = edit.get("effect")
+        if effect is None:
+            source = edit.get("source")
+            if not isinstance(source, str) or not 16 <= len(source) <= MAX_SOURCE_BYTES:
+                raise RepairError(
+                    "model_output_invalid",
+                    f"source must be {16}..{MAX_SOURCE_BYTES} chars of C")
+        elif not isinstance(effect, dict):
             raise RepairError("model_output_invalid",
-                              f"source must be {16}..{MAX_SOURCE_BYTES} chars of C")
+                              "edit.effect must be an object")
+        elif effect.get("kind") not in STRUCTURED_EFFECT_FIELDS:
+            raise RepairError(
+                "model_output_invalid",
+                "edit.effect.kind must be one of "
+                f"{sorted(STRUCTURED_EFFECT_FIELDS)}")
+        elif (effect.get("kind")
+              in STRUCTURED_EFFECT_KINDS_REQUIRING_AUTHORIZATION
+              and effect.get("kind") not in allowed_effects):
+            raise RepairError(
+                "model_output_invalid",
+                f"effect kind {effect.get('kind')} requires controller "
+                "authorization")
+        elif set(effect) != STRUCTURED_EFFECT_FIELDS[effect["kind"]]:
+            raise RepairError(
+                "model_output_invalid",
+                f"edit.effect fields for {effect['kind']}: "
+                f"{sorted(STRUCTURED_EFFECT_FIELDS[effect['kind']])}")
+        else:
+            source = None
+            effect_evidence = effect.get("evidence")
+            if (not isinstance(effect_evidence, list)
+                    or not effect_evidence
+                    or not all(isinstance(item, str)
+                               for item in effect_evidence)):
+                raise RepairError("model_output_invalid",
+                                  "effect.evidence must be ledger evidence ids")
+            unknown = [
+                item for item in effect_evidence
+                if ledger.get(item) is None
+            ]
+            if unknown:
+                raise RepairError(
+                    "model_output_invalid",
+                    f"effect evidence not cited by this edit: {unknown}")
+            clean_effect = {key: effect[key]
+                            for key in STRUCTURED_EFFECT_FIELDS[effect["kind"]]}
         clean.append({"site": site,
                       "expected_hex": edit["expected_hex"].lower(),
                       "evidence": cited,
                       "mode": mode,
                       "contract": {f: contract[f] for f in CONTRACT_FIELDS},
-                      "source": source})
+                      **({"source": source} if effect is None else {}),
+                      **({"effect": clean_effect} if effect is not None else {})})
     rationale = proposal.get("rationale")
     if rationale is not None and (not isinstance(rationale, str)
                                   or not 1 <= len(rationale) <= 2000):
         raise RepairError("model_output_invalid", "rationale must be 1..2000 chars")
-    return {"edits": clean, **({"rationale": rationale} if rationale is not None else {})}
+    plan_id = proposal.get("plan_id")
+    if plan_id is not None and (
+            not isinstance(plan_id, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", plan_id)):
+        raise RepairError("model_output_invalid",
+                          "plan_id must be a lowercase SHA-256 digest")
+    return {
+        "edits": clean,
+        **({"plan_id": plan_id} if plan_id is not None else {}),
+        **({"rationale": rationale} if rationale is not None else {}),
+    }
 
 
 def candidate_payload(entry: dict) -> dict:
     """Return only fields needed to cite one model-selected code site."""
-    return {"evidence": entry.get("evidence", entry.get("id")),
-            "site": entry["site"], "bytes_hex": entry["bytes_hex"]}
+    payload = {"evidence": entry.get("evidence", entry.get("id")),
+               "site": entry["site"], "bytes_hex": entry["bytes_hex"]}
+    for key in ("sequence", "kind", "redirect_span", "target", "target_hex",
+                "delay_slot_hex"):
+        if entry.get(key) is not None:
+            payload[key] = entry[key]
+    runtime_probe = entry.get("runtime_probe")
+    if isinstance(runtime_probe, dict):
+        payload["runtime_probe"] = {
+            key: runtime_probe.get(key)
+            for key in ("evidence", "site", "site_hex", "outcome")
+            if runtime_probe.get(key) is not None
+        }
+    call_arguments = entry.get("call_arguments")
+    if isinstance(call_arguments, dict):
+        payload["call_arguments_evidence"] = {
+            key: call_arguments[key]
+            for key in ("evidence", "site", "site_hex", "callee",
+                        "arguments")
+            if key in call_arguments
+        }
+    return payload
 
 
-def proposal_prompt(localization: dict, fault: dict, *, rounds_left: int) -> str:
+def proposal_prompt(localization: dict, fault: dict, *, rounds_left: int,
+                    feedback: dict | None = None) -> str:
     """Prompt for one repair round using only model-selected code sites."""
     candidates = localization.get("model_code_sites", [])
     listing = "\n".join(
@@ -223,14 +381,124 @@ bytes_hex exactly.
   original callee's effect. Only propose an edit when the cited call evidence
   shows how both the confirmed invalid trigger and every required control
   request are preserved or safely bypassed.
-- Feedback with retry_scope=relocalize is authoritative evidence that the
-  previous site or call layer failed validation. It overrides rounds_left;
-  semantic rejection is preferable to another deployment from the same unsafe
-  layer.
+- Feedback with retry_scope=relocalize is authoritative process direction.
+  Only use it as a site fact when the feedback says the observation
+  affects_site_fact=true. If it is a controller/probe infrastructure failure,
+  the site remains unproven rather than rejected; find decisive new evidence or
+  a different confirmed layer, but do not claim the original site was unsafe.
 - Feedback with retry_scope=same_localization and controller_required_edits
   means the controller authorized one wrapper-predicate correction. Keep every
   required site and mode exactly unchanged and correct only repair_entry. Do
-  not spend that correction on a new site or a leaf mode."""
+  not spend that correction on a new site or a leaf mode.
+- A block-only wrapper is insufficient when the confirmed attacker value can
+  reach later copies. If prior feedback says the site executed but the trigger
+  still crashed, either bound the exact writable request-owned argument in
+  place and return 0 to preserve the callee, or use the explicit semantic
+  rejection form and relocalize to the downstream sink. Do not claim write
+  safety without ownership and bounds evidence. In-place mutation is allowed
+  only when feedback contains inplace_normalization.authorized=true for this
+  exact site and the cited argument chain reaches a confirmed input lookup."""
+    authorization = (
+        feedback.get("inplace_normalization")
+        if isinstance(feedback, dict) else None)
+    if isinstance(authorization, dict) \
+            and authorization.get("authorized") is True \
+            and type(authorization.get("max_bound")) is int:
+        max_bound = authorization["max_bound"]
+        structured = authorization.get("patch_ir") is True
+        capacity_evidence = authorization.get("capacity_evidence")
+        localization_rules += (
+            f"\n- In-place authorization is a fact, not an algorithm: one "
+            f"write to the cited request-owned argument is allowed, and its "
+            f"offset/value must be no larger than the controller maximum "
+            f"{max_bound}. Choose and justify the offset, terminating value, "
+            "and required-control preservation yourself.")
+        if structured:
+            localization_rules += (
+                "\n- For patch_ir=true, submit edit.effect with "
+                "kind=bounded_normalization, the authorized argument index, "
+                "your chosen maximum offset/value bounds, and "
+                "fallback=call_original. Omit source. The controller "
+                "generates and proves all machine code; do not write C.")
+            if capacity_evidence is not None:
+                localization_rules += (
+                    f"\n- effect.evidence must include {capacity_evidence}; "
+                    "it records the runtime read/mapping capacity decision.")
+    capacity_authorization = (
+        feedback.get("controller_authorized_effect")
+        if isinstance(feedback, dict) else None)
+    if isinstance(capacity_authorization, dict) \
+            and capacity_authorization.get("kind") == "capacity_guard":
+        localization_rules += (
+            "\n- A controller repair plan authorizes exactly one "
+            f"{capacity_authorization.get('kind')} structured effect for site "
+            f"{capacity_authorization.get('site_hex')}. Copy the supplied "
+            "plan_id, argument, max_offset, fallback, and every required "
+            "evidence id exactly. Omit C source. Do not choose another site, "
+            "argument, bound, or fallback.")
+    if isinstance(feedback, dict) \
+            and feedback.get("controller_repair_plan") is not None:
+        localization_rules += (
+            "\n- controller_repair_plan is authoritative; copy its plan_id "
+            "verbatim. Do not compute, infer, or reuse a plan id from "
+            "another run or candidate.")
+    shared_constraints = (
+        feedback.get("repair_shared_constraints")
+        if isinstance(feedback, dict) else None)
+    if isinstance(shared_constraints, dict):
+        hypotheses = shared_constraints.get("hypotheses")
+        hypotheses = (
+            [item for item in hypotheses if isinstance(item, dict)]
+            if isinstance(hypotheses, list) else [])
+        constraint_lines = []
+        for item in hypotheses[:16]:
+            constraint_lines.append(
+                "  - " + json.dumps({
+                    "hypothesis": item.get("hypothesis"),
+                    "status": item.get("status"),
+                    "runtime_state": item.get("runtime_state"),
+                    "evidence": item.get("evidence"),
+                    "meaning": item.get("meaning"),
+                }, separators=(",", ":"), ensure_ascii=False))
+        if constraint_lines:
+            localization_rules += (
+                "\n- Shared runtime constraints below are authoritative "
+                "history. Never revive a hypothesis marked "
+                "contradicted_by_runtime unless newer runtime evidence "
+                "explicitly supersedes it.\n" + "\n".join(constraint_lines))
+    source_escalation = (
+        feedback.get("source_first_escalation")
+        if isinstance(feedback, dict) else None)
+    if isinstance(source_escalation, dict):
+        exact = source_escalation.get("required_exact_site")
+        exact = exact if isinstance(exact, dict) else {}
+        localization_rules += (
+            "\n- Source-boundary escalation is active. The selected "
+            "input-lookup call returns the request value; a wrapper around "
+            "it must call the original lookup and preserve its return value. "
+            "Do not replace the callee or fabricate a null result. Do not "
+            f"treat the lookup as a downstream copy. Required exact site: "
+            f"{exact.get('site_hex')} with expected bytes "
+            f"{exact.get('expected_hex')}.")
+    analogies = (
+        feedback.get("repair_analogies")
+        if isinstance(feedback, dict) else None)
+    if isinstance(analogies, dict):
+        records = analogies.get("analogies")
+        records = ([item for item in records if isinstance(item, dict)]
+                   if isinstance(records, list) else [])
+        if records:
+            localization_rules += (
+                "\n- Advisory analogies below are prior-case patterns, not "
+                "facts about this target. Use them to choose investigation "
+                "and repair layers, never to justify an unobserved write.\n"
+                + "\n".join(
+                    "  - " + json.dumps({
+                        "lesson": item.get("lesson"),
+                        "preferred_layer": item.get("preferred_layer"),
+                        "avoid": item.get("avoid"),
+                    }, separators=(",", ":"), ensure_ascii=False)
+                    for item in records[:4]))
     return f"""Target: MIPS32 big-endian ELF (sha256 {localization['target_sha256'][:16]}...).
 Confirmed fault: {fault_description}{pid_description}.
 
@@ -241,16 +509,28 @@ Confirmed fault: {fault_description}{pid_description}.
 You must output exactly ONE of two JSON forms.
 
 Normal repair proposal:
-{{"edits": [{{"site": <vaddr int>, "expected_hex": "<16 bytes hex of the site>",
+{{"edits": [{{"site": <vaddr int>, "expected_hex": "<complete site bytes hex>",
              "evidence": ["e3"], "contract": {{"abi": "...", "bounds": "...",
              "preserve": "...", "invalid": "..."}},
              "mode": "leaf",
              "source": "<complete C source>"}}]}}
 
+Structured effect (only when the controller authorizes patch_ir=true for this
+exact site):
+{{"plan_id": "<controller plan id when supplied>", "edits":
+    [{{"site": <vaddr int>, "expected_hex": "<complete site bytes hex>",
+             "evidence": ["e3"], "contract": {{"abi": "...", "bounds": "...",
+             "preserve": "...", "invalid": "..."}}, "mode": "wrapper",
+              "effect": {{"kind": "<authorized kind>",
+             "argument": <o32 argument index>, "max_offset": <int>,
+              "termination": 0, "fallback": "<authorized fallback>",
+             "evidence": ["argument-flow evidence id",
+                          "capacity evidence id"]}}}}]}}
+
 Semantic rejection (only when the already selected site cannot preserve a
 required valid behavior; do not use it for missing evidence):
-{{"edits": [], "rejection_reason": "<why no leaf replacement at this site can
-preserve the observed valid behavior>", "retry_scope": "relocalize"}}
+{{"edits": [], "rejection_reason": "<why neither a wrapper nor a leaf at this
+site can preserve the observed valid behavior>", "retry_scope": "relocalize"}}
 
 Rules:
 - site+expected_hex MUST copy one selected code-site record above exactly.
@@ -265,12 +545,38 @@ Rules:
   nonzero to block the original call. Do not call or reimplement the original
   callee. The controller generates the trampoline and derives the original
   callee from the verified call site; never hard-code an address in C.
+  Normally do not modify argument memory. The only exception is explicit
+  feedback with inplace_normalization.authorized=true for this site: you may
+  perform one bounded terminating write to the cited request-owned pointer.
+  Decide the write offset/value from the evidence, keep it within the stated
+  maximum, explain normal-control preservation, and return 0.
+  Never write through a destination pointer, format pointer, or unrelated
+  argument.
+- At an exact call site, wrapper `repair_entry` receives the o32 argument
+  registers after the original delay-slot argument setup. `runtime_probe`
+  with outcome=hit only proves that this call executes during the confirmed
+  trigger replay; it is not evidence that a predicate is correct. If
+  `call_arguments_evidence` is attached to a candidate, its exact-site
+  register/origin facts are authoritative and must drive the wrapper; do not
+  rely on an unverified prototype.
+- At a `sequence=direct_jal` site, wrapper return 0 also invokes the original
+  direct target recorded by the verified site evidence; return nonzero skips
+  that helper. A leaf replaces the helper call and must preserve its complete
+  required effect itself.
+  claim they are missing or substitute another argument. Otherwise use the
+  cited `call_arguments`/disassembly history to identify the bounded argument
+  whose side effect must be gated, and keep unrelated calls permissive.
 - For a wrapper, derive the decision from the actual command/argument format
   and attacker-controlled fragment. Do not reject merely because any shell
   metacharacter occurs anywhere in the whole vendor command: a legitimate
   command may contain such characters outside attacker-controlled data. You
   must justify why every required valid/control request returns 0. If you
   cannot prove that, return semantic rejection instead of guessing.
+- If in-place normalization is authorized, contract.bounds must name the exact
+  request-owned argument, the model-selected write offset/value, and the
+  controller maximum;
+  contract.preserve must explain why required normal controls remain valid
+  and still receive the original callee.
 - Do not use string literals, compound literals, static/const data, or other
   constants that require an allocated data section. The object must contain
   executable `.text` only; derive pointers from the caller-provided arguments

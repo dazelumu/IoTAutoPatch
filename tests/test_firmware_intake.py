@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import types
 from pathlib import Path
@@ -11,7 +12,9 @@ import yaml
 
 from repair_tool.config import RepairError, load_intake_config
 from repair_tool.firmware import intake
-from repair_tool.firmware.intake import parse_seven_zip_listing, run_firmae_intake
+from repair_tool.firmware.intake import (parse_seven_zip_listing,
+                                          run_firmae_intake,
+                                          run_rehost_intake)
 
 
 def mips_elf() -> bytes:
@@ -78,16 +81,20 @@ def build_case(tmp_path: Path, *, work_root: Path, output_root: Path) -> Path:
                   "api_key": "secret-value"},
         "triage": {
             "output_root": str(output_root),
-            "firmae": {
-                "enabled": True,
-                "executable": str(tmp_path / "firmae-wrapper"),
-                "work_root": str(work_root),
-            },
         },
     }
     path = tmp_path / "intake.yaml"
     path.write_text(yaml.safe_dump(data), encoding="utf-8")
     return path
+
+
+def load_case_with_global_work_root(config_path: Path, backend: str) -> dict:
+    """Load a backend-free case, then apply the installation-layer work root."""
+    cfg = load_intake_config(config_path)
+    cfg["triage"][backend]["enabled"] = True
+    cfg["triage"][backend]["work_root"] = str(
+        config_path.parent / "triage-work" / backend)
+    return cfg
 
 
 def build_run(tmp_path: Path, *, status: str = "diagnostics_generated"):
@@ -144,7 +151,7 @@ def fake_materialize(image: Path, file_list: Path, target: str,
 def test_load_intake_config_allows_missing_rootfs(tmp_path, monkeypatch):
     monkeypatch.setenv("REPAIR_GLOBAL_CONFIG", "")
     config_path, _, _, _ = build_run(tmp_path)
-    cfg = load_intake_config(config_path)
+    cfg = load_case_with_global_work_root(config_path, "firmae")
     assert cfg["firmware"]["rootfs"] is None
     assert cfg["triage"]["firmae"]["work_root"].endswith("firmae")
 
@@ -156,7 +163,7 @@ def test_intake_generates_manifest_and_validated_case(tmp_path, monkeypatch):
     fcntl.LOCK_NB = 4
     monkeypatch.setitem(sys.modules, "fcntl", fcntl)
     config_path, run_dir, _, _ = build_run(tmp_path)
-    cfg = load_intake_config(config_path)
+    cfg = load_case_with_global_work_root(config_path, "firmae")
     monkeypatch.setattr(intake, "materialize_rootfs", fake_materialize)
     output_root = tmp_path / "generated-case"
 
@@ -170,6 +177,7 @@ def test_intake_generates_manifest_and_validated_case(tmp_path, monkeypatch):
         encoding="utf-8"))
     assert generated["firmware"]["rootfs"] == str(
         output_root / "work" / "rootfs-firmae")
+    assert generated["triage"]["output_root"] == str(tmp_path / "triage-results")
     assert "api_key" not in generated["model"]
     assert generated["firmware"]["diagnostics"]["imports"][-1]["path"] == str(
         run_dir / "raw" / "firmae-report-v1.json")
@@ -178,10 +186,81 @@ def test_intake_generates_manifest_and_validated_case(tmp_path, monkeypatch):
     assert saved == result
 
 
+def test_generated_case_keeps_only_case_triage_overrides(
+        tmp_path, monkeypatch):
+    global_config = tmp_path / "global.yaml"
+    firmae_work_root = tmp_path / "triage-work" / "firmae"
+    global_config.write_text(yaml.safe_dump({"triage": {
+        "firmae": {
+            "enabled": True,
+            "executable": str(tmp_path / "global-firmae-wrapper"),
+            "work_root": str(firmae_work_root),
+        },
+        "firmwell": {
+            "enabled": True,
+            "executable": str(tmp_path / "global-firmwell-wrapper"),
+            "work_root": str(tmp_path / "global-firmwell-work"),
+        },
+    }}), encoding="utf-8")
+    monkeypatch.setenv("REPAIR_GLOBAL_CONFIG", str(global_config))
+    fcntl = types.ModuleType("fcntl")
+    fcntl.LOCK_EX = 2
+    fcntl.LOCK_NB = 4
+    monkeypatch.setitem(sys.modules, "fcntl", fcntl)
+    config_path, run_dir, _, _ = build_run(tmp_path)
+    data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    data["triage"]["greenhouse"] = {"timeout_seconds": 5400}
+    config_path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    cfg = load_intake_config(config_path)
+    monkeypatch.setattr(intake, "materialize_rootfs", fake_materialize)
+
+    result = run_firmae_intake(cfg, run_dir, tmp_path / "generated-case")
+
+    generated = yaml.safe_load(
+        (tmp_path / "generated-case" / "case.generated.yaml").read_text(
+            encoding="utf-8"))
+    assert result["status"] == "intake_ready"
+    assert generated["triage"] == {
+        "output_root": str(tmp_path / "triage-results"),
+        "greenhouse": {"timeout_seconds": 5400},
+    }
+
+
+def test_rehost_intake_accepts_legacy_verified_copy_integrity(
+        tmp_path, monkeypatch):
+    monkeypatch.setenv("REPAIR_GLOBAL_CONFIG", "")
+    config_path, run_dir, _, _ = build_rehost_run(
+        tmp_path, backend="greenhouse")
+    report_path = run_dir / "report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report["firmware"].pop("copy_unchanged")
+    report["firmware"]["copy_integrity"] = True
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    cfg = load_case_with_global_work_root(config_path, "greenhouse")
+
+    result = run_rehost_intake(cfg, run_dir, tmp_path / "generated-case-legacy")
+    assert result["status"] == "intake_ready"
+
+
+def test_rehost_intake_rejects_missing_copy_identity(
+        tmp_path, monkeypatch):
+    monkeypatch.setenv("REPAIR_GLOBAL_CONFIG", "")
+    config_path, run_dir, _, _ = build_rehost_run(
+        tmp_path, backend="greenhouse")
+    report_path = run_dir / "report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report["firmware"].pop("copy_unchanged")
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    cfg = load_case_with_global_work_root(config_path, "greenhouse")
+
+    with pytest.raises(RepairError, match="controller copy changed"):
+        run_rehost_intake(cfg, run_dir, tmp_path / "generated-case-missing")
+
+
 def test_intake_rejects_unsuccessful_triage(tmp_path, monkeypatch):
     monkeypatch.setenv("REPAIR_GLOBAL_CONFIG", "")
     config_path, run_dir, _, _ = build_run(tmp_path, status="firmae_boot_failed")
-    cfg = load_intake_config(config_path)
+    cfg = load_case_with_global_work_root(config_path, "firmae")
     monkeypatch.setattr(intake, "materialize_rootfs", fake_materialize)
     with pytest.raises(RepairError, match="not successful"):
         run_firmae_intake(cfg, run_dir, tmp_path / "out")
@@ -191,7 +270,7 @@ def test_intake_rejects_artifact_hash_mismatch(tmp_path, monkeypatch):
     monkeypatch.setenv("REPAIR_GLOBAL_CONFIG", "")
     config_path, run_dir, artifact_root, _ = build_run(tmp_path)
     (artifact_root / "architecture").write_text("mipseb-corrupt", encoding="utf-8")
-    cfg = load_intake_config(config_path)
+    cfg = load_case_with_global_work_root(config_path, "firmae")
     monkeypatch.setattr(intake, "materialize_rootfs", fake_materialize)
     with pytest.raises(RepairError, match="artifact identity mismatch"):
         run_firmae_intake(cfg, run_dir, tmp_path / "out")
@@ -200,7 +279,7 @@ def test_intake_rejects_artifact_hash_mismatch(tmp_path, monkeypatch):
 def test_intake_rejects_nonempty_output_root(tmp_path, monkeypatch):
     monkeypatch.setenv("REPAIR_GLOBAL_CONFIG", "")
     config_path, run_dir, _, _ = build_run(tmp_path)
-    cfg = load_intake_config(config_path)
+    cfg = load_case_with_global_work_root(config_path, "firmae")
     monkeypatch.setattr(intake, "materialize_rootfs", fake_materialize)
     output = tmp_path / "out"
     output.mkdir()
@@ -230,3 +309,142 @@ def test_seven_zip_listing_parses_sizes_and_rejects_duplicate_paths():
 def test_archive_path_safety(value):
     with pytest.raises(RepairError, match="Unsafe archive path"):
         intake._safe_archive_path(value)
+
+
+def test_rehost_runtime_inventory_allows_normal_export_volume(tmp_path):
+    root = tmp_path / "fs"
+    for index in range(1001):
+        (root / "gh_nvram").mkdir(parents=True, exist_ok=True)
+        (root / "gh_nvram" / f"entry-{index}").write_text("", encoding="utf-8")
+    inventory = intake._rehost_runtime_paths(root)
+    assert len(inventory) == 1002
+    assert inventory[0]["path"] == "gh_nvram"
+    assert inventory[0]["type"] == "directory"
+
+
+def build_rehost_case(tmp_path: Path, *, backend: str,
+                      work_root: Path, output_root: Path,
+                      returncode: int = 0) -> Path:
+    poc = tmp_path / "poc_trigger.py"
+    poc.write_text("print('readonly poc')\n", encoding="utf-8")
+    data = {
+        "firmware": {
+            "mode": True,
+            "adapter": "dir825",
+            "target": "sbin/httpd",
+            "checks": [{"request": {"path": "/"}, "statuses": [200],
+                        "contains": "LOGIN"}],
+            "diagnostics": {"expose_to_model": True, "imports": []},
+        },
+        "poc": {"path": str(poc)},
+        "model": {"base_url": "https://model.example.test/v1",
+                  "name": "test-model", "api_key": "secret-value"},
+        "triage": {
+            "output_root": str(output_root),
+        },
+    }
+    path = tmp_path / f"{backend}-intake.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    return path
+
+
+def build_rehost_run(tmp_path: Path, *, backend: str,
+                     returncode: int = 0) -> tuple[Path, Path, Path, Path]:
+    triage_output = tmp_path / "triage-results"
+    work_root = tmp_path / "triage-work" / backend
+    config_path = build_rehost_case(
+        tmp_path, backend=backend, work_root=work_root,
+        output_root=triage_output, returncode=returncode)
+    run_id = "triage-test-run"
+    run_dir = triage_output / run_id
+    export_root = work_root / run_id / "export"
+    source_root = export_root / "firmware" / "minimal" / "fs"
+    (source_root / "sbin").mkdir(parents=True)
+    (source_root / "sbin" / "httpd").write_bytes(mips_elf())
+    (source_root / "greenhouse").mkdir()
+    (source_root / "qemu-mips-static").write_bytes(b"qemu")
+    if backend == "firmwell":
+        hash_root = export_root / ("img_" + ("a" * 64))
+        (hash_root / "minimal").mkdir(parents=True)
+        (export_root / "firmware" / "minimal" / "fs").rename(
+            hash_root / "minimal" / "fs")
+    schema = (f"{backend}-report-v1")
+    raw = {
+        "schema": schema,
+        "input": {"firmware_sha256": "a" * 64, "brand": "dlink"},
+        "results": {"rehost": "success", "exported": True},
+    }
+    raw_path = run_dir / "raw" / (schema + ".json")
+    raw_path.parent.mkdir(parents=True)
+    raw_path.write_text(json.dumps(raw), encoding="utf-8")
+    report = {
+        "schema": "triage-report-v1",
+        "kind": "firmware-triage",
+        "backend": backend,
+        "mode": "rehost",
+        "status": "diagnostics_generated",
+        "run_id": run_id,
+        "firmware": {
+            "sha256": "a" * 64,
+            "original_unchanged": True,
+            "copy_unchanged": True,
+        },
+        "execution": {"returncode": returncode},
+    }
+    (run_dir / "report.json").write_text(json.dumps(report), encoding="utf-8")
+    return config_path, run_dir, export_root, raw
+
+
+@pytest.mark.parametrize("backend,returncode", [
+    ("greenhouse", 0),
+    ("firmwell", 1),
+])
+def test_rehost_intake_materializes_export_and_generates_case(
+        tmp_path, monkeypatch, backend, returncode):
+    monkeypatch.setenv("REPAIR_GLOBAL_CONFIG", "")
+    config_path, run_dir, _, _ = build_rehost_run(
+        tmp_path, backend=backend, returncode=returncode)
+    cfg = load_case_with_global_work_root(config_path, backend)
+    output_root = tmp_path / "generated-case"
+
+    result = run_rehost_intake(cfg, run_dir, output_root)
+
+    rootfs = output_root / "work" / f"rootfs-{backend}"
+    assert result["schema"] == "firmware-intake-v1"
+    assert result["status"] == "intake_ready"
+    assert result[backend]["official_returncode"] == returncode
+    assert result["materialized_rootfs"]["origin"] == f"{backend}-rehost-export"
+    assert result["materialized_rootfs"]["not_original_pristine_rootfs"] is True
+    assert result["target"]["architecture"] == "mips32be"
+    assert result["execution_policy"].startswith("rehost runtime files inventoried")
+    runtime_paths = {item["path"]
+                     for item in result["materialized_rootfs"]["rehost_runtime_paths"]}
+    assert {"greenhouse", "qemu-mips-static"} <= runtime_paths
+    generated = yaml.safe_load((output_root / "case.generated.yaml").read_text(
+        encoding="utf-8"))
+    assert generated["firmware"]["rootfs"] == str(rootfs)
+    assert generated["triage"]["output_root"] == str(tmp_path / "triage-results")
+    assert generated["firmware"]["diagnostics"]["imports"][-1]["backend"] == backend
+    assert generated["firmware"]["diagnostics"]["imports"][-1]["format"] == \
+        f"{backend}-report-v1"
+    assert "api_key" not in generated["model"]
+    saved = json.loads((output_root / "work" / "intake-manifest.json").read_text(
+        encoding="utf-8"))
+    assert saved == result
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux symlink fixtures")
+def test_rehost_intake_normalizes_absolute_export_symlink(tmp_path, monkeypatch):
+    monkeypatch.setenv("REPAIR_GLOBAL_CONFIG", "")
+    config_path, run_dir, _, _ = build_rehost_run(tmp_path, backend="greenhouse")
+    cfg = load_case_with_global_work_root(config_path, "greenhouse")
+    source_link = (Path(cfg["triage"]["greenhouse"]["work_root"]) /
+                   "triage-test-run" / "export" / "firmware" / "minimal" /
+                   "fs" / "var")
+    source_link.symlink_to("/tmp/run")
+    output_root = tmp_path / "generated-case"
+
+    result = run_rehost_intake(cfg, run_dir, output_root)
+
+    rootfs = Path(result["materialized_rootfs"]["path"])
+    assert os.readlink(rootfs / "var") == "../tmp/run"

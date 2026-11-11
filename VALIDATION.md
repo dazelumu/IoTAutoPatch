@@ -1,14 +1,452 @@
-# 0.3.0 / 0.3.1 验证状态
+# 0.3.2 验证状态
 
-日期：2026-10-21（Asia/Shanghai）
+日期：2026-10-31（Asia/Shanghai）
 
 ## 当前范围
 
-0.3.0 是固件管线的文档与源码树基线；0.3.1 在其上完成 CVE-2024-57595 wrapper 修复闭环并归档团队案例。本页记录两个版本的检查、真实修复成功 run 与独立验证结果。
+0.3.2 收录 0.3.1 之后围绕 DIR-825 B1 2.09EU / CVE-2025-10666 的状态崩溃恢复、调用证据、启发式定位和真实修复闭环，并在发布收尾阶段加入 FirmAE → Greenhouse → Firmwell 的受控 rehost 选择链。原始 run 报告保留当时开发构建的版本字段；发布文档和当前包统一使用 0.3.2。
 
 当前已完成真实端到端修复的固件/CVE 组合见 [docs/SUPPORTED_FIRMWARE.md](docs/SUPPORTED_FIRMWARE.md)。
 
-本发布步骤中没有提交或上传 GitHub。
+## 修复规划升级 Phase 7A：fatal-exit 最小线上闭环
+
+2026-11-08 完成线上最小闭环，仍未执行真实模型测试：
+
+- fatal-exit 场景新增 cut-dominance probe：部署只读诊断 skip-wrapper 后重放 normal control 与 fatal trigger，输出 `dominating`、`path_relevant_non_dominating` 或 inconclusive；transport/control 失败不判 miss，probe 后要求恢复 baseline SHA。
+- dominating site 自动补 exact-site `call_arguments`；只有确认 request-owned `$a0-$a3` 后才运行 read-only capacity oracle。
+- capacity established 后生成并持久化 `repair-plan-v1`、`property-probe-report-v1`、authorization 和 canonical `plan_id`。
+- proposal 支持 `capacity_guard` structured effect，并绑定当前持久化 plan 的 site、expected bytes、argument、max offset、fallback 和 source/argument/dominance/capacity 证据。
+- 修复授权绑定漏洞：expected bytes 与持久化 authorization 比较，不再允许只匹配模型反馈中的嵌套授权对象；错误 argument、错误 safe prefix、错误 fallback、缺证据、错误 plan_id、额外 C source 和错误编辑数量均拒绝。
+- 旧 compatibility proposal 不携带 `plan_id` 时仍进入历史验证路径。
+
+定向验证：
+
+- Windows smoke：4 个关键用例中 2 个运行通过，2 个因 Unix socket fixture 在 Windows 不可用跳过。
+- Ubuntu 24.04 WSL 开发定向（从 `/mnt/d/IoT` 加载源码，仅用于开发验证，不称为部署测试）：
+  - `tests/test_firmware_implant.py tests/test_firmware_repair_plan.py tests/test_firmware_repair_templates.py` — **76 passed, 1 skipped**；
+  - `tests/test_firmware_loop.py -k 'capacity_plan or runtime_sink_probe or proposal_prompt or plan_bound or capacity_guard or validate_proposal or bounded_normalization'` — **10 passed**；
+  - `python -m py_compile repair_tool/firmware/loop.py tests/test_firmware_loop.py` 通过。
+
+未执行：全量回归、固定路径部署、真实模型调用、真实 GO-RT repair run、独立 verify。不能把本阶段的 plan/probe/compile 能力称为修复成功。
+
+## Phase 2–6 线上最小接入与 7A/7B 定向验证
+
+2026-11-08 将离线规划层的只读最小闭环接入线上工作流：
+
+- localization 结论和未授权 repair proposal 输入会附带
+  `repair-planning-view-v1`；该视图复用线上 ledger 构建 bounded
+  Source–Copy–Sink–Capacity graph，并对最多 32 个候选生成四维 property report。
+- 图只作 advisory context，不注册补丁点、不隐藏扫描地址、不消耗新的
+  discovery budget、不授权写入；图或 property 证据不完整时输出
+  `evidence_pending` blocker。
+- 线上运行会持久化：
+  - `repair-planning/graph.json`
+  - `repair-planning/property-reports.json`
+  - `repair-planning/view.json`
+  - `repair-planning/strategy-events.json`
+  - `repair-planning/strategy-ledger.json`
+- repair rounds 把部署、runtime contradiction、runtime miss 和 accepted
+  candidate 写入策略账本；同一策略两次深挖后 closed，换地址不能复活。
+  controller probe failure 与 runtime miss 仍分账。
+- Phase 7A 授权链保持不变；legacy DIR-825 proposal 仍可不带 `plan_id`。
+
+定向验证：
+
+- Windows smoke：`tests/test_firmware_loop.py::test_repair_planning_view_is_advisory_and_bounded`、
+  `test_repair_strategy_ledger_records_candidate_failure`、两个 capacity plan 用例 —
+  **4 passed**。
+- Ubuntu 24.04 WSL 开发定向（从 `/mnt/d/IoT` 加载源码，仅用于开发验证，不称为部署测试）：
+  - Phase 2–7A 关键集合 — **19 passed, 305 deselected**；
+  - implant / repair plan / templates / graph / property / strategy ledger —
+    **92 passed, 1 skipped**；
+  - loop Phase 7A/7B 相关集合 — **12 passed, 219 deselected**；
+  - `python -m py_compile repair_tool/firmware/loop.py repair_tool/firmware/propose.py tests/test_firmware_loop.py` — 通过。
+
+Phase 7B 兼容结论：
+
+- compatibility leaf / wrapper / structured effect、proposal plan 绑定、模板生成、
+  graph / property / strategy ledger 定向测试通过；
+- legacy proposal 的 `plan_id` 仍为可选字段；
+- command marker 与 fatal-exit probe 语义未合并；
+- 已完成固定路径部署级验证：发布包
+  `dist/project-vuln-repair-0.3.2.zip`（177 个文件；最终 checksum 以
+  `dist/project-vuln-repair-0.3.2.zip.sha256` 为准）
+  已部署到 `/home/lumu/tools/project-vuln-repair/`，校验通过；
+  `pip install -e '.[dev]'` 与 `python -m pip check` 通过；实际模块版本为
+  `0.3.2`，`repair_tool` 加载自固定安装路径。更新前备份保留在
+  `/home/lumu/tools/project-vuln-repair-backups/20261108-130545-phase7b/`；
+  `.venv`、全局 `config.yaml`、案例和历史 `repair-results/` 未被覆盖。
+- 固定路径定向验证：
+  - loop Phase 7A/7B 相关集合 — **12 passed, 219 deselected**；
+  - implant / Repair Plan / repair templates — **76 passed, 1 skipped**。
+- 固定路径 CLI 兼容验证：
+  - CVE-2024-57595 成功 run `20261023-015556-7ca0e8ea` 可 inspect，状态仍为
+    `validated_candidate`，1 个修复轮；
+  - CVE-2025-10666 成功 run `20261030-013716-09ee0fad` 可 inspect，状态仍为
+    `validated_candidate`，1 个修复轮；
+  - CVE-2024-57595 正式案例 doctor 为 `ready`；
+  - `01_DIR-825` 既有案例 doctor 为 `ready`。
+- 因此 Phase 2–6 与 7A 的线上接入没有破坏既有 DIR-825 compatibility 路线。
+
+7B 边界：本轮没有复跑真实 `repair run`、没有调用模型、没有执行全量回归；
+inspect 的旧成功 run 是历史证据，不能当作当前版本的新真实闭环。Phase 7C
+仍是 GO-RT 真实模型测试入口。
+
+## 修复规划升级 Phase 7C：GO-RT 真实模型测试
+
+2026-11-08 用户明确批准真实模型外发后，在固定安装路径执行 GO-RT 正式案例
+`/home/lumu/firmware-lab/iot-patch-targets/04_GO-RT-AC750/intake/case-doctor-probe.yaml`。
+`repair doctor` 返回 `ready`：profile、MIPS32BE、HNAP 协议、
+`native-proot-mips32be`、交叉工具和 API key 均可用。
+
+真实 run：
+
+```text
+/home/lumu/firmware-lab/iot-patch-targets/04_GO-RT-AC750/repair-results/20261108-132709-d70abbf8
+```
+
+结果：
+
+```text
+status: patch_capability_insufficient
+stage:   repair-round-12
+error:   Semantic relocalization allowance was exhausted without a deployable site
+```
+
+已经真实通过：
+
+- PoC 分析与 4000 字节 SOAPAction 基线复现；
+- baseline fixed checks；
+- 模型定位、多次重定位和受限证据查询；
+- 生成测试；
+- repair graph / property report / strategy ledger 持久化；
+- 12 个日志轮次中的 5 个候选实际构建、部署和重放。
+
+候选失败不是基础设施随机失败。控制器反复得到同构事实：
+
+- 阻断 `sprintf` / `strcpy` 单点后，fatal exit 仍在后续复制路径发生；
+- exact-site 参数证据显示所选参数不是可授权的 request-owned 写入目标；
+- runtime capacity oracle 对 `0x004121c4`、`0x004122e0`、`0x004123c0`
+  均得到 `runtime_argument_mismatch`，`safe_to_write=false`；
+- 因此单点 wrapper、leaf replacement 和一次原地截断都不能同时阻断所有
+  SOAPAction 复制路径并保留合法 `GetDeviceSettings` 行为。
+
+策略账本将 `compatibility:wrapper` 关闭为 `semantic_failure`，缺失原语为
+`safe_source_boundary_or_dominating_template`；`repair-graph-investigation`
+仍为 `evidence_pending`，并已识别 `soapcgi_main` / `wfadev_main` 中直接
+读取 `HTTP_SOAPACTION` 的候选。此次没有生成可部署的 source-boundary 或
+multi-site plan，也没有得到 `validated_candidate`。
+
+发现的报告问题：strategy ledger 的 terminal 为
+`strategy_search_incomplete`，而最终 report 状态为
+`patch_capability_insufficient`。两者不应并存；后续应把终局映射改为
+`strategy_search_incomplete` 或补充明确的 allowance 耗尽原因，不能把仍有
+待观测策略的搜索说成能力不足。
+
+本节不改变代码，不执行全量回归，不重复模型调用，也不把候选部署或 probe
+成功称为修复成功。
+
+## 修复规划升级 Phase 1
+
+2026-11-08 新增只读回放与设计文档，不改线上 `FirmwareWorkflow`：
+
+- `docs/REPAIR_PLANNING.md` 定义 Source–Copy–Sink–Capacity 图、Repair IR v2、property probe、修复节点层级和策略树；
+- `docs/workpackages/REPAIR_PLANNING_PHASES.md` 定义 Phase 1–7 的交付物、验收和真实模型入口条件；
+- `scripts/repair_planning_replay.py` 从历史 firmware run 提取状态、崩溃上下文、probe 结果、语义拒绝策略、重复位点、`hit_but_unfixed` 和观测失败。
+
+真实回放验证：
+
+- GO-RT run `20261107-160137-1d6765fd`：诊断输出 17 个 probe 观测、4 个 controller infrastructure failure、1 个 `hit_but_unfixed`、7 个语义拒绝；拒绝分布为 in-place normalization denied 4、block-only wrapper 1、leaf replacement 2，且 `0x004122e0` 重复出现。诊断为 `non_dominating_patch`、`observation_gap`、`address_loop`、`strategy_contradicted`，建议 L0/L1/L4/L6/property-probe。诊断文件位于 WSL 临时目录 `/home/lumu/tmp/repair-plan-replay-phase1-final/gort-diagnosis.json`，SHA256 `637135f16b31b6f93d606870e3409e62589ab1fcb7b40e5cabf50ac1bbba4a01`。
+- DIR-825 对照组：`20261021-024629-b18f2722`、`20261023-015556-7ca0e8ea`、`20261030-013716-09ee0fad` 均为 `validated_candidate`，回放只产生 `accepted_run`，未产生 `strategy_contradicted` 或 `patch_capability_insufficient`。诊断文件位于 `/home/lumu/tmp/repair-plan-replay-phase1-final/dir825-success-control.json`，SHA256 `b342c7d6628b76022b343cba67a374cfb613a3bf29393f34b03b580f525daeb5`。
+
+本阶段未调用模型、未启动 rehost、未修改工作流，因此不能据此声称 GO-RT 修复能力提升。
+
+## 修复规划升级 Phase 2：Repair Plan 数据合同
+
+2026-11-08 新增独立计划合同，仍未接入线上模型循环：
+
+- `repair_tool/firmware/repair_plan.py` 定义 `repair-plan-v1`、Repair IR v2 策略、Action、EvidenceRef、CapacityClaim、CoverageClaim、计划状态机、canonical `plan_id`、closed-strategy 防复活规则；
+- `validate_proposal_plan_binding()` 已离线实现 proposal 与 plan 的 `plan_id`、action site、mode、结构化 in-place effect 和 action evidence 绑定；该函数尚未接入 `validate_proposal()`；
+- 缺少容量依据的 `bounded-copy-transform`、partial/unknown/contradicted 覆盖面标记 deployable、单动作 multi-site、缺 missing evidence/primitive 的 capability-insufficient、篡改 `plan_id` 和非法状态迁移均被拒绝；
+- 旧单点 leaf / wrapper / in-place proposal 可归一为 compatibility plan，覆盖面保持 `unknown`，不把历史成功升级为新规划能力；
+- 用 CVE-2024-57595 已归档 wrapper proposal 做只读兼容验证，得到 `compatibility-wrapper`、site `0x004131ec`、`plan_id=899b65567c5b206aaf815cf87fc3e8cf2d211f158b722fd774a2f55a3c2b5546`。
+
+定向验证：
+
+- `python -m py_compile repair_tool\firmware\repair_plan.py tests\test_firmware_repair_plan.py` — 通过；
+- `python -m pytest tests\test_firmware_repair_plan.py tests\test_repair_planning_replay.py -q --basetemp=tmp\pytest-repair-planning-final-2` — **14 passed**；
+- 未运行全量回归，未调用真实模型，未启动 rehost，未改变 `validate_proposal()` 或 `FirmwareWorkflow` 行为。
+
+## 修复规划升级 Phase 3：离线图融合
+
+2026-11-08 新增只读 `repair-graph-v1`：
+
+- `repair_tool/firmware/repair_graph.py` 合并已有 `request_source_dataflow`、`function_calls`、`inline_copy_sequence`、`argument_flow` 与 `runtime_capacity_observation`；
+- 节点分为 source、buffer、copy、sink、capacity，边携带 `confirmed/unconfirmed/contradicted/probe_failed`；
+- 图规模、候选输出和可达性遍历均有界；inline store 仍是 evidence-only，容量未证明时不会获得写授权；
+- `scripts/repair_planning_replay.py` 会在存在可用 evidence ledger 时附上图和候选索引。
+
+定向验证：
+
+- `tests/test_firmware_repair_graph.py` 覆盖 source→copy/sink、容量矛盾、inline evidence-only、failed query 不产生 confirmed 边、缺 source 拒绝 — **4 passed**；
+- Phase 1–3 合并离线定向：`tests/test_firmware_repair_graph.py tests/test_firmware_repair_plan.py tests/test_repair_planning_replay.py` — **18 passed**；
+- 真实 GO-RT run `20261107-160137-1d6765fd` 构建出 graph `90f4a088a4e0b1c20519765fa3260aef577e0501f6584d8fd55dd9ae93041680`：输入 64 个 function_calls、7 个 request_source_dataflow、1 个 inline_copy_sequence，输出 47 节点、44 边、21 个候选。图显示 `HTTP_SOAPACTION` 到 `0x4121a4/0x4121c4/0x412318/0x412344` 等下游 sink，且 `0x4122e0` 的容量状态为 contradicted。诊断 SHA256 `1abc5bccfb402d96de5f1d9dca69776d48ba0b1eda56eb06ce5236ab6de1d639`；
+- 本阶段仍不修改线上工作流，不消耗模型预算，不生成补丁。
+- 重新打包：`dist/project-vuln-repair-0.3.2.zip` 为 **171 个文件**，SHA256 `bd9b4836f0c71bacfee8897aa68ad91decbcec2d5f64cc1f662f355f43b26c2c`；`python scripts/package.py --check` 通过。该包未部署 WSL，也未执行部署后测试。
+
+## 修复规划升级 Phase 4：Property Probe 离线分类
+
+2026-11-08 新增只读 `property-probe-report-v1`：
+
+- `repair_tool/firmware/property_probe.py` 对图候选输出 Taint、Capacity、Cut Dominance、Semantic Blast Radius 四维状态；
+- Controller probe failure 保持 `dominance=probe_failed`，显式携带 `claim_kind/affects_site_fact`，不会降级为 runtime miss；
+- `path_hit_only` 只表示 marker 命中，不表示修复有效；
+- `path_relevant_non_dominating` 表示路径相关但未覆盖全部危险路径；
+- 输出 `deployment_blockers` 和 recommended next，只有 Taint、Capacity、Dominance、Blast Radius 全部满足时才可能没有部署阻断；
+- `scripts/repair_planning_replay.py` 已把 property reports 附加到离线回放诊断。
+
+定向验证：
+
+- `tests/test_firmware_property_probe.py` 覆盖 GO-RT 上游非支配、marker-only、controller failure、四维部署门槛、候选不存在和 limit 边界 — **5 passed**；
+- `tests/test_firmware_property_probe.py tests/test_repair_planning_replay.py` — **8 passed**；
+- 真实 GO-RT run `20261107-160137-1d6765fd`：21 个候选分类为 not_observed 16、probe_failed 4、path_relevant_non_dominating 1；capacity 为 unknown 20、contradicted 1。`0x4122e0` 同时是 derived taint、capacity contradicted、path-relevant non-dominating，明确建议关闭原地写策略并扩展到 source/multi-site；`0x4121c4` 是 controller probe failure，建议一次受控重试而不是当 runtime miss。诊断 SHA256 `30bccedf54746099abe49a0ff098717977b80b94f799ae76f76ba4e8cff7ee55`；
+- 本阶段仍是离线解释层，未生成新的 runtime probe，未修改线上 `FirmwareWorkflow`，未调用模型。
+- Phase 4 后重新打包：`dist/project-vuln-repair-0.3.2.zip` 为 **173 个文件**，SHA256 `5bda69b83dd68bc565cb3eb99bef10953ca8392570e92f45002e029e2cb807a7`；`python scripts/package.py --check` 通过。该包未部署 WSL，也未执行部署后测试。
+
+### Property Gate 补充
+
+- `property_gate()` / `validate_plan_property_gate()` 将 Phase 4 property report 接入 Repair Plan 决策：新 Repair IR action 缺报告、capacity unknown/contradicted、dominance marker-only/non-dominating、blast radius unknown/shared 时均阻断 `deployable`；
+- `evidence_required` 计划必须显式列出 property gate 推导出的缺失证据；
+- `compatibility-leaf/wrapper/inplace` 豁免该新 gate，用于保留 DIR-825 三条历史成功路线，不代表这些策略获得新能力；
+- Phase 1 回放器会用优先图候选构造一个 proposed-only guard plan，并输出 property gate 的 blockers/required evidence，仅用于暴露证据缺口。
+- 定向验证：`tests/test_firmware_property_probe.py tests/test_firmware_repair_graph.py tests/test_firmware_repair_plan.py tests/test_repair_planning_replay.py` — **27 passed**；重新打包后仍为 **173 个文件**，SHA256 `cfc55a6b591451b0e3a24fe571060e8cc3e7f7c65cd0455005f06314c62ea810`。
+
+## 修复规划升级 Phase 5：首个模板意图入口
+
+2026-11-08 新增 `repair-template-intent-v1`：
+
+- `repair_tool/firmware/repair_templates.py` 先只支持已验证的 `input-boundary-normalizer` → 现有 `bounded_normalization` Patch IR 路径；
+- 只有 plan 状态 deployable、property gate 无阻断、taint=request_owned、capacity=known_safe、dominance=dominating、blast_radius=single_caller 时才可编译；
+- 输出控制器持有的 structured edit 与静态 proof，明确单次 1 字节 NUL 写入、寄存器、offset、保留原调用和 model_source=false；
+- capacity unknown/contradicted、marker-only、non-dominating、shared sink、缺容量声明、safe_write_limit 不足、策略不匹配或证据丢失均拒绝；
+- structured intent 已接入 `build_candidate()` / `bounded_normalization` Patch IR 链路。
+
+定向验证：
+
+- Windows：`tests/test_firmware_repair_templates.py` — **5 passed, 2 skipped**；skip 原因是本机无 clang/qemu-mips；
+- Ubuntu 24.04 开发定向（非部署测试）：`tests/test_firmware_repair_templates.py` — **7 passed**，覆盖 direct-JAL 与 split-JALR 的 baseline 溢出、模板归一化、短输入保留原调用和 property 未闭合拒绝生成；
+- Phase 1–5 合并离线定向曾通过 **32 passed**；新增 split-JALR 后需以最终合并结果为准。
+
+### Phase 5 补充：capacity-aware-sink 模板
+
+2026-11-08 新增第二个控制器拥有的模板意图：
+
+- `capacity-aware-sink` 仅在 property gate 全绿时编译，只读扫描已证明容量范围内的请求参数；
+- 任一 offset 发现 NUL：恢复 caller state，direct-JAL 尾跳原 target，split-JALR 先重放参数 tail 再恢复 `$t9` 并尾跳原 target；
+- 扫描耗尽且无 NUL：恢复 caller state 并直接返回，跳过原 target；
+- 模板不写内存，静态 proof 明确 `writes=[]`；
+- 修复实现中的两个控制流问题：overflow 与 bounded 不再共享同一个 restore 后误入原 target；split-JALR 的 capacity intent 不再先按 bounded-normalization 字段解析。
+
+定向验证：
+
+- Windows：`tests/test_firmware_repair_templates.py` — **5 passed, 4 skipped**；skip 原因是本机无 clang/qemu-mips；
+- Ubuntu 24.04 开发定向（非部署测试）：`tests/test_firmware_repair_templates.py` — **9 passed**，覆盖 direct-JAL 与 split-JALR 的超长输入跳过原调用、容量内终止输入继续原调用、property 未闭合拒绝生成；
+- Ubuntu 合并定向：Phase 1–6 测试集合 — **43 passed**；旧 direct/split 兼容子集 `tests/test_firmware_implant.py -k 'direct_jal_bounded_normalization or split_jalr_bounded_normalization or wrapper_external or wrapper_v2 or redirect_passthrough'` — **4 passed, 41 deselected**；
+- 未运行全量回归，未部署 WSL，未调用模型，未启动 rehost，未执行真实 GO-RT 修复。
+
+## 修复规划升级 Phase 6：离线策略生命周期账本
+
+2026-11-08 新增 `repair-strategy-ledger-v1`，仍未接入线上 `FirmwareWorkflow`：
+
+- `repair_tool/firmware/repair_strategies.py` 记录策略 open/evidence_pending/closed/accepted 生命周期；
+- runtime miss 与 controller probe failure 分账：观测失败不消耗两次深挖终局；
+- 同一策略两次 runtime 深挖失败即 closed，换地址不能复活同一 strategy；
+- runtime contradiction 可立即 closed，并保留缺失证据/原语；
+- 只有全部策略 closed 且列出证据/原语缺口时才输出 `capability_insufficient`；
+- `scripts/repair_planning_replay.py` 已把历史 probe 和 semantic rejection 转为策略账本。
+
+定向验证：`tests/test_firmware_repair_strategies.py tests/test_repair_planning_replay.py` — **10 passed**；Phase 1–6 合并定向 `tests/test_firmware_repair_templates.py tests/test_firmware_property_probe.py tests/test_firmware_repair_graph.py tests/test_firmware_repair_plan.py tests/test_repair_planning_replay.py tests/test_firmware_repair_strategies.py` — **39 passed, 2 skipped**。
+
+真实 GO-RT run `20261107-160137-1d6765fd` 离线回放：4 个 controller probe failure 保持 evidence_pending；runtime contradiction 关闭 patch-site 能力并输出缺失 `source boundary or multi-site template`；由于仍有观测缺口，终局为 `strategy_search_incomplete`，未误报 `capability_insufficient`。诊断输出 `/home/lumu/tmp/gort-strategy-ledger.json`，SHA256 `9428a5a572720f1c328b013b3acb71fd3903be955db5a2381d43a321c1c87b07`。
+
+本阶段未修改 `FirmwareWorkflow`，未调用模型，未启动 rehost，未部署 WSL，未执行全量回归。
+- Phase 6 后重新打包：`dist/project-vuln-repair-0.3.2.zip` 为 **177 个文件**，最终 checksum 以 `dist/project-vuln-repair-0.3.2.zip.sha256` 为准，`python scripts/package.py --check` 通过。该包未部署 WSL，未执行部署后测试。
+
+### Phase 5 补充：bounded-copy、multi-site transaction、allocation expander
+
+2026-11-08 完成三个新的控制器生成/编排能力，尚未接入线上 `FirmwareWorkflow`：
+
+- `bounded-copy-transform`：source/destination 必须是不同 `$a0-$a3` 参数，`safe_write_limit` 必须精确等于 `max_bytes`；复制后最后一个授权字节写 NUL，恢复 caller state 并继续原 target。direct-JAL 与 split-JALR synthetic fixture 均显式初始化真实 destination，避免“目的寄存器为空导致崩溃”的假失败；
+- `multi-site-transaction`：每个 action 复用单点模板并重新计算单 action plan id，逐点绑定 expected bytes、evidence、property report 和参数；任一 action 拒绝则事务在生成 edits 前失败，`partial_deployment_allowed=false`；
+- `allocation-expander`：第一阶段只允许 request-owned 尺寸参数从已证明 `old_size` 扩为两倍，`new_size<=4096`；控制器只重写参数并尾跳原 allocator，不伪造分配成功，不改变持久化格式。
+
+定向验证：
+
+- `allocation-expander` 已补 direct-JAL synthetic MIPS 正例：baseline allocator 参数 32 返回 32，控制器把已证明尺寸参数扩为 64 并继续原 allocator，QEMU 返回 64；
+- `validate_proposal()` 已支持三类新增 structured effect 字段合同，并保持模型站点、字节和账本证据绑定；旧 bounded_normalization 合同不变；
+- Windows：`tests/test_firmware_repair_templates.py` — **8 passed, 7 skipped**；skip 均为本机缺少 clang/qemu-mips；
+- Ubuntu 24.04 开发定向（非部署测试）：`tests/test_firmware_repair_templates.py` — **14 passed, 1 skipped**；Phase 1–6 合并定向 — **48 passed, 1 skipped**；
+- Ubuntu 24.04 开发定向（非部署测试）：`tests/test_firmware_implant.py -k 'structured_effect or proposal_roundtrip or wrapper_proposal_roundtrip'` — **3 passed, 43 deselected**；
+- `python -m py_compile repair_tool/arch/mips32.py repair_tool/firmware/implant.py repair_tool/firmware/repair_templates.py tests/test_firmware_repair_templates.py` 通过；
+- `git diff --check` 通过；
+- 未运行全量回归，未部署 WSL，未调用模型，未启动 rehost，未执行真实 GO-RT 修复。
+- 本次最终重新打包：`dist/project-vuln-repair-0.3.2.zip` 为 **177 个文件**，最终 checksum 以 `dist/project-vuln-repair-0.3.2.zip.sha256` 为准，`python scripts/package.py --check` 通过；该包未部署 WSL。
+
+## CVE-2025-10666 最终闭环
+
+- 固件：D-Link DIR-825 Rev. B1，2.09EUb09beta03；官方 ZIP SHA256 `13dbbd03a317ef3d80f07a4d967a73b3025c7baa574bed7ee109f15673dbfca1`。
+- 目标：`sbin/httpd`，baseline SHA256 `460426b52bd08a826e9bb239d05dbe60f60b982510261de5dd90f696b8c08b85`。
+- PoC：登录后写入 4096 字节 `countdown_time`，再渲染 `reboot.asp`；基线出现目标身份绑定的非自愿 `SIGSEGV`。
+- 定位：`countdown_time` 字符串 `0x00462844` → GP 引用 `0x004105c0/0x00410614` → stripped handler `0x00410518-0x004106d4` → `get_cgi` 输入链 → `0x00410618` 的 `nvram_set`。`call_arguments` 证明 `$a0=countdown_time`，`$a1=get_cgi` 返回值或默认值。
+- Runtime marker：diagnostic call-through wrapper 在 `0x00410618` 命中；baseline 仍崩溃，故 marker 只证明路径，不证明修复。
+- 修复：模型提交 wrapper，`$a1` 长度达到 64 字节即返回非零并阻断 `nvram_set`，短值返回 0 并恢复参数后调用原函数。candidate SHA256 `8cee03261e39d055b28e26e7532013b9a87a95b0b9a6531a416f0885f23a57b8`。
+- 真实 run：`20261030-013716-09ee0fad`，`validated_candidate`，耗时 2059.881 秒；基线 fixed checks 1/1，首轮候选 replay 身份稳定，生成测试 4/4。
+- 独立 verify：回滚恢复 baseline SHA 并复现原漏洞；同一候选重部署后 fixed checks 1/1、replay 稳定、生成测试 6/6，结论 `verified_with_cleanup_warnings`。警告是非 root 进程无法删除 root 持有的临时 `host-rootfs` 目录。
+- 团队案例卡与脱敏证据：[cases/dlink/dir825b1-2.09eu/cve-2025-10666/README.md](cases/dlink/dir825b1-2.09eu/cve-2025-10666/README.md)。
+
+## 0.3.2 检查
+
+- 架构、植入和证据定向：`tests/test_firmware_arch.py tests/test_firmware_implant.py tests/test_evidence_audit.py` — 73 passed。
+- 固件工作流：`tests/test_firmware_loop.py` — 114 passed。
+- 修改范围定向回归：8 个相关测试模块 — 225 passed。
+- 外部诊断查询：`tests/test_firmware_diagnostic_query.py` — 11 passed。
+- 定位核心定向：marker/fatal handler 覆盖、二级 dispatch、crash route 和状态写入链 — 5 passed。
+- 开发过程中最近一次全量回归：825 passed, 1 skipped。唯一 rehost readiness 失败单独复跑通过，记录为运行环境抖动。
+- 真实 DIR-825 `httpd` 只读验证：`0x00410518-0x004106d4` 函数边界正确；`0x00410618` 是 `nvram_set` canonical site；`call_arguments` 能识别 `countdown_time` 与 `get_cgi` 条件返回链。
+- 收录范围复核：CVE-2025-10666 团队案例保留 13 个文件；11 份完整过程 JSON 移入被忽略的本地压缩归档。发布/打包/重置卡定向测试 `14 passed, 1 skipped`。
+- `git diff --check` 与发布包校验结果以最终源码为准。
+
+## 0.3.2 Firmwell 与自动 rehost 级联
+
+日期：2026-11-05（Asia/Shanghai）
+
+已实现：
+
+- 新增 `firmwell` diagnostic-only runtime 能力：显式声明非权威验证、需要 privileged container，并纳入 doctor capability 展示。
+- 新增 `triage.firmwell` 配置、`firmwell-report-v1` 导入/归一化和受限 execute adapter；执行使用独立 work root、固件副本、原始输入前后 SHA 校验、最小环境、进程组终止和 16 MiB 有界捕获。
+- 新增 `scripts/firmwell_wrapper.py` 和安装脚本：固定调用本地 `firmwell:local`，不接受调用方提供镜像名、Docker 参数或任意命令；输入必须是 `firmware-lab` 下 Firmwell work tree 中的控制器副本。
+- `repair triage --backend auto` 按固定顺序执行 FirmAE analysis → Greenhouse rehost → Firmwell rehost。FirmAE 需要报告确认可启动；Greenhouse 需要显式 `results.rehost: success`；Firmwell 需要官方输出确认 `REHOST STATUS ... SUCCESS`。三项都失败时返回 `adaptation_required`，再进入新 profile/适配设计。
+- Greenhouse 报告即使因 crash context / patch suggestion 成功导入诊断账本，只要未显式确认 rehost 成功，状态为 `greenhouse_rehost_failed`，不会被 auto 级联选中。
+- Firmwell privileged 容器执行后，控制器除了校验原始固件未变化，也校验控制器副本 SHA 未变化；副本被改动时状态为 `firmwell_copy_changed`，不会导入诊断。
+
+定向验证：
+
+- `python -m py_compile repair_tool\config.py repair_tool\cli.py repair_tool\firmware\runtime.py repair_tool\firmware\triage.py repair_tool\firmware\diagnostics_intake.py repair_tool\firmware\triage_adapters\firmae.py repair_tool\firmware\triage_adapters\greenhouse.py repair_tool\firmware\triage_adapters\firmwell.py scripts\firmwell_wrapper.py` — 通过。
+- Windows 本机相关定向集合：
+  `tests\test_firmware_triage_firmwell.py tests\test_firmware_triage_firmae.py tests\test_firmware_triage_greenhouse.py tests\test_firmware_runtime_capabilities.py tests\test_firmware_doctor_capabilities.py tests\test_config_validation.py tests\test_firmware_diagnostics_normalization.py tests\test_firmware_diagnostics_ledger.py tests\test_firmware_triage_cli.py` — **113 passed**。
+- 首次执行中 1 个新增测试因夹具参数漏传失败，修正后复跑全部通过；未执行全量回归。
+- wrapper 固定为 `firmwell:local` 后，`python -m py_compile scripts\firmwell_wrapper.py` 通过，`tests\test_firmware_triage_firmwell.py` 为 **5 passed**；重新打包并通过 `python scripts/package.py --check`，包为 **161 个文件**，SHA256 为 `58bdd912436367ec4ee237d5f7c1810b27be5bbd35c50b282f16876fdb7c8734`。
+
+WSL 部署检查：
+
+- 固定安装路径仍为 `/home/lumu/tools/project-vuln-repair/`。更新前校验 ZIP SHA256，旧程序移入备份目录，新程序复制到原路径；未触碰 `.venv`、`config.yaml`、案例和 `repair-results/`。
+- `python -m pip install -e '.[dev]'` 与 `python -m pip check` 通过；版本 `0.3.2`，`repair_tool` 与 `FirmwareWorkflow` 均从固定安装目录加载。
+- Firmwell 仓库安装于 `/home/lumu/tools/Firmwell/`，wrapper 安装于 `/home/lumu/tools/firmwell-controller/firmwell-wrapper`；wrapper `--help` 返回 0，镜像常量为 `firmwell:local`。
+- 本地镜像存在：`sha256:5c03a16e5bc132b18a2ba33e7349e632778aa82d1c198ce40eb8c276b632edf7`。Docker 报告压缩层约 5.95 GB，`docker images` 显示约 20.9 GB。
+- 使用仓库保留的真实 DIR-825 MIPS32BE ELF 构造临时只读 doctor case，在固定安装目录运行 `repair doctor` 返回 `ready`；输出包含 Firmwell runtime，且其 `authoritative_verification=false`。
+- 按版本规则未重复执行部署后全量回归，未调用真实模型。
+
+### Greenhouse 受控 wrapper 补充
+
+2026-11-06 继续补齐 Greenhouse 控制器入口：
+
+- 新增 `scripts/greenhouse_wrapper.py`：固定调用 `greenhouse:usenix-eval-jul2023`，只接受 diagnostic rehost、有限品牌和 service；输入必须是 `firmware-lab` 下 Greenhouse work tree 的控制器副本。
+- 官方容器内固定复制输入、执行 `bash -o pipefail /gh/run.sh <brand> /tmp/firmware.bin`，导出 `/gh/results/<sha>`，并输出绑定固件 SHA 的 `greenhouse-report-v1`。`pipefail` 防止官方脚本中 `python | tee` 掩盖失败。
+- wrapper 双流各限制 16 MiB，进程组终止，执行后校验控制器副本 SHA；只有官方真实退出码为 0 且结果目录导出才报告 `results.rehost=success`。
+- 新增 `scripts/install_greenhouse_wrapper.sh`，安装到 `/home/lumu/tools/greenhouse-controller/greenhouse-wrapper`，并把已有 `capysix/greenhouse-ae:latest` 打成官方运行标签。
+- Greenhouse adapter/CLI 增加 `--brand` 显式参数；auto 级联把同一个 brand 传给 FirmAE/Greenhouse/Firmwell。Greenhouse 仍只开放 rehost 诊断模式。
+
+定向验证：
+
+- `python -m py_compile repair_tool\cli.py repair_tool\firmware\triage.py repair_tool\firmware\triage_adapters\greenhouse.py scripts\greenhouse_wrapper.py` — 通过。
+- WSL `/bin/sh -n scripts/install_greenhouse_wrapper.sh` — 通过。
+- Windows 本机相关集合：
+  `tests\test_greenhouse_wrapper.py tests\test_firmware_triage_greenhouse.py tests\test_firmware_triage_firmwell.py tests\test_firmware_triage_firmae.py tests\test_firmware_triage_cli.py tests\test_firmware_runtime_capabilities.py tests\test_firmware_doctor_capabilities.py tests\test_config_validation.py tests\test_firmware_diagnostics_normalization.py tests\test_firmware_diagnostics_ledger.py` — **116 passed**。
+
+尚未用真实固件启动 Greenhouse 官方容器，也未验证其真实固件兼容性；本节只证明 wrapper/adapter 契约和定向测试。
+
+2026-11-06 真实 DIR-825 三后端冒烟补充：
+
+- 输入为 DIR-825 Rev.B 2.03 官方固件副本，SHA256 `379836b8625f32fb3c2642656f056e9bf43f929101e2ff758bb5049c5373ef2d`。测试根目录为 `/home/lumu/firmware-lab/dir825-b-2.03/rehost-smoke-20261106/`。
+- FirmAE analysis run `triage-20261106-121208-8064`：状态 `diagnostics_generated`，官方 returncode 0，耗时 90.741 秒；报告 compatibility yes、boot yes、network observed、rootfs extracted、architecture `mipseb`、analysis true。原始固件与控制器副本 SHA 均不变。
+- Greenhouse rehost run `triage-20261106-121601-5942`：状态 `diagnostics_generated`，官方 returncode 0，耗时 1553.315 秒；日志显示解包、MIPS32 big-endian 识别、`sbin/httpd` 注入、QEMU 启动、HTTP 200 / well-formed / connected，且 `results.rehost=success`、结果已导出。原始固件与控制器副本 SHA 均不变。第一次失败 run `triage-20261106-121424-2813` 的原因是官方容器内 Docker daemon 未初始化；受控 wrapper 已补 `bash /gh/docker_init.sh`。
+- Firmwell run `triage-20261106-125325-4442`：官方日志显示解包、识别 MIPS32 big-endian、HTTP 200 / wellformed / connected、输出导出成功标记并保留结果目录；但当时安装的 wrapper 仍用旧判定，控制器报告为 `firmwell_nonzero_exit`，raw report 是 `boot: failed` / `rehost: failed`。该旧 run 不能作为 adapter 成功证据，只在失败原因分类时保留。
+- Firmwell 成功契约已修正为：非超时/非输出截断、官方输出包含 `export rehosting result success!!!` 且导出目录存在。首跑 run `triage-20261106-124957-1335` 未执行 `docker_init`，原因是受控入口曾指向旧文件；该部署错误已修正。2026-11-07 使用当前 wrapper 重跑 `triage-20261107-151019-1151`，官方 returncode 0、耗时 477.779 秒、`boot=yes`、`rehost=success`、结果已导出，原始固件和控制器副本 SHA 均不变。
+- 修正后定向验证：`tests\test_firmware_triage_firmwell.py tests\test_greenhouse_wrapper.py` 共 **9 passed**；相关 Python 文件 `py_compile` 通过。未重复执行真实 Firmwell，避免再次消耗约 20 GB 镜像的十分钟级容器运行；真实成功证据以上述官方日志和导出为准。
+- 0.3.2 重新打包为 **164 个文件**，`package.py --check` 通过；已部署到固定路径 `/home/lumu/tools/project-vuln-repair/`，ZIP 校验、`pip install -e '.[dev]'`、`pip check`、版本与模块加载路径通过。按版本规则未重复执行部署后全量回归。
+
+2026-11-07 rehost 使用逻辑收口：
+
+- 已实现软件级 `config.yaml` 合并 `triage` 配置；相对路径按全局配置所在目录解析。`load_config`、`load_triage_config`、`load_rehost_execute_config` 和 `load_intake_config` 统一读取该层，案例值仅在迁移期覆盖全局值。
+- 已实现路线 A 生成 `case.generated.yaml` 时剥离 `triage`，权威修复 case 不携带 rehost 执行配置。
+- 已实现固定级联失败账本：`adaptation_required` 下的 `failures` 按顺序记录每个后端的 `status`、`run_id`、`output` 和 `failure_reason`；未配置、执行错误、官方退出码和归一化/身份错误都会归入原因。
+- Greenhouse/Firmwell 与 FirmAE 的共同接入面确认为受控固件副本、SHA 前后绑定、有界输出、结构化报告、诊断归一化和 `diagnostics_generated` 门禁。FirmAE 额外提供 transformed image/fileList；Greenhouse/Firmwell 额外导出已验证可启动的 `minimal/fs` 和 `debug/fs`。这些导出仍包含 rehost 注入文件，必须经过私有副本、清单、目标 SHA 和 doctor 门禁后才能进入权威修复 case。
+- 定向验证：`tests/test_config_validation.py`、FirmAE/Greenhouse/Firmwell adapter、triage CLI 和 intake 共 **80 passed**；相关源码 `py_compile` 通过。未运行全量回归，未调用模型，未启动新 rehost。
+
+2026-11-07 通用后端接入与自动链路：
+
+- 已实现 `repair intake` 按 `triage-report-v1.backend` 自动分派：FirmAE 继续走 transformed image/fileList 物化；Greenhouse/Firmwell 走 `export/**/minimal/fs` 私有复制。两者成功报告都要求 rehost success、结果导出、固件 SHA 和控制器副本 SHA 不变。
+- Greenhouse/Firmwell intake 会规范化 guest 绝对符号链接为 chroot 等价相对链接，拒绝逃逸链接、setuid/setgid、设备/socket 和越界路径；由于复制后不再保留外部硬链接关系，复制扫描允许源文件的多链接计数。所有识别到的 QEMU、greenhouse、`gh_*`、启动脚本、trace 和日志路径写入 `rehost_runtime_paths`。
+- 通用 intake 生成 `firmware-intake-v1`、绑定目标 ELF SHA/架构、导入对应后端 raw report，并生成不含 `triage` 的权威 `case.generated.yaml`。它不把 Greenhouse/Firmwell 升级为权威验证 runtime；权威验收仍由 `native-proot-mips32be` 执行。
+- 新增 `repair rehost`：按全局 `triage` 固定级联，选中任一后端后自动 intake、生成 case 并运行 `repair doctor`。成功状态为 `ready_for_repair_run`；模型修复必须显式 `repair run`。全部失败仍返回 `adaptation_required` 和逐项原因。
+- 已移除 intake loader 的 DIR-825-only 阶段限制，改为接受已注册 profile 并强制 target/protocol 匹配；实际兼容性仍由 doctor/profile/架构/协议门禁决定。
+- 定向验证：intake/config/triage CLI/Firmwell adapter 共 **30 passed, 1 skipped**（Windows 跳过 Linux symlink fixture）；新增 CLI 级联/intake/doctor 分派和 `adaptation_required` 返回码用例。未运行全量回归，未调用模型，未启动新 rehost。
+
+2026-11-07 后端衔接收口：
+
+- 已修复 `cli.main()` 内延迟导入遮蔽顶层 `load_config` 的问题；此前 `repair triage` 后同一进程进入 doctor/run 可能报 `UnboundLocalError`。定向 doctor capability 测试暴露并覆盖该回归。
+- 已把 Greenhouse 新报告的固件副本状态规范为 `copy_unchanged`；`repair intake` 继续接受旧成功报告中已验证为 true 的 `copy_integrity`，缺失两个事实仍拒绝。
+- DIR-825 真实 Greenhouse 导出包含 1,304 个 rehost 注入路径，旧 1,000 上限会误拒正常导出；安全清单上限调整为 4,096，并新增 1,001 个注入文件的边界测试。
+- 当前 wrapper 真实 Firmwell rehost run `triage-20261107-151019-1151`：状态 `diagnostics_generated`，官方 returncode 0，耗时 477.779 秒；`boot=yes`、`rehost=success`、`exported=true`，原始固件和控制器副本 SHA 均不变，诊断账本 2 条。
+- Greenhouse 真实成功 run `triage-20261106-121601-5942` 离线 `repair intake`：`intake_ready`，私有 rootfs 1,746 个文件、80 个符号链接、1,304 条 rehost 注入路径；目标 ELF SHA256 `a7b4741736dd3f5572da480deb3a785fb17d3b5b60e7bf82f686b9844b5097b7`；`repair doctor` 返回 `ready`。
+- Firmwell 当前成功 run `triage-20261107-151019-1151` 离线 `repair intake`：`intake_ready`，私有 rootfs 693 个文件、176 条 rehost 注入路径；目标 ELF SHA256 与 Greenhouse 物化结果一致；`repair doctor` 返回 `ready`。
+- 定向验证：intake、Greenhouse/Firmwell/FirmAE adapter、triage CLI、runtime/doctor capability 和 config 共 **106 passed, 1 skipped**；后续补上限后相关集合 **65 passed, 1 skipped**，`py_compile` 通过。未运行全量回归。
+- 边界：两项 doctor ready 只证明“真实 rehost 报告 → 私有 rootfs → 权威 case → 能力门禁”准备链可通，不代表 Greenhouse/Firmwell 产物已进入真实模型修复闭环，也不能授予 `validated_candidate`。权威验收仍只能来自 `native-proot-mips32be`。
+
+WSL 部署补充：
+
+- 最新 0.3.2 包重新部署到 `/home/lumu/tools/project-vuln-repair/`，ZIP 校验、`pip install -e '.[dev]'`、`pip check`、版本与模块加载路径检查通过。
+- Greenhouse wrapper 安装于 `/home/lumu/tools/greenhouse-controller/greenhouse-wrapper`，`--help` 返回 0；固定镜像标签 `greenhouse:usenix-eval-jul2023` 已存在，镜像 ID 为 `sha256:944b54820cc6c23a1e51fe7f58cf4f85466513796bc2e694cfc54b0bd45f5b43`。
+- 本轮重新打包为 **164 个文件**，`python scripts/package.py --check` 通过；最终 checksum 以 `dist/project-vuln-repair-0.3.2.zip.sha256` 为准。
+
+未验证：
+
+- `ghcr.io/qc9c/firmwell:latest` 匿名拉取返回 unauthorized；已在 WSL 用官方源码构建 `firmwell:local`（镜像约 20.9 GB）。
+- Firmwell/Greenhouse 已完成当前 DIR-825 2.03 样本的真实 rehost 冒烟；尚未验证其他固件、品牌或架构。
+- Greenhouse/Firmwell 仍为 diagnostic-only；即使 auto 级联选中它们，也不能授予 `validated_candidate` 或替代已注册 native runtime 的权威验收。
+- 三个后端均已接入自动 intake 和 `repair rehost` 准备链；Greenhouse/Firmwell 的权威修复工作流尚未用真实新生成 case 做端到端 run。
+
+## 0.3.2 WSL 部署检查
+
+日期：2026-10-31（Asia/Shanghai）
+
+- 固定安装路径：`$HOME/tools/project-vuln-repair/`；部署脚本先校验 ZIP SHA256 并备份旧程序，保留 `.venv` 和用户案例/结果。
+- 部署后执行 `python -m pip install -e '.[dev]'`、`python -m pip check`，版本输出 `0.3.2`，`repair_tool` 与 `FirmwareWorkflow` 均从固定安装目录加载。
+- 安装目录定向测试：
+  - `tests/test_package_contents.py tests/test_packaging.py tests/test_glm_reset_cards.py` — 15 passed；
+  - `tests/test_arch_registry.py tests/test_firmware_arch.py tests/test_firmware_implant.py` — 61 passed, 1 skipped；
+  - `tests/test_firmware_supervisor_restart.py` — 18 passed；
+  - `tests/test_firmware_loop.py` 状态型崩溃、二级 dispatch、参数 follow-up 和注册门禁选择 — 6 passed。
+- 首次安装目录测试暴露二级 CGI 表部分覆盖时 eligible fatal sink 注册被误拦。修复为同侧 handler 覆盖完成且 `function_calls` 已返回 eligible sink 时允许注册该 exact sink；源码单测 1 passed，重新部署后上述 6 项定向测试通过。
+- `repair doctor --config <现有 DIR-825 案例 case.yaml 路径>` 返回 `ready`：GLM-5.3、API key、MIPS32BE、`native-proot-mips32be`、受限表单多步协议、rootfs、目标 ELF 和所需工具均通过。
+- 2026-10-31 复核中发现 Windows 全量 pytest 会因缺少 AF Unix socket 与交叉编译工具产生环境性错误，不作为发布结论。WSL 对 marker/fatal GP 门禁定向集合复验 `9 passed`；此前 Windows 环境失败的建筑、参数恢复、runtime marker、Unix socket 和模型流式组装测试点复验 `9 passed`。
+- 按本轮操作要求未重复执行全量回归，未调用真实模型修复。
+
+## 开发过程记录
+
+以下记录保留 0.3.2 迭代中的失败原因和修正链，用于解释最终定位策略的来源。
+
+- 真实 PoC 已复现 `countdown_time=4096 -> render reboot.asp -> SIGSEGV`。
+- 崩溃后 NVRAM 恢复与 `/sbin/rc init` 重启已验证；新 `httpd` PID 变化、ELF SHA256 保持一致。
+- 外部 Greenhouse crash context 已作为只读提示导入；补丁点仍由模型重新查询并注册。
+- 前两次正式 run 在 localization 失败：第一次未查询诊断详情耗尽预算，第二次误把崩溃 PC 当补丁点。随后将已绑定 crash context 摘要加入提示，并明示 PC/RA 不能注册。
+- 第三次为模型连接 `infrastructure_failed`。第四次模型停留在 `countdown_time` 第一级配置表，未继续检查二级 CGI 分发表；随后补充通用 crash localization 查询策略。
+- 第五次模型已进入二级 CGI 分发表，但 split 位点注册时缺少 `got_value` 触发 `KeyError`。已补齐记录并加入架构回归断言。
+- 第六次模型选择了紧邻的无关 `do_auth_pic` handler，修复轮语义拒绝后 relocalize 失败。随后策略要求检查字段表指针附近四个 word 内全部 executable pointers。
+- 第七次 generate-tests 中步骤级 `statuses: null` 触发控制器 `TypeError`。已按未声明断言处理，并加入真实输出形态回归。
+- 后续 run 暴露 render sink 优先级、marker gate 绕过和 GP 邻近候选误判问题。最终加入参数证据 follow-up、marker gate 复查和“输入读取 → 状态写入”优先链。
+- 真实 DIR-825 restart 抖动定位为固定 4 秒等待不足；`rc init` 改为 15 秒轮询并保留一次 rc 重试。
+
 
 ## 0.3.0 检查
 
@@ -461,6 +899,179 @@
 
 本节只改变文档与发布一致性测试，不删除历史实现，未部署 WSL，未执行全量回归，未调用模型。
 
+## GO-RT HNAP probe 与请求源头定位修复
+
+- 2026-11-03 针对 GO-RT 连续失败完成三项定向修复：HNAP patch-site probe 的正常控制请求显式使用 session transport 响应窗口；marker 命中但控制响应不完整时标记 `probe_contract_failed`，不再记录为干净 hit；新增只读 `request_source_dataflow` 查询并自动播种，用于区分确认请求字段的直接源参数和派生指针。
+- Ubuntu 24.04 WSL 定向验证：`7 passed`，覆盖 HNAP probe 响应窗口、marker/control 组合分类、查询审计与历史压缩、自动播种、真实 MIPS 合成 ELF 直接/派生来源区分。随后补跑相关兼容定向集合 `15 passed`。
+- 对当前 GO-RT 目标 ELF 做只读静态解析：`HTTP_SOAPACTION` 有三处读取函数；`hnap_main` 后续调用主要是派生指针，`soapcgi_main` 存在直接源参数调用。该检查未启动 rehost、未修改固件、未调用模型。
+- 重新执行 `python scripts/package.py` 与 `python scripts/package.py --check`，0.3.2 发布包为 157 个文件；最终 SHA256 以下方发布记录和 `dist/project-vuln-repair-0.3.2.zip.sha256` 为准。
+- 本节修复尚未经过新的真实 GO-RT `repair run` 验证；不能据此声称 GO-RT 已修复成功。未执行全量回归。
+
+## Phase 7E 控制器计划直执行与事务授权隔离
+
+2026-11-08 完成 Phase 7E 收口，未调用真实模型、未部署固定路径、未执行全量回归。
+
+已实现：
+
+- 新增 fresh `controller_code_site` 证据。单点 source plan 授权前会重新读取当前 baseline ELF 的完整 redirectable call bytes，并绑定 direct source、capacity、dominance、source field 与 argument index；派生指针不能注册为 source anchor。
+- 新增 controller proposal 通道。单点 `input-boundary-normalizer` 直接复用 controller intent 的 structured edit；multi-site 直接复用最终 transaction edits。`propose()` 在 `trigger_still_crashes` 后得到有效 controller plan 时保存 `controller-proposal.json` 并直接返回，不再调用修复模型抄写 JSON。
+- 新增 controller proposal 强绑定校验：plan id、site、expected bytes、effect 参数、termination/fallback、required evidence、edit 数量、顺序和 transaction id 必须与当前授权完全一致。
+- multi-site 事务拆分 replay-only draft 与最终授权。draft 只构建、部署、执行 normal/trigger 差分并回滚；失败不会进入 `_controller_transaction_plans`，也不能转换为 proposal。combined replay 成功后才生成最终 authorization 并写入 transaction id。
+- 修复两个测试暴露的兼容问题：最小化 workflow 缺少 `_semantically_rejected_sites` 时不再 AttributeError；无 reproduction 的 conclusion payload 不强制构建 planning view。
+
+定向验证：
+
+- Windows：`python -m pytest tests/test_firmware_loop.py -k "source_boundary_probe_promotes or multi_site_transaction_selects or multi_site_replay_failure" -q` — 3 passed。
+- Ubuntu-24.04 WSL 既有项目 venv（开发定向验证，不是部署测试）：
+  - `tests/test_firmware_loop.py -k "source_boundary or multi_site or controller_proposal or capacity_plan or runtime_sink_probe"` — 14 passed, 221 deselected。
+  - `tests/test_firmware_implant.py tests/test_firmware_repair_plan.py tests/test_firmware_repair_templates.py tests/test_firmware_repair_graph.py tests/test_firmware_property_probe.py tests/test_firmware_repair_strategies.py tests/test_evidence_audit.py` — 119 passed, 1 skipped。
+- `python -m py_compile repair_tool/firmware/evidence.py repair_tool/firmware/loop.py repair_tool/firmware/repair_plan.py tests/test_firmware_loop.py` — 通过。
+- `git diff --check` — 通过。
+
+边界：以上证明 controller source plan、multi-site draft/final 隔离、proposal 绑定和合成 MIPS 模板链路可用；不表示 GO-RT 已修复成功。本节修改尚未经过真实 GLM-5.3、真实 GO-RT candidate 部署、独立 verify 或部署后全量回归。
+
+## GO-RT controller plan 触发修复
+
+2026-11-08 部署前检查发现真实候选失败反馈的分类位于 `failure_triage.category`，而 `propose()` 仅读取顶层 `category`，导致 `trigger_still_crashes` 后 Phase 7E 源头/多位置 controller plan 不会启动。
+
+- 已新增统一分类读取：顶层 `category` 优先，缺失时读取嵌套 `failure_triage.category`。
+- 其他失败类别仍不触发 controller plan，也不会调用修复模型。
+- 该修复只改变 controller plan 的触发入口，不放宽 source boundary、dominance、capacity 或 multi-site replay 授权门禁。
+
+定向验证：
+
+- Windows：`tests/test_firmware_loop.py -k "controller_source_plan_accepts_nested_failure_triage_category or source_boundary or multi_site or controller_proposal or capacity_plan"` — **7 passed, 231 deselected**。
+- `python -m py_compile repair_tool/firmware/loop.py tests/test_firmware_loop.py` — 通过。
+- scoped `git diff --check` — 通过。
+
+本节尚未经过真实 GO-RT `repair run` 验证，不能据此声称 GO-RT 修复成功。
+
+## Phase 7E input lookup return 源头修复
+
+### 2026-11-09 capacity oracle 观测链路修复
+
+已实现：
+
+- request-scoped capacity decision：normal / trigger 记录分别必须有观测，
+  normal NUL 决定 safe bound，trigger 在 safe bound 前提前终止会显式拒绝；
+- capacity marker audit：记录 guest marker 路径、存在性、大小、SHA-256，
+  并保留 `capacity-marker.raw`；
+- `records=[]` 的零观测被分类为 `probe_observation_missing` /
+  `probe_marker_missing` / `probe_marker_empty`，不再误报
+  `normal_terminated_prefix_missing`；
+- source boundary 的 probe infrastructure failure 显式为
+  `capacity_probe_failed`，evidence `affects_site_fact=false`，候选保持 open；
+- source-first 升级视图携带 `infrastructure_pending`，下游
+  `hit_but_unfixed` 位点不得重新注册；
+- 模型 payload 携带 capacity failure、marker audit 和明确语义，防止把
+  控制器观测失败当作源头能力不足。
+- normal 多样本采集边界：capacity replay 复用 confirmed normal control，
+  并重放 generated tests 中已通过 baseline oracle 的去重 HNAP pass 请求；
+  不凭空合成 near-boundary 值；trigger 仍来自 confirmed plan；decision
+  记录样本数和来源。
+
+定向验证：
+
+```text
+Windows 定向集合：
+tests/test_firmware_loop.py -k "runtime_capacity or source_probe_failure or source_capacity_probe_failure or request_scoped_capacity or capacity_infrastructure"
+8 passed, 1 skipped
+
+Ubuntu 24.04 WSL /home/lumu/tools/project-vuln-repair/.venv 定向集合：
+tests/test_firmware_loop.py -k "runtime_capacity or source_probe_failure or source_capacity_probe_failure or request_scoped_capacity or capacity_infrastructure or workflow_ask_passes_firmware_deadline or firmware_round_cap_and_shared_repair_deadline"
++ tests/test_firmware_repair_strategies.py
+11 passed
+```
+
+未执行：
+
+- 未调用真实模型；
+- 未运行全量回归；
+- 尚未证明 GO-RT `0x00411f8c` 的 return capacity 可建立。
+
+已重新打包并校验：
+
+```text
+dist/project-vuln-repair-0.3.2.zip
+Files: 179
+最终 checksum 以 `dist/project-vuln-repair-0.3.2.zip.sha256` 为准。
+```
+
+该包尚未部署到固定路径。
+
+2026-11-08 完成 input lookup return 源头的机器码级修复，未调用真实模型、
+未部署固定路径、未执行全量回归。
+
+已实现：
+
+- source boundary 候选按真实 crash route 过滤，confirmed input lookup 优先于
+  非路径上的低地址 direct consumer；
+- `return_normalization` gate 保留原 lookup 的 `$v0/$v1`，只恢复参数和调用
+  控制状态，不再把调用前返回寄存器写回 caller；
+- controller-only `return_capacity_gate` 的调用顺序为先调用原 lookup、再进入
+  只读 observer、最后恢复并返回原 lookup 结果；
+- return capacity observer 仅由控制器生成，模型 proposal 不能提交
+  `diagnostic_return_capacity` effect；
+- 移除 structured gate 在最终写入 implant 阶段的重复重发，保留一次以最终
+  implant 地址为基准的 Patch IR 重发。
+
+定向验证：
+
+- Ubuntu-24.04 WSL 既有项目 venv（开发定向验证，不是部署测试）：
+  - `tests/test_firmware_arch.py` bounded normalization / return capacity /
+    split replay 3 个用例；
+  - `tests/test_firmware_implant.py` direct-JAL bounded normalizer、
+    direct-JAL return normalizer、return capacity gate、split-JALR
+    normalizer、structured effect schema 5 个用例；
+  - `tests/test_firmware_loop.py` actual crash handler lookup 选择、
+    return normalization plan 绑定 2 个用例；
+  - 合计 **11 passed**。
+- `python -m py_compile` 与 scoped `git diff --check` 通过。
+
+边界：静态测试证明 return capacity gate 先调用原 lookup 再进入 observer；
+合成静态 MIPS 二进制没有 `/proc/self/mem` 运行环境，因此该用例不宣称完成
+真实只读读数。真实容量证据仍必须在 GO-RT runtime session 中产生。本节修改
+尚未经过真实 GLM-5.3、真实 GO-RT candidate 部署、`validated_candidate` 或
+独立 verify。
+
+## GO-RT 真实流中断与受控恢复
+
+## GO-RT 真实流中断与受控恢复
+
+2026-11-08 用户批准真实模型外发后，Phase 7E input lookup return 包已部署到
+固定路径并运行 GO-RT 正式案例。doctor 为 `ready`。run
+`20261108-214116-0608ddb2` 在 `runtime-sink-probe` 阶段结束：
+
+- 真实通过：PoC 分析、normal HNAP control、4000 字节 `SOAPAction`
+  fatal 复现、baseline fixed checks、测试生成、baseline oracle 3/3、
+  runtime target identity，以及前 17 次模型调用。
+- 第 18 次 relocalize：已连接并收到 42893 字节，下载线程停止，但没有
+  `[DONE]` 或 `finish_reason`；旧版本按
+  `Model stream ended without finish_reason; partial response saved`
+  终止为 `infrastructure_failed`。
+- 该 run 的 `request_source_dataflow` 已确认真实 crash route 内
+  `hnap_main` 的 `0x00411f8c getenv("HTTP_SOAPACTION")`，并列出
+  `soapcgi_main`/`wfadev_main` 中不在当前 crash route 的其他 lookup。
+  因此后续源头探测应优先 `hnap_main:getenv`，不能退回更低地址的非路径
+  direct consumer。
+- 未进入 return capacity oracle、source boundary plan 或 candidate 部署；
+  不能声称 GO-RT 修复成功。
+
+针对该失败新增的安全恢复边界：
+
+- 只有部分流响应未被控制器消费、下载线程已停止、已连接且收到非零字节、
+  `complete=false`、`finish_reason=null` 时才可恢复；
+- 仅 `poc-analysis`、`localize`、`generate-tests` 三个幂等调查/生成阶段
+  可同参数重试一次，`repair` 提案阶段仍禁止重放；
+- 每次恢复前归档 `progress.json`、`partial-response.json` 和包含 stage、
+  字节数、reasoning/answer 长度、worker 状态的 `stream-retry.json`；
+- 超时、HTTP 错误、零字节连接、非流式损坏和完整输出解析失败维持旧规则。
+
+定向验证：Windows 本机 `python -m pytest tests/test_model.py -q` —
+**33 passed**；`python -m py_compile repair_tool/model.py tests/test_model.py`
+通过。未执行全量回归，未重复真实模型调用；新包部署后的 GO-RT 复测结果
+需在运行后追加。
+
 ## 0.3.0 未验证项
 
 - 未执行 Greenhouse，也未验证其兼容性。
@@ -468,3 +1079,464 @@
 - 未验证真实 DIR-825 硬件。
 
 后续部署必须遵循 `AGENTS.md`：安装或更新固定 Ubuntu 路径，保留用户资料，对该部署版本只执行一次全量回归，并把结果记录到本页或新的对应发布记录。
+## P0–P2 source-first 升级与共享约束账本（2026-11-09）
+
+### 已实现
+
+- `source-first escalation gate`：
+  - 触发条件为至少 2 个 downstream site 被真实 runtime 证明
+    `hit_but_unfixed`；
+  - 且存在真实 crash route 内未失效的 confirmed input lookup；
+  - 触发后搜索层从下游 copy/sink 切换到 lookup return boundary。
+- exact-site navigation packet：
+  - 提供唯一要求的 redirectable lookup 地址；
+  - 包含 call bytes、序列、函数范围、source evidence 和允许动作；
+  - 不允许模型继续把附近地址当作位点。
+- gate 硬约束：
+  - exact lookup 注册放行；
+  - 已 retired 的下游位点重新注册被拒绝；
+  - 错误注册反馈携带 required exact site、retired sites 和共享约束；
+  - 不消耗 query budget。
+- `repair-shared-constraints-v1`：
+  - downstream 假设标记为 `contradicted_by_runtime`；
+  - source 假设保留 `not_probed` / controller probe 结果；
+  - 同步进入 localization payload、repair planning view 和 gate feedback。
+
+### 定向验证
+
+命令（Windows 开发环境，仅定向测试）：
+
+```text
+python -m pytest tests/test_firmware_loop.py -k "source_boundary_candidates or source_boundary_prefers or source_first_escalation or source_boundary_probe_promotes" -q --basetemp=tmp/pytest-source-first6
+```
+
+结果：`4 passed, 237 deselected`。
+
+同时通过：
+
+```text
+python -m py_compile repair_tool/firmware/loop.py tests/test_firmware_loop.py
+```
+
+追加 proposal 阶段穿透验证：
+
+```text
+python -m pytest tests/test_firmware_implant.py -k "proposal_prompt" -q --basetemp=tmp/pytest-p0-p2-prompts-all
+```
+
+结果：`2 passed, 3 skipped`。skip 为 Windows 缺少 POSIX 编译工具链的既有
+集成用例；两条 prompt 逻辑测试通过，确认共享约束和 source-first 边界语义
+进入 repair prompt。
+
+追加 P2 相似案例检索验证：
+
+```text
+python -m pytest tests/test_firmware_repair_analogy.py tests/test_firmware_implant.py -k "repair_analogy or proposal_prompt" -q --basetemp=tmp/pytest-p2-analogy
+```
+
+结果：`4 passed, 3 skipped`。确认 HNAP fatal 事实可检索
+`input_lookup_return` 类比，proposal prompt 会展示 lesson/avoid，且类比
+结果不包含地址、不证明 ownership、不授权编辑。
+
+触发链路追加验证：
+
+```text
+python -m pytest tests/test_firmware_loop.py -k "source_first_escalation" -q --basetemp=tmp/pytest-source-first-live2
+```
+
+结果：`2 passed`。覆盖两个 decisive runtime non-dominating 结果将 site
+加入 retired 集合，并使 confirmed lookup 升级为 required exact site。
+
+Capacity 共享性记录追加验证：
+
+```text
+python -m pytest tests/test_firmware_loop.py -k "runtime_capacity_records" -q --basetemp=tmp/pytest-capacity-shared
+```
+
+结果：`1 passed`。确认 normal/trigger 多指针、多映射时 decision 显式输出
+`multiple_pointers_observed`、`multiple_mappings_observed` 和
+`unknown_multiple_pointers`，不会误称稳定单一存储。
+
+### 未验证
+
+- 未部署 WSL 固定路径。
+- 未调用真实模型。
+- 未执行 GO-RT 真实 repair run。
+- 未运行全量回归。
+- source capacity / dominance / return normalization 仍需真实 run 中
+  controller probe 证明；升级 gate 本身不授权补丁。
+
+## 2026-11-09 return capacity 阶段 marker 与终局分类修复
+
+- `diagnostic_return_capacity` observer 新增 `/tmp/PSE<site>` 和 `/tmp/PSF<site>` 阶段 marker：entry marker 证明 observer 已进入，complete marker 证明容量记录写出流程完成；完整记录仍写入 `/tmp/PSC<site>`。
+- controller 读取并审计三个 marker 的 guest 路径、存在性、大小和 SHA-256，原始字节分别保存为 `observer-entry-marker.raw`、`observer-complete-marker.raw` 和 `capacity-marker.raw`。
+- 零观测细分：entry 缺失为 `probe_gate_not_reached`；entry 存在但 complete 缺失为 `probe_observer_incomplete`。二者均为 controller diagnostic failure，不影响 site 事实。
+- source capacity probe 对新的阶段失败沿用同 site 一次受控重试；重试耗尽后，若只剩 input-boundary 开放策略，外层终局映射为 `infrastructure_failed / controller_capacity_probe_failed`，不再误报为 `localization_failed`。
+- 定向验证：`python -m pytest tests/test_firmware_loop.py -k "capacity_plan or source_capacity or probe_terminal or return_capacity or strategy_search or stage_markers or capacity_stage" -q --basetemp=tmp/pytest-capacity-stage3` — **6 passed, 252 deselected**；`py_compile` 与 `git diff --check` 通过。
+- 本节尚未重新打包、尚未部署 WSL、尚未调用真实模型，也未执行全量回归。
+
+### 真实 run 复验与补充修正
+
+- 包 `838d9a58778cd0d52118e01279cf1d9a5a1dd5fa038f94583e532c29ecdaaa04` 部署到
+  `/home/lumu/tools/project-vuln-repair` 后，GO-RT doctor 为 `ready`。
+- 真实 GLM-5.3 run `20261109-223942-a28f2696` 通过 PoC 复现、baseline fixed
+  checks、测试生成、首轮定位和候选验证，进入第 3 轮时发现补充代码存在
+  `NameError: name 'cls' is not defined`。该异常来自 `_return_capacity_proposal`
+  所在方法缺少 `@classmethod` 装饰器，不是模型或 runtime 行为。
+- 已补充装饰器并复跑同一定向集合：**6 passed, 252 deselected**，`py_compile`
+  与 `git diff --check` 通过。该修复尚未重新打包、部署或再次调用真实模型。
+
+### 第二次真实复验
+
+- 修正包 `63277aa9dcc8a0b7203968325c9f7a0a30cf973c3df1573e13c0aacbf04f618c`
+  部署后 doctor 为 `ready`。真实 run `20261109-230129-905e485a` 复现 PoC、
+  baseline、定位、测试生成和首轮语义裁决；模型明确拒绝下游
+  `sobj_add_string` block-only 方案，并把 `0x00411f8c` 的
+  `getenv("HTTP_SOAPACTION")` 源头列为首选。
+- 第 2 轮进入容量探针时仍报 `NameError: name 'cls' is not defined`。进一步
+  定位发现还有第二处实例方法内直接使用 `cls` 构造 stage marker 字典；
+  旧包的第一个装饰器修复有效，但该调用点未被单元测试覆盖。
+- 已将 stage marker 构造改为 `self` 调用，复跑同一定向集合：
+  **6 passed, 252 deselected**，`py_compile` 与 `git diff --check` 通过。
+  该第二个修正尚未重新打包、部署或再次调用真实模型。
+
+### 第三次与第四次真实复验
+
+- 第三次 run `20261109-232006-1a94d830` 暴露 `_runtime_capacity_probe()`
+  中 marker path 字典仍引用 `cls`；第三次修复后 `inspect` 确认该方法运行时
+  源码中 `cls.` 引用数为 0。
+- 第四次 run `20261109-233256-95830244` 暴露同一改造块中遗留未定义的
+  `raw_marker_path`。已恢复该变量为 `directory / "capacity-marker.raw"`。
+- 两次真实 run 均诚实终止为 `infrastructure_failed`，没有生成候选或修复
+  成功；不能把任何一次作为 GO-RT 修复成功证据。
+- 修复后定向集合仍为 **6 passed, 252 deselected**，`py_compile`、
+  `git diff --check` 与打包校验通过。当前最终包 SHA256：
+  `dist/project-vuln-repair-0.3.2.zip.sha256` 为准。
+  该包尚未部署，也未再次调用真实模型。
+
+## 2026-11-10 direct capacity observer 与 source plan 复验
+
+### 已实现
+
+- `FirmwareWorkflow._direct_capacity_proposal()` 生成的 `PSE/PSF/PSC`
+  路径数组均显式包含真实 NUL；`PSC` 使用非 `O_APPEND` 打开，先以
+  `SEEK_END` 取得本条 record 起点，请求前缀和 maps 写完后按
+  `record_start + 28` 回写 read result。per-request CGI 的多条记录可同时
+  保留正确长度。
+- `_annotate_runtime_capacity_request_provenance()` 要求 `read_length > 0`
+  且 observed bytes 非空；零长度观测不再因 expected prefix 截断后为空而
+  被误判为 `prefix_match=true`。
+- `_execute_hnap_fatal_plan()` 新增 `allow_fault_absent`。baseline 复现保持
+  默认严格崩溃；候选/诊断 replay 允许 confirmed trigger 记录
+  `fault_not_observed` 并继续分类 dominance。
+- `_probe_source_boundary()` 初始化 state，异常路径恢复 baseline 后不再因
+  `UnboundLocalError` 掩盖原始错误。
+- capacity marker audit 为 `PSE/PSF/PSC` 分别记录各自 guest 路径。
+
+### 定向验证
+
+- WSL Ubuntu 24.04 固定 venv：
+  `tests/test_firmware_source_probe.py`、direct observer、observer ABI、
+  trigger fault、content mismatch、zero-length provenance 集合：
+  **11 passed**。
+- 合成 MIPS/QEMU 双请求 observer 测试证明两条 marker record 均
+  `read_length=64`；normal NUL offset 为 47，trigger 无 NUL，前缀与输入
+  一致。
+- HNAP fault-absent / response window / source capacity 相关检查：
+  **3 passed**。
+- `py_compile`、`git diff --check`、`python scripts/package.py --check`
+  通过。
+
+### WSL 部署与无模型真实 probe
+
+- 最新 0.3.2 包部署到 `/home/lumu/tools/project-vuln-repair/`；ZIP checksum
+  校验通过，`pip check` 通过，模块加载自固定路径，GO-RT doctor 为
+  `ready`。
+- `repair probe-source` 使用历史 run
+  `20261110-141917-c63c51da/poc-analysis/plan.json` 及其 evidence ledger：
+  导入 215 条同 SHA 证据，其中 6 条 `request_source_dataflow`，
+  **model_calls_performed=0**。
+- 最终 run：
+  `/home/lumu/firmware-lab/iot-patch-targets/04_GO-RT-AC750/repair-results/20261110-193823-4848297f`
+- capacity marker：`PSE/PSF/PSC` 均存在。normal 与 trigger 各 1 条记录，
+  `read_length=64`；normal NUL offset 47，trigger 无 NUL，两条 prefix 均
+  与请求 `HTTP_SOAPACTION` 匹配；decision 为 `established`，
+  `safe_max_offset=48`。
+- source boundary 候选 `hnap_main:getenv("HTTP_SOAPACTION")` /
+  `0x00411f8c` 的 `return_normalization` 诊断候选部署后：
+  `normal_control_ok=true`，`fault_absent=true`，`outcome=dominating`，
+  baseline 恢复成功。
+- 控制器生成 plan
+  `0910dfa6b190579e71c88c70b0059c1bbde22b58f76c37bb1d3026cafcffe88b`，
+  strategy 为 `input-boundary-normalizer`，effect 为
+  `return_normalization`，max offset 48，fallback `return_original`，
+  绑定 `e7/e217/e216/e218` 证据链。
+
+### 边界
+
+- 本节证明 controller source plan 在真实 GO-RT runtime 中完成容量、支配
+  和计划生成；不表示完整 `repair run` 已通过。
+- 尚未执行新的真实 GLM-5.3 run，尚未产生 GO-RT `validated_candidate`，
+  尚未执行独立 verify。
+- 未运行全量回归，未调用真实模型，未上传 GitHub。
+
+## 2026-11-10 fault 精确分类与容量边界证据
+
+### 已实现
+
+- `_execute_hnap_fatal_plan()` 的 `allow_fault_absent` 路径不再把所有
+  `crash_evidence()` 异常折叠成 `fault_not_observed`。控制器现在直接
+  交付 trigger、保留 delivery、完整观察目标退出，并输出：
+  - `trigger_delivered_no_fault`：`sent=true`、无上游失败，且完整窗口内
+    无目标退出；
+  - `trigger_delivery_failed`：发送或上游交接失败；
+  - `trigger_fault_observation_uncertain`：观察窗口中断或出现无法归因退出。
+- `_fatal_exit_probe_observation()` 只有接受 `trigger_delivered_no_fault`
+  才允许 `dominance=dominating`；delivery failed、observation uncertain
+  和旧版缺少送达证明的 `fault_not_observed` 均保持 inconclusive。
+- request-scoped capacity decision 对 trigger delivery / observation
+  failure 给出独立 `claim_kind=controller_diagnostic_failure` 原因，不影响
+  站点事实。
+- baseline `crash_evidence()` 支持 HNAP response window，trigger 请求不再
+  回落 6 秒默认窗口。
+- 新增 baseline ELF 静态 HNAP action inventory，并写入 capacity evidence、
+  property report 与 `capacity_claim`：action 数量、最长完整 SOAPAction
+  长度、SHA-256、尾斜杠变体和剩余风险均保留。静态最长 action 的 NUL
+  位置超过 runtime safe bound，或 inventory 缺失时，不授权 source boundary
+  写入计划。
+
+### 定向验证
+
+- Windows 新增核心用例：**7 passed**。
+- Ubuntu 24.04 WSL 固定 venv 新增核心用例：**8 passed**。
+- Ubuntu 24.04 WSL 固定 venv 相关集合：HNAP fault 分类、request-scoped
+  capacity、静态 inventory、MIPS direct observer、return-capacity 内容
+  冲突与 repair-plan schema，**11 passed, 270 deselected**。
+- `py_compile` 通过；未运行全量回归。
+
+### 边界
+
+- 本节只证明分类与容量证据合同，不表示新的真实 GLM-5.3 GO-RT run 已通过。
+- 静态 inventory 不能证明所有客户端变体合法；未观察尾斜杠变体仍作为
+  residual risk 记录，而不是被声明为已验证 normal 样本。
+
+### WSL 部署与首次真实复测
+
+- 首次部署包 180 个文件，ZIP checksum、`pip install -e '.[dev]'`、
+  `pip check`、版本/模块路径和 GO-RT doctor `ready` 均通过。
+- 真实 run：
+  `/home/lumu/firmware-lab/iot-patch-targets/04_GO-RT-AC750/repair-results/20261110-205444-8422e796`
+- 已通过：PoC 分析与复现、baseline fixed checks、测试生成、定位、
+  两次模型 repair/relocalize 交互和候选 runtime 部署。
+- 失败点：`normalization-capacity/02` 的 trigger 分类调用漏传 `request`，
+  报告 `TypeError: _hnap_trigger_fault_record() missing 1 required
+  keyword-only argument: 'request'`，终局 `infrastructure_failed`。
+- 该次 run 共 20 个模型调用，前序调用均完成；失败是控制器 P0，不是模型
+  网络或 API 中断。
+- P0 已修复为显式传入 trigger request，并新增
+  `test_capacity_scenario_passes_trigger_request_to_fault_classifier`。
+  修复后 Windows 单测 **1 passed**，WSL P0/分类/容量边界集合 **7 passed**。
+- 修复后的 0.3.2 包已重新部署到 WSL 固定路径，ZIP checksum、
+  `pip install -e '.[dev]'`、`pip check`、版本/模块路径和 GO-RT doctor
+  `ready` 均通过。
+- 按用户“跑一次真实测试”的边界，本次未自动重复真实模型 run；下一次
+  真实 GLM-5.3 调用需用户明确批准。
+
+## 2026-11-10 模块间证据合同审查与收口
+
+### 已实现
+
+- `_execute_hnap_fatal_plan()` 在 `allow_fault_absent` 路径下，只要
+  trigger 被确认为目标 fatal fault，就同步写入 `confirmed_ids`；执行层
+  request 状态和汇总层 confirmation 不再相互矛盾。
+- HNAP trigger delivery 的 `OSError` / `TimeoutError` 归类为
+  `trigger_delivery_failed`；观察窗口同类异常归类为
+  `trigger_fault_observation_uncertain`，不再升级为基础设施异常。
+- `_execute_capacity_scenarios()` 根据执行前后 target SHA 计算
+  `stable_identity`；`_runtime_capacity_probe()` 在身份变化时强制
+  `candidate_target_identity_changed`，不让 marker 记录进入授权。
+- request-scoped capacity decision 拒绝
+  `trigger_delivered_no_fault`：该状态在候选诊断中可作为 dominance 证据，
+  但在只读容量 oracle 中表示 observer 改变了 trigger 语义。
+- source boundary 策略层把 delivery failed、observation uncertain 和
+  trigger no-fault 统一保留为 controller diagnostic failure，
+  `affects_site_fact=false`，不关闭源头候选。
+- 静态 HNAP action inventory 使用 URI 字符集边界，不跨 XML 标签拼接；
+  未观察尾斜杠和未知更长客户端 action 分别保留 residual risk。
+- source boundary 授权前检查 normal 样本数、静态 inventory 证据 ID、
+  尾斜杠布尔值和 residual risk 列表；property report、strategy event、
+  capacity claim、authorization 与 structured edit 引用同一静态证据。
+- 修复一个此前未覆盖的调用边界错误：`baseline_bytes` 是路径，静态
+  inventory 显式 `read_bytes()` 后再扫描，避免 source boundary 阶段
+  `TypeError`。
+
+### 定向验证
+
+- HNAP fault / capacity / static inventory / source boundary 衔接集合：
+  **11 passed, 260 deselected**。
+- Repair Plan、GO-RT profile 与 HNAP 协议集合：
+  **47 passed, 2 skipped**。跳过项为 Windows Python 缺少 `AF_UNIX`。
+- Repair templates 集合：**9 passed, 7 skipped**。
+- `python -m py_compile repair_tool/firmware/reproduce.py
+  repair_tool/firmware/loop.py tests/test_firmware_loop.py` 通过。
+- `git diff --check` 通过（仅输出既有 CRLF 提示）。
+
+### 边界
+
+- 本节是模块合同与定向测试，不表示新的真实 GLM-5.3 GO-RT run 已通过。
+- 未运行全量回归，未部署新包，未调用真实模型，未上传 GitHub。
+
+## 2026-11-10 GO-RT 真实闭环成功
+
+### WSL 部署验证
+
+- 部署包：`project-vuln-repair-0.3.2.zip`，180 个文件，SHA256
+  `6bb3782d72a2c6e42fcb4e20eecb03d4fcdd074ddfec455dc57be905c8bfe099`。
+- 本节 SHA 是真实测试当时部署的代码包身份；案例归档和文档同步后的最终
+  发布包 checksum 以 `dist/project-vuln-repair-0.3.2.zip.sha256` 为准。
+- 部署路径：`/home/lumu/tools/project-vuln-repair`。
+- ZIP checksum、editable install、`pip check`、版本号、模块加载路径和
+  GO-RT doctor `ready` 均通过；`.venv`、全局配置、案例和历史结果保留。
+
+### 真实模型 run
+
+- Run：
+  `/home/lumu/firmware-lab/iot-patch-targets/04_GO-RT-AC750/repair-results/20261110-222246-ef8b1acd`
+- 结果：`validated_candidate`，stage `final-verification:complete`。
+- 耗时 889.017 秒，9 次模型调用，2 个修复轮。
+- 第 1 轮下游 wrapper 候选仍触发原崩溃，被 runtime 反证并关闭该策略。
+- 第 2 轮在 `hnap_main:getenv("HTTP_SOAPACTION")` 返回边界
+  `4267916` / `0x00411f8c` 生成 `return_normalization`：
+  safe max offset `48`，termination byte `0`，fallback `return_original`。
+- Baseline SHA256：
+  `afcf73f2856228f5c67b6e7f1122dae0a222c8e50185a26c280151c514728`。
+- Candidate SHA256：
+  `38b02cae99df74873ec56664ca2c075a4a007da48802089b0fedf757df9e1665`。
+- Controller code SHA256：
+  `09065c921c3e8ab8c5e8ccbef1dc5a7073bbf44cad3ff2a7a1756174608f6821`。
+- 最终 fixed checks 通过、replay 身份稳定，3/3 生成测试通过：
+  `reg-normal-getdevicesettings`、`vuln-long-soapaction-crash`、
+  `indep-hnap1-get-501`。
+
+### 独立验证
+
+- `repair verify --run` 结果：`verified`。
+- 回滚恢复 baseline SHA 后 fixed check 通过，原 fatal fault 可复现。
+- 同一 candidate SHA 重部署后 fixed check 通过、replay 身份稳定，
+  3/3 独立复验测试通过。
+- 无 cleanup warning。
+
+### 团队归档
+
+- 已归档声明式 PoC、输入模板、补丁身份与语义、容量摘要、生成测试摘要、
+  最终结果摘要和独立验证摘要：
+  `cases/dlink/go-rt-ac750-a1-1.01b03/cve-2024-27683/`。
+- 未上传原始固件、rootfs、候选 ELF、完整模型响应或本机路径。
+- 本节没有重复全量回归，没有重复真实模型调用，没有上传 GitHub。
+
+## 2026-11-11 GO-RT 稳定性复测
+
+### 部署与 doctor
+
+- 复测继续使用 WSL 固定路径：
+  `/home/lumu/tools/project-vuln-repair`。
+- 版本 `0.3.2`，模块加载路径为固定安装目录。
+- GO-RT doctor：`ready`；API key present；runtime/architecture/protocol
+  capability 均为 supported。
+- 本节未因文档归档重新部署程序，未运行全量回归。
+
+### 第二次真实 run
+
+- Run：
+  `/home/lumu/firmware-lab/iot-patch-targets/04_GO-RT-AC750/repair-results/20261111-130702-957ac9e8`
+- 结果：`validated_candidate`，stage `final-verification:complete`。
+- 耗时 984.024 秒，20 次模型调用，3 个修复轮。
+- 轮次结果：
+  1. `site_semantics_rejected`
+  2. `verification_failed`
+  3. `candidate_accepted`
+- Baseline SHA256：
+  `afcf73f2856228f5c67b6e7f1122dae0a222c8e50185a26c280151c514728`。
+- Candidate SHA256 与首次成功 run 完全一致：
+  `38b02cae99df74873ec56664ca2c075a4a007da48802089b0fedf757df9e1665`。
+- Site 仍为 `4267916` / `0x00411f8c`，implant vaddr `4420808`，
+  size `688`。
+- 最终 fixed checks 通过、replay 身份稳定，3/3 测试通过：
+  `reg-get-device-settings`、`vuln-long-soapaction-crash`、
+  `indep-hnap1-get`。
+
+### 稳定性独立验证
+
+- `repair verify --run` 结果：`verified`。
+- 回滚、baseline fixed checks、原漏洞复现、baseline restart check、
+  candidate redeploy 和 candidate verification 全部完成。
+- 无 cleanup warning。
+
+### 结论
+
+两次真实 GLM-5.3 run 均达到 `validated_candidate`，并且收敛到同一
+baseline/candidate/site/implant 身份；两次独立 verify 均为 `verified`。
+当前可以表述为 GO-RT CVE-2024-27683 案例在当前受控输入和 0.3.2 部署上
+具备可重复修复证据。该结论仍不扩展到任意 HNAP action、其他固件版本或
+物理硬件。
+
+## 2026-11-11 代码审查与团队化收口
+
+### 已修复
+
+- FirmAE 受控 root wrapper 不再包含固定用户名或固定个人 firmware-lab
+  路径。运行时只信任 sudo 设置的 `SUDO_USER/SUDO_UID`，并与 passwd 记录
+  交叉校验；固件根目录由该验证用户的 home 派生，TAP 用户使用同一身份。
+- FirmAE、Greenhouse、Firmwell 安装脚本从 sudo 调用用户推导默认工具
+  目录和 wrapper 位置；仍允许显式覆盖，但团队脚本不再默认写入个人路径。
+- 修复 source-boundary proposal prompt 与测试契约不一致的措辞；修复
+  direct-JAL QEMU 测试夹具未传递 `$v1` 的问题；Windows 缺 clang/QEMU 时
+  相关集成测试显式 skip，而不是因 `FileNotFoundError` 失败。
+- rehost `triage` 配置曾短暂收紧为全局独占；随后已按最新要求调整为
+  软件级全局默认加案例字段覆盖。
+- Greenhouse/Firmwell wrapper 使用调用用户 home 派生 firmware-lab；
+  团队源码、案例和普通文档中不再残留 `/home/lumu` 或用户名。
+
+### 已验证
+
+- Python 编译检查、测试收集、静态危险调用扫描和 `git diff --check`
+  通过。
+- 配置、intake、triage CLI、打包和 FirmAE root wrapper 定向集合：
+  **54 passed, 1 skipped**。跳过项是 Windows 环境限制。
+- Ubuntu 24.04 目标环境只读语法检查通过：三个安装脚本 `bash -n` 通过，
+  FirmAE root wrapper 在固定 venv Python 下 `py_compile` 通过。
+
+### 边界
+
+- 本节是静态审查和定向验证，未调用真实模型，未运行全量回归。
+- 修改后的安装脚本尚未在新的 WSL 安装中重复执行；既有受控安装不受影响。
+
+## 2026-11-11 rehost 配置案例覆盖语义修正
+
+### 已实现
+
+- `triage` 合并改为深度合并：软件级全局配置先提供默认值，案例配置按
+  字段覆盖；案例只写 `output_root`、单个后端或单个字段时，不会清除
+  其他全局后端配置。
+- 案例相对路径按案例文件解析，全局相对路径按软件级配置解析；合并后
+  仍执行既有 schema 和 rootfs/work/output 重叠检查。
+- `case.generated.yaml` 只回写案例显式覆盖的 triage 字段，不把全局
+  executable/work root/timeout 快照进生成案例；未覆盖字段继续跟随
+  安装配置。
+- README、操作手册、架构说明、变更记录和 0.3.2 发布记录已同步该语义。
+
+### 已验证
+
+- `python -m py_compile` 覆盖 `config.py`、`intake.py` 和相关测试文件，
+  通过。
+- 配置、intake、triage CLI、打包和发布内容定向集合：
+  **46 passed, 1 skipped**。跳过项是 Windows 环境缺少 POSIX `fcntl`
+  导致的预期限制。
+- 后端契约补充集合覆盖 FirmAE / Greenhouse / Firmwell adapter、triage CLI、
+  配置和 intake：**89 passed, 1 skipped**。
+
+### 边界
+
+- 后端固定顺序仍为 FirmAE → Greenhouse → Firmwell，案例配置只影响
+  执行参数，不改变选择顺序。
+- 未调用真实模型，未运行全量回归，未部署 WSL，未上传 GitHub。

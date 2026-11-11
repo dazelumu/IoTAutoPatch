@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from ..config import RepairError
@@ -26,8 +27,10 @@ from ..storage import save_json, sha
 from .http import parse_response
 from .http_multi_step import execute_steps, marker_scenario_passed
 from .protocol import (HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
-                       HTTP_ASCII_GET_HEAD_PORT80)
-from .rehost import SessionControl, firmware_deadline_exceeded, restore
+                       HTTP_ASCII_GET_HEAD_PORT80,
+                       HTTP_ASCII_HNAP_SOAPACTION_PORT80)
+from .rehost import (SessionControl, deliver_request, firmware_deadline_exceeded,
+                     restore)
 from .reproduce import reproduce_and_report
 from .tests import (_http_status, _observe_exits, delivery_complete, run_tests,
                     verdict)
@@ -151,7 +154,7 @@ def run_fixed_checks(control: SessionControl, checks: list[dict], logs: Path, *,
         if protocol == HTTP_ASCII_GET_HEAD_PORT80:
             delivery = control.deliver(request)
         else:
-            delivery = control.deliver(request, protocol=protocol)
+            delivery = deliver_request(control, request, protocol=protocol)
         new_exits = _observe_exits(control, exits_before, exit_timeout,
                                    deadline=deadline)
         response = bytes.fromhex(delivery["response_hex"])
@@ -199,12 +202,14 @@ def replay_plan(control: SessionControl, plan: dict, logs: Path, *,
     before must now survive."""
     target0 = control.current_target()
     if plan.get("protocol") == HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80:
-        if plan.get("outcome") != "command_injection_marker":
-            raise RepairError("preparation_failed", "Unsupported marker replay")
+        if plan.get("outcome") not in {
+                "command_injection_marker", "fatal_exit"}:
+            raise RepairError("preparation_failed", "Unsupported multi-step replay")
+        marker = plan.get("marker") if plan.get("outcome") == "command_injection_marker" else None
         execution = execute_steps(
             control, plan["requests"],
             protocol=HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
-            phase="candidate", marker=plan["marker"],
+            phase="candidate", marker=marker,
             exit_timeout=exit_timeout, deadline=deadline)
         transport_retry = None
         diagnostic_execution = None
@@ -226,7 +231,7 @@ def replay_plan(control: SessionControl, plan: dict, logs: Path, *,
                 second = execute_steps(
                     control, plan["requests"],
                     protocol=HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
-                    phase="candidate", marker=plan["marker"],
+                    phase="candidate", marker=marker,
                     exit_timeout=exit_timeout, deadline=deadline)
                 transport_retry = {
                     "attempted": True,
@@ -241,21 +246,25 @@ def replay_plan(control: SessionControl, plan: dict, logs: Path, *,
             "stable_identity": execution["stable_identity"],
             "identity_confirmed": execution["stable_identity"],
             "outcome": plan["outcome"],
-            "marker": plan["marker"],
+            "marker": marker,
             "results": execution["results"],
             "violations": bad,
         }
         if transport_retry is not None:
             replay["transport_retry"] = transport_retry
         save_json(logs / "replay.json", replay)
-        if bad or not execution["passed"] \
-                or not marker_scenario_passed(execution, phase="candidate"):
+        marker_passed = (
+            marker_scenario_passed(execution, phase="candidate")
+            if marker is not None else True)
+        if bad or not execution["passed"] or not marker_passed:
             reasons = [
                 f"{item['id']}: {item['reason'] or item['status']}"
                 for item in bad
             ]
             if not execution["passed"] and not reasons:
-                reasons.append("marker replay did not complete")
+                reasons.append(
+                    "marker replay did not complete" if marker is not None
+                    else "stateful crash replay did not complete")
             failure = next(
                 (item for item in (
                     (diagnostic_execution or execution)["results"])
@@ -267,11 +276,13 @@ def replay_plan(control: SessionControl, plan: dict, logs: Path, *,
                  if item.get("id") == failure_id), None)
             trigger_index = next(
                 (index for index, item in enumerate(plan_steps)
-                 if item.get("expect") == "marker_created"), None)
+                 if item.get("expect") in {"marker_created", "fatal_exit"}), None)
             reason = failure.get("reason") or ""
             verification_class = None
             if reason == "unexpected_marker":
                 verification_class = "marker_still_created"
+            elif reason == "target_exited":
+                verification_class = "trigger_still_crashes"
             elif (trigger_index is not None
                     and failure_index is not None
                     and failure_index < trigger_index):
@@ -290,6 +301,56 @@ def replay_plan(control: SessionControl, plan: dict, logs: Path, *,
             error = RepairError("verification_failed", "; ".join(reasons))
             if verification_class is not None:
                 error.verification_class = verification_class
+            raise error
+        return replay
+    if plan.get("protocol") == HTTP_ASCII_HNAP_SOAPACTION_PORT80:
+        if plan.get("outcome") != "fatal_exit":
+            raise RepairError("preparation_failed", "Unsupported HNAP replay")
+        results = []
+        protocol = HTTP_ASCII_HNAP_SOAPACTION_PORT80
+        for item in plan.get("requests", []):
+            request = {key: value for key, value in item.items()
+                       if key not in {"id", "expect"}}
+            exits_before = len(control.target_exits())
+            delivery = deliver_request(control, request, protocol=protocol)
+            new_exits = _observe_exits(
+                control, exits_before, exit_timeout, deadline=deadline)
+            record = {"id": item.get("id"), "expect": item.get("expect"),
+                      "delivery": {key: delivery.get(key)
+                                   for key in ("bytes", "sha256", "receive")}}
+            if new_exits:
+                record.update(status="new_fatal_exit", exits=new_exits)
+            elif not delivery_complete(delivery):
+                record.update(status="incomplete_response")
+            elif _http_status(
+                    bytes.fromhex(delivery.get("response_hex", ""))) is None:
+                record.update(status="no_response")
+            else:
+                record.update(status="ok")
+            results.append(record)
+            save_json(logs / "replay-progress.json", results)
+        bad = [item for item in results if item["status"] != "ok"]
+        stable = (not bad
+                  and control.current_target().get("sha256") == target0["sha256"])
+        replay = {"stable_identity": stable, "results": results,
+                  "violations": [{"id": item["id"], "status": item["status"]}
+                                  for item in bad]}
+        save_json(logs / "replay.json", replay)
+        if bad or not stable:
+            reasons = [f"{item['id']}: {item['status']}" for item in bad]
+            if not stable and not reasons:
+                reasons.append("target identity changed during HNAP replay")
+            error = RepairError("verification_failed", "; ".join(reasons))
+            failure = bad[0] if bad else {}
+            if failure.get("status") == "new_fatal_exit":
+                error.verification_class = "trigger_still_crashes"
+            elif failure.get("expect") == "fatal_exit":
+                error.verification_class = (
+                    "trigger_transport_failure"
+                    if failure.get("status") == "incomplete_response"
+                    else "trigger_functional_failure")
+            else:
+                error.verification_class = "pre_trigger_functional_failure"
             raise error
         return replay
     results = []
@@ -414,15 +475,20 @@ def redeploy_and_verify(control: SessionControl, *, baseline: Path,
                         tests: list[dict], logs: Path, target_rel: str,
                         transaction: str | None = None,
                         exit_timeout: float = 10.0,
-                        deadline: float | None = None) -> dict:
+                        deadline: float | None = None,
+                        progress: Callable[[str], None] | None = None) -> dict:
     """Acceptance-grade re-verification: roll back to the baseline bytes,
     re-verify the baseline still works (and the fault is still gone only
     after redeploying the candidate), then redeploy the candidate and run
     the full verification once more in the same session."""
     logs.mkdir(parents=True, exist_ok=True)
     # 1. Roll back to baseline bytes; service must work again.
+    if progress is not None:
+        progress("rollback-bytes")
     restore(control, baseline, target_rel, transaction=transaction)
     try:
+        if progress is not None:
+            progress("rollback-fixed-checks")
         rollback_checks = run_fixed_checks(
             control, checks, logs / "rollback", exit_timeout=exit_timeout,
             deadline=deadline)
@@ -436,6 +502,8 @@ def redeploy_and_verify(control: SessionControl, *, baseline: Path,
     # A changed rootfs/config can otherwise make the old trigger disappear and
     # let an unrelated candidate look successful.
     try:
+        if progress is not None:
+            progress("baseline-reproduction")
         baseline_reproduction = reproduce_and_report(
             control, plan, logs / "rollback" / "reproduction",
             exit_timeout=exit_timeout, transaction=transaction,
@@ -445,6 +513,8 @@ def redeploy_and_verify(control: SessionControl, *, baseline: Path,
             "infrastructure_failed",
             "Restored baseline no longer reproduces the confirmed fault") from exc
     control.restart(transaction=transaction)
+    if progress is not None:
+        progress("baseline-restart-check")
     if control.target_sha() != sha(baseline):
         raise RepairError(
             "integrity_failed",
@@ -461,11 +531,15 @@ def redeploy_and_verify(control: SessionControl, *, baseline: Path,
                               "firmware.total_timeout_seconds exceeded")
         redeploy_wait = min(redeploy_wait, remaining)
     time.sleep(redeploy_wait)
+    if progress is not None:
+        progress("candidate-redeploy")
     control.replace_target(candidate, transaction=transaction)
     deployed_sha = control.target_sha()
     if deployed_sha != sha(candidate):
         raise RepairError("integrity_failed",
                           "Redeployed target sha does not match the candidate")
+    if progress is not None:
+        progress("candidate-verification")
     verification = verify_candidate(control, checks=checks, plan=plan,
                                     tests=tests, logs=logs / "redeploy",
                                     exit_timeout=exit_timeout,
@@ -473,4 +547,6 @@ def redeploy_and_verify(control: SessionControl, *, baseline: Path,
     save_json(logs / "redeploy.json",
               {"candidate_sha256": sha(candidate), "baseline_sha256": sha(baseline),
                **verification})
+    if progress is not None:
+        progress("complete")
     return verification

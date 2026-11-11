@@ -57,9 +57,12 @@ QEMU_PC_PATTERN = re.compile(r"\bpc=0x([0-9a-fA-F]{8})\b", re.IGNORECASE)
 QEMU_GPR_LINE_PATTERN = re.compile(r"^\s*GPR(?:04|28):\s*(.*)$", re.IGNORECASE)
 QEMU_REGISTER_PATTERN = re.compile(
     r"\b(a[0-3]|gp|sp|ra)\s+(?:0x)?([0-9a-fA-F]{8})\b", re.IGNORECASE)
-READY_TIMEOUT_SECONDS = 30.0
+LAN_BRIDGE_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
+DEFAULT_LAN_BRIDGE = "br0"
+READY_TIMEOUT_SECONDS = 120.0
 READY_HTTP_TIMEOUT_SECONDS = 0.75
 READY_POLL_SECONDS = 0.2
+RC_HTTPD_WAIT_SECONDS = 15.0
 CLEANUP_TERM_SECONDS = 2.0
 CLEANUP_KILL_SECONDS = 1.0
 
@@ -116,6 +119,33 @@ def executable_mappings(target: Path) -> tuple[list[dict], dict]:
     return runtime_executable_mappings(target)
 
 
+def default_lan_bridge(root: Path) -> str:
+    """Read the firmware's LAN bridge name, falling back to the lab default."""
+    try:
+        lines = (root / "etc/nvram.default").read_text(errors="replace").splitlines()
+    except OSError:
+        return DEFAULT_LAN_BRIDGE
+    for line in lines:
+        key, separator, value = line.strip().partition("=")
+        if separator and key == "lan_bridge" and LAN_BRIDGE_PATTERN.fullmatch(value):
+            return value
+    return DEFAULT_LAN_BRIDGE
+
+
+def ensure_lan_bridge(bridge: str) -> None:
+    """Provide the interface expected by newer DIR-825 images in this netns."""
+    if subprocess.run(["ip", "link", "show", "dev", bridge]).returncode != 0:
+        subprocess.run(["ip", "link", "add", bridge, "type", "bridge"], check=True)
+    address = subprocess.run(
+        ["ip", "addr", "add", "192.168.0.1/24", "dev", bridge],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    if address.returncode != 0 and "file exists" not in address.stderr.lower():
+        raise subprocess.CalledProcessError(address.returncode, address.args,
+                                            address.stderr)
+    subprocess.run(["ip", "link", "set", bridge, "up"], check=True)
+
+
 def copy_firmware(source: Path, target: Path) -> None:
     copy_tree(source, target)
 
@@ -148,6 +178,7 @@ class Dir825Supervisor:
         self.processes = []                     # outer PRoot processes
         self.target = None                      # registered live instance
         self.pending_target = None              # launch attempt before readiness
+        self.initial_nvram = None
         self._launch_sequence = 0
         self.backend = None
         self.tunnel = None
@@ -181,7 +212,9 @@ class Dir825Supervisor:
         qemu_index = prefix.index("-q") + 1
         qemu_options = ""
         if self.trace:
-            qemu_options += " -strace"
+            # QEMU closes inherited stdio when httpd daemonizes; route trace
+            # records through -D so the child trace survives.
+            qemu_options += " -d strace"
         fault_log = None
         if args == ["/" + TARGET_REL]:
             descriptor, name = tempfile.mkstemp(
@@ -664,6 +697,65 @@ class Dir825Supervisor:
         self.observe_exits()
         remove_guest_qemu_logs(self.runtime)
 
+    def _snapshot_runtime_state(self):
+        """Preserve the session-ready NVRAM for deterministic restarts."""
+        path = self.runtime / "etc/nvram.conf"
+        self.initial_nvram = path.read_bytes() if path.exists() else None
+        if self.initial_nvram is not None:
+            self.event("runtime_state_snapshot",
+                       nvram_sha256=sha(path))
+
+    def _restore_runtime_state(self):
+        """Undo persistent request state before a target restart."""
+        # Unit tests construct bare supervisors; absent state means no restore.
+        if getattr(self, "initial_nvram", None) is None:
+            return
+        path = self.runtime / "etc/nvram.conf"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(self.initial_nvram)
+        self.event("runtime_state_restored", nvram_sha256=sha(path))
+
+    def _start_target_via_rc(self) -> bool:
+        """Restart through firmware rc so httpd keeps its device context."""
+        if getattr(self, "processes", None) is None:
+            return False
+        label = "rc-restart-" + str(len(self.processes))
+        self.launch(SERVICE, label)
+        deadline = time.monotonic() + RC_HTTPD_WAIT_SECONDS
+        rc_pid = None
+        while time.monotonic() < deadline:
+            candidate = self.guest_pid("httpd")
+            if candidate and _is_httpd_process(candidate):
+                rc_pid = candidate
+                break
+            time.sleep(READY_POLL_SECONDS)
+        if not rc_pid:
+            self.event("rc_restart_httpd_not_found", label=label)
+            return False
+        try:
+            pid = self.ready()
+            if pid != rc_pid:
+                self.event("rc_restart_httpd_rejected", label=label, pid=pid)
+                return False
+            self.register_target(pid, label)
+            return True
+        except (TargetStartError, RuntimeError) as exc:
+            self.event("rc_restart_httpd_not_ready", label=label, error=str(exc))
+            return False
+
+    def _restart_target(self):
+        self.stop_target()
+        self._restore_runtime_state()
+        if not self._start_target_via_rc():
+            if (getattr(self, "backend", None) is not None
+                    and (self.guest_pid("httpd") or self.listener_pids())):
+                self._cleanup_httpd_processes()
+            # rc can narrowly miss a slow launch; retry the device-context path
+            # before falling back to a direct, context-poor /sbin/httpd start.
+            if not self._start_target_via_rc():
+                self.start_target()
+        return
+
     def stop_target(self):
         self.observe_exits()
         pid = self.guest_pid("httpd")
@@ -676,8 +768,7 @@ class Dir825Supervisor:
         self.event("target_stopped", pid=pid)
 
     def restart(self):
-        self.stop_target()
-        self.start_target()
+        self._restart_target()
         self.event("restart", httpd_pid=self.guest_pid("httpd"))
 
     def replace(self, source):
@@ -695,18 +786,36 @@ class Dir825Supervisor:
         temporary.chmod(0o755)
         os.replace(temporary, program)
         self._mappings, self._elf_header = mappings, elf_header
-        self.start_target()
+        self._restart_target()
         self.event("replace", before_sha256=before, after_sha256=sha(program))
 
     # -- entry -------------------------------------------------------------
     def start(self):
         subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
+        bridge = default_lan_bridge(self.root)
+        ensure_lan_bridge(bridge)
+        self.event("lan_bridge_ready", bridge=bridge)
         self.backend = WirelessControlBackend(self.runtime / "run/hostapd/ath0", self.evidence)
         self.backend.start()
         self.launch(SERVICE, "rc")
         time.sleep(4)
+        rc_pid = self.guest_pid("httpd")
+        if rc_pid and _is_httpd_process(rc_pid):
+            try:
+                pid = self.ready()
+                if pid == rc_pid:
+                    self.register_target(pid, "rc")
+                    self._snapshot_runtime_state()
+                    remove_socket_path(self.out / "http.sock")
+                    self.tunnel = isolated_http_tunnel(self.out / "http.sock")
+                    self.event("session_ready", target_pid=pid, source="rc")
+                    return
+                self.event("rc_httpd_rejected", pid=rc_pid, ready_pid=pid)
+            except (TargetStartError, RuntimeError) as exc:
+                self.event("rc_httpd_not_ready", pid=rc_pid, error=str(exc))
         if self.guest_pid("httpd") or self.listener_pids():
             self.stop_target()
+        self._snapshot_runtime_state()
         self.start_target()
         remove_socket_path(self.out / "http.sock")
         self.tunnel = isolated_http_tunnel(self.out / "http.sock")

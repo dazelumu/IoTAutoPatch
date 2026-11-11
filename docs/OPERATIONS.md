@@ -19,10 +19,10 @@ sudo apt install -y python3 python3-venv python3-pip build-essential cmake clang
 
 ```bash
 cd /path/to/release-download
-sha256sum -c project-vuln-repair-0.3.1.zip.sha256
+sha256sum -c project-vuln-repair-0.3.2.zip.sha256
 
 mkdir -p ~/tools
-unzip project-vuln-repair-0.3.1.zip -d ~/tools
+unzip project-vuln-repair-0.3.2.zip -d ~/tools
 cd ~/tools/project-vuln-repair
 
 python3 -m venv .venv
@@ -33,7 +33,7 @@ python -m pip check
 python -c 'import repair_tool; print(repair_tool.__version__)'
 ```
 
-版本必须输出 `0.3.1`。安装路径固定为 `~/tools/project-vuln-repair/`；后续升级继续使用这个目录，不要为每个版本新建带版本号的目录。
+版本必须输出 `0.3.2`。安装路径固定为 `~/tools/project-vuln-repair/`；后续升级继续使用这个目录，不要为每个版本新建带版本号的目录。
 
 ## 2. 配置
 
@@ -41,14 +41,14 @@ python -c 'import repair_tool; print(repair_tool.__version__)'
 
 | 文件 | 是否进入 Git | 用途 |
 |---|---:|---|
-| 安装目录 `config.yaml` | 否 | 软件级模型配置，可包含共享默认值或凭据引用 |
+| 安装目录 `config.yaml` | 否 | 软件级模型和 rehost 级联配置，可包含共享默认值或凭据引用 |
 | 案例目录 `case.yaml` | 视内容 | 单个源码/固件任务的输入、输出和验收配置 |
 | 路线 A `intake.yaml` | 模板可进入 | 原始固件、诊断工具和生成案例位置 |
 | 环境变量 | 否 | 推荐的 API key 装载方式 |
 
 YAML 中的相对路径以该 YAML 文件所在目录为基准。API key 不应写入案例文件或任何会提交的配置。
 
-### 2.2 软件级模型配置
+### 2.2 软件级模型与 rehost 配置
 
 在安装目录创建被 Git 忽略的 `config.yaml`：
 
@@ -60,9 +60,26 @@ model:
   api_key_env: REPAIR_API_KEY
   stream: true
   request_timeout_seconds: 120
-  total_timeout_seconds: 600
+  total_timeout_seconds: 1200
   max_output_tokens: 32768
   retries: 2
+triage:
+  output_root: null
+  firmae:
+    enabled: true
+    executable: /absolute/path/to/firmae-wrapper
+    work_root: /absolute/path/to/firmae-work
+    timeout_seconds: 3600
+  greenhouse:
+    enabled: true
+    executable: /absolute/path/to/greenhouse-wrapper
+    work_root: /absolute/path/to/greenhouse-work
+    timeout_seconds: 3600
+  firmwell:
+    enabled: true
+    executable: /absolute/path/to/firmwell-wrapper
+    work_root: /absolute/path/to/firmwell-work
+    timeout_seconds: 7200
 ```
 
 推荐省略 `api_key`，导出 `api_key_env` 指定的变量：
@@ -73,6 +90,18 @@ export REPAIR_API_KEY
 ```
 
 控制器不内置模型端点、模型名或密钥。智谱 GLM 使用账号提供的 OpenAI 兼容端点和模型名。
+
+`triage` 是“全局默认 + 案例覆盖”的合并配置。软件级 `config.yaml` 提供安装默认值；案例或 intake 模板可以只覆盖需要的字段，未写字段继续继承全局配置，后端固定尝试顺序不变。案例中的相对路径按案例文件位置解析，全局相对路径按全局配置位置解析。
+
+例如，案例只把 Greenhouse 超时改为 5400 秒，其他可执行文件、work root 和 FirmAE/Firmwell 设置仍来自全局配置：
+
+```yaml
+triage:
+  greenhouse:
+    timeout_seconds: 5400
+```
+
+`repair rehost` 生成 `case.generated.yaml` 时只回写案例显式覆盖的 triage 字段，不把全局配置快照进案例；因此未覆盖字段仍跟随安装级配置，后续更新全局 wrapper 路径或超时也能生效。
 
 ### 2.3 已准备 rootfs 的固件案例
 
@@ -117,13 +146,6 @@ firmware:
     imports: []
 poc:
   path: /absolute/path/to/poc.py
-triage:
-  output_root: /absolute/path/to/triage-results
-  firmae:
-    enabled: true
-    executable: /usr/local/lib/firmae-controller/firmae-root-wrapper
-    work_root: /absolute/path/to/firmae-work
-    timeout_seconds: 3600
 output:
   directory: /absolute/path/to/generated-case/repair-results
 ```
@@ -156,7 +178,7 @@ firmware:
 
 该驱动只允许 80 端口、固定表单 Content-Type、有限字段/Cookie 和显式捕获值。POST body、Cookie 和 `Content-Length` 由控制器编码；模型和操作者不能提供原始 body、任意 header 或网络脚本。命令注入触发步骤必须声明 marker 和 `expect: marker_created`。marker 只能是预声明的 guest 绝对路径空文件；HTTP 状态码不是命令注入证据。
 
-## 3. 固件路线 A
+## 3. 固件 rehost 与路线 A
 
 ### 3.1 交互式向导
 
@@ -197,7 +219,60 @@ repair boot-plan \
 
 `targets` 是按静态证据排序的候选目标，`init_candidates` 是 init 线索，`launch_modes` 是待验证策略。输出始终是 `candidate-only`；发现 ARM32 或 MIPS32LE 不表示对应架构后端已注册，更不能启动 `repair run`。
 
-从原始固件执行路线 A：
+从原始固件执行 rehost 选择。默认顺序固定为 FirmAE → Greenhouse → Firmwell。FirmAE 只在 analysis 报告确认可启动后停止；Greenhouse 只在报告显式给出 `results.rehost: success` 后停止；Firmwell 只在官方输出确认 `export rehosting result success` 且导出结果目录后停止。Firmwell 官方工具在导出成功后的清理阶段可能返回非零码并抛出 `/tmp/fixlog` 目录异常；控制器会保留退出码并记录 `success_despite_nonzero_exit`，但不会把它当作失败重跑。后端未配置、超时、启动失败、报告无效或未确认 rehost 成功时继续尝试下一项。三项都失败时返回 `adaptation_required`，这时再评估是否需要新的 profile/适配：
+
+```bash
+repair triage \
+  --config /path/to/intake.yaml \
+  --backend auto \
+  --firmware /path/to/firmware.bin \
+  --brand dlink \
+  --service sbin/httpd
+```
+
+全部失败时 `rehost-selection-v1` 返回 `adaptation_required`，`failures` 按固定顺序记录每个后端的 `status`、`run_id`、输出目录和 `failure_reason`。未配置会记录 `disabled` / `executable_missing` 等原因；执行失败会记录官方退出码或受控捕获错误；报告问题会记录身份不匹配、无效报告或归一化错误。
+
+### 3.3 自动 rehost 链路
+
+一条命令完成“固定级联 → 选中后端 intake → 私有 rootfs → 权威 case → doctor”。它不会自动调用模型；`repair run` 仍必须显式执行：
+
+```bash
+repair rehost \
+  --config /path/to/intake.yaml \
+  --firmware /path/to/firmware.bin \
+  --output-root /path/to/new-generated-case
+```
+
+`--brand` 和 `--service` 可省略，分别默认取 profile 的 brand 和 target。成功状态为 `ready_for_repair_run`，`generated_case` 指向可复制的 case；接着执行：
+
+```bash
+repair run --config /path/to/new-generated-case/case.generated.yaml
+```
+
+### 后端信息接入差异
+
+三个后端已经共享受控执行、固件副本 SHA 绑定、有界输出捕获、诊断账本和 `diagnostics_generated` 判定。差异在“能交给修复器的文件系统事实”：
+
+| 后端 | 当前可利用信息 | 接入权威修复 case 的差距 |
+|---|---|---|
+| FirmAE | transformed `image.raw`、`fileList`、架构/品牌、boot/network 事实 | `repair intake` 物化 rootfs、校验目标 ELF、生成权威 case |
+| Greenhouse | `export/firmware/minimal/fs`、`export/firmware/debug/fs`、`config.json`、HTTP 200/well-formed 事实 | `repair intake` 识别 minimal `fs`、复制/规范化到私有 rootfs、校验 target、登记注入文件 |
+| Firmwell | `export/<firmware-hash>/minimal/fs`、`debug/fs`、`target_urls`、`target_ports`、执行 trace | 同上；并接受官方清理非零退出但导出成功的情况 |
+
+Greenhouse/Firmwell 的 `fs` 已经证明目标可以启动，但其中包含 rehost 注入的 QEMU、greenhouse 辅助脚本、`gh_*` 目录和运行日志。不能直接把导出目录当作原始 rootfs；intake 必须生成私有副本、保留注入文件清单、验证目标 SHA 未被替换，并让权威 runtime 从私有副本启动。诊断信息继续进入模型可见的 ledger；是否采用某后端的 rootfs 由 doctor/profile/架构/协议门禁裁决。
+
+Greenhouse 受控执行同样需要品牌参数：
+
+```bash
+repair triage \
+  --config /path/to/intake.yaml \
+  --backend greenhouse \
+  --firmware /path/to/firmware.bin \
+  --brand dlink \
+  --service sbin/httpd
+```
+
+显式执行 FirmAE analysis 并进入路线 A：
 
 ```bash
 repair triage \
@@ -216,7 +291,7 @@ repair doctor --config /absolute/path/to/generated-case/case.generated.yaml
 repair run --config /absolute/path/to/generated-case/case.generated.yaml
 ```
 
-只有 doctor 返回 `ready` 后才执行 `repair run`。
+`repair intake` 现在按 `report.json` 的 `backend` 自动分派 FirmAE、Greenhouse 或 Firmwell。只有 doctor 返回 `ready` 后才执行 `repair run`。
 
 ## 4. 受控 FirmAE wrapper
 
@@ -230,7 +305,36 @@ sudo bash scripts/install_firmae_root_wrapper.sh
 
 执行 sudo 前请先阅读脚本内容，并确认它配置的 FirmAE 路径符合团队约定。
 
-## 5. 结果解释
+## 5. 受限 Firmwell wrapper
+
+Firmwell 官方容器需要 `--privileged`，只能在专用 WSL/VM 实验环境中使用。项目的 wrapper 固定调用 `firmwell:local`，不接受调用方传入镜像名、Docker 参数或任意命令；输入必须是 `firmware-lab` 下 Firmwell work tree 中的控制器副本，执行前后校验 SHA-256，输出按 16 MiB 截断并保留为非权威诊断。
+
+当前 `ghcr.io/qc9c/firmwell:latest` 匿名拉取返回 unauthorized。安装脚本会克隆官方源码，可用官方 README 的本地构建方式生成镜像：
+
+```bash
+cd ~/tools/Firmwell
+sudo docker build -f ./Dockerfile -t firmwell:local .
+```
+
+安装到默认路径：
+
+```bash
+sudo bash scripts/install_firmwell_wrapper.sh
+```
+
+## 6. 受限 Greenhouse wrapper
+
+Greenhouse 官方评估镜像需要 privileged 容器并挂载 `/dev`。项目 wrapper 固定调用 `greenhouse:usenix-eval-jul2023`，不接受镜像名、Docker 参数或任意命令；输入必须是 `firmware-lab` 下 Greenhouse work tree 中的控制器副本。执行采用 `bash -o pipefail /gh/run.sh <brand> /tmp/firmware.bin`，避免官方脚本中 `python | tee` 掩盖失败退出码；执行前后校验控制器副本 SHA-256，官方结果导出到 work 目录，输出按 16 MiB 截断。
+
+安装前确保官方镜像已加载，然后执行：
+
+```bash
+sudo bash scripts/install_greenhouse_wrapper.sh
+```
+
+安装前请确认 Docker daemon 可用，并理解 privileged 容器只能接触实验固件副本，不能接触源代码、模型密钥或生产网络。
+
+## 7. 结果解释
 
 | 状态 | 含义 | 下一步 |
 |---|---|---|
@@ -252,7 +356,7 @@ repair verify --run /path/to/repair-results/run-id
 
 `repair verify` 不调用模型，会重新执行离线完整性检查、回滚、复现、候选重部署和最终验证。
 
-## 6. 更新已安装版本
+## 8. 更新已安装版本
 
 1. 停止正在运行的 `repair`/向导任务；
 2. 把新 ZIP 和 `.sha256` 复制到本机下载目录；
@@ -268,7 +372,7 @@ repair verify --run /path/to/repair-results/run-id
 
 不要删除安装目录来更新，也不要把 `.venv` 移动到其他路径。部署测试必须运行在 Ubuntu 安装目录，不能从 Windows 源码挂载路径借用安装环境并称为部署测试。
 
-## 7. 打包
+## 9. 打包
 
 ```bash
 python scripts/package.py
@@ -278,13 +382,13 @@ python scripts/package.py --check
 输出：
 
 ```text
-dist/project-vuln-repair-0.3.1.zip
-dist/project-vuln-repair-0.3.1.zip.sha256
+dist/project-vuln-repair-0.3.2.zip
+dist/project-vuln-repair-0.3.2.zip.sha256
 ```
 
 发布包只有 `project-vuln-repair/` 一个内层根目录，包含源码、测试、脚本、正式夹具、文档和团队案例说明，不包含本地配置、固件、rootfs、模型响应或历史运行结果。
 
-## 8. 共享前隐私检查
+## 10. 共享前隐私检查
 
 - 确认模型密钥没有出现在配置、报告、日志或案例文件；
 - 不附带私有软件配置；
@@ -297,7 +401,7 @@ dist/project-vuln-repair-0.3.1.zip.sha256
 
 案例归档契约见 [案例规范](../cases/README.md)。
 
-## 9. 故障处理
+## 11. 故障处理
 
 ### doctor 报告能力不支持
 
@@ -313,12 +417,12 @@ dist/project-vuln-repair-0.3.1.zip.sha256
 
 ### `infrastructure_failed`
 
-先确认这是本地执行环境失败，不是漏洞行为或候选失败。查看请求进度、namespace、QEMU/PRoot、模型调用和清理记录。未完成的生成 POST 不会自动重放。
+先确认这是本地执行环境失败，不是漏洞行为或候选失败。查看请求进度、namespace、QEMU/PRoot、模型调用和清理记录。未完成的生成 POST 不会自动重放；固件流式 SSE chunk JSON 损坏时会在保存 `transport-failure-*/` 证据后同参数重试一次。
 
 ### `verified_with_cleanup_warnings`
 
-候选验证通过，但会话清理留下警告。阅读 `verification/<id>/cleanup.json`。常见原因是非 root 控制器无法删除 root 持有的临时 `host-rootfs` 目录。
+候选验证通过，但会话清理留下警告。阅读 `verification/<id>/cleanup.json`。0.3.2 会先修复私有 session 内 PRoot `host-rootfs` 胶水目录的属主权限再删除；如果仍出现该状态，检查是否有不可恢复的文件属性、外部挂载或残留进程。
 
-## 10. 获取帮助
+## 12. 获取帮助
 
 先阅读 [架构说明](ARCHITECTURE.md) 判断问题属于控制器、runtime、协议、模型契约还是环境；再查看 [验证账本](../VALIDATION.md) 中同类问题的历史证据。提交问题时请提供控制器版本、操作系统、doctor 输出、run 目录名、失败状态和是否发生模型外发；不要直接粘贴密钥、完整固件或原始模型响应。

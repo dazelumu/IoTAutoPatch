@@ -35,6 +35,21 @@ invent addresses, symbols, bytes, evidence IDs, contracts or code.
 Never include secrets or local filesystem paths. Evidence must come from returned
 query answers; cite only ledger IDs explicitly returned to you."""
 
+# A firmware model POST does not mutate the controller target by itself: its
+# partial bytes are evidence only and are never consumed until a complete,
+# valid response is returned.  Nevertheless, keep unfinished-generation replay
+# narrow.  These stages are investigation/output generation; a `repair`
+# proposal is deliberately excluded until callers can pass an explicit
+# idempotency token through their own contract.
+FIRMWARE_STREAM_RECOVERY_STAGES = {"poc-analysis", "localize", "generate-tests"}
+
+
+def _positive_int(value) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
 
 def redact(text: str, secret: str = "", roots: list[str] | None = None) -> str:
     if secret:
@@ -240,7 +255,13 @@ class ModelClient:
                                 finish_reason = choices[0].get("finish_reason")
                         return response
                     if not finished:
-                        raise RepairError("infrastructure_failed", "Model stream ended without finish_reason; partial response saved")
+                        exc = RepairError(
+                            "infrastructure_failed",
+                            "Model stream ended without finish_reason; partial response saved")
+                        exc.details.update({
+                            "stream_failure_kind": "end_without_finish_reason",
+                        })
+                        raise exc
                     response["choices"][0]["message"]["content"] = "".join(content)
                     complete = True
                     finish_reason = response["choices"][0]["finish_reason"]
@@ -356,6 +377,7 @@ class ModelClient:
                                        if first_byte_seconds is not None else None),
                 "content": answer, "raw_response": raw_text if not streaming else "",
                 "reasoning_chars": reasoning_chars, "received_bytes": size,
+                "fragments": fragments, "answer_chars": len(answer),
                 "worker_stopped": not worker.is_alive()}, self.secret))
 
     def ask(self, stage: str, payload: dict, directory: Path, *,
@@ -427,9 +449,13 @@ class ModelClient:
             raise RepairError("infrastructure_failed",
                               "Model request deadline exceeded before dispatch")
         firmware_mode = bool(self.cfg["firmware"]["mode"])
-        retries = 0 if firmware_mode else int(self.cfg["model"]["retries"])
+        configured_retries = 0 if firmware_mode else int(
+            self.cfg["model"]["retries"])
+        stream_transport_retries = (1 if firmware_mode
+                                    and self.cfg["model"]["stream"] else 0)
         response = None
-        for attempt in range(retries + 1):
+        stream_transport_retries_used = 0
+        for attempt in range(configured_retries + stream_transport_retries + 1):
             print(f"[model:{stage}] request {attempt + 1}; "
                   f"model={body['model']}; "
                   f"stream={self.cfg['model']['stream']}; "
@@ -442,7 +468,7 @@ class ModelClient:
                 break
             except urllib.error.HTTPError as exc:
                 if firmware_mode or exc.code not in {429, 500, 502, 503, 504} \
-                        or attempt == retries:
+                        or attempt >= configured_retries:
                     # A completion POST is non-idempotent in firmware mode. An
                     # HTTP response proves the provider received it, so even
                     # retryable status codes are not replayed there.
@@ -460,14 +486,123 @@ class ModelClient:
                         ).get("received_bytes", 0))
                     except (OSError, ValueError, TypeError):
                         received_bytes = 0
-                if firmware_mode or received_bytes > 0 or attempt == retries:
+                if firmware_mode or received_bytes > 0 \
+                        or attempt >= configured_retries:
                     raise RepairError(
                         "infrastructure_failed",
                         "Model connection/timeout failure; generation request "
                         "was not replayed") from exc
             except json.JSONDecodeError as exc:
+                partial_path = directory / "partial-response.json"
+                evidence = None
+                try:
+                    evidence = json.loads(
+                        partial_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError, TypeError):
+                    evidence = None
+                try:
+                    received_bytes = int(evidence.get("received_bytes") or 0) \
+                        if isinstance(evidence, dict) else 0
+                except (TypeError, ValueError):
+                    received_bytes = 0
+                retry_eligible = (
+                    stream_transport_retries_used < stream_transport_retries
+                    and isinstance(evidence, dict)
+                    and evidence.get("connected") is True
+                    and received_bytes > 0
+                    and evidence.get("complete") is False
+                    and evidence.get("worker_stopped") is True)
+                if retry_eligible:
+                    stream_transport_retries_used += 1
+                    failure_dir = directory / (
+                        "transport-failure-" + str(stream_transport_retries_used))
+                    failure_dir.mkdir(parents=True, exist_ok=True)
+                    for name in ("progress.json", "partial-response.json"):
+                        source = directory / name
+                        if source.is_file():
+                            (failure_dir / name).write_bytes(
+                                source.read_bytes())
+                    save_json(failure_dir / "stream-retry.json", {
+                        "attempt": attempt + 1,
+                        "retry_number": stream_transport_retries_used,
+                        "reason": "malformed_sse_json",
+                        "received_bytes": evidence.get("received_bytes"),
+                        "reasoning_chars": evidence.get("reasoning_chars"),
+                        "answer_chars": evidence.get("answer_chars"),
+                        "complete": evidence.get("complete"),
+                        "finish_reason": evidence.get("finish_reason"),
+                        "worker_stopped": evidence.get("worker_stopped"),
+                    })
+                    print(f"[model:{stage}] malformed stream after "
+                          f"{received_bytes} bytes; "
+                          f"controlled transport retry "
+                          f"{stream_transport_retries_used}/"
+                          f"{stream_transport_retries}", flush=True)
+                    continue
                 raise RepairError("infrastructure_failed",
-                                  "Endpoint returned invalid JSON") from exc
+                                  "Endpoint returned invalid JSON"
+                                  + ("; transport retry ineligible"
+                                     if stream_transport_retries
+                                     else "")) from exc
+            except RepairError as exc:
+                partial_path = directory / "partial-response.json"
+                evidence = None
+                try:
+                    evidence = json.loads(
+                        partial_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError, TypeError):
+                    evidence = None
+                retry_eligible = (
+                    stream_transport_retries_used < stream_transport_retries
+                    and stage in FIRMWARE_STREAM_RECOVERY_STAGES
+                    and exc.details.get("stream_failure_kind")
+                        == "end_without_finish_reason"
+                    and isinstance(evidence, dict)
+                    and evidence.get("connected") is True
+                    and _positive_int(evidence.get("received_bytes")) > 0
+                    and evidence.get("complete") is False
+                    and evidence.get("finish_reason") is None
+                    and evidence.get("worker_stopped") is True)
+                if retry_eligible:
+                    stream_transport_retries_used += 1
+                    failure_dir = directory / (
+                        "transport-failure-" + str(stream_transport_retries_used))
+                    failure_dir.mkdir(parents=True, exist_ok=True)
+                    for name in ("progress.json", "partial-response.json"):
+                        source = directory / name
+                        if source.is_file():
+                            (failure_dir / name).write_bytes(
+                                source.read_bytes())
+                    save_json(failure_dir / "stream-retry.json", {
+                        "attempt": attempt + 1,
+                        "retry_number": stream_transport_retries_used,
+                        "reason": "end_without_finish_reason",
+                        "stage": stage,
+                        "received_bytes": evidence.get("received_bytes"),
+                        "reasoning_chars": evidence.get("reasoning_chars"),
+                        "answer_chars": evidence.get("answer_chars"),
+                        "complete": evidence.get("complete"),
+                        "finish_reason": evidence.get("finish_reason"),
+                        "worker_stopped": evidence.get("worker_stopped"),
+                    })
+                    print(f"[model:{stage}] stream ended without "
+                          f"finish_reason after "
+                          f"{evidence.get('received_bytes')} bytes; "
+                          f"controlled stream recovery "
+                          f"{stream_transport_retries_used}/"
+                          f"{stream_transport_retries}", flush=True)
+                    continue
+                if exc.details.get("stream_failure_kind") \
+                        == "end_without_finish_reason":
+                    reason = ("controlled stream retry exhausted"
+                              if stage in FIRMWARE_STREAM_RECOVERY_STAGES
+                              and stream_transport_retries
+                              else "generation request was not replayed")
+                    raise RepairError(
+                        exc.status,
+                        f"Model stream ended without finish_reason; "
+                        f"partial response saved; {reason}") from exc
+                raise
             delay = min(2 ** attempt, 8)
             if effective_deadline - time.monotonic() <= delay:
                 raise RepairError(

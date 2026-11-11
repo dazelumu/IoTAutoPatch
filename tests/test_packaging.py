@@ -81,7 +81,7 @@ def test_operations_configuration_examples_load(tmp_path, monkeypatch):
     operations = (root / "docs" / "OPERATIONS.md").read_text(encoding="utf-8")
     examples = [yaml.safe_load(block) for block in re.findall(r"```yaml\n(.*?)\n```", operations, re.S)]
     global_example = next(item for item in examples
-                          if isinstance(item, dict) and set(item) == {"model"}
+                          if isinstance(item, dict) and set(item) == {"model", "triage"}
                           and item["model"].get("base_url") == "https://model-provider.example/v1")
     global_path = tmp_path / "config.yaml"
     global_path.write_text(yaml.safe_dump(global_example), encoding="utf-8")
@@ -104,3 +104,6 @@ def test_operations_configuration_examples_load(tmp_path, monkeypatch):
     assert cfg["firmware"]["mode"] is True
     assert cfg["model"]["base_url"] == global_example["model"]["base_url"]
     assert cfg["model"]["api_key"] is None
+    assert cfg["triage"]["firmae"]["enabled"] is True
+    assert cfg["triage"]["greenhouse"]["enabled"] is True
+    assert cfg["triage"]["firmwell"]["enabled"] is True

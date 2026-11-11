@@ -59,6 +59,7 @@ def test_package_manifest_includes_curated_documentation() -> None:
         "docs/CHANGELOG.md",
         "docs/releases/0.3.0.md",
         "docs/releases/0.3.1.md",
+        "docs/releases/0.3.2.md",
         "README.md",
         "VALIDATION.md",
         "AGENTS.md",
@@ -66,6 +67,21 @@ def test_package_manifest_includes_curated_documentation() -> None:
         "requirements.txt",
     }
     assert expected <= relative
+    new_case = {path for path in relative
+                if path.startswith("cases/dlink/dir825b1-2.09eu/")}
+    assert {
+        "cases/dlink/dir825b1-2.09eu/cve-2025-10666/README.md",
+        "cases/dlink/dir825b1-2.09eu/cve-2025-10666/config/intake.example.yaml",
+        "cases/dlink/dir825b1-2.09eu/cve-2025-10666/poc/poc_trigger.py",
+        "cases/dlink/dir825b1-2.09eu/cve-2025-10666/patches/repair.c",
+        "cases/dlink/dir825b1-2.09eu/cve-2025-10666/results/result-summary.json",
+        "cases/dlink/dir825b1-2.09eu/cve-2025-10666/results/verification-summary.json",
+    } <= new_case
+    assert not any(path.endswith(("/results/final-report.json",
+                                 "/results/localization-result.json",
+                                 "/results/generated-tests.json"))
+                   and path.startswith("cases/dlink/dir825b1-2.09eu/")
+                   for path in relative)
     forbidden = {
         path for path in relative
         if "/archive/" in f"/{path}/" or path.endswith((".ZIP", ".bin", ".tar.gz"))

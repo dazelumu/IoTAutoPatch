@@ -1,7 +1,7 @@
 """Firmware runtime capability registry.
 
-Capabilities are factual boundaries, not aspirations.  In particular, FirmAE
-and Greenhouse start as diagnostic-only backends and cannot replace the current
+Capabilities are factual boundaries, not aspirations.  In particular, FirmAE,
+Greenhouse and Firmwell start as diagnostic-only backends and cannot replace the current
 DIR-825 authoritative verification runtime without the full transaction and
 rollback proof described in the design document.
 """
@@ -13,7 +13,8 @@ from types import MappingProxyType
 from ..arch.names import MIPS32BE, architecture_names
 from ..config import RepairError
 from .protocol import (HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
-                       HTTP_ASCII_GET_HEAD_PORT80, protocol_names)
+                       HTTP_ASCII_GET_HEAD_PORT80,
+                       HTTP_ASCII_HNAP_SOAPACTION_PORT80, protocol_names)
 
 
 RUNTIME_CAPABILITY_SCHEMA = "runtime-capability-v1"
@@ -27,6 +28,7 @@ NATIVE_PROOT_MIPS32BE = {
         "deliver_http_get_head": True,
         "deliver_http_body": True,
         "deliver_http_form_post": True,
+        "deliver_http_hnap_soapaction": True,
         "multi_step_http": True,
         "cookie_session": True,
         "side_effect_marker": True,
@@ -41,13 +43,16 @@ NATIVE_PROOT_MIPS32BE = {
     },
     "supported_architectures": [MIPS32BE],
     "supported_protocols": [HTTP_ASCII_GET_HEAD_PORT80,
-                            HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80],
+                            HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
+                            HTTP_ASCII_HNAP_SOAPACTION_PORT80],
     "limits": {
         "http_port": 80,
         "request_ascii_only": True,
         "request_body": "form-urlencoded",
         "max_form_fields": 32,
         "max_form_body_bytes": 16384,
+        "max_soap_action_bytes": 4096,
+        "max_xml_body_bytes": 16384,
         "marker_kinds": ["empty_file"],
     },
 }
@@ -107,12 +112,42 @@ GREENHOUSE = {
     },
 }
 
+FIRMWELL = {
+    "schema": RUNTIME_CAPABILITY_SCHEMA,
+    "runtime": "firmwell",
+    "capabilities": {
+        "boot": True,
+        "triage": True,
+        "diagnostics": True,
+        "service_discovery": True,
+        "export_rehost": True,
+        "deliver_http_get_head": False,
+        "deliver_http_body": False,
+        "deliver_raw_tcp": False,
+        "replay": False,
+        "replace_target": False,
+        "rollback": False,
+        "target_identity": False,
+        "fault_context": False,
+        "transactional_mutation": False,
+        "authoritative_verification": False,
+    },
+    "supported_architectures": [],
+    "supported_protocols": [],
+    "limits": {
+        "diagnostic_only": True,
+        "privileged_container_required": True,
+        "authoritative_verification": False,
+    },
+}
+
 
 
 _RUNTIME_DEFINITIONS = {
     NATIVE_PROOT_MIPS32BE["runtime"]: NATIVE_PROOT_MIPS32BE,
     FIRMAE["runtime"]: FIRMAE,
     GREENHOUSE["runtime"]: GREENHOUSE,
+    FIRMWELL["runtime"]: FIRMWELL,
 }
 
 

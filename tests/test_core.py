@@ -151,17 +151,20 @@ def test_config_resolves_against_yaml(case, monkeypatch, tmp_path):
     cfg = load_config(path)
     assert cfg["project"]["path"] == str(project)
     assert cfg["repair"]["max_rounds"] == 5
+    assert cfg["repair"]["firmware_max_rounds"] == 5
+    assert cfg["repair"]["firmware_test_max_attempts"] == 6
+    assert cfg["model"]["total_timeout_seconds"] == 1200
     assert cfg["repair"]["firmware_query_max_output_tokens"] == 32768
-    assert cfg["repair"]["firmware_poc_reasoning_effort"] == "low"
-    assert cfg["repair"]["firmware_test_reasoning_effort"] == "low"
-    assert cfg["repair"]["firmware_repair_reasoning_effort"] == "low"
-    assert cfg["repair"]["firmware_query_reasoning_effort"] == "low"
+    assert cfg["repair"]["firmware_poc_reasoning_effort"] is None
+    assert cfg["repair"]["firmware_test_reasoning_effort"] is None
+    assert cfg["repair"]["firmware_repair_reasoning_effort"] is None
+    assert cfg["repair"]["firmware_query_reasoning_effort"] is None
     assert cfg["repair"][
-        "firmware_length_recovery_reasoning_effort"] == "low"
+        "firmware_length_recovery_reasoning_effort"] is None
     assert cfg["repair"]["firmware_decisive_site_inspections"] == 2
     assert cfg["repair"]["firmware_decisive_site_discoveries"] == 2
     assert cfg["repair"]["firmware_registration_max_output_tokens"] == 8192
-    assert cfg["repair"]["firmware_registration_reasoning_effort"] == "low"
+    assert cfg["repair"]["firmware_registration_reasoning_effort"] is None
     assert cfg["repair"]["firmware_length_differential"] is False
     assert cfg["repair"]["firmware_length_probe_limit"] == 8
 

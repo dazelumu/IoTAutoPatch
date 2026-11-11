@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import inspect
 import json
 import os
 import signal
@@ -24,7 +25,7 @@ from ..storage import sha
 from .protocol import protocol_driver
 
 FATAL_SIGNALS = {"SIGSEGV", "SIGBUS", "SIGILL", "SIGABRT", "SIGFPE"}
-MUTATION_RPC_TIMEOUT_SECONDS = 180.0
+MUTATION_RPC_TIMEOUT_SECONDS = 300.0
 FIRMWARE_DEADLINE_MESSAGE = "firmware.total_timeout_seconds exceeded"
 FRAMED_ENVELOPE_GRACE_SECONDS = 1.0
 HTTP_DRIVER = protocol_driver("http-ascii-get-head-port80")
@@ -45,6 +46,34 @@ def request_bytes(request: dict, protocol: str | None = None) -> bytes:
     """
     selected = protocol or DEFAULT_HTTP_PROTOCOL
     return protocol_driver(selected).encode_request(request)
+
+
+def deliver_request(control: SessionControl, request: dict, *,
+                    protocol: str | None = None, **kwargs) -> dict:
+    """Deliver a request while retaining the pre-protocol adapter contract.
+
+    Older test adapters and closed profiles expose ``deliver(request)`` and
+    only support the original GET/HEAD wire form.  Keep that path intact for
+    the default protocol, and require explicit ``protocol`` support before
+    sending a newer form or HNAP request.  Never silently downgrade a
+    requested protocol: that would turn an adapter limitation into a bogus
+    functional result.
+    """
+    if protocol in (None, DEFAULT_HTTP_PROTOCOL):
+        return control.deliver(request, **kwargs)
+    try:
+        parameters = inspect.signature(control.deliver).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+    accepts_protocol = any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD
+        or parameter.name == "protocol"
+        for parameter in parameters.values())
+    if not accepts_protocol:
+        raise RepairError(
+            "preparation_failed",
+            f"session adapter does not support protocol {protocol}")
+    return control.deliver(request, protocol=protocol, **kwargs)
 
 
 class SessionLock:
@@ -144,13 +173,18 @@ class SessionControl:
         return self.rpc("status")
 
     def current_target(self) -> dict:
-        """Live target instance; binds observations to pid+sha256 identity."""
+        """Resident or per-request target identity with SHA256 binding."""
         status = self.status()
         instance = status.get("target")
-        if not isinstance(instance, dict) or type(instance.get("pid")) is not int \
-                or instance["pid"] <= 0 or not isinstance(instance.get("sha256"), str):
+        per_request_cgi = (
+            isinstance(instance, dict)
+            and instance.get("lifecycle") == "per-request-cgi")
+        if (not isinstance(instance, dict)
+                or type(instance.get("pid")) is not int
+                or (instance["pid"] <= 0 and not per_request_cgi)
+                or not isinstance(instance.get("sha256"), str)):
             raise RepairError("infrastructure_failed",
-                              "Adapter reports no live target instance")
+                              "Adapter reports no valid target instance")
         return instance
 
     def target_sha(self) -> str:
@@ -457,7 +491,9 @@ def wait_target_exit(control: SessionControl, baseline_count: int,
 
 def crash_evidence(control: SessionControl, request: dict, *,
                    exit_timeout: float = 10.0,
-                   deadline: float | None = None) -> dict:
+                   deadline: float | None = None,
+                   protocol: str | None = None,
+                   response_timeout: float | None = None) -> dict:
     """Deliver one request and require a PoC-attributable fatal exit.
 
     Attribution: unintentional AND fatal signal AND matching pid/sha256 of
@@ -466,21 +502,38 @@ def crash_evidence(control: SessionControl, request: dict, *,
     """
     target = control.current_target()
     before = len(control.target_exits())
-    delivery = control.deliver(request)
+    delivery_kwargs = ({} if response_timeout is None else
+                       {"timeout": max(0.0, float(response_timeout))})
+    delivery = deliver_request(
+        control, request, protocol=protocol, **delivery_kwargs)
     record = wait_target_exit(control, before, timeout=exit_timeout,
                               deadline=deadline)
     if record is None:
         raise RepairError("reproduction_failed",
                           "Request delivered but target did not exit; no fault evidence")
     signal_name = record.get("signal_name")
-    if record.get("pid") != target["pid"] or record.get("sha256") != target["sha256"]:
+    identity_matches = (
+        target.get("lifecycle") == "per-request-cgi"
+        and target.get("pid") == 0
+        and record.get("lifecycle") == "per-request-cgi"
+        and type(record.get("actual_pid")) is int
+        and record["actual_pid"] > 0
+        and record.get("sha256") == target.get("sha256"))
+    identity_matches = identity_matches or (
+        target.get("lifecycle") != "per-request-cgi"
+        and record.get("pid") == target.get("pid")
+        and record.get("sha256") == target.get("sha256"))
+    if not identity_matches:
         raise RepairError("reproduction_failed",
                           "Exit evidence does not match the live target pid/sha256")
     if record.get("intentional") or signal_name not in FATAL_SIGNALS:
         raise RepairError("reproduction_failed",
                           f"Target exited without an attributable fault "
                           f"(signal={signal_name}, intentional={record.get('intentional')})")
-    return {"target": {"pid": target["pid"], "sha256": target["sha256"]},
+    target_view = {"pid": target["pid"], "sha256": target["sha256"]}
+    if target.get("lifecycle") == "per-request-cgi":
+        target_view["lifecycle"] = "per-request-cgi"
+    return {"target": target_view,
             "input": {k: request.get(k, "GET" if k == "method" else "/")
                       for k in ("method", "path")},
             "delivery": delivery,

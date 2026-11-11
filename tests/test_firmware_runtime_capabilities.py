@@ -8,6 +8,7 @@ from repair_tool.arch.names import architecture_names
 from repair_tool.arch.registry import MIPS32BE_BACKEND
 from repair_tool.firmware.protocol import (HTTP_ASCII_GET_HEAD_PORT80,
                                            HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
+                                           HTTP_ASCII_HNAP_SOAPACTION_PORT80,
                                            capability_report as protocol_capability,
                                            protocol_names)
 from repair_tool.firmware.runtime import (RUNTIME_CAPABILITY_SCHEMA,
@@ -23,7 +24,7 @@ from repair_tool.firmware.runtime import (RUNTIME_CAPABILITY_SCHEMA,
 
 
 def test_registered_runtime_names() -> None:
-    assert runtime_names() == ("native-proot-mips32be", "firmae", "greenhouse")
+    assert runtime_names() == ("native-proot-mips32be", "firmae", "greenhouse", "firmwell")
     assert architecture_names() == (MIPS32BE_BACKEND.name,)
 
 
@@ -36,16 +37,19 @@ def test_native_dir825_runtime_is_the_current_authority() -> None:
     assert report["supported_architectures"] == ["mips32be"]
     assert report["supported_protocols"] == [
         "http-ascii-get-head-port80",
-        "http-ascii-auth-form-multi-step-port80"]
+        "http-ascii-auth-form-multi-step-port80",
+        "http-ascii-hnap-soapaction-port80"]
     assert report["limits"] == {
         "http_port": 80, "request_ascii_only": True,
         "request_body": "form-urlencoded", "max_form_fields": 32,
-        "max_form_body_bytes": 16384, "marker_kinds": ["empty_file"],
+        "max_form_body_bytes": 16384, "max_soap_action_bytes": 4096,
+        "max_xml_body_bytes": 16384,
+        "marker_kinds": ["empty_file"],
     }
     assert is_authoritative("native-proot-mips32be")
 
 
-@pytest.mark.parametrize("runtime", ["firmae", "greenhouse"])
+@pytest.mark.parametrize("runtime", ["firmae", "greenhouse", "firmwell"])
 def test_external_runtimes_are_diagnostic_only(runtime: str) -> None:
     report = capability_report(runtime)
     assert report["capabilities"]["diagnostics"] is True
@@ -60,6 +64,7 @@ def test_native_runtime_supports_both_registered_http_protocols() -> None:
     assert supports(runtime, "deliver_http_get_head")
     assert supports(runtime, "deliver_http_body")
     assert supports(runtime, "deliver_http_form_post")
+    assert supports(runtime, "deliver_http_hnap_soapaction")
     assert supports(runtime, "multi_step_http")
     assert supports(runtime, "cookie_session")
     assert supports(runtime, "side_effect_marker")
@@ -69,6 +74,8 @@ def test_native_runtime_supports_both_registered_http_protocols() -> None:
     assert supports_protocol(runtime, "http-ascii-get-head-port80")
     assert supports_protocol(
         runtime, HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80)
+    assert supports_protocol(
+        runtime, HTTP_ASCII_HNAP_SOAPACTION_PORT80)
     assert not supports_protocol(runtime, "http-with-body")
 
 
@@ -92,7 +99,8 @@ def test_native_runtime_limits_match_protocol_driver_capability() -> None:
     report = capability_report("native-proot-mips32be")
 
     assert report["supported_protocols"] == [
-        HTTP_ASCII_GET_HEAD_PORT80, HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80]
+        HTTP_ASCII_GET_HEAD_PORT80, HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
+        HTTP_ASCII_HNAP_SOAPACTION_PORT80]
     for protocol_name in report["supported_protocols"]:
         protocol = protocol_capability(protocol_name)
         assert report["limits"]["http_port"] == protocol["ports"][0]
@@ -101,6 +109,8 @@ def test_native_runtime_limits_match_protocol_driver_capability() -> None:
     assert report["limits"]["request_body"] == form["body"]
     assert report["limits"]["max_form_fields"] == form["max_form_fields"]
     assert report["limits"]["max_form_body_bytes"] == form["max_body_bytes"]
+    hnap = protocol_capability(HTTP_ASCII_HNAP_SOAPACTION_PORT80)
+    assert report["limits"]["max_soap_action_bytes"] == hnap["max_soap_action_bytes"]
 
 
 def test_runtime_registries_are_closed_and_reports_detached() -> None:
@@ -115,7 +125,8 @@ def test_runtime_registries_are_closed_and_reports_detached() -> None:
     NATIVE_RUNTIME_DEFINITION["supported_architectures"].append("arm32")
     try:
         assert capability_report("native-proot-mips32be")["supported_protocols"] == [
-            HTTP_ASCII_GET_HEAD_PORT80, HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80
+            HTTP_ASCII_GET_HEAD_PORT80, HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
+            HTTP_ASCII_HNAP_SOAPACTION_PORT80
         ]
         assert capability_report("native-proot-mips32be")["supported_architectures"] == [
             "mips32be"
@@ -128,7 +139,8 @@ def test_runtime_registries_are_closed_and_reports_detached() -> None:
     report["supported_protocols"].append("udp")
     report["limits"]["http_port"] = 8080
     assert capability_report("native-proot-mips32be")["supported_protocols"] == [
-        HTTP_ASCII_GET_HEAD_PORT80, HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80
+        HTTP_ASCII_GET_HEAD_PORT80, HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
+        HTTP_ASCII_HNAP_SOAPACTION_PORT80
     ]
     assert capability_report("native-proot-mips32be")["limits"]["http_port"] == 80
 

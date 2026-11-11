@@ -40,7 +40,9 @@ FirmAE 只通过受控 wrapper 执行 compatibility/analysis。wrapper：
 - 有界捕获 stdout/stderr；
 - 拒绝 `run/-r` 等权威执行模式。
 
-Greenhouse 目前只有 diagnostic-only 适配契约，真实 CLI 兼容性未验证。
+Greenhouse/Firmwell 有 diagnostic-only 受控 wrapper，并已在 DIR-825 B 2.03 样本上完成 rehost 冒烟；这不表示任意固件兼容，也不能授予权威验收。FirmAE 之外的 Greenhouse/Firmwell 容器同样要求 privileged。控制器只挂载专用 work 副本和 `/dev`，不挂载项目源码、模型配置或历史结果；执行后副本 SHA 变化即拒绝导入。
+
+Firmwell 通过固定 Docker wrapper 执行 `firmwell:local`。该镜像由官方源码在实验机本地构建；wrapper 不接受镜像名、Docker 参数或任意命令，输入只能是控制器创建的固件副本；控制器在执行前后校验原始固件与控制器副本 SHA-256，副本变化时拒绝导入诊断。由于 Firmwell 要求 privileged 容器，只能在专用 WSL/VM 实验环境运行，且不能访问源代码、模型密钥或生产网络。
 
 ### 模型数据外发
 

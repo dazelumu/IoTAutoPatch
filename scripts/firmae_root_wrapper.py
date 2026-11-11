@@ -19,15 +19,14 @@ import sys
 import tempfile
 import time
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 
 FIRMAE_ROOT = Path("/usr/local/lib/firmae-controller/FirmAE")
 FIRMAE_RUN = FIRMAE_ROOT / "run.sh"
-FIRMWARE_ROOT = Path("/home/lumu/firmware-lab")
 ALLOWED_BRAND = "dlink"
-ALLOWED_USER = "lumu"
 ALLOWED_MODES = {"-c": "compatibility", "-a": "analysis"}
+MIN_INVOKING_UID = 1000
 INTERNAL_TIMEOUT_SECONDS = 3000
 MAX_CAPTURE_BYTES = 16 * 1024 * 1024
 CAPTURE_POLL_SECONDS = 0.2
@@ -48,6 +47,41 @@ def fail(message: str, code: int = 2) -> int:
 
 def is_root() -> bool:
     return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+def _passwd_record(user: str):
+    import pwd
+
+    return pwd.getpwnam(user)
+
+
+def invoking_user() -> tuple[str, Path]:
+    """Return the sudo-authenticated user and that user's firmware root.
+
+    ``SUDO_USER`` and ``SUDO_UID`` are set by sudo even under env_reset.  The
+    passwd lookup and UID comparison prevent a caller from substituting another
+    user identity through inherited environment variables.
+    """
+    user = os.environ.get("SUDO_USER", "")
+    uid_text = os.environ.get("SUDO_UID", "")
+    if not user or not uid_text or user == "root":
+        raise ValueError("controlled wrapper requires a sudo-invoking user")
+    try:
+        uid = int(uid_text)
+    except ValueError as exc:
+        raise ValueError("invalid sudo invoking user identity") from exc
+    if uid < MIN_INVOKING_UID:
+        raise ValueError("system users cannot invoke the controlled wrapper")
+    try:
+        record = _passwd_record(user)
+    except KeyError as exc:
+        raise ValueError("sudo invoking user has no passwd record") from exc
+    if record.pw_uid != uid:
+        raise ValueError("sudo invoking user identity mismatch")
+    posix_home = PurePosixPath(record.pw_dir)
+    if not posix_home.is_absolute() or posix_home == PurePosixPath(posix_home.anchor):
+        raise ValueError("sudo invoking user has an unsafe home directory")
+    return user, Path(record.pw_dir) / "firmware-lab"
 
 
 def sha256(path: Path) -> str:
@@ -224,13 +258,15 @@ def terminate_group(process: subprocess.Popen) -> None:
         process.kill()
 
 
-def validate_firmware_copy(value: str) -> Path:
+def validate_firmware_copy(value: str,
+                           firmware_root: Path | None = None) -> Path:
     raw = Path(value)
     if raw.is_symlink() or not raw.is_file():
         raise ValueError("firmware input must be a regular controller copy")
     path = raw.resolve(strict=True)
     parts = path.parts
-    if not path.is_relative_to(FIRMWARE_ROOT):
+    allowed_root = firmware_root if firmware_root is not None else invoking_user()[1]
+    if not path.is_relative_to(allowed_root):
         raise ValueError("firmware copy is outside firmware-lab")
     if "triage-work" not in parts or "firmae" not in parts:
         raise ValueError("firmware copy is outside a Firmae triage work tree")
@@ -239,8 +275,11 @@ def validate_firmware_copy(value: str) -> Path:
     return path
 
 
-def firmae_environment() -> dict[str, str]:
+def firmae_environment(
+    tap_user: str | None = None,
+) -> dict[str, str]:
     """Return the minimal environment expected by FirmAE's analysis scripts."""
+    user = tap_user if tap_user is not None else invoking_user()[0]
     return {
         "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "HOME": "/root",
@@ -249,12 +288,12 @@ def firmae_environment() -> dict[str, str]:
         # invoking user with ``sudo tunctl ... -u ${USER}``.  The controlled
         # sudo boundary resets environment variables, so provide the fixed
         # allowed user instead of forwarding caller-controlled values.
-        "USER": ALLOWED_USER,
+        "USER": user,
     }
 
 
 def execute_firmae(mode: str, brand: str, firmware: Path,
-                   work: Path) -> tuple[int, bytes, bytes, bool, bool, float]:
+                   work: Path, tap_user: str) -> tuple[int, bytes, bytes, bool, bool, float]:
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="firmae-controller-") as temporary:
         stdout_path = Path(temporary) / "stdout.bin"
@@ -271,7 +310,7 @@ def execute_firmae(mode: str, brand: str, firmware: Path,
                     stdin=subprocess.DEVNULL,
                     stdout=stdout,
                     stderr=stderr,
-                    env=firmae_environment(),
+                    env=firmae_environment(tap_user),
                     start_new_session=True,
                 )
                 while process.poll() is None:
@@ -391,6 +430,10 @@ def build_report(mode_name: str, brand: str, firmware: Path,
 def main(argv: list[str]) -> int:
     if not is_root():
         return fail("controlled wrapper must run as root", 2)
+    try:
+        tap_user, firmware_root = invoking_user()
+    except ValueError as exc:
+        return fail(str(exc), 2)
     if len(argv) != 3:
         return fail("expected exactly: -c|-a BRAND FIRMWARE_COPY", 2)
     mode, brand, firmware_value = argv
@@ -399,7 +442,7 @@ def main(argv: list[str]) -> int:
     if brand != ALLOWED_BRAND:
         return fail("unsupported brand for controlled wrapper", 2)
     try:
-        firmware = validate_firmware_copy(firmware_value)
+        firmware = validate_firmware_copy(firmware_value, firmware_root)
     except (OSError, ValueError) as exc:
         return fail(str(exc), 2)
     if not FIRMAE_RUN.is_file() or not os.access(FIRMAE_RUN, os.X_OK):
@@ -408,7 +451,7 @@ def main(argv: list[str]) -> int:
     before_sha256 = sha256(firmware)
     before_ids = scratch_ids()
     returncode, stdout, stderr, timed_out, output_limited, duration = \
-        execute_firmae(mode, brand, firmware, firmware.parent)
+        execute_firmae(mode, brand, firmware, firmware.parent, tap_user)
     try:
         unchanged = sha256(firmware) == before_sha256
     except OSError:

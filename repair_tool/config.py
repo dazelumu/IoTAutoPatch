@@ -13,6 +13,7 @@ class RepairError(Exception):
     def __init__(self, status: str, message: str):
         super().__init__(message)
         self.status = status
+        self.details = {}
 
 
 DEFAULTS = {
@@ -31,18 +32,22 @@ DEFAULTS = {
                                                 "required": False},
                "greenhouse": {"enabled": False, "executable": None,
                               "work_root": None, "timeout_seconds": 3600,
-                              "required": False}},
+                              "required": False},
+               "firmwell": {"enabled": False, "executable": None,
+                            "work_root": None, "timeout_seconds": 7200,
+                            "required": False}},
     "build": {"mode": "auto", "command": None, "timeout_seconds": 180, "jobs": 2},
     "model": {"provider": "openai_compatible", "base_url": None, "name": None,
               "api_key": None, "api_key_env": "REPAIR_API_KEY", "request_timeout_seconds": 120,
               "max_output_tokens": 8192, "retries": 2, "stream": False,
-              "total_timeout_seconds": 600, "reasoning_effort": None},
+              "total_timeout_seconds": 1200, "reasoning_effort": None},
     "repair": {"max_rounds": 5, "max_changed_lines": 200, "context_max_bytes": 65536,
                # Firmware-only efficiency controls live in the software-level
                # repair section so one installation can tune them without
                # putting provider/runtime policy into every case file.  Source
                # mode deliberately ignores all firmware_* keys.
-               "firmware_max_rounds": 3,
+               "firmware_max_rounds": 5,
+               "firmware_test_max_attempts": 6,
                "firmware_localize_queries": 16,
                "firmware_relocalize_queries": 16,
                "firmware_query_batch_size": 4,
@@ -51,19 +56,27 @@ DEFAULTS = {
                "firmware_decisive_site_discoveries": 2,
                "firmware_pagination_queries": 8,
                 "firmware_runtime_sink_probe_limit": 3,
+                "firmware_source_boundary_probe_enabled": True,
+                "firmware_source_boundary_probe_limit": 4,
+                "firmware_multi_site_max_actions": 4,
+                "firmware_source_boundary_infra_retry": 1,
+                 "firmware_patch_site_hit_gate": True,
+                 "firmware_patch_site_probe_limit": 2,
                "firmware_length_differential": False,
                "firmware_length_probe_limit": 8,
                "firmware_localize_timeout_seconds": 1800,
                "firmware_relocalize_timeout_seconds": 900,
                "firmware_repair_timeout_seconds": 600,
                "firmware_query_max_output_tokens": 32768,
-               "firmware_poc_reasoning_effort": "low",
-              "firmware_test_reasoning_effort": "low",
-              "firmware_repair_reasoning_effort": "low",
-               "firmware_query_reasoning_effort": "low",
-               "firmware_length_recovery_reasoning_effort": "low",
+               # ``None`` inherits model.reasoning_effort.  Explicit values
+               # remain useful for per-stage cost policies in an installation.
+               "firmware_poc_reasoning_effort": None,
+              "firmware_test_reasoning_effort": None,
+              "firmware_repair_reasoning_effort": None,
+               "firmware_query_reasoning_effort": None,
+               "firmware_length_recovery_reasoning_effort": None,
                "firmware_registration_max_output_tokens": 8192,
-               "firmware_registration_reasoning_effort": "low",
+               "firmware_registration_reasoning_effort": None,
                "firmware_conclusion_max_output_tokens": 24576,
                "firmware_repair_max_output_tokens": 32768,
                # Compatibility-only: candidate functional verdicts now use
@@ -75,6 +88,9 @@ DEFAULTS = {
     "execution": {"memory_limit_mb": 2048, "max_log_mb": 10},
     "output": {"directory": "./repair-results", "keep_round_projects": True},
 }
+
+SOFTWARE_CONFIG_SECTIONS = ("model", "repair", "validation",
+                            "execution", "build", "triage")
 
 
 def _software_config_path() -> Path | None:
@@ -122,7 +138,24 @@ def _merge_layer(cfg: dict, raw: dict, origin: str, *,
             raise RepairError("preparation_failed",
                               f"Unknown keys in {origin} section {section}: "
                               f"{sorted(unknown, key=str)}")
-        cfg[section].update(values)
+        if section == "triage":
+            _merge_triage_layer(cfg["triage"], values)
+        else:
+            cfg[section].update(values)
+
+
+def _merge_triage_layer(target: dict, overrides: dict) -> None:
+    """Merge triage fields so installation defaults remain fallbacks.
+
+    A case may override only ``triage.output_root`` or one field of one
+    backend without erasing unrelated executable/work-root settings supplied by
+    the software-level configuration.
+    """
+    for key, value in overrides.items():
+        if isinstance(value, dict) and isinstance(target.get(key), dict):
+            _merge_triage_layer(target[key], value)
+        else:
+            target[key] = value
 
 
 def _validate_schema(value: Any, default: Any, label: str) -> None:
@@ -188,7 +221,7 @@ def _resolve_triage_paths(cfg: dict, base: Path) -> None:
         if isinstance(value, str) and value:
             path = Path(value)
             triage[key] = str((path if path.is_absolute() else base / path).resolve())
-    for backend in ("firmae", "greenhouse"):
+    for backend in ("firmae", "greenhouse", "firmwell"):
         values = triage.get(backend)
         if not isinstance(values, dict):
             continue
@@ -216,7 +249,7 @@ def _validate_writable_layout(cfg: dict, *, include_default_triage: bool,
     if isinstance(output_value, str) and output_value:
         path = Path(output_value)
         writable.append((path if path.is_absolute() else base / path).resolve())
-    for backend in ("firmae", "greenhouse"):
+    for backend in ("firmae", "greenhouse", "firmwell"):
         values = triage.get(backend, {})
         if not isinstance(values, dict):
             continue
@@ -253,17 +286,59 @@ def _load_yaml_mapping(path: Path, label: str) -> dict:
     return value
 
 
+def _merge_software_layer(cfg: dict) -> None:
+    """Overlay allowed software-level defaults before case values."""
+    global_path = _software_config_path()
+    if global_path is None:
+        return
+    layer = _load_yaml_mapping(global_path, "software config")
+    triage = layer.get("triage")
+    if isinstance(triage, dict):
+        base = global_path.parent
+
+        def resolve_path(value: Any) -> Any:
+            if not isinstance(value, str) or not value:
+                return value
+            candidate = Path(value)
+            if candidate.is_absolute():
+                return value
+            return str((base / candidate).resolve())
+
+        if triage.get("output_root") is not None:
+            triage["output_root"] = resolve_path(triage.get("output_root"))
+        for backend in ("firmae", "greenhouse", "firmwell"):
+            values = triage.get(backend)
+            if isinstance(values, dict):
+                values["executable"] = resolve_path(values.get("executable"))
+                values["work_root"] = resolve_path(values.get("work_root"))
+    _merge_layer(cfg, layer, str(global_path),
+                 restrict_to=SOFTWARE_CONFIG_SECTIONS)
+
+
+def _changed_values(value: Any, baseline: Any) -> Any:
+    if isinstance(value, dict) and isinstance(baseline, dict):
+        changed = {
+            key: _changed_values(item, baseline.get(key))
+            for key, item in value.items()
+            if key not in baseline or item != baseline.get(key)
+        }
+        return changed
+    return value
+
+
+def case_triage_overrides(cfg: dict) -> dict:
+    """Return only case-defined triage values, not installation defaults."""
+    baseline = copy.deepcopy(DEFAULTS)
+    _merge_software_layer(baseline)
+    return _changed_values(cfg.get("triage", {}), baseline.get("triage", {}))
+
+
 def load_config(path: str | Path) -> dict:
     path = Path(path).resolve()
     raw = _load_yaml_mapping(path, "configuration")
     cfg = copy.deepcopy(DEFAULTS)
     # Layer 1: software-level config.yaml (shared model credentials etc.).
-    global_path = _software_config_path()
-    if global_path is not None:
-        layer = _load_yaml_mapping(global_path, "software config")
-        _merge_layer(cfg, layer, str(global_path),
-                     restrict_to=("model", "repair", "validation",
-                                  "execution", "build"))
+    _merge_software_layer(cfg)
     # Layer 2: the case YAML always wins.
     _merge_layer(cfg, raw, str(path))
     for section, values in cfg.items():
@@ -327,6 +402,7 @@ def load_triage_config(path: str | Path) -> dict:
     path = Path(path).resolve()
     raw = _load_yaml_mapping(path, "configuration")
     cfg = copy.deepcopy(DEFAULTS)
+    _merge_software_layer(cfg)
     _merge_layer(cfg, raw, str(path))
     for section, values in cfg.items():
         _validate_schema(values, DEFAULTS[section], section)
@@ -378,8 +454,33 @@ def load_firmae_execute_config(path: str | Path) -> dict:
     return load_triage_config(path)
 
 
+def load_rehost_execute_config(path: str | Path) -> dict:
+    """Load a generic external-rehost configuration before or after extraction."""
+    path = Path(path).resolve()
+    raw = _load_yaml_mapping(path, "rehost execute configuration")
+    firmware = raw.get("firmware")
+    if isinstance(firmware, dict) and firmware.get("rootfs"):
+        return load_triage_config(path)
+    cfg = copy.deepcopy(DEFAULTS)
+    _merge_software_layer(cfg)
+    _merge_layer(cfg, raw, str(path))
+    for section, values in cfg.items():
+        _validate_schema(values, DEFAULTS[section], section)
+    if cfg["firmware"]["mode"] is not True:
+        raise RepairError("preparation_failed",
+                          "repair triage requires firmware.mode=true")
+    if cfg["project"]["path"] is not None:
+        raise RepairError("preparation_failed", "firmware.mode excludes project.path")
+    if not cfg["triage"]["output_root"]:
+        cfg["triage"]["output_root"] = "triage-results"
+    _resolve_triage_paths(cfg, path.parent)
+    _validate_writable_layout(cfg, include_default_triage=False, base=path.parent)
+    cfg["config_path"] = str(path)
+    return cfg
+
+
 def load_intake_config(path: str | Path) -> dict:
-    """Load a FirmAE intake template before a rootfs exists.
+    """Load a generic intake template before a rootfs exists.
 
     Route A deliberately separates intake from triage.  The template describes
     the future firmware case (target, PoC, checks, model policy and triage
@@ -390,12 +491,7 @@ def load_intake_config(path: str | Path) -> dict:
     path = Path(path).resolve()
     raw = _load_yaml_mapping(path, "intake configuration")
     cfg = copy.deepcopy(DEFAULTS)
-    global_path = _software_config_path()
-    if global_path is not None:
-        layer = _load_yaml_mapping(global_path, "software config")
-        _merge_layer(cfg, layer, str(global_path),
-                     restrict_to=("model", "repair", "validation",
-                                  "execution", "build"))
+    _merge_software_layer(cfg)
     _merge_layer(cfg, raw, str(path))
     for section, values in cfg.items():
         _validate_schema(values, DEFAULTS[section], section)
@@ -408,13 +504,9 @@ def load_intake_config(path: str | Path) -> dict:
         profile = resolve_profile(firmware["adapter"])
     except ValueError as exc:
         raise RepairError("preparation_failed", str(exc)) from exc
-    if profile.name != "dlink/dir825b-2.03":
-        raise RepairError("preparation_failed",
-                          "repair intake phase 1 requires profile "
-                          "dlink/dir825b-2.03")
     if firmware["target"] != profile.target:
         raise RepairError("preparation_failed",
-                          f"repair intake phase 1 requires firmware.target={profile.target}")
+                          f"repair intake requires firmware.target={profile.target}")
     if firmware.get("protocol") not in profile.supported_protocols():
         raise RepairError("protocol_unsupported",
                           f"repair intake profile {profile.name} does not support "
@@ -446,10 +538,6 @@ def load_intake_config(path: str | Path) -> dict:
         if not Path(cfg["tests"]["external_path"]).exists():
             raise RepairError("preparation_failed", "External tests path does not exist")
 
-    triage = cfg["triage"]["firmae"]
-    if not triage["enabled"] or not triage["executable"] or not triage["work_root"]:
-        raise RepairError("preparation_failed",
-                          "intake requires triage.firmae enabled/executable/work_root")
     if not cfg["triage"]["output_root"]:
         cfg["triage"]["output_root"] = "triage-results"
     _resolve_triage_paths(cfg, path.parent)

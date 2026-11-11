@@ -1,4 +1,4 @@
-# Project Vuln Repair 架构说明 0.3.1
+# Project Vuln Repair 架构说明 0.3.2
 
 ## 定位
 
@@ -62,7 +62,13 @@ FirmAE 不执行固件 `run` 模式，也不是权威修复运行时。
 
 当前只有 `native-proot-mips32be` 是权威运行时。它创建隔离 user/net/pid/mount namespace，复制固件 root，通过 PRoot/QEMU 启动 rc 和目标，暴露 admin RPC socket 与私有 HTTP 隧道，并记录目标退出与 supervisor 事件。
 
-FirmAE 与 Greenhouse 是诊断后端。它们可以提供事实，但当前不能授权 `validated_candidate`。
+FirmAE、Greenhouse 与 Firmwell 是诊断后端。它们可以提供事实，但当前不能授权 `validated_candidate`。rehost 选择器固定按 FirmAE → Greenhouse → Firmwell 尝试；FirmAE 需要报告确认可启动，Greenhouse 需要显式 `results.rehost: success`，Firmwell 需要官方导出成功标记和结果目录。每个失败尝试记录状态、run ID、输出目录和失败原因；三者失败后才进入新 profile/适配流程。后端执行配置默认来自软件级 `config.yaml`，案例按字段覆盖且未写字段继承全局默认；生成 case 只持久化案例显式覆盖项，不快照全局配置。
+Greenhouse wrapper 固定调用官方评估镜像 `/gh/run.sh`，使用 `pipefail` 保留 Python 退出码，并只在官方结果目录成功导出时报告 rehost success。
+Firmwell wrapper 采用“显式导出成功标记 + 导出目录”的成功契约，保留官方清理阶段非零退出作为证据。`repair rehost` 把固定级联、后端 intake 和 doctor 连接为一条准备链；模型修复仍由显式 `repair run` 触发。Greenhouse/Firmwell 的 minimal `fs` 会先复制为私有 rootfs、规范化绝对 guest 符号链接、扫描安全边界并清单化 rehost 注入文件；当前 rehost 注入清单上限为 4096 条。
+
+### 修复规划升级方向
+
+当前权威工作流仍以 leaf / wrapper / 受控 in-place 为主。`docs/REPAIR_PLANNING.md` 定义下一阶段的 Source–Copy–Sink–Capacity 图、Repair IR v2 和 property probe：修复搜索从 crash 附近的可重定向地址扩展到输入边界、协议 driver、共享 sink、容量和生命周期层。Phase 1 的 `scripts/repair_planning_replay.py` 只读回放历史 run，用于先证明策略分类和失败模式，不改变线上流程。
 
 ### 架构
 
@@ -70,10 +76,11 @@ FirmAE 与 Greenhouse 是诊断后端。它们可以提供事实，但当前不�
 
 ### 协议
 
-当前注册两个封闭协议：
+当前注册三个封闭协议：
 
 - `http-ascii-get-head-port80`：有界 ASCII GET/HEAD，无请求体，已有 CVE-2025-6291 真实修复闭环证据。
 - `http-ascii-auth-form-multi-step-port80`：有界 ASCII GET/POST、表单编码、有限 Cookie/字段捕获和多步认证，已有 CVE-2024-57595 真实修复闭环证据。
+- `http-ascii-hnap-soapaction-port80`：仅允许 `POST /HNAP1`、有界 ASCII `SOAPAction` 和有界合法 XML body，已有 CVE-2024-27683 真实修复闭环证据。
 
 该协议固定 `application/x-www-form-urlencoded` 表单、有限 Cookie 捕获/重放、声明式隐藏字段捕获和多步请求。POST 表单由驱动统一 URL 编码并计算 `Content-Length`；模型和 operator 都不能提供原始 body、任意 header 或网络脚本。多步执行器只捕获显式声明的 HTML input 字段和 Set-Cookie，后续请求只能引用这些已捕获值。
 
@@ -89,7 +96,7 @@ FirmAE 与 Greenhouse 是诊断后端。它们可以提供事实，但当前不�
 - 定位查询是中性且只读的；
 - 诊断是不可信事实，永远不会变成权威答案；
 - 查询预算和阶段截止时间由本地执行；
-- 未完成生成 POST 不重放；
+- 未完成生成 POST 不重放；固件流式 SSE chunk JSON 损坏是有界例外，仅在保存传输证据后同参数重试一次；
 - 截断输出使用有界恢复；
 - 修复提案必须引用已接受证据和已注册位点；
 - 每个定位/重定位会话都要求新鲜注册。
@@ -151,14 +158,14 @@ Greenhouse 与额外架构属于后续扩展路径。不能只因为文件名或
 - **P5 漏洞类型扩展：** 从栈溢出类内存破坏扩展到堆破坏、UAF、格式化字符串、整数溢出和注入类缺陷；
 - **P6 批量评测：** 用成功、失败、成本和人工干预指标度量真实通用化程度。
 
-当前真实闭环证据来自同一 DIR-825 B 2.03 / MIPS32 big-endian / `sbin/httpd` 样本：CVE-2025-6291 栈溢出与 CVE-2024-57595 命令注入。完整矩阵见 [SUPPORTED_FIRMWARE.md](SUPPORTED_FIRMWARE.md)。以上演进项都不能把这两个样本的历史结果当作通用能力完成证明。
+当前真实闭环证据来自三个 DIR-825 固件构建的 MIPS32 big-endian / `sbin/httpd` 样本，以及一个 GO-RT AC750 的 `htdocs/cgibin` HNAP 样本：DIR-825 B 2.03 的 CVE-2025-6291 栈溢出与 CVE-2024-57595 命令注入、DIR-825 B1 2.09EU 的 CVE-2025-10666 长值状态污染/渲染栈溢出，和 GO-RT AC750 的 CVE-2024-27683 长 `SOAPAction` 栈溢出。完整矩阵见 [SUPPORTED_FIRMWARE.md](SUPPORTED_FIRMWARE.md)。以上演进项不能把四个样本的历史结果当作通用能力完成证明。
 
 ## 当前限制
 
 - 权威运行时和架构仍各只有一个；协议已有 GET/HEAD 与受限表单 POST/多步两个注册项，且均已具备各自声明场景内的真实闭环证据。
-- profile 注册表当前只有 DIR-825 B 2.03；BootPlan 可报告未来架构候选，但不改变该封闭边界。
-- 已验证固件工作仍限定 DIR-825 B 2.03、MIPS32 big-endian/o32 和 `sbin/httpd`；漏洞类型覆盖 CVE-2025-6291 栈溢出与 CVE-2024-57595 命令注入，均为单设备样本。
+- profile 注册表当前只有 DIR-825 rehost 适配；BootPlan 可报告未来架构候选，但不改变该封闭边界。
+- 已验证固件工作仍限定 DIR-825 B 2.03 / B1 2.09EU、MIPS32 big-endian/o32 和 `sbin/httpd`；漏洞类型覆盖栈溢出、命令注入和长值状态污染/渲染崩溃，仍为同型号家族内样本。
 - FirmAE 只承担 analysis/intake。
-- Greenhouse 真实 CLI 兼容性未验证。
+- Greenhouse/Firmwell 已在 DIR-825 B 2.03 样本上完成 diagnostic-only rehost 冒烟；其导出 `fs` 已接入自动 intake，且两条真实成功报告都能生成 doctor ready 的权威 case。其他固件、品牌、架构和 Greenhouse/Firmwell 产物的真实模型修复闭环仍未验证。
 - 不声称物理硬件验证。
 - 不支持任意 HTTP header/body、HTTPS、非 80 端口、multipart、文件上传和原始 TCP/UDP。

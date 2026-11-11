@@ -1,6 +1,6 @@
 """Validation and normalization for external firmware diagnostic reports.
 
-External FirmAE/Greenhouse reports are untrusted diagnostic input.  This module
+External FirmAE/Greenhouse/Firmwell reports are untrusted diagnostic input.  This module
 converts a bounded set of structured fields into ``diagnostic-record-v1``; it
 never executes commands found in a report and never promotes a suggestion to a
 patch site.
@@ -21,9 +21,11 @@ from ..storage import sha
 DIAGNOSTIC_RECORD_SCHEMA = "diagnostic-record-v1"
 FIRMAE_REPORT_SCHEMA = "firmae-report-v1"
 GREENHOUSE_REPORT_SCHEMA = "greenhouse-report-v1"
+FIRMWELL_REPORT_SCHEMA = "firmwell-report-v1"
 
-BACKENDS = {"firmae", "greenhouse"}
-REPORT_SCHEMAS = {FIRMAE_REPORT_SCHEMA, GREENHOUSE_REPORT_SCHEMA}
+BACKENDS = {"firmae", "greenhouse", "firmwell"}
+REPORT_SCHEMAS = {FIRMAE_REPORT_SCHEMA, GREENHOUSE_REPORT_SCHEMA,
+                  FIRMWELL_REPORT_SCHEMA}
 MAX_REPORT_BYTES = 10 * 1024 * 1024
 MAX_FACTS_DEPTH = 16
 DIAGNOSTIC_KINDS = {
@@ -469,6 +471,43 @@ def normalize_greenhouse_report(report: Any, source: Path, *,
     return records
 
 
+def normalize_firmwell_report(report: Any, source: Path, *,
+                              source_sha256: str | None = None,
+                              verified_target_sha256: str | None = None) -> list[dict]:
+    """Convert a controller-generated ``firmwell-report-v1`` to records."""
+    report = _report_object(report, FIRMWELL_REPORT_SCHEMA, "Firmwell report")
+    version = _version(report)
+    source_input = _object(report.get("input"), "Firmwell report input")
+    firmware = _optional_hash(source_input.get("firmware_sha256"),
+                              "Firmwell firmware_sha256")
+    observed_at = _text(report.get("observed_at"),
+                        "Firmwell observed_at", maximum=64)
+    results = _object(report.get("results"), "Firmwell results")
+    records = [_record(
+        "boot_observation", observed_at,
+        _binding(firmware=firmware,
+                 verified_target_sha256=verified_target_sha256),
+        {"boot": results.get("boot"), "rehost": results.get("rehost"),
+         "exported": results.get("exported")},
+        "observed", _raw(source, "results", source_sha256=source_sha256),
+        "firmwell", version)]
+    services = report.get("services", [])
+    if not isinstance(services, list):
+        raise RepairError("preparation_failed", "Firmwell services must be a list")
+    for index, service in enumerate(services):
+        service = _object(service, f"Firmwell service {index}")
+        records.append(_record(
+            "service_observation", observed_at,
+            _binding(firmware=firmware,
+                     verified_target_sha256=verified_target_sha256),
+            {"path": service.get("path"), "protocol": service.get("protocol"),
+             "port": service.get("port")},
+            "observed", _raw(source, f"services[{index}]",
+                              source_sha256=source_sha256),
+            "firmwell", version))
+    return records
+
+
 def normalize_report(report: Any, source: Path, *,
                      source_sha256: str | None = None,
                      verified_target_sha256: str | None = None) -> list[dict]:
@@ -481,6 +520,10 @@ def normalize_report(report: Any, source: Path, *,
         return normalize_greenhouse_report(report, source,
                                            source_sha256=source_sha256,
                                            verified_target_sha256=verified_target_sha256)
+    if schema == FIRMWELL_REPORT_SCHEMA:
+        return normalize_firmwell_report(report, source,
+                                         source_sha256=source_sha256,
+                                         verified_target_sha256=verified_target_sha256)
     raise RepairError("preparation_failed", f"Unsupported diagnostic report schema: {schema}")
 
 

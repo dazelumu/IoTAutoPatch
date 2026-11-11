@@ -32,9 +32,14 @@ def test_mips32be_capability_report_is_explicit() -> None:
             "abi": "o32",
         },
         "repair": {
-            "call_sequences": ["lw $t9; nop; jalr $t9; delay"],
+            "call_sequences": [
+                "lw $t9; nop; jalr $t9; delay",
+                "lw $t9; replayable gaps; jalr $t9; delay",
+            ],
             "redirect_encoder": True,
             "redirect_sequence": "lui/ori/jalr/original delay",
+            "split_redirect_sequence": (
+                "replay tail gaps; wrapper; lui/ori/jalr at tail"),
             "implant_region": True,
             "leaf_function_abi": True,
         },

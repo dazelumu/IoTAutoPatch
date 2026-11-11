@@ -19,7 +19,8 @@ from pathlib import Path
 from ..config import RepairError
 from .http_multi_step import validate_marker, validate_steps
 from .protocol import (HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
-                       HTTP_ASCII_GET_HEAD_PORT80, protocol_driver)
+                       HTTP_ASCII_GET_HEAD_PORT80,
+                       HTTP_ASCII_HNAP_SOAPACTION_PORT80, protocol_driver)
 
 PLAN_KEYS = {"analysis", "requests", "confirmations", "confirmation",
              "protocol", "outcome", "marker"}
@@ -30,6 +31,9 @@ NEW_STEP_KEYS = {
 }
 MAX_REQUESTS = 30
 MAX_ANALYSIS_CHARS = 4000
+HNAP_REQUEST_KEYS = {
+    "id", "method", "path", "host", "port", "soap_action", "xml_body", "expect",
+}
 
 
 def plan_prompt(poc_source: str, transport_note: str) -> dict:
@@ -73,10 +77,25 @@ def plan_prompt(poc_source: str, transport_note: str) -> dict:
             "list; omit it unless the PoC establishes that a cookie is really "
             "set. POST form values may be literals or {\"capture\": name}; "
             "only earlier explicitly declared capture_fields and "
-            "capture_cookies may be replayed. "
+            "capture_cookies may be replayed. A long repeated form value must "
+            "never be expanded in the JSON: encode it compactly as "
+            "{\"text\":\"A\",\"count\":4096}, translating a PoC expression "
+            "such as 'A' * 4096 to that object. "
             "expect is response, marker_absent, or marker_created. Include a "
             "pre-trigger control, the exact trigger, and a post-trigger "
             "control; confirmations must reference marker_created trigger ids. "
+            "For a stateful or authenticated crash, use the same multi-step "
+            "protocol with outcome \"fatal_exit\"; include the complete safe "
+            "prefix, the state-writing request, and the final crashing request "
+            "with expect=fatal_exit. "
+            "For GO-RT HNAP, use protocol "
+            "\"http-ascii-hnap-soapaction-port80\" and outcome "
+            "\"fatal_exit\". Requests may contain soap_action and xml_body. "
+            "A long action must use compact repetition: "
+            "{\"prefix\":\"http://purenetworks.com/HNAP1/GetDeviceSettings/\","
+            "\"text\":\"A\",\"count\":4000}; prefix plus repeat must remain "
+            "within 4096 bytes. Include a normal control and a "
+            "long trigger with the same well-formed ASCII xml_body. "
             "Only for a known slow/streaming page, a step may set "
             "accept_timeout=true with explicit statuses and contains; the "
             "declared content must still be observed. "
@@ -98,9 +117,16 @@ def validate_plan(plan) -> dict:
             raise RepairError("model_output_invalid",
                               "GET/HEAD plans do not support side-effect fields")
         return _validate_crash_plan(plan)
+    if protocol == HTTP_ASCII_HNAP_SOAPACTION_PORT80:
+        if outcome != "fatal_exit":
+            raise RepairError("model_output_invalid",
+                              "HNAP plans require outcome fatal_exit")
+        return _validate_hnap_fatal_plan(plan)
     if protocol != HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80:
         raise RepairError("model_output_invalid", "Unsupported reproduction protocol")
     if outcome != "command_injection_marker":
+        if outcome == "fatal_exit":
+            return _validate_fatal_step_plan(plan, protocol)
         raise RepairError("model_output_invalid", "Unsupported reproduction outcome")
     return _validate_marker_plan(plan, protocol)
 
@@ -209,6 +235,119 @@ def _validate_marker_plan(plan: dict, protocol: str) -> dict:
     }
 
 
+def _validate_hnap_fatal_plan(plan: dict) -> dict:
+    allowed = PLAN_KEYS - {"marker"}
+    if set(plan) - allowed:
+        raise RepairError("model_output_invalid",
+                          f"Unknown plan fields: {sorted(set(plan) - allowed)}")
+    if plan.get("marker") is not None:
+        raise RepairError("model_output_invalid",
+                          "HNAP fatal-exit plans cannot declare a marker")
+    analysis = plan.get("analysis")
+    if not isinstance(analysis, str) or not analysis.strip() \
+            or len(analysis) > MAX_ANALYSIS_CHARS:
+        raise RepairError("model_output_invalid",
+                          "Plan requires an analysis string up to 4000 chars")
+    requests = plan.get("requests")
+    if not isinstance(requests, list) or not 2 <= len(requests) <= MAX_REQUESTS:
+        raise RepairError("model_output_invalid",
+                          "HNAP plans require a control and trigger request")
+    driver = protocol_driver(HTTP_ASCII_HNAP_SOAPACTION_PORT80)
+    ids: set[str] = set()
+    for item in requests:
+        if not isinstance(item, dict) or set(item) - HNAP_REQUEST_KEYS:
+            raise RepairError("model_output_invalid",
+                              "Invalid HNAP request entry")
+        rid = item.get("id")
+        if (not isinstance(rid, str)
+                or not re.fullmatch(r"[a-z0-9_-]{1,32}", rid) or rid in ids):
+            raise RepairError("model_output_invalid",
+                              "HNAP request ids must be unique [a-z0-9_-]{1,32}")
+        ids.add(rid)
+        request = {key: value for key, value in item.items()
+                   if key not in {"id", "expect"}}
+        driver.validate_request(request)
+        if item.get("expect") not in {"response", "fatal_exit"}:
+            raise RepairError("model_output_invalid",
+                              "HNAP expect must be response or fatal_exit")
+    confirmations = plan.get("confirmations")
+    if confirmations is None and "confirmation" in plan:
+        confirmations = [plan["confirmation"]]
+    if (not isinstance(confirmations, list) or not confirmations
+            or not all(isinstance(item, str) for item in confirmations)):
+        raise RepairError("model_output_invalid",
+                          "confirmations must be a nonempty id list")
+    unknown = [item for item in confirmations if item not in ids]
+    if unknown:
+        raise RepairError("model_output_invalid",
+                          f"confirmations reference unknown ids: {unknown}")
+    expectations = {item["id"]: item.get("expect", "response")
+                    for item in requests}
+    invalid = [item for item in confirmations
+               if expectations[item] != "fatal_exit"]
+    if invalid:
+        raise RepairError("model_output_invalid",
+                          "HNAP confirmations must reference fatal_exit requests")
+    if not any(item.get("expect") == "response" for item in requests):
+        raise RepairError("model_output_invalid",
+                          "HNAP plans require a normal control request")
+    return {
+        "analysis": analysis,
+        "protocol": HTTP_ASCII_HNAP_SOAPACTION_PORT80,
+        "outcome": "fatal_exit",
+        "requests": requests,
+        "confirmations": confirmations,
+    }
+
+
+def _validate_fatal_step_plan(plan: dict, protocol: str) -> dict:
+    """Validate a stateful HTTP scenario whose confirmed step crashes."""
+    allowed = PLAN_KEYS - {"marker"}
+    if set(plan) - allowed:
+        raise RepairError("model_output_invalid",
+                          f"Unknown plan fields: {sorted(set(plan) - allowed)}")
+    if plan.get("marker") is not None:
+        raise RepairError("model_output_invalid",
+                          "Fatal-exit plans cannot declare a marker")
+    analysis = plan.get("analysis")
+    if not isinstance(analysis, str) or not analysis.strip() \
+            or len(analysis) > MAX_ANALYSIS_CHARS:
+        raise RepairError("model_output_invalid",
+                          "Plan requires an analysis string up to 4000 chars")
+    requests = plan.get("requests")
+    if not isinstance(requests, list) or not 1 <= len(requests) <= MAX_REQUESTS:
+        raise RepairError("model_output_invalid",
+                          f"Plan requires 1..{MAX_REQUESTS} requests")
+    clean_steps = validate_steps(requests, protocol=protocol)
+    ids = [item["id"] for item in clean_steps]
+    confirmations = plan.get("confirmations")
+    if confirmations is None and "confirmation" in plan:
+        confirmations = [plan["confirmation"]]
+    if (not isinstance(confirmations, list) or not confirmations
+            or not all(isinstance(item, str) for item in confirmations)):
+        raise RepairError("model_output_invalid",
+                          "confirmations must be a nonempty id list")
+    unknown = [item for item in confirmations if item not in ids]
+    if unknown:
+        raise RepairError("model_output_invalid",
+                          f"confirmations reference unknown ids: {unknown}")
+    expectations = {item["id"]: item.get("expect", "response")
+                    for item in clean_steps}
+    invalid = [item for item in confirmations
+               if expectations[item] != "fatal_exit"]
+    if invalid:
+        raise RepairError("model_output_invalid",
+                          "Fatal-exit confirmations must reference fatal_exit steps: "
+                          f"{invalid}")
+    return {
+        "analysis": analysis,
+        "protocol": protocol,
+        "outcome": "fatal_exit",
+        "requests": clean_steps,
+        "confirmations": confirmations,
+    }
+
+
 def load_plan(path: Path) -> dict:
     return validate_plan(json.loads(Path(path).read_text(encoding="utf-8")))
 
@@ -216,8 +355,9 @@ def load_plan(path: Path) -> dict:
 def transport_note() -> str:
     return ("HTTP/1.1 requests are delivered verbatim through the session's "
             "private Unix-socket tunnel to the rehosted service (default HTTP "
-            "port). Registered protocols are ASCII GET/HEAD and bounded ASCII "
-            "GET/HEAD/POST form-plus-cookie multi-step HTTP. Responses are "
+            "port). Registered protocols are ASCII GET/HEAD, bounded ASCII "
+            "GET/HEAD/POST form-plus-cookie multi-step HTTP, and bounded HNAP "
+            "SOAPAction plus XML. Responses are "
             "observed as raw bytes; abnormal termination "
             "of the target process is observed from kernel-backed exit "
             "records bound to the registered instance pid/sha256.")

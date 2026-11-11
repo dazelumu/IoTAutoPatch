@@ -251,6 +251,7 @@ class EvidenceSession:
         self.candidate_sha256 = candidate_sha256
         self.diagnostics = diagnostics
         self._answer_cache: dict[str, dict] = {}
+        self._log_origin = "model"
         if candidate_analysis is not None and not candidate_sha256:
             from ..storage import sha
             self.candidate_sha256 = sha(candidate_analysis.path)
@@ -269,7 +270,9 @@ class EvidenceSession:
                 stream.write(json.dumps(record) + "\n")
 
     def _log(self, query: dict, answer: dict, *, target_kind: str = "baseline",
-             target_sha256: str | None = None):
+             target_sha256: str | None = None,
+             origin: str | None = None):
+        origin = origin or self._log_origin
         if target_sha256 is None:
             target_sha256 = (self.candidate_sha256
                              if target_kind == "candidate"
@@ -287,15 +290,23 @@ class EvidenceSession:
         self.queries.append(record)
         self.answers.append({"query": query, "answer": answer,
                              "target_kind": target_kind,
-                             "target_sha256": target_sha256})
+                             "target_sha256": target_sha256,
+                             "origin": origin})
         self.used += answer_bytes
-        evidence_kind = ("candidate_model_query" if target_kind == "candidate"
-                         else "model_query")
+        evidence_kind = (
+            "candidate_controller_query"
+            if target_kind == "candidate" and origin == "controller" else
+            "controller_query" if origin == "controller" else
+            "candidate_model_query" if target_kind == "candidate" else
+            "model_query")
         diagnostic_query = isinstance(answer.get("op"), str) and answer["op"].startswith(
             "diagnostic_")
         annotation = ("model-issued read-only external diagnostic query"
+                      if diagnostic_query and origin == "model" else
+                      "controller-issued read-only external diagnostic query"
                       if diagnostic_query else
-                      "model-issued bounded ELF query")
+                      "model-issued bounded ELF query" if origin == "model" else
+                      "controller-issued bounded heuristic ELF query")
         diagnostic_fields = ({
             "untrusted_external_diagnostic_fact": True,
             "authoritative": False,
@@ -401,7 +412,8 @@ class EvidenceSession:
         try:
             allowed = {"op", "evidence", "site", "address", "function", "around",
                        "offset", "size", "contains", "limit", "text",
-                       "id", "backend", "kind", "binding"}
+                        "id", "backend", "kind", "binding", "field",
+                        "max_instructions"}
             if not isinstance(query, dict) or set(query) - allowed:
                 raise RepairError("model_output_invalid", "Malformed query object")
             handlers = {
@@ -415,6 +427,10 @@ class EvidenceSession:
                 "data_table_context": self._data_table_context,
                 "containing_function": self._containing_function,
                 "function_calls": self._function_calls,
+                "call_arguments": self._call_arguments,
+                "request_source_dataflow": self._request_source_dataflow,
+                "argument_flow": self._argument_flow,
+                "inline_copy_sequence": self._inline_copy_sequence,
                 "indirect_calls": self._indirect_calls,
                 "callers": self._callers,
                 "elf_bytes": self._elf_bytes,
@@ -433,6 +449,28 @@ class EvidenceSession:
             self._log_failure(query, exc, target_kind=target_kind,
                               target_sha256=target_sha)
             raise
+
+    def controller_seed(self, query: dict) -> dict:
+        """Run one deterministic read-only seed and label its provenance."""
+        op = query.get("op") if isinstance(query, dict) else None
+        handlers = {
+            "ascii_search": self._ascii_search,
+            "data_references": self._data_references,
+            "containing_function": self._containing_function,
+            "function_calls": self._function_calls,
+            "call_arguments": self._call_arguments,
+            "request_source_dataflow": self._request_source_dataflow,
+            "argument_flow": self._argument_flow,
+            "inline_copy_sequence": self._inline_copy_sequence,
+        }
+        handler = handlers.get(op)
+        if handler is None:
+            raise ValueError("unsupported controller seed query")
+        self._log_origin = "controller"
+        try:
+            return handler(query)
+        finally:
+            self._log_origin = "model"
 
     def _address_from_query(self, query: dict) -> int:
         for key in ("address", "site", "function"):
@@ -891,6 +929,112 @@ class EvidenceSession:
         self._log(query, answer)
         return answer
 
+    def _call_arguments(self, query: dict) -> dict:
+        if set(query) - {"op", "site", "address", "call"}:
+            raise RepairError(
+                "model_output_invalid",
+                "call_arguments accepts exactly one call address")
+        site = self._address_from_query(query)
+        try:
+            answer = self.analysis.call_arguments(site)
+        except ValueError as exc:
+            raise RepairError("model_output_invalid", str(exc)) from exc
+        self._log(query, answer)
+        return answer
+
+    def _request_source_dataflow(self, query: dict) -> dict:
+        if set(query) - {"op", "text", "field"}:
+            raise RepairError(
+                "model_output_invalid",
+                "request_source_dataflow accepts one request field name")
+        field = query.get("field", query.get("text"))
+        if not isinstance(field, str):
+            raise RepairError("model_output_invalid",
+                              "request_source_dataflow field must be text")
+        try:
+            answer = self.analysis.request_source_dataflow(field)
+        except ValueError as exc:
+            raise RepairError("model_output_invalid", str(exc)) from exc
+        answer = {"op": "request_source_dataflow", **answer}
+        self._log(query, answer)
+        return answer
+
+    def _argument_flow(self, query: dict) -> dict:
+        if set(query) - {"op", "address", "site", "call", "field",
+                         "max_instructions"}:
+            raise RepairError(
+                "model_output_invalid",
+                "argument_flow accepts one call address, one request field, "
+                "and optional max_instructions")
+        target = self._address_from_query(query)
+        field = query.get("field")
+        if not isinstance(field, str) or not field:
+            raise RepairError("model_output_invalid",
+                              "argument_flow field must be non-empty text")
+        maximum = query.get("max_instructions", 120)
+        try:
+            answer = self.analysis.argument_flow(
+                target, field, max_instructions=maximum)
+        except ValueError as exc:
+            raise RepairError("model_output_invalid", str(exc)) from exc
+
+        def annotate(value):
+            if isinstance(value, list):
+                return [annotate(item) for item in value]
+            if not isinstance(value, dict):
+                return value
+            result = {key: annotate(item) for key, item in value.items()}
+            for key in ("site", "vaddr", "target", "start", "end",
+                        "call_vaddr", "return_vaddr", "source_vaddr",
+                        "store_vaddr", "load_vaddr", "move_vaddr"):
+                if type(result.get(key)) is int:
+                    result[f"{key}_hex"] = _hex_address(result[key])
+            return result
+
+        answer = {
+            "op": "argument_flow", "address": target,
+            "address_hex": _hex_address(target), "field": field,
+            "max_instructions": maximum, **annotate(answer),
+        }
+        self._log(query, answer)
+        return answer
+
+    def _inline_copy_sequence(self, query: dict) -> dict:
+        if set(query) - {"op", "address", "site", "function",
+                         "max_instructions"}:
+            raise RepairError(
+                "model_output_invalid",
+                "inline_copy_sequence accepts one address and optional "
+                "max_instructions")
+        target = self._address_from_query(query)
+        maximum = query.get("max_instructions", 120)
+        try:
+            answer = self.analysis.inline_copy_sequence(
+                target, max_instructions=maximum)
+        except ValueError as exc:
+            raise RepairError("model_output_invalid", str(exc)) from exc
+
+        def annotate(value):
+            if isinstance(value, list):
+                return [annotate(item) for item in value]
+            if not isinstance(value, dict):
+                return value
+            result = {key: annotate(item) for key, item in value.items()}
+            for key in ("vaddr", "target", "start", "end", "load_vaddr",
+                        "store_vaddr", "source_vaddr", "move_vaddr"):
+                if type(result.get(key)) is int:
+                    result[f"{key}_hex"] = _hex_address(result[key])
+            return result
+
+        answer = {
+            "op": "inline_copy_sequence", "address": target,
+            "address_hex": _hex_address(target),
+            "max_instructions": maximum,
+            **annotate(answer),
+        }
+        self._log(query, answer)
+        return answer
+
     def _data_table_context(self, query: dict) -> dict:
         if set(query) - {"op", "address", "site", "function"}:
             raise RepairError(
@@ -1090,6 +1234,24 @@ class EvidenceSession:
              "fields": ["address", "contains?", "offset>=0", "limit<=100"],
              "meaning": ("paged direct and resolved indirect calls in the "
                          "function containing one address")},
+            {"op": "call_arguments", "fields": ["address|site|call"],
+             "meaning": ("bounded static o32 argument origins at one "
+                         "model-selected call; unknown origins are explicit")},
+            {"op": "request_source_dataflow", "fields": ["text|field"],
+             "meaning": ("bounded provenance for one confirmed request field; "
+                         "distinguishes the original input-lookup return from "
+                         "derived pointers such as strrchr(input, '/')")},
+            {"op": "argument_flow",
+             "fields": ["address|site|call", "field", "max_instructions<=256"],
+             "meaning": ("read-only ownership, helper, and capacity facts for "
+                         "one model-selected call; normalization is never "
+                         "automatically authorized")},
+            {"op": "inline_copy_sequence",
+             "fields": ["address", "max_instructions<=256"],
+             "meaning": ("bounded loads/stores, loop backedges, internal "
+                         "branches and direct helpers in a function; inline "
+                         "stores are evidence only; direct JAL entries are "
+                         "patch sites when redirectable is true")},
             {"op": "indirect_calls",
              "fields": ["contains", "offset>=0", "limit<=100"],
              "meaning": ("resolved indirect calls; canonical entries are "
@@ -1100,7 +1262,8 @@ class EvidenceSession:
             {"op": "elf_bytes", "fields": ["address|evidence", "offset", "size<=4096"],
              "meaning": "file-backed bytes at a model-provided or cited address"},
             {"op": "register_patch_site", "fields": ["address"],
-             "meaning": "verify and cite a model-selected 16-byte indirect call site"}]
+             "meaning": ("verify and cite a model-selected call site; use the "
+                         "entry vaddr for indirect calls or direct JAL")}]
         if include_diagnostics:
             vocabulary.extend([
                 {"op": "diagnostic_list",
@@ -1129,7 +1292,8 @@ class EvidenceSession:
     def compact_query(query: dict) -> dict:
         allowed = ("op", "address", "site", "function", "around",
                    "offset", "size", "limit", "contains", "text", "evidence",
-                   "id", "backend", "kind", "binding")
+                   "id", "backend", "kind", "binding", "call",
+                   "field", "max_instructions")
         return {key: query[key] for key in allowed if key in query}
 
     @staticmethod
@@ -1169,7 +1333,8 @@ class EvidenceSession:
         if op in {"symbols", "ascii_search", "indirect_calls", "callers",
                   "data_references", "data_table_context", "function_calls"}:
             compact = {key: answer[key] for key in
-                       ("op", "contains", "text", "address", "offset", "total")
+                       ("op", "contains", "text", "address", "offset", "total",
+                        "returned", "next_offset", "truncated")
                        if key in answer}
             result_key = {"symbols": "symbols", "ascii_search": "matches",
                       "indirect_calls": "calls",
@@ -1182,7 +1347,26 @@ class EvidenceSession:
                 kept = []
                 size = len(json.dumps(compact, ensure_ascii=False,
                                       separators=(",", ":")))
-                for item in items[:MAX_HISTORICAL_QUERY_ITEMS]:
+                def call_priority(item: dict) -> int:
+                    if not isinstance(item, dict):
+                        return 1
+                    if item.get("kind") == "direct_jal":
+                        return 0 if item.get("redirectable") is True else 1
+                    callee = str(item.get("callee") or "").lower()
+                    if item.get("redirectable") is True and callee in {
+                            "strcpy", "strncpy", "sprintf", "snprintf",
+                            "vsprintf", "vsnprintf", "memcpy", "memmove",
+                            "strlen", "getenv", "get_cgi", "websGetVar",
+                            "httpGetEnv", "nvram_set", "bcm_nvram_set",
+                            "atvsvc_set"}:
+                        return 0
+                    return 1
+
+                candidates = sorted(enumerate(items), key=lambda pair: (
+                    call_priority(pair[1])
+                    if op == "function_calls" and isinstance(pair[1], dict)
+                    else 1, pair[0]))
+                for _index, item in candidates[:MAX_HISTORICAL_QUERY_ITEMS]:
                     item_size = len(json.dumps(item, ensure_ascii=False,
                                                separators=(",", ":"))) + 1
                     if size + item_size > MAX_HISTORICAL_QUERY_ANSWER_BYTES:
@@ -1195,6 +1379,60 @@ class EvidenceSession:
         if op in {"elf_bytes", "candidate_elf_bytes"}:
             return {"op": op, "address": answer.get("address"),
                     "size": answer.get("size"), "truncated": True}
+        if op == "call_arguments":
+            arguments = answer.get("arguments")
+            return {
+                "op": op,
+                "site": answer.get("site"),
+                "site_hex": answer.get("site_hex"),
+                "callee": answer.get("callee"),
+                "arguments": arguments if isinstance(arguments, list) else [],
+                "truncated": True,
+            }
+        if op == "request_source_dataflow":
+            compact = {
+                "op": op, "field": answer.get("field"),
+                "decision": answer.get("decision"),
+                "warnings": answer.get("warnings"),
+                "truncated": True,
+            }
+            for key in ("literal_matches", "input_lookups",
+                        "direct_source_consumers", "derived_source_consumers",
+                        "candidate_source_normalizers"):
+                items = answer.get(key)
+                if isinstance(items, list):
+                    compact[key] = items[:MAX_HISTORICAL_QUERY_ITEMS // 2]
+            return compact
+        if op == "argument_flow":
+            return {
+                "op": op,
+                "address": answer.get("address"),
+                "address_hex": answer.get("address_hex"),
+                "field": answer.get("field"),
+                "call_sequence": answer.get("call_sequence"),
+                "callee": answer.get("callee"),
+                "request_source_decision": answer.get(
+                    "request_source_decision"),
+                "request_source_warnings": answer.get(
+                    "request_source_warnings"),
+                "normalization": answer.get("normalization"),
+                "capacity": answer.get("capacity"),
+                "truncated": True,
+            }
+        if op == "inline_copy_sequence":
+            return {
+                "op": op,
+                "address": answer.get("address"),
+                "address_hex": answer.get("address_hex"),
+                "function": answer.get("function"),
+                "window": answer.get("window"),
+                "store_count": len(answer.get("stores", [])),
+                "candidate_sequence_count": len(
+                    answer.get("candidate_sequences", [])),
+                "direct_helper_count": len(answer.get("direct_helpers", [])),
+                "loop_backedge_count": len(answer.get("loop_backedges", [])),
+                "truncated": True,
+            }
         if op == "diagnostic_list":
             records = answer.get("records")
             compact = {"op": op, "offset": answer.get("offset"),
@@ -1247,6 +1485,10 @@ class EvidenceSession:
         allowed = {"elf_info", "elf_bytes", "symbols", "disassemble", "ascii_search",
                    "data_references", "data_table_context",
                    "containing_function", "function_calls",
+                   "call_arguments",
+                   "request_source_dataflow",
+                   "argument_flow",
+                   "inline_copy_sequence",
                    "indirect_calls", "callers",
                    "candidate_elf_info", "candidate_disassemble",
                    "candidate_elf_bytes", "register_patch_site",
@@ -1281,6 +1523,19 @@ class EvidenceSession:
         def is_registration(item: dict) -> bool:
             return item.get("query", {}).get("op") == "register_patch_site"
 
+        def is_durable_evidence(item: dict) -> bool:
+            answer = item.get("answer", {})
+            query = item.get("query", {})
+            if not isinstance(answer, dict) or not isinstance(query, dict):
+                return False
+            if answer.get("op") == "function_calls":
+                return any(
+                    isinstance(call, dict)
+                    and call.get("kind") == "direct_jal"
+                    and call.get("redirectable") is True
+                    for call in answer.get("calls", []))
+            return answer.get("op") == "inline_copy_sequence"
+
         # Registration records are the model's own durable conclusions.  Drop
         # older ordinary facts first so a long investigation cannot erase them.
         while len(result) > max_entries:
@@ -1298,6 +1553,7 @@ class EvidenceSession:
         while encoded_size() > max_bytes and len(result) > 1:
             removable = next((index for index, item in enumerate(result)
                               if not is_registration(item)
+                              and not is_durable_evidence(item)
                               and index != len(result) - 1), None)
             if removable is None:
                 removable = next((index for index, item in enumerate(result)

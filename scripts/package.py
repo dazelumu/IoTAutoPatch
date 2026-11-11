@@ -19,8 +19,8 @@ def collect_files(root: Path) -> list[Path]:
     for path in sorted((root / "cases").rglob("*")):
         if not path.is_file() or "archive" in path.relative_to(root / "cases").parts:
             continue
-        if path.suffix in {".md", ".py", ".c"} or path.name.endswith(".example.yaml") \
-                or (path.parent.name == "results" and path.suffix == ".json"):
+        if path.suffix in {".md", ".py", ".c", ".json"} \
+                or path.name.endswith(".example.yaml"):
             files.append(path)
     for directory in ("repair_tool", "tests", "scripts"):
         for pattern in ("*.py", "*.sh"):

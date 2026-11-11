@@ -164,6 +164,219 @@ def test_stream_assembly_and_limits(tmp_path, monkeypatch, mode):
         thread.join(timeout=2)
 
 
+@pytest.mark.parametrize("outcome", ["recovers", "fails_again"])
+def test_firmware_malformed_stream_gets_one_controlled_retry(
+        tmp_path, monkeypatch, outcome):
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            requests.append(json.loads(
+                self.rfile.read(int(self.headers["Content-Length"]))))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+
+            def emit(delta, finish=None, usage=None):
+                data = {"model": "glm-test", "choices": [{
+                    "index": 0, "delta": delta, "finish_reason": finish}]}
+                if usage:
+                    data["usage"] = usage
+                self.wfile.write(
+                    ("data: " + json.dumps(data, ensure_ascii=False)
+                     + "\n\n").encode())
+                self.wfile.flush()
+
+            try:
+                emit({"reasoning_content": "long private reasoning"})
+                if len(requests) == 1 or outcome == "fails_again":
+                    emit({"content": '{"diagnosis":"partial-'})
+                    self.wfile.write(b"data: not-json\n\n")
+                    self.wfile.flush()
+                else:
+                    emit({"content": '{"diagnosis":"ok-after-retry"}'},
+                         "stop", {"total_tokens": 21})
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    cfg = copy.deepcopy(DEFAULTS)
+    cfg["firmware"]["mode"] = True
+    cfg["model"].update({
+        "base_url": f"http://127.0.0.1:{server.server_port}/v1",
+        "name": "glm-test", "stream": True, "retries": 0,
+        "reasoning_effort": "high", "total_timeout_seconds": 6,
+        "request_timeout_seconds": 3,
+    })
+    cfg["project"]["path"], cfg["poc"]["path"] = "project", "poc"
+    monkeypatch.setenv("REPAIR_API_KEY", "test-secret")
+    client = ModelClient(cfg, tmp_path)
+    try:
+        if outcome == "recovers":
+            assert client.ask("localize", {}, tmp_path / "call") == {
+                "diagnosis": "ok-after-retry"}
+            assert client.calls[-1]["attempts"] == 2
+        else:
+            with pytest.raises(RepairError, match="transport retry ineligible"):
+                client.ask("localize", {}, tmp_path / "call")
+        assert len(requests) == 2
+        assert all(request["reasoning_effort"] == "high"
+                   and request["stream"] is True for request in requests)
+        failure = tmp_path / "call" / "transport-failure-1"
+        partial = json.loads(
+            (failure / "partial-response.json").read_text(encoding="utf-8"))
+        retry = json.loads(
+            (failure / "stream-retry.json").read_text(encoding="utf-8"))
+        assert partial["connected"] is True
+        assert partial["complete"] is False
+        assert partial["finish_reason"] is None
+        assert partial["worker_stopped"] is True
+        assert partial["received_bytes"] > 0
+        assert retry == {
+            "attempt": 1,
+            "retry_number": 1,
+            "reason": "malformed_sse_json",
+            "received_bytes": partial["received_bytes"],
+            "reasoning_chars": partial["reasoning_chars"],
+            "answer_chars": partial["answer_chars"],
+            "complete": False,
+            "finish_reason": None,
+            "worker_stopped": True,
+        }
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+@pytest.mark.parametrize("stage", ["poc-analysis", "localize", "generate-tests"])
+def test_firmware_unterminated_stream_gets_one_idempotent_recovery(
+        tmp_path, monkeypatch, stage):
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            requests.append(json.loads(
+                self.rfile.read(int(self.headers["Content-Length"]))))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+
+            def emit(delta, finish=None):
+                data = {"model": "glm-test", "choices": [{
+                    "index": 0, "delta": delta, "finish_reason": finish}]}
+                self.wfile.write(
+                    ("data: " + json.dumps(data, ensure_ascii=False)
+                     + "\n\n").encode())
+                self.wfile.flush()
+
+            try:
+                emit({"reasoning_content": "partial investigation"})
+                emit({"content": '{"diagnosis":"partial-'})
+                if len(requests) == 1:
+                    # A clean EOF before [DONE] and without finish_reason:
+                    # exactly the GLM transport shape seen in the real run.
+                    return
+                emit({"content": '{"diagnosis":"ok-after-stream-recovery"}'},
+                     "stop")
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    cfg = copy.deepcopy(DEFAULTS)
+    cfg["firmware"]["mode"] = True
+    cfg["model"].update({
+        "base_url": f"http://127.0.0.1:{server.server_port}/v1",
+        "name": "glm-test", "stream": True, "retries": 0,
+        "total_timeout_seconds": 6, "request_timeout_seconds": 3,
+    })
+    cfg["project"]["path"], cfg["poc"]["path"] = "project", "poc"
+    monkeypatch.setenv("REPAIR_API_KEY", "test-secret")
+    client = ModelClient(cfg, tmp_path)
+    try:
+        assert client.ask(stage, {}, tmp_path / "call") == {
+            "diagnosis": "ok-after-stream-recovery"}
+        assert len(requests) == 2
+        assert requests[0] == requests[1]
+        failure = tmp_path / "call" / "transport-failure-1"
+        retry = json.loads(
+            (failure / "stream-retry.json").read_text(encoding="utf-8"))
+        partial = json.loads(
+            (failure / "partial-response.json").read_text(encoding="utf-8"))
+        assert retry["reason"] == "end_without_finish_reason"
+        assert retry["stage"] == stage
+        assert retry["received_bytes"] == partial["received_bytes"] > 0
+        assert partial["worker_stopped"] is True
+        assert partial["finish_reason"] is None
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_firmware_unterminated_stream_never_replays_repair_generation(
+        tmp_path, monkeypatch):
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            requests.append(json.loads(
+                self.rfile.read(int(self.headers["Content-Length"]))))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            try:
+                payload = {"model": "glm-test", "choices": [{
+                    "index": 0, "delta": {"content": '{"edits":'},
+                    "finish_reason": None}]}
+                self.wfile.write(
+                    ("data: " + json.dumps(payload) + "\n\n").encode())
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    cfg = copy.deepcopy(DEFAULTS)
+    cfg["firmware"]["mode"] = True
+    cfg["model"].update({
+        "base_url": f"http://127.0.0.1:{server.server_port}/v1",
+        "name": "glm-test", "stream": True, "retries": 0,
+        "total_timeout_seconds": 4, "request_timeout_seconds": 2,
+    })
+    cfg["project"]["path"], cfg["poc"]["path"] = "project", "poc"
+    monkeypatch.setenv("REPAIR_API_KEY", "test-secret")
+    client = ModelClient(cfg, tmp_path)
+    try:
+        with pytest.raises(RepairError,
+                           match="generation request was not replayed") as caught:
+            client.ask("repair", {}, tmp_path / "call")
+        assert caught.value.status == "infrastructure_failed"
+        assert len(requests) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
 def test_timeout_never_replays_non_idempotent_generation(tmp_path, monkeypatch):
     calls = []
 
