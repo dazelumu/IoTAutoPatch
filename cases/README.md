@@ -24,7 +24,14 @@
 | [dlink/dir825b-2.03/cve-2024-57595/](dlink/dir825b-2.03/cve-2024-57595/README.md) | D-Link DIR-825 B 2.03 / CVE-2024-57595 | `validated` | 0.3.0 真实模型定位 + wrapper 修复达到 `validated_candidate`，独立 verify 为 `verified_with_cleanup_warnings` |
 | [dlink/dir825b1-2.09eu/cve-2025-10666/](dlink/dir825b1-2.09eu/cve-2025-10666/README.md) | D-Link DIR-825 B1 2.09EU / CVE-2025-10666 | `validated` | 0.3.2 定位 `0x00410618` 状态写入点并用 wrapper 阻断异常 `countdown_time`，独立 verify 为 `verified_with_cleanup_warnings` |
 | [dlink/go-rt-ac750-a1-1.01b03/cve-2024-27683/](dlink/go-rt-ac750-a1-1.01b03/cve-2024-27683/README.md) | D-Link GO-RT-AC750 A1 1.01b03 / CVE-2024-27683 | `validated` | 0.3.2 在 `0x00411f8c` 的 HNAP 输入返回边界生成 `return_normalization`，3/3 测试通过，独立 verify 为 `verified` |
-
+| [dlink/dap-1620-a1-1.03b08/cve-2025-2621/](dlink/dap-1620-a1-1.03b08/cve-2025-2621/README.md) | D-Link DAP-1620 A1 1.03b08 / CVE-2025-2621 | `validated` | 0.3.2 自动接入 MIPS32LE `sbin/lighttpd`，`0x00412814` wrapper 修复通过，独立 verify 为 `verified` |
+| [dlink/dap-1620-a1-1.03b08/cve-2025-2620/](dlink/dap-1620-a1-1.03b08/cve-2025-2620/README.md) | D-Link DAP-1620 A1 1.03b08 / CVE-2025-2620 | `validated` | 0.3.2 FirmAE 接入 lighttpd 加载的 DSO，`0x00002364` PIC wrapper 修复通过，独立 verify 为 `verified` |
+| [dlink/dcs-5020l-a1-1.15b12/cve-2019-10999/](dlink/dcs-5020l-a1-1.15b12/cve-2019-10999/README.md) | D-Link DCS-5020L A1 1.15b12 / CVE-2019-10999 | `validated` | 0.3.3 FirmAE 接入 `bin/alphapd`，`0x00444538` 16 字节栈槽 wrapper 修复通过，独立 verify 为 `verified` |
+| [dlink/dcs-960l-a1-1.09b02/cve-2024-44589/](dlink/dcs-960l-a1-1.09b02/cve-2024-44589/README.md) | D-Link DCS-960L A1 1.09b02 / CVE-2024-44589 | `validated` | 0.3.3 FirmAE 接入 `hnap_service`，`0x00404154` 32,596 字节栈缓冲区 wrapper 修复通过，独立 verify 为 `verified` |
+| [dlink/dcs-960l-a1-1.09b02/cve-2024-48168/](dlink/dcs-960l-a1-1.09b02/cve-2024-48168/README.md) | D-Link DCS-960L A1 1.09b02 / CVE-2024-48168 | `validated` | 同固件、同 ELF 的 HNAP `soap:Body` 子元素名 `strcpy` 栈溢出；`0x00402324` 跨调用者 716 字节栈容量 wrapper 修复通过，独立 verify 为 `verified` |
+| [dlink/dir-865l-a1-1.00b24/cve-2018-6530/](dlink/dir-865l-a1-1.00b24/cve-2018-6530/README.md) | D-Link DIR-865L A1 1.00B24 / CVE-2018-6530 | `validated` | 0.3.3 FirmAE 接入 49152 端口 SOAP CGI `htdocs/cgibin`，`0x00416208` `system` 调用前检查 `sprintf` 拼好的完整命令串；独立 verify 为 `verified` |
+| [dlink/dcs-935l-a1-1.10b01/cve-2026-13545/](dlink/dcs-935l-a1-1.10b01/cve-2026-13545/README.md) | D-Link DCS-935L A1 1.10B01 / CVE-2026-13545 | `validated` | 0.3.3 FirmAE 接入 per-request CGI `setconf.cgi`（httpd 内置 `runcgi` 前缀表，无设备专属 profile），`0x00400f10` `popen` 调用前检查 `sprintf` 拼好的完整命令串；第二个命令注入闭环，独立 verify 为 `verified` |
+| [dlink/dir-1960-a1-1.11b03/cve-2022-31414/](dlink/dir-1960-a1-1.11b03/cve-2022-31414/README.md) | D-Link DIR-1960 A1 1.11B03 / CVE-2022-31414 | `poc-validated` | 0.3.3 `shrs` 自动提取和 MIPS32LE rehost 已打通；200 字节 PoC 返回 `fatal_exit`，基线检查通过，真实 run 在首次 `localize` 被智谱 `HTTP 429` 额度错误阻断 |
 ## 案例卡写作规范
 
 每个案例至少说明：

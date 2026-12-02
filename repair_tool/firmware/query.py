@@ -412,7 +412,7 @@ class EvidenceSession:
         try:
             allowed = {"op", "evidence", "site", "address", "function", "around",
                        "offset", "size", "contains", "limit", "text",
-                        "id", "backend", "kind", "binding", "field",
+                        "id", "backend", "kind", "binding", "field", "call",
                         "max_instructions"}
             if not isinstance(query, dict) or set(query) - allowed:
                 raise RepairError("model_output_invalid", "Malformed query object")
@@ -485,6 +485,68 @@ class EvidenceSession:
                 return value
         raise RepairError("model_output_invalid",
                           "Query needs a positive 4-byte-aligned address")
+
+    def _call_address_from_query(self, query: dict) -> int:
+        """Resolve a model-selected call and forgive off-by-one slot picks.
+
+        The query vocabulary documents ``address|site|call`` for call-shaped
+        queries.  A model that has just read a disassembly window often names
+        the ``jalr`` or its delay slot instead of the initial ``lw $t9``
+        instruction.  Both unambiguously denote the same call, so resolve them
+        to the indexed call start instead of rejecting a correct question.
+        """
+        raw: object = None
+        for key in ("call", "address", "site"):
+            candidate = query.get(key)
+            value: object = None
+            if type(candidate) is int:
+                value = candidate
+            elif isinstance(candidate, str) and re.fullmatch(
+                    r"0x[0-9a-fA-F]+", candidate):
+                value = int(candidate, 16)
+            if type(value) is int and value > 0 and value % 4 == 0:
+                raw = value
+                break
+        if raw is None:
+            raise RepairError("model_output_invalid",
+                              "Query needs a positive 4-byte-aligned "
+                              "call address")
+        address = int(raw)
+        resolver = getattr(self.analysis, "indirect_call_at", None)
+        if not callable(resolver):
+            # Backends without an indirect-call index cannot normalize slot
+            # picks; keep the model's address verbatim.
+            return address
+        # Fast path: the model used the indexed call start itself.
+        try:
+            return int(resolver(address)["vaddr"])
+        except (ValueError, KeyError, TypeError, IndexError):
+            pass
+        # The jalr and its delay slot both name the same call.  Only accept a
+        # shifted pick when the shifted address is itself the indexed start of
+        # a call, so an unrelated address is never silently reinterpreted.
+        for delta in (-4, -8, -12, -16):
+            shifted = address + delta
+            if shifted <= 0 or shifted % 4:
+                continue
+            try:
+                candidate = resolver(shifted)
+            except (ValueError, KeyError, TypeError, IndexError):
+                continue
+            jalr_vaddr = candidate.get("jalr_vaddr")
+            redirect_vaddr = candidate.get("redirect_vaddr")
+            # canonical_16_byte records expose redirect_vaddr == vaddr and no
+            # jalr_vaddr; the jalr sits at vaddr + 8.  split records expose
+            # both.  Accept the jalr, its delay slot, and the split redirect
+            # window start as names for the same call.
+            canonical_jalr = (
+                candidate.get("sequence") == "canonical_16_byte"
+                and redirect_vaddr in (address - 8, address - 12))
+            if jalr_vaddr in (address, address - 4) \
+                    or redirect_vaddr in (address, address - 4) \
+                    or canonical_jalr:
+                return int(candidate["vaddr"])
+        return address
 
     @staticmethod
     def _summary_text(value: Any, maximum: int = 120) -> str | None:
@@ -632,11 +694,12 @@ class EvidenceSession:
         entry = self.analysis.elf.header["e_entry"]
         segments = [dict(segment, vaddr_hex=_hex_address(segment["vaddr"]))
                     for segment in self.analysis.load_segments()]
+        endianness = "little" if self.analysis.elf.little_endian else "big"
         answer = {"op": "elf_info",
                   "entry": entry,
                   "entry_hex": _hex_address(entry),
                   "elf_class": 32,
-                  "endianness": "big",
+                  "endianness": endianness,
                   "machine": "MIPS",
                   "load_segments": segments}
         self._log(query, answer)
@@ -676,11 +739,13 @@ class EvidenceSession:
         entry = self.candidate_analysis.elf.header["e_entry"]
         segments = [dict(segment, vaddr_hex=_hex_address(segment["vaddr"]))
                     for segment in self.candidate_analysis.load_segments()]
+        endianness = ("little" if self.candidate_analysis.elf.little_endian
+                      else "big")
         answer = {"op": "candidate_elf_info",
                   "entry": entry,
                   "entry_hex": _hex_address(entry),
                   "elf_class": 32,
-                  "endianness": "big",
+                  "endianness": endianness,
                   "machine": "MIPS",
                   "load_segments": segments}
         self._log(query, answer, target_kind="candidate",
@@ -934,7 +999,7 @@ class EvidenceSession:
             raise RepairError(
                 "model_output_invalid",
                 "call_arguments accepts exactly one call address")
-        site = self._address_from_query(query)
+        site = self._call_address_from_query(query)
         try:
             answer = self.analysis.call_arguments(site)
         except ValueError as exc:
@@ -966,7 +1031,7 @@ class EvidenceSession:
                 "model_output_invalid",
                 "argument_flow accepts one call address, one request field, "
                 "and optional max_instructions")
-        target = self._address_from_query(query)
+        target = self._call_address_from_query(query)
         field = query.get("field")
         if not isinstance(field, str) or not field:
             raise RepairError("model_output_invalid",
@@ -1349,18 +1414,17 @@ class EvidenceSession:
                                       separators=(",", ":")))
                 def call_priority(item: dict) -> int:
                     if not isinstance(item, dict):
-                        return 1
+                        return 2
                     if item.get("kind") == "direct_jal":
                         return 0 if item.get("redirectable") is True else 1
-                    callee = str(item.get("callee") or "").lower()
-                    if item.get("redirectable") is True and callee in {
-                            "strcpy", "strncpy", "sprintf", "snprintf",
-                            "vsprintf", "vsnprintf", "memcpy", "memmove",
-                            "strlen", "getenv", "get_cgi", "websGetVar",
-                            "httpGetEnv", "nvram_set", "bcm_nvram_set",
-                            "atvsvc_set"}:
-                        return 0
-                    return 1
+                    # Protocol/input helper names are firmware-specific;
+                    # keep every redirectable call ahead of non-redirectable
+                    # ones so an unfamiliar lookup such as an XML field
+                    # getter is not dropped purely for its name, while a
+                    # redirectable direct JAL keeps its original top rank.
+                    if item.get("redirectable") is True:
+                        return 1
+                    return 2
 
                 candidates = sorted(enumerate(items), key=lambda pair: (
                     call_priority(pair[1])
@@ -1398,16 +1462,23 @@ class EvidenceSession:
             }
             for key in ("literal_matches", "input_lookups",
                         "direct_source_consumers", "derived_source_consumers",
-                        "candidate_source_normalizers"):
+                        "candidate_source_normalizers", "functions",
+                        "unknown_redirectable_consumers"):
                 items = answer.get(key)
                 if isinstance(items, list):
                     compact[key] = items[:MAX_HISTORICAL_QUERY_ITEMS // 2]
             return compact
         if op == "argument_flow":
-            return {
+            # Keep every fact that a later controller gate or the repair
+            # proposal depends on.  The ledger stores this compact form, and
+            # the semantic-rejection gate reads ``arguments`` and
+            # ``wrapper_guard_evidence`` from the ledger entry; dropping them
+            # here silently disabled the same-site wrapper fallback.
+            compact = {
                 "op": op,
                 "address": answer.get("address"),
                 "address_hex": answer.get("address_hex"),
+                "site": answer.get("site"),
                 "field": answer.get("field"),
                 "call_sequence": answer.get("call_sequence"),
                 "callee": answer.get("callee"),
@@ -1415,10 +1486,36 @@ class EvidenceSession:
                     "request_source_decision"),
                 "request_source_warnings": answer.get(
                     "request_source_warnings"),
+                "input_lookup_sites": answer.get("input_lookup_sites"),
+                "input_lookup_sites_hex": answer.get(
+                    "input_lookup_sites_hex"),
+                "arguments": answer.get("arguments"),
                 "normalization": answer.get("normalization"),
                 "capacity": answer.get("capacity"),
+                "wrapper_guard_evidence": answer.get(
+                    "wrapper_guard_evidence"),
                 "truncated": True,
             }
+            # Argument trees can carry a long nested provenance chain.  Bound
+            # each argument to its classification and its direct origin so the
+            # compact entry stays small without losing the gate facts.
+            arguments = compact["arguments"]
+            if isinstance(arguments, list):
+                bounded = []
+                for argument in arguments:
+                    if not isinstance(argument, dict):
+                        continue
+                    item = {key: argument.get(key) for key in (
+                        "register", "name", "kind", "request_source_class",
+                        "offset", "base_register", "ascii", "value")}
+                    if item["kind"] == "callee_return":
+                        item["callee"] = argument.get("callee")
+                    item["request_source_argument"] = {
+                        key: (argument.get("request_source_argument") or {})
+                        .get(key) for key in ("kind", "callee", "name")}
+                    bounded.append(item)
+                compact["arguments"] = bounded
+            return compact
         if op == "inline_copy_sequence":
             return {
                 "op": op,

@@ -284,6 +284,8 @@ def test_rehost_cli_chains_cascade_intake_and_doctor(
                         lambda path: {"firmware": {"adapter": "dir825"}})
     monkeypatch.setattr("repair_tool.config.load_config",
                         lambda path: {"firmware": {"mode": True}})
+    monkeypatch.setattr("repair_tool.config.load_config",
+                        lambda path: {"firmware": {"mode": True}})
     monkeypatch.setattr("repair_tool.firmware.case.firmware_doctor",
                         lambda cfg: {"status": "ready"})
     monkeypatch.setattr(triage, "run_auto_rehost_workflow", fake_workflow)
@@ -331,6 +333,62 @@ def test_rehost_cli_reports_adaptation_required(
     report = json.loads(capsys.readouterr().out)
     assert report["status"] == "adaptation_required"
     assert report["failures"] == failures
+
+
+def test_rehost_cli_persists_doctor_exception(
+        tmp_path, monkeypatch, capsys) -> None:
+    from repair_tool.firmware import triage
+
+    monkeypatch.setenv("REPAIR_GLOBAL_CONFIG", "")
+    firmware = tmp_path / "firmware.bin"
+    firmware.write_bytes(b"firmware image")
+    generated_case = tmp_path / "generated-case" / "case.generated.yaml"
+    monkeypatch.setattr("repair_tool.config.load_intake_config",
+                        lambda path: {"firmware": {"adapter": "dir825"}})
+    monkeypatch.setattr("repair_tool.config.load_config",
+                        lambda path: {"firmware": {"mode": True}})
+    monkeypatch.setattr(
+        triage, "run_auto_rehost_workflow",
+        lambda *args, **kwargs: {
+            "schema": "auto-rehost-workflow-v1", "status": "intake_ready",
+            "generated_case": str(generated_case),
+            "output": str(tmp_path / "generated-case"),
+        })
+    monkeypatch.setattr(
+        "repair_tool.firmware.case.firmware_doctor",
+        lambda cfg: (_ for _ in ()).throw(RuntimeError("doctor crashed")))
+
+    assert main([
+        "rehost", "--config", str(tmp_path / "intake.yaml"),
+        "--firmware", str(firmware),
+        "--output-root", str(tmp_path / "generated-case"),
+    ]) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "doctor_not_ready"
+    assert report["doctor"]["error"] == "RuntimeError: doctor crashed"
+    artifact = tmp_path / "generated-case" / "auto-rehost-workflow.json"
+    assert json.loads(artifact.read_text(encoding="utf-8")) == report
+
+
+def test_rehost_cli_requires_explicit_brand_for_auto_adapter(
+        tmp_path, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("REPAIR_GLOBAL_CONFIG", "")
+    firmware = tmp_path / "firmware.bin"
+    firmware.write_bytes(b"firmware image")
+    monkeypatch.setattr("repair_tool.config.load_intake_config",
+                        lambda path: {"firmware": {"adapter": "auto"}})
+
+    assert main([
+        "rehost", "--config", str(tmp_path / "intake.yaml"),
+        "--firmware", str(firmware),
+        "--output-root", str(tmp_path / "generated-case"),
+    ]) == 2
+    report = json.loads(capsys.readouterr().out)
+    error = report
+    assert error["status"] == "preparation_failed"
+    assert "auto rehost requires --brand" in error["error"]
+    artifact = tmp_path / "generated-case" / "auto-rehost-workflow.json"
+    assert json.loads(artifact.read_text(encoding="utf-8")) == report
 
 def test_import_only_rejects_execute_arguments(
         tmp_path, monkeypatch, capsys) -> None:

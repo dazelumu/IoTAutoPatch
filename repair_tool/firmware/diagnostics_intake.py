@@ -22,17 +22,18 @@ DIAGNOSTIC_RECORD_SCHEMA = "diagnostic-record-v1"
 FIRMAE_REPORT_SCHEMA = "firmae-report-v1"
 GREENHOUSE_REPORT_SCHEMA = "greenhouse-report-v1"
 FIRMWELL_REPORT_SCHEMA = "firmwell-report-v1"
+SHRS_REPORT_SCHEMA = "shrs-report-v1"
 
-BACKENDS = {"firmae", "greenhouse", "firmwell"}
+BACKENDS = {"shrs", "firmae", "greenhouse", "firmwell"}
 REPORT_SCHEMAS = {FIRMAE_REPORT_SCHEMA, GREENHOUSE_REPORT_SCHEMA,
-                  FIRMWELL_REPORT_SCHEMA}
+                  FIRMWELL_REPORT_SCHEMA, SHRS_REPORT_SCHEMA}
 MAX_REPORT_BYTES = 10 * 1024 * 1024
 MAX_FACTS_DEPTH = 16
 DIAGNOSTIC_KINDS = {
     "architecture_observation", "service_observation", "boot_observation",
     "request_observation", "crash_context", "crash_cluster",
     "coverage_observation", "static_analysis", "nday_correlation",
-    "external_patch_suggestion", "tool_intervention",
+    "external_patch_suggestion", "tool_intervention", "extraction_evidence",
 }
 CONFIDENCE_LEVELS = {"observed", "derived", "heuristic", "external_claim"}
 BINDING_STATUSES = {"bound", "related", "unbound"}
@@ -508,6 +509,40 @@ def normalize_firmwell_report(report: Any, source: Path, *,
     return records
 
 
+def normalize_shrs_report(report: Any, source: Path, *,
+                          source_sha256: str | None = None) -> list[dict]:
+    """Convert a bounded ``shrs-report-v1`` extraction report to records.
+
+    The local extractor produces no crashes or patch suggestions.  Each unwrap
+    step that carries an integrity check becomes one observed record so the
+    ledger keeps the provenance of the materialized rootfs.
+    """
+    report = _report_object(report, SHRS_REPORT_SCHEMA, "SHRS report")
+    version = _version(report)
+    source_input = _object(report.get("input"), "SHRS report input")
+    firmware = _optional_hash(source_input.get("firmware_sha256"),
+                              "SHRS firmware_sha256")
+    rootfs = _optional_hash(source_input.get("rootfs_sha256"),
+                            "SHRS rootfs_sha256")
+    observed_at = _text(report.get("observed_at"), "SHRS observed_at", maximum=64)
+    records: list[dict] = []
+    steps = report.get("steps", [])
+    if not isinstance(steps, list):
+        raise RepairError("preparation_failed", "SHRS steps must be a list")
+    for index, step in enumerate(steps):
+        if not isinstance(step, dict) or step.get("step") != "decrypt":
+            continue
+        facts = {"checks": step.get("checks", {}),
+                 "length": step.get("length"), "padded": step.get("padded")}
+        records.append(_record(
+            "extraction_evidence", observed_at,
+            _binding(firmware=firmware, rootfs=rootfs),
+            facts, "observed",
+            _raw(source, f"steps[{index}]", source_sha256=source_sha256),
+            "shrs", version))
+    return records
+
+
 def normalize_report(report: Any, source: Path, *,
                      source_sha256: str | None = None,
                      verified_target_sha256: str | None = None) -> list[dict]:
@@ -524,6 +559,8 @@ def normalize_report(report: Any, source: Path, *,
         return normalize_firmwell_report(report, source,
                                          source_sha256=source_sha256,
                                          verified_target_sha256=verified_target_sha256)
+    if schema == SHRS_REPORT_SCHEMA:
+        return normalize_shrs_report(report, source, source_sha256=source_sha256)
     raise RepairError("preparation_failed", f"Unsupported diagnostic report schema: {schema}")
 
 

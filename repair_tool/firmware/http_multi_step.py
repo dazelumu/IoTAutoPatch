@@ -9,6 +9,7 @@ filesystem, or shell access.
 from __future__ import annotations
 
 import json
+import re
 import stat
 from dataclasses import dataclass
 from html.parser import HTMLParser
@@ -21,6 +22,8 @@ from .http import parse_response
 from .rehost import deliver_request
 from .protocol import (FORM_CONTENT_TYPE,
                        HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
+                       HTTP_ASCII_HNAP_SESSION_PORT80,
+                       HTTP_ASCII_SOAP_MULTI_PORT, HNAP_CONTENT_TYPE,
                        MAX_FORM_FIELDS, MAX_FORM_VALUE_BYTES,
                        protocol_driver)
 
@@ -30,6 +33,8 @@ MAX_COOKIE_PAIRS = 16
 MAX_MARKER_PATH_CHARS = 128
 MAX_CONTAINS_BYTES = 4096
 MAX_REPEAT_TEXT_BYTES = 128
+MAX_CAPTURE_XML_TAGS = 8
+MAX_HMAC_TEXT_BYTES = 4096
 COMPLETE_RECEIVE_STATES = frozenset({"eof", "response", "complete", "timeout"})
 
 
@@ -122,6 +127,98 @@ def _expanded_form_value(value: str | dict) -> str:
     return ""
 
 
+_CAPTURE_TOKEN = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]{0,31})\}")
+
+
+def _capture_name(value: object, label: str) -> str:
+    if not isinstance(value, str) or len(value) > 32:
+        raise RepairError("preparation_failed", f"{label} must be a short name")
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,31}", value):
+        raise RepairError("preparation_failed",
+                          f"{label} must match [A-Za-z_][A-Za-z0-9_]{{0,31}}")
+    return value
+
+
+def _hnap_derivations(step: dict,
+                      available: set[str]) -> tuple[list[str], dict | None]:
+    """Validate the HNAP capture/HMAC declarations for one step."""
+    raw_capture = step.get("capture_xml", [])
+    if not isinstance(raw_capture, list) or len(raw_capture) > MAX_CAPTURE_XML_TAGS:
+        raise RepairError("preparation_failed",
+                          f"capture_xml allows up to {MAX_CAPTURE_XML_TAGS} tags")
+    capture_xml = [_capture_name(name, "capture_xml tag") for name in raw_capture]
+    if len(set(capture_xml)) != len(capture_xml):
+        raise RepairError("preparation_failed", "capture_xml tags must be unique")
+    raw = step.get("hmac_md5")
+    if raw is None:
+        return capture_xml, None
+    if not isinstance(raw, dict) or set(raw) != {"key", "text", "into"}:
+        raise RepairError(
+            "preparation_failed",
+            "hmac_md5 requires exactly key/text/into")
+    key = raw["key"]
+    if isinstance(key, dict):
+        if set(key) != {"capture"}:
+            raise RepairError("preparation_failed",
+                              "hmac_md5.key capture form is {'capture': name}")
+        name = _capture_name(key["capture"], "hmac_md5 key capture")
+        if name not in available:
+            raise RepairError(
+                "preparation_failed",
+                f"hmac_md5 key references uncaptured value {name!r}")
+        key_spec = {"capture": name}
+    elif isinstance(key, str) and key:
+        if len(key.encode("utf-8")) > MAX_FORM_VALUE_BYTES:
+            raise RepairError("preparation_failed", "hmac_md5 key is too long")
+        key_spec = key
+    else:
+        raise RepairError("preparation_failed",
+                          "hmac_md5.key must be text or {'capture': name}")
+    text = raw["text"]
+    if not isinstance(text, str) or len(text.encode("utf-8")) > MAX_HMAC_TEXT_BYTES:
+        raise RepairError("preparation_failed", "hmac_md5.text is invalid")
+    for token in _CAPTURE_TOKEN.findall(text):
+        if token not in available:
+            raise RepairError(
+                "preparation_failed",
+                f"hmac_md5.text references uncaptured value {token!r}")
+    into = _capture_name(raw["into"], "hmac_md5 into")
+    if into in available:
+        raise RepairError("preparation_failed",
+                          f"hmac_md5 into redefines captured value {into!r}")
+    return capture_xml, {"key": key_spec, "text": text, "into": into}
+
+
+def _expand_captures(text: str, captures: dict[str, str]) -> str:
+    def replace(match):
+        name = match.group(1)
+        if name not in captures:
+            raise RepairError("preparation_failed",
+                              f"unresolved capture {name!r}")
+        return captures[name]
+    return _CAPTURE_TOKEN.sub(replace, text)
+
+
+def _hmac_md5_hex(key: str, text: str) -> str:
+    import hashlib
+    import hmac as _hmac
+    return _hmac.new(key.encode("utf-8"), text.encode("utf-8"),
+                     hashlib.md5).hexdigest().upper()
+
+
+def _capture_xml_values(body: bytes, names: list[str]) -> dict[str, str]:
+    """Extract at most ``names`` flat XML element texts, bounded."""
+    text = body.decode("utf-8", "replace")
+    found: dict[str, str] = {}
+    for name in names:
+        match = re.search(
+            r"<" + re.escape(name) + r"(?:\s[^>]*)?>(.*?)</"
+            + re.escape(name) + r">", text, re.DOTALL)
+        if match and len(match.group(1)) <= 4096:
+            found[name] = match.group(1).strip()
+    return found
+
+
 def validate_marker(marker: object) -> str:
     if not isinstance(marker, str) or not marker.startswith("/") \
             or len(marker) > MAX_MARKER_PATH_CHARS or "\\" in marker or "\x00" in marker:
@@ -134,10 +231,12 @@ def validate_marker(marker: object) -> str:
 
 
 def validate_steps(steps: object, *, protocol: str) -> list[dict]:
-    if protocol != HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80:
+    if protocol not in {HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
+                        HTTP_ASCII_SOAP_MULTI_PORT,
+                        HTTP_ASCII_HNAP_SESSION_PORT80}:
         raise RepairError(
             "protocol_unsupported",
-            "Multi-step form scenarios require the registered form/auth protocol")
+            "Multi-step scenarios require the registered form/auth or SOAP protocol")
     if not isinstance(steps, list) or not 1 <= len(steps) <= MAX_STEPS:
         raise RepairError("preparation_failed",
                           f"A scenario requires 1..{MAX_STEPS} steps")
@@ -148,7 +247,9 @@ def validate_steps(steps: object, *, protocol: str) -> list[dict]:
     allowed = {
         "id", "method", "path", "host", "port", "referer", "form",
         "content_type", "capture_cookies", "capture_fields", "expect",
-        "statuses", "contains", "accept_timeout",
+        "statuses", "contains", "accept_timeout", "basic_auth",
+        "user_agent", "soap_action", "soap_action_quoted", "xml_body",
+        "capture_xml", "hmac_md5",
     }
     for step in steps:
         if not isinstance(step, dict) or set(step) - allowed:
@@ -170,11 +271,15 @@ def validate_steps(steps: object, *, protocol: str) -> list[dict]:
         captures = {_field_name(name, "Capture field name") for name in capture_names}
         if len(captures) != len(capture_names):
             raise RepairError("preparation_failed", "Capture field names must be unique")
+        hnap = protocol == HTTP_ASCII_HNAP_SESSION_PORT80
+        capture_xml, hmac = _hnap_derivations(
+            step, available_captures) if hnap else ([], None)
         form = {name: _form_value(value, available_captures)
                 for name, value in form_spec.items()}
         request = {
             key: step[key] for key in
-            ("method", "path", "host", "port", "referer", "cookies")
+            ("method", "path", "host", "port", "referer", "cookies",
+             "basic_auth", "user_agent")
             if key in step
         }
         if form:
@@ -183,8 +288,27 @@ def validate_steps(steps: object, *, protocol: str) -> list[dict]:
                 for name, value in form.items()
             }
             request["content_type"] = step.get("content_type", FORM_CONTENT_TYPE)
+        if hnap:
+            request["path"] = step["path"]
+            request["soap_action"] = step.get("soap_action")
+            request["xml_body"] = step.get("xml_body")
+            if step.get("soap_action_quoted") is not None:
+                request["soap_action_quoted"] = step["soap_action_quoted"]
+            if step.get("form"):
+                raise RepairError(
+                    "preparation_failed", "HNAP steps cannot carry a form body")
+        if protocol == HTTP_ASCII_SOAP_MULTI_PORT:
+            request["soap_action"] = step.get("soap_action")
+            request["xml_body"] = step.get("xml_body")
+            if step.get("soap_action_quoted") is not None:
+                request["soap_action_quoted"] = step["soap_action_quoted"]
+            if step.get("form"):
+                raise RepairError(
+                    "preparation_failed", "SOAP steps cannot carry a form body")
         driver.validate_request(request)
-        if step.get("content_type", FORM_CONTENT_TYPE) != FORM_CONTENT_TYPE:
+        if protocol not in {HTTP_ASCII_SOAP_MULTI_PORT,
+                            HTTP_ASCII_HNAP_SESSION_PORT80} and \
+                step.get("content_type", FORM_CONTENT_TYPE) != FORM_CONTENT_TYPE:
             raise RepairError("preparation_failed", "Unsupported form content type")
         if step.get("capture_cookies", False) not in (True, False):
             raise RepairError("preparation_failed", "capture_cookies must be boolean")
@@ -208,20 +332,45 @@ def validate_steps(steps: object, *, protocol: str) -> list[dict]:
             "statuses": _statuses(step.get("statuses")),
             "contains": contains,
             "accept_timeout": accept_timeout,
+            **({"capture_xml": capture_xml} if hnap else {}),
+            **({"hmac_md5": hmac} if hmac else {}),
         })
         available_captures.update(captures)
+        available_captures.update(capture_xml)
+        if hmac:
+            available_captures.add(hmac["into"])
     return clean
 
 
 def _marker_path(session: Path, marker: str) -> Path:
     guest = PurePosixPath(validate_marker(marker))
-    path = session / "rootfs" / Path(*guest.parts[1:])
-    current = session / "rootfs"
+    # Vendor paths such as /var/... are proot bindings onto the session
+    # runtime directory, not part of the rootfs copy.  The supervisor
+    # publishes its guest->host bindings in the session report; resolve
+    # the marker through the longest matching binding and fall back to
+    # the rootfs copy otherwise.
+    root = session / "rootfs"
+    bindings = _guest_path_bindings(session)
+    prefix = "/"
+    text = validate_marker(marker)
+    relative = tuple(part for part in text.split("/") if part)
+    for candidate in sorted((str(item) for item in bindings), key=len, reverse=True):
+        if text == candidate or text.startswith(candidate + "/"):
+            prefix = candidate
+            break
+    if prefix != "/":
+        base = Path(bindings[PurePosixPath(prefix)])
+        relative = tuple(part for part in text[len(prefix):].split("/") if part)
+        path = base.joinpath(*relative)
+        current = base
+    else:
+        path = root.joinpath(*guest.parts[1:])
+        current = root
     try:
         root_mode = current.lstat().st_mode
         if not stat.S_ISDIR(root_mode) or stat.S_ISLNK(root_mode):
             raise OSError("session rootfs is not a directory")
-        for part in guest.parts[1:-1]:
+        for part in relative[:-1]:
             current = current / part
             mode = current.lstat().st_mode
             if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
@@ -230,6 +379,22 @@ def _marker_path(session: Path, marker: str) -> Path:
         raise RepairError("infrastructure_failed",
                           f"Invalid marker path in session: {exc}") from exc
     return path
+
+
+def _guest_path_bindings(session: Path) -> dict[PurePosixPath, str]:
+    try:
+        report = json.loads((session / "report.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    raw = report.get("guest_path_bindings") if isinstance(report, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    bindings: dict[PurePosixPath, str] = {}
+    for guest, host in raw.items():
+        if isinstance(guest, str) and guest.startswith("/") and len(guest) > 1 \
+                and isinstance(host, str) and host.startswith("/"):
+            bindings[PurePosixPath(guest)] = host
+    return bindings
 
 
 def observe_marker(session: Path, marker: str) -> dict:
@@ -334,12 +499,16 @@ def _step_failed(record: dict, reason: str) -> dict:
 def execute_steps(control, steps: object, *, protocol: str,
                   phase: str = "baseline", marker: str | None = None,
                   exit_timeout: float = 10.0,
-                  deadline: float | None = None) -> dict:
+                  deadline: float | None = None,
+                  allow_fatal_exit: bool = False,
+                  final_statuses: list | None = None) -> dict:
     """Execute a bounded scenario and return observation records.
 
     In ``baseline`` phase, a step may expect ``marker_created`` or an
     attributable ``fatal_exit``.  In ``candidate`` and ``fixed`` phases every
-    step must respond; both former side effects must disappear.
+    step must respond; both former side effects must disappear.  Diagnostic
+    probes are the only candidate-phase caller that may opt into an
+    attributable fatal exit when replaying the already-confirmed trigger.
     """
     from .tests import _observe_exits
 
@@ -355,15 +524,36 @@ def execute_steps(control, steps: object, *, protocol: str,
     target_start = control.current_target()
     results: list[dict] = []
     try:
-        for item in clean_steps:
+        for step_index, item in enumerate(clean_steps):
             current = control.current_target()
             if current.get("sha256") != target_start.get("sha256"):
                 raise RepairError("integrity_failed",
                                   "Target bytes changed during HTTP scenario")
-            form = _resolve_form(item.get("form", {}), state)
+            hnap = protocol == HTTP_ASCII_HNAP_SESSION_PORT80
+            hmac = item.get("hmac_md5")
+            if hmac:
+                key = hmac["key"]
+                if isinstance(key, dict):
+                    key = state.captures.get(key["capture"], "")
+                state.captures[hmac["into"]] = _hmac_md5_hex(
+                    key, _expand_captures(hmac["text"], state.captures))
+            form = {} if hnap else _resolve_form(item.get("form", {}), state)
             request = {key: item[key] for key in
-                       ("method", "path", "host", "port", "referer")
+                       ("method", "path", "host", "port", "referer",
+                         "basic_auth", "user_agent", "soap_action",
+                         "soap_action_quoted", "xml_body")
                        if key in item}
+            if hnap:
+                request.pop("referer", None)
+                request.pop("basic_auth", None)
+                request.pop("user_agent", None)
+                request["path"] = item["path"]
+                request["method"] = "POST"
+                if isinstance(request.get("xml_body"), str):
+                    request["xml_body"] = _expand_captures(
+                        request["xml_body"], state.captures)
+                if state.captures.get("HNAP_AUTH"):
+                    request["hnap_auth"] = state.captures["HNAP_AUTH"]
             if form:
                 request["form"] = form
                 request["content_type"] = item.get(
@@ -395,7 +585,7 @@ def execute_steps(control, steps: object, *, protocol: str,
             if new_exits:
                 last_exit = new_exits[-1]
                 attributable = (
-                    phase == "baseline"
+                    (phase == "baseline" or allow_fatal_exit)
                     and item.get("expect") == "fatal_exit"
                     and last_exit.get("pid") == target_start.get("pid")
                     and last_exit.get("sha256") == target_start.get("sha256")
@@ -411,6 +601,9 @@ def execute_steps(control, steps: object, *, protocol: str,
                 break
             statuses = item.get("statuses")
             contains = item.get("contains", "")
+            if statuses is None and final_statuses \
+                    and step_index == len(clean_steps) - 1:
+                statuses = list(final_statuses)
             timeout_accepted = (
                 delivery.get("receive") == "timeout"
                 and item.get("accept_timeout") is True
@@ -448,6 +641,17 @@ def execute_steps(control, steps: object, *, protocol: str,
                     record, "missing_capture_fields:" + ",".join(missing)))
                 break
             state.captures.update(captured)
+            wanted_xml = item.get("capture_xml", [])
+            captured_xml = _capture_xml_values(parsed.body, wanted_xml)
+            missing_xml = [name for name in wanted_xml
+                           if name not in captured_xml]
+            if missing_xml:
+                results.append(_step_failed(
+                    record, "missing_capture_xml:" + ",".join(missing_xml)))
+                break
+            state.captures.update(captured_xml)
+            if captured_xml:
+                record["captured_xml"] = sorted(captured_xml)
             expect = item.get("expect", "response")
             if phase == "baseline" and expect == "marker_created":
                 after = record.get("marker_after", {})
@@ -478,8 +682,11 @@ def execute_steps(control, steps: object, *, protocol: str,
             "target_end": target_end,
             "stable_identity": stable,
             "results": results,
-            "passed": bool(results) and len(results) == len(clean_steps) and stable
-                      and all(item["status"] == "ok" for item in results),
+            "passed": bool(results) and len(results) == len(clean_steps)
+                      and (stable or allow_fatal_exit)
+                      and all(item["status"] in (
+                          "ok", "fault_confirmed" if allow_fatal_exit
+                          else "ok") for item in results),
         }
     finally:
         if marker is not None:

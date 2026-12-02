@@ -19,10 +19,10 @@ sudo apt install -y python3 python3-venv python3-pip build-essential cmake clang
 
 ```bash
 cd /path/to/release-download
-sha256sum -c project-vuln-repair-0.3.2.zip.sha256
+sha256sum -c project-vuln-repair-0.3.3.zip.sha256
 
 mkdir -p ~/tools
-unzip project-vuln-repair-0.3.2.zip -d ~/tools
+unzip project-vuln-repair-0.3.3.zip -d ~/tools
 cd ~/tools/project-vuln-repair
 
 python3 -m venv .venv
@@ -33,7 +33,7 @@ python -m pip check
 python -c 'import repair_tool; print(repair_tool.__version__)'
 ```
 
-版本必须输出 `0.3.2`。安装路径固定为 `~/tools/project-vuln-repair/`；后续升级继续使用这个目录，不要为每个版本新建带版本号的目录。
+版本必须输出 `0.3.3`。安装路径固定为 `~/tools/project-vuln-repair/`；后续升级继续使用这个目录，不要为每个版本新建带版本号的目录。
 
 ## 2. 配置
 
@@ -65,6 +65,12 @@ model:
   retries: 2
 triage:
   output_root: null
+  # 内置的本地提取器，不需要安装任何工具，默认启用。
+  # 它处理 D-Link SHRS 加密镜像（AES-128-CBC -> uImage -> LZMA 内核 -> LZMA initramfs），
+  # 在级联中排在 FirmAE 之前；三个 SHA512 完整性检查全部通过才接受结果。
+  # work_root 省略时自动放在 triage 输出目录的同级。
+  shrs:
+    enabled: true
   firmae:
     enabled: true
     executable: /absolute/path/to/firmae-wrapper
@@ -217,7 +223,7 @@ repair boot-plan \
   --target sbin/httpd
 ```
 
-`targets` 是按静态证据排序的候选目标，`init_candidates` 是 init 线索，`launch_modes` 是待验证策略。输出始终是 `candidate-only`；发现 ARM32 或 MIPS32LE 不表示对应架构后端已注册，更不能启动 `repair run`。
+`targets` 是按静态证据排序的候选目标，`init_candidates` 是 init 线索，`launch_modes` 是待验证策略。输出始终是 `candidate-only`；发现未注册架构不能直接启动 `repair run`。当前已注册架构为 `mips32be` / `mips32le`，但静态发现仍必须经过 auto profile Boot Trial 或既有 profile 校验。
 
 从原始固件执行 rehost 选择。默认顺序固定为 FirmAE → Greenhouse → Firmwell。FirmAE 只在 analysis 报告确认可启动后停止；Greenhouse 只在报告显式给出 `results.rehost: success` 后停止；Firmwell 只在官方输出确认 `export rehosting result success` 且导出结果目录后停止。Firmwell 官方工具在导出成功后的清理阶段可能返回非零码并抛出 `/tmp/fixlog` 目录异常；控制器会保留退出码并记录 `success_despite_nonzero_exit`，但不会把它当作失败重跑。后端未配置、超时、启动失败、报告无效或未确认 rehost 成功时继续尝试下一项。三项都失败时返回 `adaptation_required`，这时再评估是否需要新的 profile/适配：
 
@@ -243,11 +249,13 @@ repair rehost \
   --output-root /path/to/new-generated-case
 ```
 
-`--brand` 和 `--service` 可省略，分别默认取 profile 的 brand 和 target。成功状态为 `ready_for_repair_run`，`generated_case` 指向可复制的 case；接着执行：
+`--brand` 对内置 profile 可省略并默认取 profile 的 brand；`adapter: auto` 必须显式提供 `--brand`，它只是传给 rehost 后端的品牌提示，不是设备 profile。`--service` 可省略，服务提示默认 `sbin/httpd`，但最终目标仍由物化 rootfs 的 BootPlan 和 Boot Trial 决定。成功状态为 `ready_for_repair_run`，`generated_case` 指向可复制的 case；接着执行：
 
 ```bash
 repair run --config /path/to/new-generated-case/case.generated.yaml
 ```
+
+无论成功、后端失败、intake/Boot Trial 失败、准备失败还是 doctor 异常，输出根目录都会保留最终 `auto-rehost-workflow.json`。报告中的 `attempts` 按固定后端顺序记录每次 triage/intake 结果；普通 launcher 异常会记为 `infrastructure_failed` 并继续级联，不会只留下子目录而没有总报告。
 
 ### 后端信息接入差异
 
@@ -382,8 +390,8 @@ python scripts/package.py --check
 输出：
 
 ```text
-dist/project-vuln-repair-0.3.2.zip
-dist/project-vuln-repair-0.3.2.zip.sha256
+dist/project-vuln-repair-0.3.3.zip
+dist/project-vuln-repair-0.3.3.zip.sha256
 ```
 
 发布包只有 `project-vuln-repair/` 一个内层根目录，包含源码、测试、脚本、正式夹具、文档和团队案例说明，不包含本地配置、固件、rootfs、模型响应或历史运行结果。

@@ -57,6 +57,16 @@ def test_firmware_copy_must_be_regular_and_in_firmae_work_tree(
         raise AssertionError("firmware outside firmware-lab was accepted")
 
 
+def test_firmware_copy_accepts_global_rehost_work_tree(tmp_path) -> None:
+    path = tmp_path / "rehost-global-work" / "firmae" / "run" / "firmware.bin"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"firmware")
+
+    result = wrapper.validate_firmware_copy(str(path), tmp_path)
+
+    assert result == path.resolve()
+
+
 def test_invoking_user_is_bound_to_verified_passwd_record(monkeypatch) -> None:
     record = SimpleNamespace(pw_uid=1001, pw_dir="/home/alice")
     monkeypatch.setenv("SUDO_USER", "alice")

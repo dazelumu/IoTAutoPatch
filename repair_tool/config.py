@@ -16,18 +16,27 @@ class RepairError(Exception):
         self.details = {}
 
 
+# Every configured triage backend, in cascade order.  ``shrs`` is the
+# built-in local extractor for SHRS-encrypted images and runs first because
+# it is deterministic, needs no installation and finishes in seconds.
+TRIAGE_BACKENDS = ("shrs", "firmae", "greenhouse", "firmwell")
+
 DEFAULTS = {
     "project": {"path": None},
     "poc": {"path": None, "args": [], "command": None},
     "tests": {"external_path": None, "external_command": None, "project_command": None},
     "firmware": {"mode": False, "rootfs": None, "adapter": "dir825", "target": "sbin/httpd",
+                 "process_target": None, "runtime_state": [],
                  "protocol": "http-ascii-get-head-port80",
                  "poc_request_timeout": 10, "total_timeout_seconds": 1800,
                  "checks": [{"request": {"path": "/"}, "statuses": [200],
                              "contains": ""}],
                  "diagnostics": {"expose_to_model": False, "max_record_bytes": 32768,
                                  "max_page_size": 20, "imports": []}},
-    "triage": {"output_root": None, "firmae": {"enabled": False, "executable": None,
+    "triage": {"output_root": None,
+               # Built-in local extractor: no executable, always available.
+               "shrs": {"enabled": True, "work_root": None, "required": False},
+               "firmae": {"enabled": False, "executable": None,
                                                 "work_root": None, "timeout_seconds": 3600,
                                                 "required": False},
                "greenhouse": {"enabled": False, "executable": None,
@@ -55,13 +64,19 @@ DEFAULTS = {
                "firmware_decisive_site_inspections": 2,
                "firmware_decisive_site_discoveries": 2,
                "firmware_pagination_queries": 8,
-                "firmware_runtime_sink_probe_limit": 3,
+                "firmware_runtime_sink_probe_limit": 6,
+               # Directory holding the patched qemu-user build that emulates
+               # misaligned guest accesses like the Linux kernel.  Unset
+               # means: use ~/tools/qemu-user-unaligned when present, else
+               # the system emulator.
+               # emulator.
+               "firmware_qemu_user_dir": None,
                 "firmware_source_boundary_probe_enabled": True,
                 "firmware_source_boundary_probe_limit": 4,
                 "firmware_multi_site_max_actions": 4,
                 "firmware_source_boundary_infra_retry": 1,
                  "firmware_patch_site_hit_gate": True,
-                 "firmware_patch_site_probe_limit": 2,
+                 "firmware_patch_site_probe_limit": 3,
                "firmware_length_differential": False,
                "firmware_length_probe_limit": 8,
                "firmware_localize_timeout_seconds": 1800,
@@ -221,7 +236,7 @@ def _resolve_triage_paths(cfg: dict, base: Path) -> None:
         if isinstance(value, str) and value:
             path = Path(value)
             triage[key] = str((path if path.is_absolute() else base / path).resolve())
-    for backend in ("firmae", "greenhouse", "firmwell"):
+    for backend in TRIAGE_BACKENDS:
         values = triage.get(backend)
         if not isinstance(values, dict):
             continue
@@ -249,7 +264,7 @@ def _validate_writable_layout(cfg: dict, *, include_default_triage: bool,
     if isinstance(output_value, str) and output_value:
         path = Path(output_value)
         writable.append((path if path.is_absolute() else base / path).resolve())
-    for backend in ("firmae", "greenhouse", "firmwell"):
+    for backend in TRIAGE_BACKENDS:
         values = triage.get(backend, {})
         if not isinstance(values, dict):
             continue
@@ -306,7 +321,7 @@ def _merge_software_layer(cfg: dict) -> None:
 
         if triage.get("output_root") is not None:
             triage["output_root"] = resolve_path(triage.get("output_root"))
-        for backend in ("firmae", "greenhouse", "firmwell"):
+        for backend in TRIAGE_BACKENDS:
             values = triage.get(backend)
             if isinstance(values, dict):
                 values["executable"] = resolve_path(values.get("executable"))
@@ -406,6 +421,8 @@ def load_triage_config(path: str | Path) -> dict:
     _merge_layer(cfg, raw, str(path))
     for section, values in cfg.items():
         _validate_schema(values, DEFAULTS[section], section)
+    if cfg["firmware"].get("adapter") == "auto":
+        cfg["firmware"]["target"] = None
     firmware = cfg["firmware"]
     if firmware["mode"] is not True:
         raise RepairError("preparation_failed",
@@ -420,15 +437,17 @@ def load_triage_config(path: str | Path) -> dict:
         raise RepairError("preparation_failed",
                           f"firmware.rootfs is not a directory: {rootfs}")
     target = firmware.get("target")
-    if not isinstance(target, str) or not target or target.startswith("/") \
-            or ".." in Path(target).parts:
-        raise RepairError("preparation_failed",
-                          "firmware.target must be a rootfs-relative path")
-    target_path = rootfs / target
-    if (not target_path.is_file() or target_path.is_symlink()
-            or not target_path.resolve().is_relative_to(rootfs.resolve())):
-        raise RepairError("preparation_failed",
-                          "firmware.target must be an existing regular file in rootfs")
+    if target is not None:
+        if not isinstance(target, str) or not target \
+                or target.startswith("/") or ".." in Path(target).parts:
+            raise RepairError("preparation_failed",
+                              "firmware.target must be a rootfs-relative path")
+        target_path = rootfs / target
+        if (not target_path.is_file() or target_path.is_symlink()
+                or not target_path.resolve().is_relative_to(rootfs.resolve())):
+            raise RepairError(
+                "preparation_failed",
+                "firmware.target must be an existing regular file in rootfs")
     _resolve_triage_paths(cfg, path.parent)
     _validate_writable_layout(cfg, include_default_triage=True, base=path.parent)
     cfg["config_path"] = str(path)
@@ -500,16 +519,26 @@ def load_intake_config(path: str | Path) -> dict:
     if firmware["mode"] is not True:
         raise RepairError("preparation_failed", "repair intake requires firmware.mode=true")
     from .firmware.profiles.registry import resolve_profile
-    try:
-        profile = resolve_profile(firmware["adapter"])
-    except ValueError as exc:
-        raise RepairError("preparation_failed", str(exc)) from exc
-    if firmware["target"] != profile.target:
-        raise RepairError("preparation_failed",
-                          f"repair intake requires firmware.target={profile.target}")
-    if firmware.get("protocol") not in profile.supported_protocols():
+    if firmware["adapter"] == "auto":
+        if "target" not in (raw.get("firmware") or {}):
+            firmware["target"] = None
+            del firmware["target"]
+        _validate_schema(firmware, DEFAULTS["firmware"], "firmware")
+        profile = None
+        supported_protocols = (firmware["protocol"],)
+    else:
+        try:
+            profile = resolve_profile(firmware["adapter"])
+        except (ValueError, RepairError) as exc:
+            raise RepairError("preparation_failed", str(exc)) from exc
+        if firmware["target"] != profile.target:
+            raise RepairError("preparation_failed",
+                              f"repair intake requires firmware.target={profile.target}")
+        supported_protocols = profile.supported_protocols()
+    if firmware.get("protocol") not in supported_protocols:
         raise RepairError("protocol_unsupported",
-                          f"repair intake profile {profile.name} does not support "
+                          f"repair intake profile "
+                          f"{profile.name if profile is not None else 'auto'} does not support "
                           f"protocol {firmware.get('protocol')!r}")
     if firmware["rootfs"] is not None:
         raise RepairError("preparation_failed",

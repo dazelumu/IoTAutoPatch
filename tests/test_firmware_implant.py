@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import struct
+import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,6 +20,25 @@ from repair_tool.firmware.implant import APPEND_SEGMENT_ALIGNMENT as APPEND_ALIG
 from repair_tool.firmware.propose import (candidate_payload, proposal_prompt,
                                           validate_proposal)
 from repair_tool.firmware import implant as implant_module
+
+
+def test_wrapper_split_gap_replay_preserves_little_endian_words():
+    """A raw little-endian gap byte string is not a big-endian word value."""
+    source = implant_module._wrapper_source(
+        "int repair_entry(void) { return 0; }",
+        "70a0a52478a0c624",
+        byte_order="<",
+    )
+    assert '.word 0x24a5a070' in source
+    assert '.word 0x24c6a078' in source
+
+    big = implant_module._wrapper_source(
+        "int repair_entry(void) { return 0; }",
+        "70a0a524",
+        byte_order=">",
+    )
+    assert '.word 0x70a0a524' in big
+
 
 CALLEE = "concat_impl"
 DIRECT_JAL_ASM = r"""
@@ -367,6 +387,24 @@ def build_runner(workdir: Path) -> Path:
     return binary
 
 
+def build_le_runner(workdir: Path) -> Path:
+    workdir.mkdir(parents=True, exist_ok=True)
+    source = workdir / "runner.s"
+    source.write_text(RUNNER_ASM)
+    binary = workdir / "runner"
+    try:
+        result = subprocess.run(
+            ["clang", "--target=mipsel-linux-gnu", "-march=mips32",
+             "-mabi=32", "-EL", "-fuse-ld=lld", "-nostdlib", "-no-pie",
+             "-static", "-Wl,-e,__start", str(source), "-o", str(binary)],
+            capture_output=True, text=True)
+    except FileNotFoundError:
+        pytest.skip("clang not available for synthetic LE runner")
+    if result.returncode != 0:
+        pytest.skip(f"LE cross toolchain unavailable: {result.stderr[:200]}")
+    return binary
+
+
 def build_no_padding_runner(workdir: Path) -> Path:
     """Build the same fixture without its executable .space padding."""
     workdir.mkdir(parents=True, exist_ok=True)
@@ -404,7 +442,7 @@ def test_non_o32_mips_elf_is_rejected(runner: Path, tmp_path: Path,
     target = tmp_path / "non-o32"
     target.write_bytes(data)
 
-    with pytest.raises(ValueError, match="only MIPS32BE o32 is supported"):
+    with pytest.raises(ValueError, match="only MIPS32 o32 is supported"):
         ElfAnalysis(target)
 
 
@@ -420,9 +458,92 @@ def ledger(runner, tmp_path_factory) -> tuple[EvidenceLedger, list[dict]]:
         return book, sites
 
 
+def test_appended_load_never_shares_a_page_with_existing_mapping(
+        runner: Path, tmp_path: Path) -> None:
+    """An appended RX segment must start on a fresh 64 KiB page.
+
+    A small dynamic CGI has ``.text`` and ``.data`` in adjacent pages with no
+    padding; placing the implant right after ``mapped_end`` lands inside the
+    RW data page and the loader turns that page RX, so the program faults on
+    its first data access.  The planner must round up to the next page.
+    """
+    from repair_tool.firmware.implant import _plan_appended_placement
+    with ElfAnalysis(runner) as analysis:
+        real_loads = analysis.load_segments()
+    # Simulate .text [0x400000,0x404104) and .data [0x414104,0x414250): the
+    # naive placement would pick 0x414990, which shares page 0x414000.
+    fake_loads = [
+        {"offset": 0, "vaddr": 0x400000, "memsz": 0x4104, "filesz": 0x4104},
+        {"offset": 0x4104, "vaddr": 0x414104, "memsz": 0x14c,
+         "filesz": 0x12c},
+    ]
+    class Fake:
+        byte_order = ">"
+        data = b"\0" * 0x4990
+        class elf:
+            header = {"e_type": "ET_EXEC", "e_phentsize": 32, "e_phnum": 8,
+                      "e_phoff": 0}
+            @staticmethod
+            def iter_segments():
+                return []
+        load_segments = staticmethod(lambda: fake_loads)
+    index, offset, size, vaddr = _plan_appended_placement(
+        Fake(), [{"placement_strategy": "appended_pt_load", "size": 400}])
+    assert index == 0 or index is None or index >= 0
+    assert vaddr % APPEND_ALIGNMENT == offset % APPEND_ALIGNMENT
+    assert vaddr >= 0x420000 + (offset % APPEND_ALIGNMENT), hex(vaddr)
+    assert vaddr >= 0x414250
+    assert real_loads  # sanity: the real runner was parsed
+
+
+def test_wrapper_trampoline_returns_zero_when_blocking():
+    """A blocked call must leave $v0/$v1 at zero, not the pre-call values.
+
+    Callers that consume the callee's return (popen -> fgets) dereference
+    whatever is in $v0; restoring a stale register faults on the benign path.
+    """
+    from repair_tool.firmware.implant import _wrapper_source
+    source = _wrapper_source(
+        "int repair_entry(const char *s){return s == 0;}",
+        original_target=0x401000, byte_order=">")
+    indirect = _wrapper_source(
+        "int repair_entry(const char *s){return s == 0;}",
+        byte_order=">")
+    for text in (source, indirect):
+        block = text[text.rindex('"1:'):]
+        assert "move $v0, $zero" in block
+        assert "move $v1, $zero" in block
+        assert "lw $v0, 8($sp)" not in block
+
+
 def qemu_run(binary: Path, *args: str, timeout: float = 20.0):
     argv = ["qemu-mips", str(binary), *args]
     return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+
+
+def test_mips32le_candidate_redirect_and_runtime(tmp_path: Path) -> None:
+    if not _tool_ok() or not shutil.which("qemu-mipsel"):
+        pytest.skip("clang/qemu MIPS cross tools not available")
+    from repair_tool.arch.registry import architecture_backend
+
+    target = build_le_runner(tmp_path)
+    backend = architecture_backend("mips32le")
+    with backend.analyze_elf(target) as analysis:
+        sites = analysis.call_sites(("concat_impl", "concat_impl2"))
+        assert sites
+        registered_sites = [analysis.indirect_call_at(site["vaddr"])
+                            for site in sites]
+    edits = [make_edit(site, site_index=index)
+             for index, site in enumerate(registered_sites)]
+    built = build_candidate(target, edits, tmp_path / "le-build")
+    baseline_run = subprocess.run(
+        ["qemu-mipsel", str(target)], capture_output=True, text=True,
+        timeout=20)
+    repaired_run = subprocess.run(
+        ["qemu-mipsel", str(built["candidate"])], capture_output=True,
+        text=True, timeout=20)
+    assert baseline_run.returncode == -11, baseline_run.stderr[:200]
+    assert 0 <= repaired_run.returncode <= 255, repaired_run.stderr[:200]
 
 
 # ------------------------------------------------------------ proposal validation
@@ -523,6 +644,60 @@ def test_candidate_payload_exposes_direct_jal_contract(ledger):
     assert payload["target"] == 0x413A64
     assert payload["redirect_span"] == 4
     assert payload["delay_slot_hex"] == "afa50018"
+
+
+def test_candidate_payload_keeps_argument_flow_facts(ledger):
+    """Capacity and source class are the facts the repair decision needs.
+
+    They live in argument_flow answers; dropping them from the proposal left
+    the model reasoning that a 32596-byte destination was "ample" for an
+    84600-byte trigger it was never told about.
+    """
+    book, sites = ledger
+    evidence_id = book.by_kind("model_code_site")[0]["id"]
+    site = dict(book.get(evidence_id))
+    site["call_arguments"] = {
+        "evidence": "e9", "op": "argument_flow",
+        "site": sites[0]["vaddr"], "site_hex": f"0x{sites[0]['vaddr']:08x}",
+        "callee": "strcpy",
+        "arguments": [{"register": 5, "name": "$a1",
+                       "kind": "callee_return", "callee": "ixmlGetElementValueByTag",
+                       "request_source_class": "direct"}],
+        "request_source_decision": "direct_source_available",
+        "request_source_warnings": [],
+        "capacity": {"decision": "destination_stack_frame_established",
+                     "bytes": 32596},
+        "wrapper_guard_evidence": {
+            "source_argument_index": 0,
+            "destination_capacity": {"bytes": 32596}},
+    }
+
+    payload = candidate_payload(site)
+
+    evidence = payload["call_arguments_evidence"]
+    assert evidence["op"] == "argument_flow"
+    assert evidence["capacity"]["bytes"] == 32596
+    assert evidence["request_source_decision"] == "direct_source_available"
+    assert evidence["wrapper_guard_evidence"]["destination_capacity"][
+        "bytes"] == 32596
+
+
+def test_proposal_prompt_states_measured_trigger_size(ledger):
+    book, _sites = ledger
+    prompt = proposal_prompt(
+        {"target_sha256": "a" * 64,
+         "model_code_sites": [candidate_payload(book.get("e1"))],
+         "anomalous_request_fields": [{
+             "field": "Action", "location": "xml_body",
+             "trigger_length_bytes": 84600,
+             "baseline_length_bytes": None}]},
+        {"outcome": "fatal_exit"},
+        rounds_left=1)
+
+    assert "xml_body field 'Action' measured 84600 bytes" in prompt
+    assert "absent on the normal control request" in prompt
+    assert "compare each with the statically recovered destination capacity" \
+        in prompt
 
 
 def test_proposal_prompt_explains_controller_authorized_effect(ledger):
@@ -638,7 +813,7 @@ def test_wrapper_source_replays_only_displaced_split_gap_words(tmp_path):
         assert bytes.fromhex(word) in code
     # A delay slot remains inline after the redirect and therefore must not be
     # duplicated at wrapper entry.
-    assert bytes.fromhex("24a60003") not in code
+    assert ".word 0x24a60003" not in wrapper
 
 
 def test_proposal_requires_runtime_hit_when_enabled(ledger):
@@ -832,6 +1007,33 @@ def test_compiler_interface_uses_registered_mips32be_target(monkeypatch, tmp_pat
                         "-fno-builtin", "-ffreestanding", "-c",
                         str(tmp_path / "repair.c"), "-o",
                         str(tmp_path / "repair.o")]
+
+
+def test_compiler_interface_uses_registered_mips32le_target(monkeypatch, tmp_path):
+    captured = {}
+
+    def fake_run(argv, **kwargs):
+        captured["argv"] = argv
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(implant_module.subprocess, "run", fake_run)
+    compile_repair_object(REPAIR_C, tmp_path, architecture="mips32le")
+    assert captured["argv"][:6] == [
+        "clang", "--target=mipsel-linux-gnu", "-march=mips32",
+        "-mabi=32", "-EL", "-G0",
+    ]
+
+
+def test_proposal_prompt_uses_registered_mips32le_compiler():
+    prompt = proposal_prompt(
+        {"model_code_sites": [], "target_sha256": "a" * 64},
+        {"signal": "SIGSEGV"},
+        rounds_left=1, architecture="mips32le")
+
+    assert "MIPS32 little-endian ELF" in prompt
+    assert "--target=mipsel-linux-gnu" in prompt
+    assert "-EL" in prompt
+    assert "--target=mips-linux-gnu" not in prompt
 
 
 def test_compile_and_validate_repair_object(tmp_path):
@@ -2011,7 +2213,7 @@ def test_direct_jal_diagnostic_marker_restores_original_target(tmp_path):
 
 
 def test_no_padding_candidate_appends_executable_pt_load(tmp_path):
-    """A zero PT_NULL slot becomes an appended RX LOAD without moving ELF data."""
+    """A no-padding static MIPS ELF keeps its relocated-table fallback."""
     runner = build_no_padding_runner(tmp_path / "no-padding")
     with ElfAnalysis(runner) as analysis:
         assert all(region["capacity"] < 16
@@ -2020,11 +2222,40 @@ def test_no_padding_candidate_appends_executable_pt_load(tmp_path):
     edit = make_edit(site)
     code = "03e00008000000000000000000000000"
 
-    with pytest.raises(RepairError, match="No executable padding"):
-        build_candidate(runner, [edit], tmp_path / "cannot-build",
-                        code_hex_by_site={edit["site"]: code})
+    relocated = build_candidate(
+        runner, [edit], tmp_path / "relocated-phdr-build",
+        code_hex_by_site={edit["site"]: code})
+    relocated_record = relocated["record"]["appended_pt_load"]
+    assert relocated_record["phdr_table_relocated"] is True
+    assert relocated_record["descriptor_reused"] is False
+    assert relocated_record["implant_vaddr"] != relocated_record["vaddr"]
 
     from elftools.elf.elffile import ELFFile
+    with open(relocated["candidate"], "rb") as stream:
+        relocated_elf = ELFFile(stream)
+        assert relocated_elf.header["e_phoff"] == relocated_record["file_offset"]
+        assert relocated_elf.header["e_phnum"] == relocated_record[
+            "phdr_index"] + 1
+        segments = list(relocated_elf.iter_segments())
+        phdr = next(item for item in segments
+                    if item.header["p_type"] == "PT_PHDR")
+        load = segments[relocated_record["phdr_index"]]
+        assert phdr.header["p_offset"] == relocated_record["file_offset"]
+        assert load.header["p_offset"] == relocated_record["file_offset"]
+        assert load.header["p_vaddr"] == relocated_record["vaddr"]
+        assert load.header["p_filesz"] == relocated_record["filesz"]
+        assert load.header["p_flags"] & 1
+
+    data = bytearray(runner.read_bytes())
+    with open(runner, "rb") as stream:
+        elf = ELFFile(stream)
+        phoff = elf.header["e_phoff"]
+        phentsize = elf.header["e_phentsize"]
+        original_phnum = elf.header["e_phnum"]
+        phdr_index = next(index for index, segment in enumerate(
+            elf.iter_segments()) if segment.header["p_type"] == "PT_PHDR")
+        stack_index = next(index for index, segment in enumerate(
+            elf.iter_segments()) if segment.header["p_type"] == "PT_GNU_STACK")
     data = bytearray(runner.read_bytes())
     with open(runner, "rb") as stream:
         elf = ELFFile(stream)
@@ -2063,6 +2294,109 @@ def test_no_padding_candidate_appends_executable_pt_load(tmp_path):
         target = (((redirect[2] << 8) | redirect[3]) << 16) \
             | ((redirect[6] << 8) | redirect[7])
         assert target == implant["entry_vaddr"]
+
+
+def test_dynamic_split_wrapper_uses_first_load_tail_and_pc_relative_redirect(
+        tmp_path, monkeypatch):
+    if not _tool_ok():
+        pytest.skip("clang not available")
+    from elftools.elf.elffile import ELFFile
+    target, registered = build_executable_split_jalr_target(tmp_path)
+    data = bytearray(target.read_bytes())
+    monkeypatch.setattr(
+        ElfAnalysis, "executable_padding_regions",
+        lambda self, alignment=8: [])
+    struct.pack_into(">H", data, 16, 3)
+    dynamic = tmp_path / "split-dynamic"
+    dynamic.write_bytes(data)
+    dynamic.chmod(0o755)
+
+    edit = {
+        "site": registered["vaddr"],
+        "expected_hex": registered["bytes_hex"],
+        "evidence": ["test"], "mode": "wrapper",
+        "contract": {"abi": "test", "bounds": "test", "preserve": "test",
+                     "invalid": "test"},
+        "source": "int repair_entry(void) { return 0; }",
+    }
+    built = build_candidate(dynamic, [edit], tmp_path / "dynamic-wrapper")
+    record = built["record"]
+    edit_record = record["edits"][0]
+    assert edit_record["placement_strategy"] == "dynamic_first_load_tail"
+    assert "appended_pt_load" not in record
+
+    redirect = struct.unpack(">3I", bytes.fromhex(edit_record["redirect_hex"]))
+    assert redirect[0] & 0xFFFF0000 == 0x04110000
+    assert redirect[1:] == (0, 0)
+    source = (tmp_path / "dynamic-wrapper" / "repair.c").read_text()
+    assert "bal repair_entry" in source
+    assert "addiu $ra, $ra," in source
+
+
+def test_dynamic_canonical_wrapper_uses_bal_and_replays_delay(
+        tmp_path, monkeypatch):
+    if not _tool_ok():
+        pytest.skip("clang not available")
+    from elftools.elf.elffile import ELFFile
+    source_asm = SPLIT_JALR_NORMALIZATION_ASM.replace(
+        "    lw $t9, %call16(normalize_me)($gp)\n"
+        "    addiu $a3, $a3, 4\n"
+        "    addiu $a2, $zero, 1\n"
+        "    jalr $t9\n"
+        "     move $a1, $zero\n",
+        "    lw $t9, %call16(normalize_me)($gp)\n"
+        "    nop\n"
+        "    jalr $t9\n"
+        "     move $a1, $zero\n")
+    target, registered = build_executable_split_jalr_target(
+        tmp_path, source_asm=source_asm)
+    data = bytearray(target.read_bytes())
+    monkeypatch.setattr(
+        ElfAnalysis, "executable_padding_regions",
+        lambda self, alignment=8: [])
+    struct.pack_into(">H", data, 16, 3)
+    dynamic = tmp_path / "canonical-dynamic"
+    dynamic.write_bytes(data)
+    dynamic.chmod(0o755)
+    with ElfAnalysis(dynamic) as analysis:
+        registered_at = analysis.indirect_call_at(registered["vaddr"])
+    assert registered_at["sequence"] == "canonical_16_byte"
+    assert registered_at["redirect_span"] == 8
+    assert registered_at["position_independent"] is True
+
+    edit = {
+        "site": registered["vaddr"],
+        "expected_hex": registered["bytes_hex"],
+        "evidence": ["test"], "mode": "wrapper",
+        "contract": {"abi": "test", "bounds": "test", "preserve": "test",
+                     "invalid": "test"},
+        "source": "int repair_entry(void) { return 0; }",
+    }
+    built = build_candidate(dynamic, [edit], tmp_path / "canonical-wrapper")
+    edit_record = built["record"]["edits"][0]
+    redirect = struct.unpack(">2I", bytes.fromhex(edit_record["redirect_hex"]))
+    assert redirect[0] & 0xFFFF0000 == 0x04110000
+    assert redirect[1] == 0
+    source = (tmp_path / "canonical-wrapper" / "repair.c").read_text()
+    assert "bal repair_entry" in source
+    delay_word = int(registered_at["preserved_delay_hex"], 16)
+    assert f".word 0x{delay_word:08x}" in source
+
+    with ElfAnalysis(dynamic) as original:
+        first_load = min(original.executable_segments(),
+                         key=lambda item: item["offset"])
+    with open(built["candidate"], "rb") as stream:
+        candidate_elf = ELFFile(stream)
+        first_segment = next(
+            segment for segment in candidate_elf.iter_segments()
+            if segment.header["p_type"] == "PT_LOAD"
+            and segment.header["p_flags"] & 1)
+        first_offset = int(first_segment.header["p_offset"])
+        first_vaddr = int(first_segment.header["p_vaddr"])
+        assert first_offset + first_segment.header["p_filesz"] >= (
+            edit_record["implant_vaddr"] - first_vaddr + first_offset
+            + built["record"]["implants"][0]["size"])
+        assert first_segment.header["p_vaddr"] == first_load["vaddr"]
 
 
 def test_multi_edit_keeps_distinct_build_artifacts(runner, ledger, tmp_path):

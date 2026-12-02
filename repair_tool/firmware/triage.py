@@ -12,7 +12,7 @@ import json
 import time
 from pathlib import Path
 
-from ..config import RepairError
+from ..config import RepairError, TRIAGE_BACKENDS
 from ..storage import sha
 from .diagnostics_intake import (FIRMAE_REPORT_SCHEMA, GREENHOUSE_REPORT_SCHEMA,
                                  FIRMWELL_REPORT_SCHEMA,
@@ -58,7 +58,7 @@ def _validate_output_layout(cfg: dict, output_root: Path) -> None:
     triage = cfg.get("triage", {})
     if not isinstance(triage, dict):
         return
-    for backend in ("firmae", "greenhouse", "firmwell"):
+    for backend in TRIAGE_BACKENDS:
         values = triage.get(backend, {})
         if not isinstance(values, dict):
             continue
@@ -120,7 +120,7 @@ def _redact_config(cfg: dict) -> dict:
                 item["path"] = "<case-relative-or-absolute-path>"
     triage = redacted.get("triage", {})
     if isinstance(triage, dict):
-        for backend in ("firmae", "greenhouse", "firmwell"):
+        for backend in TRIAGE_BACKENDS:
             values = triage.get(backend, {})
             if isinstance(values, dict):
                 values["executable"] = "<configured-or-null>"
@@ -336,6 +336,37 @@ def run_greenhouse_triage(cfg: dict, firmware: Path | str, *,
                            fuzz_seconds=fuzz_seconds)
 
 
+def run_shrs_triage(cfg: dict, firmware: Path | str, *,
+                    brand: str) -> dict:
+    """Run the built-in local SHRS extractor and persist its report."""
+    from .triage_adapters.shrs import ShrsAdapter
+
+    adapter = ShrsAdapter.from_config(cfg)
+    configured, reason = adapter.configuration_status()
+    if not configured:
+        # A disabled backend is skipped, not a failed attempt.
+        raise RepairError("backend_disabled", reason or "shrs not configured")
+    config_path = Path(cfg.get("config_path", ".")).resolve()
+    firmware_path = Path(firmware)
+    if not firmware_path.is_absolute():
+        firmware_path = config_path.parent / firmware_path
+    firmware_path = firmware_path.resolve()
+    adapter.validate_execution(firmware_path, brand=brand)
+
+    output_root = _output_root(cfg, config_path)
+    _validate_output_layout(cfg, output_root)
+    run_id = f"triage-{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 10000:04d}"
+    output = output_root / run_id
+    if output.exists():
+        raise RepairError("preparation_failed", f"Triage output already exists: {output}")
+    output.mkdir(parents=True)
+    (output / "config-redacted.json").write_text(
+        json.dumps(_redact_config(cfg), ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8")
+    return adapter.execute(firmware_path, output=output, run_id=run_id,
+                           brand=brand)
+
+
 def run_firmwell_triage(cfg: dict, firmware: Path | str, *,
                         brand: str, service: str) -> dict:
     """Execute the controlled diagnostic-only Firmwell rehost adapter."""
@@ -363,7 +394,7 @@ def run_firmwell_triage(cfg: dict, firmware: Path | str, *,
                            brand=brand, service=service)
 
 
-REHOST_BACKEND_ORDER = ("firmae", "greenhouse", "firmwell")
+REHOST_BACKEND_ORDER = TRIAGE_BACKENDS
 
 
 def _failure_reason(report: dict) -> str | None:
@@ -386,7 +417,14 @@ def run_rehost_cascade(cfg: dict, firmware: Path | str, *,
     attempts: list[dict] = []
     selected: dict | None = None
     for backend in REHOST_BACKEND_ORDER:
-        if backend == "firmae":
+        if backend == "shrs":
+            try:
+                report = run_shrs_triage(cfg, firmware, brand=brand)
+            except RepairError as exc:
+                if exc.status != "backend_disabled":
+                    raise
+                continue
+        elif backend == "firmae":
             report = run_firmae_triage(cfg, firmware, mode="analysis", brand=brand)
         elif backend == "greenhouse":
             report = run_greenhouse_triage(cfg, firmware, service=service,
@@ -434,18 +472,154 @@ def run_rehost_cascade(cfg: dict, firmware: Path | str, *,
 def run_auto_rehost_workflow(cfg: dict, firmware: Path | str, *,
                              brand: str, service: str,
                              output_root: Path | str) -> dict:
-    """Run the fixed rehost cascade and dispatch intake for its result."""
-    from .intake import run_intake
+    """Run the fixed rehost cascade and dispatch intake for its result.
 
-    selection = run_rehost_cascade(cfg, firmware, brand=brand, service=service)
-    if selection.get("status") != "rehost_selected":
-        return selection
-    intake = run_intake(cfg, selection["selected_output"], output_root)
-    return {
+    ``service`` is the fallback hint passed to rehost tools.  Automatic
+    onboarding does not trust it as the final target; intake selects a target
+    from the materialized rootfs and records its own boot-plan evidence.
+    """
+    output_root = Path(output_root)
+    if output_root.exists():
+        if not output_root.is_dir():
+            raise RepairError("preparation_failed",
+                              "Auto rehost output root is not a directory")
+        if any(output_root.iterdir()):
+            raise RepairError("preparation_failed",
+                              "Auto rehost output root must be empty")
+    else:
+        output_root.mkdir(parents=True)
+    try:
+        return _run_auto_rehost_workflow(
+            cfg, firmware, brand=brand, service=service,
+            output_root=output_root)
+    except RepairError as exc:
+        result = {
+            "schema": "auto-rehost-workflow-v1",
+            "status": exc.status,
+            "error": str(exc),
+            "order": list(REHOST_BACKEND_ORDER),
+            "attempts": [],
+            "selected_backend": None,
+            "generated_case": None,
+            "output": str(output_root),
+            "next_action": "review the backend reports in triage-results",
+        }
+        _write_auto_rehost_report(output_root, result)
+        return result
+    except Exception as exc:
+        result = {
+            "schema": "auto-rehost-workflow-v1",
+            "status": "infrastructure_failed",
+            "error": f"{type(exc).__name__}: {exc}",
+            "order": list(REHOST_BACKEND_ORDER),
+            "attempts": [],
+            "selected_backend": None,
+            "generated_case": None,
+            "output": str(output_root),
+            "next_action": "review the backend reports in triage-results",
+        }
+        _write_auto_rehost_report(output_root, result)
+        return result
+
+
+def _write_auto_rehost_report(output_root: Path, result: dict) -> None:
+    output_root.mkdir(parents=True, exist_ok=True)
+    (output_root / "auto-rehost-workflow.json").write_text(
+        json.dumps(result, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8")
+
+
+def write_auto_rehost_report(output_root: Path | str, result: dict) -> None:
+    """Persist the public final auto-rehost workflow artifact."""
+    _write_auto_rehost_report(Path(output_root), result)
+
+
+def _run_auto_rehost_workflow(cfg: dict, firmware: Path | str, *,
+                              brand: str, service: str,
+                              output_root: Path) -> dict:
+    from .intake import run_intake
+    attempts: list[dict] = []
+    selected: dict | None = None
+    for backend in REHOST_BACKEND_ORDER:
+        try:
+            if backend == "shrs":
+                try:
+                    triage_report = run_shrs_triage(cfg, firmware, brand=brand)
+                except RepairError as exc:
+                    if exc.status != "backend_disabled":
+                        raise
+                    continue
+            elif backend == "firmae":
+                triage_report = run_firmae_triage(
+                    cfg, firmware, mode="analysis", brand=brand)
+            elif backend == "greenhouse":
+                triage_report = run_greenhouse_triage(
+                    cfg, firmware, service=service, brand=brand, mode="rehost")
+            else:
+                triage_report = run_firmwell_triage(
+                    cfg, firmware, brand=brand, service=service)
+        except Exception as exc:
+            status = (exc.status if isinstance(exc, RepairError)
+                      else "infrastructure_failed")
+            reason = (str(exc) if isinstance(exc, RepairError)
+                      else f"{type(exc).__name__}: {exc}")
+            attempts.append({
+                "backend": backend,
+                "triage_status": status,
+                "failure_reason": reason,
+            })
+            continue
+        attempt = {
+            "backend": backend,
+            "triage_status": triage_report.get("status"),
+            "run_id": triage_report.get("run_id"),
+            "triage_output": triage_report.get("output"),
+        }
+        if triage_report.get("status") != "diagnostics_generated":
+            attempt["failure_reason"] = _failure_reason(triage_report)
+            attempts.append(attempt)
+            continue
+        intake_root = output_root / f"intake-{backend}"
+        attempt["intake_output"] = str(intake_root)
+        try:
+            intake = run_intake(cfg, triage_report["output"], intake_root)
+        except Exception as exc:
+            status = (exc.status if isinstance(exc, RepairError)
+                      else "infrastructure_failed")
+            reason = (str(exc) if isinstance(exc, RepairError)
+                      else f"{type(exc).__name__}: {exc}")
+            attempt["intake_status"] = status
+            attempt["failure_reason"] = reason
+            attempts.append(attempt)
+            continue
+        attempt["intake_status"] = intake.get("status")
+        if intake.get("status") != "intake_ready":
+            attempt["failure_reason"] = (
+                f"intake status={intake.get('status')!r}")
+            attempts.append(attempt)
+            continue
+        attempts.append(attempt)
+        selected = {
+            "backend": backend,
+            "triage": triage_report,
+            "intake": intake,
+        }
+        break
+
+    result = {
         "schema": "auto-rehost-workflow-v1",
-        "status": intake["status"],
-        "selection": selection,
-        "intake": intake,
-        "generated_case": intake["generated_case"],
-        "next_action": "run repair doctor, then explicitly run repair run",
+        "status": "intake_ready" if selected else "adaptation_required",
+        "order": list(REHOST_BACKEND_ORDER),
+        "attempts": attempts,
+        "selected_backend": selected["backend"] if selected else None,
+        "generated_case": (selected["intake"]["generated_case"]
+                           if selected else None),
+        "output": str(output_root),
+        "next_action": ("run repair doctor, then explicitly run repair run"
+                        if selected else
+                        "review backend/intake reports; add a supported adapter if required"),
     }
+    if selected:
+        result["intake"] = selected["intake"]
+    _write_auto_rehost_report(output_root, result)
+    return result

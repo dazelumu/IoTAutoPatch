@@ -22,6 +22,7 @@ if sys.platform.startswith("win"):
 
 from repair_tool.config import load_config
 from repair_tool.config import RepairError
+from repair_tool.arch.registry import architecture_backend
 from repair_tool.firmware.profiles.dlink import (
     go_rt_ac750_1_01b03 as go_rt_module,
 )
@@ -37,6 +38,7 @@ from repair_tool.firmware.tests import (
     required_trigger_scenarios, run_one_test, validate_tests,
 )
 from repair_tool.firmware.tests import tests_prompt as build_tests_prompt
+from repair_tool.storage import sha
 
 
 XML_BODY = (
@@ -553,8 +555,12 @@ def test_hnap_patch_site_probe_replays_standalone_requests(
     class Control:
         session = tmp_path / "session"
 
-        def replace_target(self, source, transaction=None):
-            return {"target": {"sha256": "candidate-sha"}}
+        def replace_target(self, source, transaction=None, target_rel=None):
+            return {"target": {"sha256": sha(source)}}
+
+        def current_target(self):
+            return {"sha256": sha(candidate),
+                    "pid": 123, "lifecycle": "resident-daemon"}
 
         def restart(self, transaction=None):
             return None
@@ -567,7 +573,11 @@ def test_hnap_patch_site_probe_replays_standalone_requests(
     baseline.write_bytes(minimal_elf32())
     candidate = tmp_path / "candidate"
     candidate.write_bytes(b"candidate")
+    disk_target = Control.session / "rootfs" / "htdocs" / "cgibin"
+    disk_target.parent.mkdir(parents=True)
+    disk_target.write_bytes(b"candidate")
     flow = object.__new__(FirmwareWorkflow)
+    flow.architecture_backend = architecture_backend("mips32be")
     flow.control = Control()
     flow.baseline_bytes = baseline
     flow.deadline = None
@@ -589,6 +599,9 @@ def test_hnap_patch_site_probe_replays_standalone_requests(
                            allow_fault_absent=False):
         calls.append(("hnap", plan["protocol"], stage_dir.name,
                       exit_timeout, deadline, response_timeout))
+        if stage_dir.name == "layer-03-marker_wrapper":
+            marker_root.joinpath("PSH004122e0").write_bytes(
+                b"PATCH_SITE_HIT:004122e0\n")
         return {"confirmed": True, "stable_identity": True, "requests": [
             {"id": "control", "status": "ok"},
             {"id": "trigger", "status": "fault_confirmed"},
@@ -608,7 +621,7 @@ def test_hnap_patch_site_probe_replays_standalone_requests(
         lambda *_args, **_kwargs: {
             "candidate": candidate,
             "record": {
-                "candidate_sha256": "candidate-sha",
+                "candidate_sha256": sha(candidate),
                 "implants": [{"vaddr": 0x437000}],
             }})
     monkeypatch.setattr(loop_mod, "restore", fake_restore)
@@ -1146,6 +1159,56 @@ def test_exact_hnap_baseline_facts_reuse_reproduction_once(tmp_path) -> None:
         {"id": "trigger", "source": "reproduction",
          "attempt": "long_action_trigger"},
     ]
+
+
+def test_reused_reproduction_assertion_mismatch_is_reported(tmp_path) -> None:
+    """A wrong model assertion fails the oracle instead of crashing it."""
+    from repair_tool.config import RepairError
+    from repair_tool.firmware.tests import baseline_oracle
+
+    request = {"method": "POST", "path": "/HNAP1",
+               "soap_action": "http://purenetworks.com/HNAP1/Login",
+               "xml_body": "<soap:Envelope/>"}
+    tests = [{
+        "id": "normal", "kind": "regression", "expect": "pass",
+        "protocol": HTTP_ASCII_HNAP_SOAPACTION_PORT80,
+        "request": dict(request),
+        # The model asserts a string the baseline never returns.
+        "response": {"statuses": [200], "contains": "NEVER_RETURNED"},
+    }]
+
+    class Control:
+        def current_target(self):
+            return {"pid": 0, "sha256": "baseline"}
+
+        def target_exits(self):
+            return []
+
+        def deliver(self, *_args, **_kwargs):
+            raise AssertionError("exact baseline facts must not be replayed")
+
+    reproduction = {
+        "protocol": HTTP_ASCII_HNAP_SOAPACTION_PORT80,
+        "detail": [{
+            "id": "normal_control", "expect": "response", "status": "ok",
+            "request": request,
+            "delivery": {"receive": "eof", "bytes": 42, "sha256": "normal"},
+            "response_observation": {
+                "http_status": 200, "body_sha256": "body",
+                "body_hex": b"OK".hex(), "retained_bytes": 42},
+        }],
+    }
+    with pytest.raises(RepairError) as exc_info:
+        baseline_oracle(Control(), tests, tmp_path / "oracle",
+                        baseline_sha="baseline", reproduction=reproduction)
+    assert exc_info.value.status == "baseline_oracle_failed"
+    oracle = json.loads(
+        (tmp_path / "oracle" / "baseline-oracle.json").read_text())
+    assert oracle["reused_reproduction_facts"] == [{
+        "id": "normal", "source": "reproduction",
+        "attempt": "normal_control"}]
+    assert oracle["failures"] == [{
+        "id": "normal", "reason": "HTTP response assertion failed"}]
 
 
 def test_per_request_cgi_exit_identity_remains_sha_bound() -> None:

@@ -1,6 +1,6 @@
 """Session HTTP transport: pathname Unix socket relay.
 
-Client bytes (tool side) are relayed verbatim to 127.0.0.1:80 inside the
+Client bytes (tool side) are relayed verbatim to the daemon inside the
 adapter's private network namespace. Every pipeline request is thereby
 bound to exactly one session; no host TCP ports are opened.
 """
@@ -16,7 +16,7 @@ TUNNEL_MAGIC = b"REPAIR-TUNNEL/1\n"
 MAX_RESPONSE = 65536
 
 
-def framed_delivery(client, connect_upstream, prefix):
+def framed_delivery(client, connect_upstream, prefix, ports=None):
     """Keep transport metadata off the firmware's unmodified HTTP wire."""
     request = bytearray(prefix)
     deadline = time.monotonic() + 30
@@ -29,10 +29,14 @@ def framed_delivery(client, connect_upstream, prefix):
     envelope = json.loads(request.split(b"\n", 1)[0])
     raw = bytes.fromhex(envelope["request_hex"])
     deadline = min(deadline, float(envelope["deadline"]))
+    port = int(envelope.get("port", 0)) if isinstance(envelope.get("port", 0), int) else 0
+    connect = connect_upstream
+    if port and ports:
+        connect = ports.get(port, connect)
     response = bytearray()
     receive = "upstream_error"
     try:
-        upstream = connect_upstream()
+        upstream = connect()
         with upstream:
             upstream.settimeout(max(0.001, deadline - time.monotonic()))
             upstream.sendall(raw)
@@ -87,9 +91,10 @@ def relay(left, right, stopped):
 
 
 class RelayServer:
-    def __init__(self, listener, connect_upstream):
+    def __init__(self, listener, connect_upstream, ports=None):
         self.listener = listener
         self.connect_upstream = connect_upstream
+        self.ports = ports or {}
         self.stopped = threading.Event()
         self.connections = set()
         self.lock = threading.Lock()
@@ -123,7 +128,7 @@ class RelayServer:
                 if not TUNNEL_MAGIC.startswith(prefix):
                     break
             if bytes(prefix) == TUNNEL_MAGIC:
-                framed_delivery(client, self.connect_upstream, b"")
+                framed_delivery(client, self.connect_upstream, b"", self.ports)
                 return
             upstream = self.connect_upstream()
             upstream.settimeout(30)
@@ -154,10 +159,21 @@ class RelayServer:
                     pass
 
 
-def isolated_http_tunnel(path):
-    """HTTP-over-Unix-socket server for this session."""
+def isolated_http_tunnel(path, target=("127.0.0.1", 80), ports=None):
+    """HTTP-over-Unix-socket server for this session.
+
+    ``target`` is the guest-side address the relay connects to.  A daemon
+    bound with SO_BINDTODEVICE to a vendor interface is only reachable on
+    that interface's address, so the supervisor passes it explicitly.
+    """
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(str(path))
-    server = RelayServer(listener, lambda: socket.create_connection(("127.0.0.1", 80), timeout=3))
+    def connector(address):
+        return lambda: socket.create_connection(address, timeout=3)
+
+    server = RelayServer(
+        listener, connector(target),
+        {int(number): connector(address)
+         for number, address in (ports or {}).items()})
     server.start()
     return server

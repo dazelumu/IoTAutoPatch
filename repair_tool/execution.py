@@ -205,7 +205,6 @@ def binding_evidence(result: dict, project: Path, artifacts: dict, *, extra_targ
             return None, None
         candidate = Path(path).resolve()
         if candidate not in cache:
-            info = elf_evidence(candidate)
             relative = candidate.relative_to(project).as_posix() if candidate.is_relative_to(project) else None
             extra = (extra_targets or {}).get(str(candidate))
             expected = artifacts.get(relative) if relative is not None else None
@@ -221,6 +220,11 @@ def binding_evidence(result: dict, project: Path, artifacts: dict, *, extra_targ
                     relative = None
             else:
                 relative = None
+            # A hash-matched build artifact already carries the ELF evidence
+            # recorded when that exact byte stream was produced.  Re-parsing
+            # here adds a second failure mode without adding isolation: the
+            # trace and hash checks below still prove this same file ran.
+            info = expected if expected is not None and relative is not None else elf_evidence(candidate)
             cache[candidate] = (relative, info)
         return cache[candidate]
 

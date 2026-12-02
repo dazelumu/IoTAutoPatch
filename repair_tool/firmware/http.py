@@ -95,8 +95,15 @@ def parse_response(data: bytes, method: str = "GET") -> ParsedResponse | None:
             if not all(re.fullmatch(rb"[0-9]+", value) for value in values):
                 return None
             sizes = set(map(int, values))
-            if len(sizes) != 1 or len(body) != next(iter(sizes)):
-                return None
+            if len(sizes) == 1:
+                size = next(iter(sizes))
+                # Some embedded servers emit trailing CRLF padding after the
+                # declared body. Accept it only when the remainder is pure
+                # line-break padding so framing stays deterministic.
+                if len(body) != size:
+                    if len(body) < size or body[size:].strip(b"\r\n"):
+                        return None
+                    body = body[:size]
         # With no framing headers the body is close-delimited. The caller's
         # receive state decides whether the close was actually observed.
         return ParsedResponse(status, headers, body)

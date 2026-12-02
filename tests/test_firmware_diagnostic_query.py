@@ -245,7 +245,7 @@ def test_argument_flow_is_read_only_and_never_authorizes_writes(
         "field": "HTTP_SOAPACTION"})
     compact = EvidenceSession._compact_answer(
         {**answer, "helper_reads": [{"padding": "x" * 8192}],
-         "arguments": [{"padding": "y" * 8192}]},
+         "arguments": [{**answer["arguments"][0], "padding": "y" * 8192}]},
         keep_complete=False)
 
     assert answer["normalization"]["safe_to_write"] is False
@@ -253,6 +253,20 @@ def test_argument_flow_is_read_only_and_never_authorizes_writes(
     assert compact["op"] == "argument_flow"
     assert compact["normalization"] == answer["normalization"]
     assert compact["capacity"] == answer["capacity"]
+    # The semantic-rejection gate reads the ledger entry, not the live
+    # session answer.  These facts must survive compaction or the same-site
+    # wrapper fallback is silently disabled.
+    assert compact["arguments"] == [{
+        "register": 4, "name": "$a0", "kind": "callee_return",
+        "request_source_class": "direct", "callee": "getenv",
+        "offset": None, "base_register": None, "ascii": None,
+        "value": None,
+        "request_source_argument": {
+            "kind": None, "callee": None, "name": None},
+    }]
+    assert all("padding" not in item for item in compact["arguments"])
+    assert compact["wrapper_guard_evidence"] is None
+    assert compact["input_lookup_sites"] == answer.get("input_lookup_sites")
     assert "helper_reads" not in compact
     assert "propagation" not in compact
     assert any(item["op"] == "argument_flow"
@@ -550,7 +564,8 @@ def test_localize_and_relocalize_can_query_diagnostics_but_need_fresh_site(
     class FreshEvidenceModel(ScriptedModel):
         def ask(self, stage, payload, directory: Path) -> dict:
             queue = self.replies.get(stage, [])
-            if queue and isinstance(queue[0], dict) and "evidence" in queue[0]:
+            if (queue and isinstance(queue[0], dict) and "evidence" in queue[0]
+                    and "registered_patch_sites" in payload):
                 queue[0] = {
                     **queue[0],
                     "evidence": [payload["registered_patch_sites"][0]["evidence"]],
@@ -577,6 +592,8 @@ def test_localize_and_relocalize_can_query_diagnostics_but_need_fresh_site(
         (flow.root / "localize" / "result.json").read_text(encoding="utf-8"))
     first_site = first_localization["evidence"][0]
     flow.relocalize({"error": "candidate failed"})
+    retry_result = json.loads(
+        (flow.root / "relocalize" / "result.json").read_text(encoding="utf-8"))
 
     first_call = next(call for call in flow.model.calls
                       if call["stage"] == "localize")["payload"]
@@ -615,8 +632,9 @@ def test_localize_and_relocalize_can_query_diagnostics_but_need_fresh_site(
     retry_result = json.loads(
         (flow.root / "relocalize" / "result.json").read_text(encoding="utf-8"))
     assert [item["query"]["op"] for item in retry_result["queries"]] == [
-        "diagnostic_detail", "register_patch_site"]
+        "containing_function", "containing_function", "diagnostic_detail",
+        "register_patch_site"]
     assert retry_result["evidence"] != [first_site]
-    diagnostic_answer = retry_result["queries"][0]["answer"]
+    diagnostic_answer = retry_result["queries"][2]["answer"]
     assert diagnostic_answer["untrusted"] is True
     assert "file" not in diagnostic_answer["record"]["raw"]

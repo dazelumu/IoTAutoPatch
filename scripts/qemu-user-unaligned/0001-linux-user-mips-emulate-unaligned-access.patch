@@ -1,0 +1,16 @@
+--- a/target/mips/tcg/translate.c
++++ b/target/mips/tcg/translate.c
+@@ -15418,6 +15418,13 @@
+     ctx->default_tcg_memop_mask = (!(ctx->insn_flags & ISA_NANOMIPS32) &&
+                                   (ctx->insn_flags & (ISA_MIPS_R6 |
+                                   INSN_LOONGSON3A))) ? MO_UNALN : MO_ALIGN;
++#ifdef CONFIG_USER_ONLY
++    /* Linux emulates unaligned loads/stores for user space and resumes at
++     * the next instruction.  qemu-user used to raise AdEL/AdES instead,
++     * so vendor binaries that rely on the kernel's emulation SIGBUS at
++     * load time.  Reuse the existing MO_UNALN slow path for R2 too. */
++    ctx->default_tcg_memop_mask = MO_UNALN;
++#endif
+ 
+     /*
+      * Execute a branch and its delay slot as a single instruction.

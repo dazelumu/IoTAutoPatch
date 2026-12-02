@@ -2,7 +2,7 @@
 file, and generate the patched candidate binary.
 
 Pipeline per edit:
-  1. clang --target=mips-linux-gnu -march=mips32 -EB -G0 -c  (cross compile)
+  1. compile with the registered MIPS32 backend's target/endianness flags
   2. object validation: exactly repair_entry (leaf) or repair_entry plus
      controller-generated repair_trampoline (wrapper), with no undefined symbols
   3. locate an executable PT_LOAD padding region; place the function bytes
@@ -20,7 +20,8 @@ import hashlib
 import time
 from pathlib import Path
 
-from ..arch.mips32 import (CALL_SEQUENCE_SPAN, OPCODE_J, OPCODE_JAL, build_patch_trampoline,
+from ..arch.mips32 import (CALL_SEQUENCE_SPAN, OPCODE_J, OPCODE_JAL,
+                           build_patch_trampoline,
                            REG_GP, REG_T9,
                            ElfAnalysis, encode_jalr, encode_bne, encode_jr, encode_lw,
                            encode_ori, encode_lui, encode_sw,
@@ -35,7 +36,8 @@ CLANG = "clang"
 # transplanted to an arbitrary implant address. -G0 keeps $gp at bay for
 # freestanding leaf code; -ffreestanding removes any libc assumptions.
 MIPS32BE = architecture_backend("mips32be")
-COMPILE_FLAGS = [f"--target={MIPS32BE.compiler_target}", *MIPS32BE.compiler_flags,
+COMPILE_FLAGS = [f"--target={MIPS32BE.compiler_target}",
+                 *MIPS32BE.compiler_flags,
                  "-O0", "-fomit-frame-pointer", "-fno-pic",
                  "-fno-builtin", "-ffreestanding", "-c"]
 CONTROLLER_OBSERVER_COMPILE_FLAGS = [
@@ -49,13 +51,20 @@ APPEND_SEGMENT_ALIGNMENT = 0x10000
 
 def compile_repair_object(source: str, workdir: Path,
                           deadline: float | None = None, *,
-                          flags: list[str] | None = None) -> Path:
-    """Cross-compile the repair C source to a MIPS32 BE relocatable object."""
+                          flags: list[str] | None = None,
+                          architecture: str = "mips32be",
+                          position_independent: bool = False) -> Path:
+    """Cross-compile repair C for a registered MIPS32 backend."""
     workdir.mkdir(parents=True, exist_ok=True)
     source_path = workdir / "repair.c"
     source_path.write_text(source, encoding="utf-8")
     object_path = workdir / "repair.o"
-    argv = [CLANG, *(flags or COMPILE_FLAGS), str(source_path),
+    backend = architecture_backend(architecture)
+    compile_flags = flags or [
+        f"--target={backend.compiler_target}", *backend.compiler_flags,
+        "-O0", "-fomit-frame-pointer", *(["-fPIC"] if position_independent else ["-fno-pic"]),
+        "-fno-builtin", "-ffreestanding", "-c"]
+    argv = [CLANG, *compile_flags, str(source_path),
             "-o", str(object_path)]
     compile_timeout = 60.0
     if deadline is not None:
@@ -79,7 +88,8 @@ def compile_repair_object(source: str, workdir: Path,
 
 
 def validate_repair_object(object_path: Path, *, mode: str = "leaf",
-                           original_target: int | None = None) -> dict:
+                           original_target: int | None = None,
+                           architecture: str = "mips32be") -> dict:
     """Validate a model object (leaf) or controller wrapper object.
 
     Leaf mode keeps the historical contract: exactly `repair_entry`, no
@@ -89,14 +99,16 @@ def validate_repair_object(object_path: Path, *, mode: str = "leaf",
     """
     from elftools.elf.elffile import ELFFile
     from elftools.elf.relocation import RelocationSection
+    backend = architecture_backend(architecture)
 
     with open(object_path, "rb") as stream:
         elf = ELFFile(stream)
         if elf.header["e_machine"] != "EM_MIPS" or elf.elfclass != 32 \
-                or elf.little_endian or elf.header["e_type"] != "ET_REL":
+                or elf.little_endian != (backend.endianness == "little") \
+                or elf.header["e_type"] != "ET_REL":
             raise RepairError("repair_invalid",
-                              "Repair object must be an ELF32 big-endian "
-                              "MIPS ET_REL object")
+                              "Repair object must be an ELF32 MIPS ET_REL "
+                              "object matching the target byte order")
         for section in elf.iter_sections():
             if section.header["sh_flags"] & 0x2 and section.name != ".text":
                 if section.name in {".data", ".bss"} \
@@ -170,6 +182,7 @@ def validate_repair_object(object_path: Path, *, mode: str = "leaf",
                     "repair_invalid",
                     "repair_trampoline must be word-aligned and inside .text")
         jumps: list[dict] = []
+        branches: list[dict] = []
         external_targets: dict[int, int] = {}
         for section in elf.iter_sections():
             if not isinstance(section, RelocationSection):
@@ -197,7 +210,9 @@ def validate_repair_object(object_path: Path, *, mode: str = "leaf",
                         raise RepairError(
                             "repair_invalid",
                             "R_MIPS_26 relocation has an invalid text offset")
-                    word = struct.unpack(">I", text.data()[offset:offset + 4])[0]
+                    word = struct.unpack(
+                        backend.byte_order + "I",
+                        text.data()[offset:offset + 4])[0]
                     if word >> 26 not in (2, 3):
                         raise RepairError(
                             "repair_invalid",
@@ -212,6 +227,27 @@ def validate_repair_object(object_path: Path, *, mode: str = "leaf",
                         external_targets[offset] = original_target
                     else:
                         jumps.append({"offset": offset})
+                    continue
+                if (section.name == ".rel.text"
+                        and rel["r_info_type"] == 10 and own_text
+                        and target.name == ".text"):
+                    offset = int(rel["r_offset"])
+                    if (offset < 0 or offset % 4
+                            or offset + 4 > len(text.data())):
+                        raise RepairError(
+                            "repair_invalid",
+                            "R_MIPS_PC16 relocation has an invalid text offset")
+                    word = struct.unpack(
+                        backend.byte_order + "I",
+                        text.data()[offset:offset + 4])[0]
+                    if (word & 0xFFFF0000) != 0x04110000:
+                        raise RepairError(
+                            "repair_invalid",
+                            "R_MIPS_PC16 relocation is not attached to B/BAL")
+                    branches.append({
+                        "offset": offset,
+                        "target": int(symbol["st_value"]),
+                    })
                     continue
                 raise RepairError("repair_invalid",
                                   f"Object has an unsupported relocation "
@@ -230,12 +266,14 @@ def validate_repair_object(object_path: Path, *, mode: str = "leaf",
             # trampoline JAL whose link-time target equals the original call
             # target; it must survive implant relocation verbatim.
             for offset in range(trampoline_value, len(code) - 3, 4):
-                word = struct.unpack_from(">I", code, offset)[0]
+                word = struct.unpack_from(
+                    backend.byte_order + "I", code, offset)[0]
                 if (word >> 26 in {OPCODE_J, OPCODE_JAL}
                         and (word & 0x03FFFFFF) << 2 == original_target):
                     external_targets[offset] = original_target
     return {"code_hex": code.hex(), "size": len(code), "mode": mode,
-            "function": "repair_entry", "jumps": jumps, **({
+            "function": "repair_entry", "jumps": jumps,
+            "branches": branches, **({
                 "entry_offset": int(repair_entry_symbol["st_value"]),
                 "trampoline_offset": int(trampoline_symbol["st_value"]),
                 **({"external_targets": external_targets}
@@ -245,14 +283,29 @@ def validate_repair_object(object_path: Path, *, mode: str = "leaf",
 
 def _wrapper_source(source: str, replayed_gap_hex: str = "",
                     replayed_delay_hex: str = "",
-                    original_target: int | None = None) -> str:
+                    sequence: str = "",
+                    original_target: int | None = None,
+                    byte_order: str = ">",
+                    position_independent: bool = False,
+                    redirect_vaddr: int | None = None,
+                    return_vaddr: int | None = None) -> str:
     # The delay slot remains inline after JAL/JALR and has already executed
     # when the wrapper is entered.  Only gap words displaced by the redirect
     # are replayed here.
-    replay_hex = replayed_gap_hex
-    replay_asm = "".join(
-        f'        ".word 0x{replay_hex[index:index + 8]}\\n\\t"\n'
+    # Split-JALR windows preserve the final delay slot inline at the call
+    # site. Canonical eight-byte windows displace it, so PIC wrappers must
+    # replay it before returning to the original callee.
+    replay_hex = replayed_gap_hex + (
+        replayed_delay_hex if sequence == "canonical_16_byte" else "")
+    replay_words = [
+        int.from_bytes(
+            bytes.fromhex(replay_hex[index:index + 8]),
+            "big" if byte_order == ">" else "little")
         for index in range(0, len(replay_hex), 8)
+    ]
+    replay_asm = "".join(
+        f'        ".word 0x{word:08x}\\n\\t"\n'
+        for word in replay_words
     )
     if original_target is not None:
         direct_call_asm = (
@@ -278,6 +331,8 @@ def _wrapper_source(source: str, replayed_gap_hex: str = "",
               '        "addiu $sp, $sp, 40\\n\\t"\n'  # branch delay: both exits
             + direct_call_asm
             + '        "1:\\n\\t"\n'
+              '        "move $v0, $zero\\n\\t"\n'
+              '        "move $v1, $zero\\n\\t"\n'
               '        "jr $ra\\n\\t"\n'
               '        "nop\\n\\t"\n'
         )
@@ -289,8 +344,25 @@ def _wrapper_source(source: str, replayed_gap_hex: str = "",
         )
     original_call_asm = (
         '        "lw $t9, %[got_offset]($gp)\\n\\t"\n'
+        '        "addiu $sp, $sp, 32\\n\\t"\n'
         '        "jr $t9\\n\\t"\n'
         '        "nop\\n\\t"\n'
+    )
+    return_skip = 0
+    if position_independent:
+        if redirect_vaddr is None or return_vaddr is None:
+            raise RepairError(
+                "repair_invalid",
+                "Position-independent wrapper lacks return geometry")
+        return_skip = int(return_vaddr) - (int(redirect_vaddr) + 4)
+        if return_skip not in (0, 8, 12):
+            raise RepairError(
+                "repair_invalid",
+                "Position-independent wrapper return geometry is unsupported")
+    internal_call_asm = (
+        '        "bal repair_entry\\n\\t"\n        "nop\\n\\t"\n'
+        if position_independent else
+        '        "jal repair_entry\\n\\t"\n        "nop\\n\\t"\n'
     )
     return source + r"""
 
@@ -299,7 +371,8 @@ def _wrapper_source(source: str, replayed_gap_hex: str = "",
 __attribute__((naked, used)) void repair_trampoline(void) {
     __asm__ volatile(
 """ + replay_asm + r"""        "addiu $sp, $sp, -32\n\t"
-        "sw $ra, 0($sp)\n\t"
+""" + (f'        "addiu $ra, $ra, {return_skip}\\n\\t"\n'
+       if position_independent and return_skip else "") + r"""        "sw $ra, 0($sp)\n\t"
         "sw $gp, 4($sp)\n\t"
         "sw $v0, 8($sp)\n\t"
         "sw $v1, 12($sp)\n\t"
@@ -307,20 +380,18 @@ __attribute__((naked, used)) void repair_trampoline(void) {
         "sw $a1, 20($sp)\n\t"
         "sw $a2, 24($sp)\n\t"
         "sw $a3, 28($sp)\n\t"
-        "jal repair_entry\n\t"
-        "nop\n\t"
-        "lw $ra, 0($sp)\n\t"
+""" + internal_call_asm + r"""        "lw $ra, 0($sp)\n\t"
         "lw $gp, 4($sp)\n\t"
-        "lw $v1, 12($sp)\n\t"
         "lw $a0, 16($sp)\n\t"
         "lw $a1, 20($sp)\n\t"
         "lw $a2, 24($sp)\n\t"
         "lw $a3, 28($sp)\n\t"
-        "addiu $sp, $sp, 32\n\t"
         "bnez $v0, 1f\n\t"
         "nop\n\t"
 """ + original_call_asm + r"""        "1:\n\t"
-        "lw $v0, 8($sp)\n\t"
+        "move $v0, $zero\n\t"
+        "move $v1, $zero\n\t"
+        "addiu $sp, $sp, 32\n\t"
         "jr $ra\n\t"
         "nop\n\t"
         : :""" + r'[got_offset] "i"(REPAIR_ORIGINAL_GOT_OFFSET)' + r""");
@@ -337,58 +408,194 @@ def _unused_pt_null_index(analysis: ElfAnalysis) -> int | None:
         if segment.header["p_type"] != "PT_NULL":
             continue
         start = phoff + index * phentsize + 4
-        fields = struct.unpack(">IIIIII", analysis.data[start:start + 24])
-        align = struct.unpack(">I", analysis.data[start + 24:start + 28])[0]
+        field_order = analysis.byte_order + "6I"
+        fields = struct.unpack(field_order, analysis.data[start:start + 24])
+        align = struct.unpack(
+            analysis.byte_order + "I",
+            analysis.data[start + 24:start + 28])[0]
         if any(fields) or not (0 < align <= APPEND_SEGMENT_ALIGNMENT):
             continue
         return index
     return None
 
 
+def _architecture_for_target(data: bytes) -> str:
+    if data[:6] == b"\x7fELF\x01\x02":
+        return "mips32be"
+    if data[:6] == b"\x7fELF\x01\x01":
+        return "mips32le"
+    raise RepairError("repair_invalid", "Target is not an ELF32 MIPS image")
+
+
+def _plan_dynamic_tail_placement(analysis: ElfAnalysis,
+                                 placements: list[dict]) -> bool:
+    """Place a DSO implant in the first RX LOAD's low virtual-address gap.
+
+    The appended bytes keep the first LOAD's offset/vaddr identity.  This is
+    close enough to the original call sites for PC-relative branches and
+    avoids an absolute J/JAL to a statically chosen DSO address.
+    """
+    if analysis.elf.header["e_type"] != "ET_DYN":
+        return False
+    executable = analysis.executable_segments()
+    if not executable:
+        return False
+    first = min(executable, key=lambda item: item["offset"])
+    file_offset = (len(analysis.data) + 15) & ~15
+    total_size = sum(place["size"] for place in placements)
+    vaddr = first["vaddr"] + file_offset - first["offset"]
+    end = vaddr + total_size
+    later = [segment for segment in analysis.load_segments()
+             if segment["vaddr"] > first["vaddr"]]
+    if later and end > min(item["vaddr"] for item in later):
+        return False
+    segment_index = next(
+        index for index, segment in enumerate(executable)
+        if segment["offset"] == first["offset"]
+        and segment["vaddr"] == first["vaddr"])
+    cursor_offset = file_offset
+    cursor_vaddr = vaddr
+    for place in placements:
+        place["file_off"] = cursor_offset
+        place["vaddr"] = cursor_vaddr
+        place["segment_index"] = segment_index
+        place["placement_strategy"] = "dynamic_first_load_tail"
+        cursor_offset = (cursor_offset + place["size"] + 15) & ~15
+        cursor_vaddr = (cursor_vaddr + place["size"] + 15) & ~15
+    return True
+
+
 def _plan_appended_placement(analysis: ElfAnalysis,
-                             placements: list[dict]) -> tuple[int, int, int]:
-    """Plan one RX LOAD after all original mappings and section metadata."""
+                             placements: list[dict]) -> tuple[int, int, int, int]:
+    """Plan one RX LOAD after all mappings and metadata.
+
+    A wholly-zero PT_NULL slot is converted in place.  A dynamic MIPS ELF
+    without PT_PHDR instead reuses PT_REGINFO for the appended LOAD: uClibc
+    reads the original header table from the first LOAD before mapping later
+    LOADs, so moving e_phoff into an unmapped appended page faults.  Static
+    ET_EXEC images keep the older table-relocation fallback.
+    """
     index = _unused_pt_null_index(analysis)
+    phentsize = int(analysis.elf.header["e_phentsize"])
+    phnum = int(analysis.elf.header["e_phnum"])
+    is_dynamic = analysis.elf.header["e_type"] == "ET_DYN"
     if index is None:
-        return -1, 0, 0
-    file_offset = (len(analysis.data) + 7) & ~7
+        has_phdr = any(segment.header["p_type"] == "PT_PHDR"
+                       for segment in analysis.elf.iter_segments())
+        if is_dynamic:
+            if has_phdr:
+                return -1, 0, 0, 0
+            index = next((
+                segment_index for segment_index, segment
+                in enumerate(analysis.elf.iter_segments())
+                if segment.header["p_type"] == 0x70000000  # PT_REGINFO
+            ), -1)
+            if index < 0:
+                return -1, 0, 0, 0
+            file_offset = (len(analysis.data) + 7) & ~7
+            phdr_size = 0
+        else:
+            # Static ELF images are not loaded by the uClibc DSO loader and
+            # may lack both PT_NULL and PT_REGINFO.  Preserve the historical
+            # appended-header-table capability for those targets.
+            index = phnum
+            loads = analysis.load_segments()
+            if not loads:
+                return -1, 0, 0, 0
+            first_load = min(loads, key=lambda item: item["offset"])
+            mapped_end = max(
+                (segment["vaddr"] + segment["memsz"] for segment in loads),
+                default=0,
+            )
+            minimum_offset = max(
+                len(analysis.data),
+                first_load["offset"] + (mapped_end - first_load["vaddr"]) + 1,
+            )
+            file_offset = (minimum_offset + APPEND_SEGMENT_ALIGNMENT - 1) \
+                & ~(APPEND_SEGMENT_ALIGNMENT - 1)
+            vaddr = first_load["vaddr"] + (file_offset - first_load["offset"])
+            if vaddr <= mapped_end or file_offset % APPEND_SEGMENT_ALIGNMENT != \
+                    vaddr % APPEND_SEGMENT_ALIGNMENT or vaddr > 0xFFFFFFFF:
+                return -1, 0, 0, vaddr
+            mapped_end = vaddr - 1
+            phdr_size = (index + 1) * phentsize
+    else:
+        file_offset = (len(analysis.data) + 7) & ~7
+        phdr_size = 0
+
     mapped_end = max(
         (segment["vaddr"] + segment["memsz"]
          for segment in analysis.load_segments()),
         default=0,
     )
     phase = file_offset % APPEND_SEGMENT_ALIGNMENT
+    # The appended RX segment must not share a 64 KiB page with any existing
+    # mapping: the loader maps each LOAD page-aligned and would otherwise
+    # apply RX over a RW data page (or vice versa) and crash on the first
+    # data access.  Start from the page after the last mapped page.
+    mapped_page_end = (max(mapped_end - 1, 0)
+                       // APPEND_SEGMENT_ALIGNMENT + 1) * APPEND_SEGMENT_ALIGNMENT
     vaddr = ((max(mapped_end - phase, 0)
               + APPEND_SEGMENT_ALIGNMENT - 1)
              // APPEND_SEGMENT_ALIGNMENT) * APPEND_SEGMENT_ALIGNMENT + phase
+    if vaddr < mapped_page_end + phase:
+        vaddr = mapped_page_end + phase
     if vaddr <= mapped_end:
         vaddr += APPEND_SEGMENT_ALIGNMENT
     if vaddr > 0xFFFFFFFF:
-        return -1, 0, 0
+        return -1, 0, 0, vaddr
 
     cursor_offset = file_offset
     cursor_vaddr = vaddr
+    if phdr_size:
+        cursor_offset = (cursor_offset + phdr_size + 7) & ~7
+        cursor_vaddr = (cursor_vaddr + phdr_size + 7) & ~7
     for placement in placements:
         if placement.get("placement_strategy") != "appended_pt_load":
             continue
         placement["file_off"] = cursor_offset
         placement["vaddr"] = cursor_vaddr
         placement["segment_index"] = -1
+        placement["segment_vaddr"] = vaddr
         cursor_offset += placement["size"]
         cursor_offset = (cursor_offset + 7) & ~7
         cursor_vaddr += placement["size"]
         cursor_vaddr = (cursor_vaddr + 7) & ~7
-    return index, file_offset, cursor_vaddr - vaddr
+    return index, file_offset, cursor_vaddr - vaddr, vaddr
 
 
 def _write_appended_load_phdr(data: bytearray, analysis: ElfAnalysis,
                               index: int, offset: int, vaddr: int,
                               size: int) -> None:
-    """Convert the selected zero PT_NULL entry into an executable LOAD."""
+    """Add an appended RX LOAD in place or via a static relocated table."""
     phoff = int(analysis.elf.header["e_phoff"])
-    entry = phoff + index * int(analysis.elf.header["e_phentsize"])
+    phentsize = int(analysis.elf.header["e_phentsize"])
+    phnum = int(analysis.elf.header["e_phnum"])
+    entry = phoff + index * phentsize
+    if index >= phnum:
+        # Static fallback: copy the existing table, retain its PT_PHDR, and
+        # append one RX LOAD.  Dynamic DSOs never take this branch.
+        data[offset:offset + phnum * phentsize] = analysis.data[
+            phoff:phoff + phnum * phentsize]
+        phdr_index = next((
+            segment_index for segment_index, segment
+            in enumerate(analysis.elf.iter_segments())
+            if segment.header["p_type"] == "PT_PHDR"
+        ), -1)
+        if phdr_index >= 0:
+            struct.pack_into(
+                analysis.byte_order + "8I", data,
+                offset + phdr_index * phentsize,
+                6, offset, vaddr, vaddr,
+                (index + 1) * phentsize, (index + 1) * phentsize,
+                4, 4,
+            )
+        entry = offset + index * phentsize
+        struct.pack_into(
+            analysis.byte_order + "I", data, 28, offset)
+        struct.pack_into(analysis.byte_order + "H", data, 44, index + 1)
     struct.pack_into(
-        ">IIIIIIII", data, entry,
+        analysis.byte_order + "8I", data, entry,
         PT_LOAD, offset, vaddr, vaddr, size, size, 0x5,
         APPEND_SEGMENT_ALIGNMENT,
     )
@@ -408,7 +615,10 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
     if not edits:
         raise RepairError("repair_invalid", "No edits to implant")
     out_dir.mkdir(parents=True, exist_ok=True)
-    with MIPS32BE.analyze_elf(target) as analysis:
+    target_bytes = Path(target).read_bytes()
+    architecture = _architecture_for_target(target_bytes)
+    backend = architecture_backend(architecture)
+    with backend.analyze_elf(target) as analysis:
         # Verify each edit still matches the target bytes (stale proposal guard).
         original_span_by_site: dict[int, dict] = {}
         for edit in edits:
@@ -422,6 +632,7 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                                   "proposal is stale")
         codes: list[bytes] = []
         jump_tables: list[list[dict]] = []
+        branch_tables: list[list[dict]] = []
         external_target_tables: list[dict[int, int]] = []
         entry_offsets: list[int] = []
         artifacts: list[dict] = []
@@ -431,6 +642,8 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                 code = bytes.fromhex(code_hex_by_site[edit["site"]])
                 codes.append(code)
                 jump_tables.append([])
+                branch_tables.append([])
+                branch_tables.append([])
                 external_target_tables.append({})
                 entry_offsets.append(0)
                 original_site = analysis.indirect_call_at(edit["site"])
@@ -490,20 +703,26 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                             "Return capacity probe observer source is missing")
                     observer_path = compile_repair_object(
                         edit["source"], workdir, deadline=deadline,
-                        flags=CONTROLLER_OBSERVER_COMPILE_FLAGS)
-                    observer = validate_repair_object(observer_path, mode="leaf")
+                        flags=[f"--target={backend.compiler_target}",
+                               *backend.compiler_flags, "-O1", "-c"],
+                        architecture=architecture)
+                    observer = validate_repair_object(
+                        observer_path, mode="leaf", architecture=architecture)
                     observer_code = bytes.fromhex(observer["code_hex"])
                     placeholder = build_patch_trampoline(
                         site, operation, 0x1000,
-                        entry_offset=len(observer_code), intent=effect)
+                        entry_offset=len(observer_code), intent=effect,
+                        byte_order=backend.byte_order)
                     code = observer_code + bytes.fromhex(placeholder["code_hex"])
                 else:
                     placeholder = build_patch_trampoline(
                         site, operation, 0x1000,
-                        entry_offset=4, intent=effect)
+                        entry_offset=4, intent=effect,
+                        byte_order=backend.byte_order)
                     code = b"\0\0\0\0" + bytes.fromhex(placeholder["code_hex"])
                 codes.append(code)
                 jump_tables.append([])
+                branch_tables.append([])
                 external_target_tables.append({})
                 entry_offsets.append(
                     len(observer_code)
@@ -548,24 +767,44 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                         source = _wrapper_source(
                             source,
                             original_span.get("replayed_gap_hex", ""),
-                            original_span.get("replayed_delay_hex", ""))
+                            original_span.get(
+                                "preserved_delay_hex",
+                                original_span.get("replayed_delay_hex", "")),
+                            original_span.get("sequence", ""),
+                            byte_order=backend.byte_order,
+                            position_independent=(
+                                analysis.elf.header["e_type"] == "ET_DYN"),
+                            redirect_vaddr=original_span.get(
+                                "redirect_vaddr"),
+                            return_vaddr=(
+                                original_span.get("jalr_vaddr", 0) + 4
+                                if original_span.get("jalr_vaddr") is not None
+                                else int(edit["site"]) + 12))
                 else:
                     direct_jal_wrapper = False
                     original_target = None
                 original_site = original_span
                 if direct_jal_wrapper:
                     object_path = compile_repair_object(
-                        source, workdir, deadline=deadline)
-                    verdict = validate_repair_object(object_path, mode="leaf")
+                        source, workdir, deadline=deadline,
+                        architecture=architecture)
+                    verdict = validate_repair_object(
+                        object_path, mode="leaf", architecture=architecture)
                 else:
                     object_path = compile_repair_object(source, workdir,
-                                                       deadline=deadline)
+                                                       deadline=deadline,
+                                                       architecture=architecture,
+                                                       position_independent=(
+                                                           analysis.elf.header[
+                                                               "e_type"] == "ET_DYN"))
                     verdict = validate_repair_object(
                         object_path, mode=mode,
+                        architecture=architecture,
                         original_target=original_target if mode == "wrapper"
                         else None)
                 codes.append(bytes.fromhex(verdict["code_hex"]))
                 jump_tables.append(verdict["jumps"])
+                branch_tables.append(verdict.get("branches", []))
                 external_target_tables.append(
                     verdict.get("external_targets", {}))
                 entry_offsets.append(
@@ -611,7 +850,8 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                 }[effect["kind"]]
                 gate = build_patch_trampoline(
                     site, operation, 0x1000,
-                    entry_offset=entry_offset, intent=effect)
+                    entry_offset=entry_offset, intent=effect,
+                    byte_order=backend.byte_order)
                 expected_size = entry_offset + len(gate["code_hex"]) // 2
                 if expected_size != len(code):
                     raise RepairError(
@@ -625,7 +865,8 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
             if not isinstance(site, dict) or site.get("sequence") != "direct_jal":
                 continue
             gate = build_patch_trampoline(
-                site, "wrapper_gate", 0x1000, entry_offset=len(code))
+                    site, "wrapper_gate", 0x1000, entry_offset=len(code),
+                    byte_order=backend.byte_order)
             entry_offset = len(code)
             code += bytes.fromhex(gate["code_hex"])
             codes[index] = code
@@ -674,10 +915,15 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                 cursor = {"block": None, "end": 0, "limit": 0,
                           "next_index": cursor["next_index"]}
         appended_index = -1
+        dynamic_tail = False
         if any(place.get("placement_strategy") == "appended_pt_load"
                for place in placements):
-            appended_index, append_offset, append_size = _plan_appended_placement(
-                analysis, placements)
+            dynamic_tail = _plan_dynamic_tail_placement(analysis, placements)
+        if not dynamic_tail and any(
+                place.get("placement_strategy") == "appended_pt_load"
+                for place in placements):
+            appended_index, append_offset, append_size, append_vaddr = \
+                _plan_appended_placement(analysis, placements)
             if appended_index < 0 or append_size <= 0:
                 raise RepairError("repair_invalid",
                                   "No executable padding for all implants")
@@ -699,7 +945,8 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                 }[effect["kind"]]
                 gate = build_patch_trampoline(
                     site, operation, int(place["vaddr"]),
-                    entry_offset=entry_offset, intent=effect)
+                    entry_offset=entry_offset, intent=effect,
+                    byte_order=backend.byte_order)
                 gate_code = bytes.fromhex(gate["code_hex"])
                 if len(gate_code) != len(code) - entry_offset:
                     raise RepairError(
@@ -714,7 +961,8 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                 continue
             gate = build_patch_trampoline(
                 site, "wrapper_gate", int(place["vaddr"]),
-                entry_offset=entry_offset)
+                entry_offset=entry_offset,
+                byte_order=backend.byte_order)
             gate_code = bytes.fromhex(gate["code_hex"])
             if len(gate_code) != len(code) - entry_offset:
                 raise RepairError(
@@ -724,6 +972,14 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
             patch_ir_by_site[int(edit["site"])] = gate
         gate_records = patch_ir_by_site
         data = bytearray(analysis.data)
+        if dynamic_tail:
+            required_end = max(
+                place["file_off"] + len(code)
+                for place, code in zip(placements, codes)
+                if place.get("placement_strategy") == "dynamic_first_load_tail"
+            )
+            if len(data) < required_end:
+                data.extend(b"\0" * (required_end - len(data)))
         if appended_index >= 0:
             appended_placement = next(
                 place for place in placements
@@ -733,14 +989,17 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                 data.extend(b"\0" * (required_end - len(data)))
             _write_appended_load_phdr(
                 data, analysis, appended_index, append_offset,
-                appended_placement["vaddr"], append_size,
+                appended_placement.get("segment_vaddr",
+                                       appended_placement["vaddr"]),
+                append_size,
             )
         implants = []
         # 1. Write each implant and rebase its intra-section jumps.
-        for edit, code, place, jumps, externals, entry_offset in zip(
+        for edit, code, place, jumps, externals, entry_offset, branches in zip(
                 edits, codes, placements, jump_tables,
-                external_target_tables, entry_offsets):
+                external_target_tables, entry_offsets, branch_tables):
             file_off, implant_vaddr = place["file_off"], place["vaddr"]
+            branches_for_edit = branches
             if file_off + len(code) > len(data):
                 raise RepairError("repair_invalid",
                                   "Implant would exceed file bounds")
@@ -751,7 +1010,9 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                 # the final placement address. Model-compiled leaf code remains
                 # governed by validate_repair_object instead; arbitrary model
                 # temporaries are valid there.
-                validate_trampoline_code(bytes(implant), implant_vaddr)
+                validate_trampoline_code(
+                    bytes(implant), implant_vaddr,
+                    byte_order=backend.byte_order)
             for off, expected_target in externals.items():
                 if off < 0 or off + 4 > len(implant):
                     raise RepairError(
@@ -764,19 +1025,38 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                         "repair_invalid",
                         "Direct wrapper original target crosses the 256MB "
                         "JAL region")
-                word = struct.unpack(">I", implant[off:off + 4])[0]
+                word = struct.unpack(
+                    backend.byte_order + "I", implant[off:off + 4])[0]
                 word = ((word & 0xFC000000) |
                         ((expected_target >> 2) & 0x03FFFFFF))
-                struct.pack_into(">I", implant, off, word)
+                struct.pack_into(backend.byte_order + "I", implant, off, word)
             if isinstance(edit.get("effect"), dict):
                 # Structured gates were already re-emitted at their final
                 # implant address above.  Re-emitting a second time from a
                 # different address base would corrupt the already-correct
                 # relative branches.
                 pass
+            # PIC wrapper calls use R_MIPS_PC16 relocations.  Resolve them at
+            # final placement so ET_DYN load bias cannot invalidate them.
+            for branch in branches_for_edit:
+                off = branch["offset"]
+                word = struct.unpack_from(
+                    backend.byte_order + "I", implant, off)[0]
+                branch_pc = implant_vaddr + off
+                target = implant_vaddr + int(branch["target"])
+                delta = target - (branch_pc + 4)
+                if delta % 4 or not -131068 <= delta <= 131068:
+                    raise RepairError(
+                        "repair_invalid",
+                        "R_MIPS_PC16 branch leaves the implant text")
+                imm = (delta // 4) & 0xFFFF
+                struct.pack_into(
+                    backend.byte_order + "I", implant, off,
+                    (word & 0xFFFF0000) | imm)
             for jump in jumps:
                 off = jump["offset"]
-                word = struct.unpack(">I", implant[off:off + 4])[0]
+                word = struct.unpack(
+                    backend.byte_order + "I", implant[off:off + 4])[0]
                 imm26 = word & 0x3FFFFFF
                 new_target = implant_vaddr + imm26 * 4
                 if imm26 * 4 >= len(implant):
@@ -788,7 +1068,7 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                     raise RepairError("repair_invalid",
                                       "Rebased jump leaves the 256MB region")
                 word = (word & 0xFC000000) | ((new_target >> 2) & 0x3FFFFFF)
-                struct.pack_into(">I", implant, off, word)
+                struct.pack_into(backend.byte_order + "I", implant, off, word)
             data[file_off:file_off + len(code)] = implant
             implants.append({"site": edit["site"], "vaddr": implant_vaddr,
                              "entry_vaddr": implant_vaddr + entry_offset,
@@ -847,8 +1127,9 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                         "original_call_kind": "direct_jal",
                     })
                 continue
-            original_words = struct.unpack(">I", bytes.fromhex(
-                edit["expected_hex"][:8]))
+            original_words = struct.unpack(
+                backend.byte_order + "I",
+                bytes.fromhex(edit["expected_hex"][:8]))
             original_lw_offset = original_words[0] & 0xFFFF
             wrapper_off = place["file_off"] + entry_offset
             implant_size = len(implants_by_site[edit["site"]]["hex"]) // 2
@@ -862,17 +1143,19 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
             # safer than assuming an assembler layout.
             trampoline_bytes = data[wrapper_off:wrapper_off + trampoline_size]
             lw_word_off = trampoline_bytes.find(word_to_bytes(
-                encode_lw(REG_T9, REG_GP, 0)))
+                encode_lw(REG_T9, REG_GP, 0), backend.byte_order))
             if lw_word_off < 0 or lw_word_off % 4:
                 lw_word_off = trampoline_bytes.find(word_to_bytes(
-                    encode_ori(REG_T9, REG_T9, 0)))
+                    encode_ori(REG_T9, REG_T9, 0), backend.byte_order))
                 if lw_word_off >= 0 and lw_word_off % 4:
                     lw_word_off = -1
             if lw_word_off < 0:
                 raise RepairError("repair_invalid",
                                   "Wrapper original-callee load is missing")
             lw_word_off += wrapper_off
-            lw_word = struct.unpack(">I", data[lw_word_off:lw_word_off + 4])[0]
+            lw_word = struct.unpack(
+                backend.byte_order + "I",
+                data[lw_word_off:lw_word_off + 4])[0]
             if lw_word not in {
                     encode_lw(REG_T9, REG_GP, 0),
                     encode_ori(REG_T9, REG_T9, 0)}:
@@ -882,11 +1165,12 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                 # Some Clang releases materialize the zero immediate with
                 # ORI after the preceding LUI. Patch that ORI immediate to
                 # the original GOT offset.
-                struct.pack_into(">I", data, lw_word_off,
-                                 encode_ori(REG_T9, REG_T9,
-                                            original_lw_offset))
+                struct.pack_into(
+                    backend.byte_order + "I", data, lw_word_off,
+                    encode_ori(REG_T9, REG_T9, original_lw_offset))
             data[lw_word_off:lw_word_off + 4] = word_to_bytes(
-                encode_lw(REG_T9, REG_GP, original_lw_offset))
+                encode_lw(REG_T9, REG_GP, original_lw_offset),
+                backend.byte_order)
             implant = implants_by_site.get(edit["site"])
             if implant is not None:
                 implant.update({
@@ -905,7 +1189,9 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
         for edit, place, entry_offset in zip(edits, placements, entry_offsets):
             region = analysis.redirect_region(edit["site"])
             redirect = analysis.redirect_words(
-                edit["site"], place["vaddr"] + entry_offset)
+                edit["site"], place["vaddr"] + entry_offset,
+                position_independent=(
+                    analysis.elf.header["e_type"] == "ET_DYN"))
             site_off = analysis.vaddr_to_offset(region["vaddr"])
             data[site_off:site_off + region["span"]] = redirect
         candidate = out_dir / "candidate"
@@ -914,7 +1200,7 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
         # qemu-mips silently exits 1 without it.
         candidate.chmod(0o755)
         record = {
-            "target_sha256": sha(target),
+            "target_sha256": hashlib.sha256(target_bytes).hexdigest(),
             "candidate_sha256": sha(candidate),
             "implants": implants,
             "trampoline_contract_version": 2 if any(
@@ -933,7 +1219,9 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                         "preserved_delay_hex": analysis.indirect_call_at(
                             e["site"]).get("preserved_delay_hex", ""),
                        "redirect_hex": analysis.redirect_words(
-                           e["site"], place["vaddr"] + entry_offset).hex(),
+                           e["site"], place["vaddr"] + entry_offset,
+                           position_independent=(
+                               analysis.elf.header["e_type"] == "ET_DYN")).hex(),
                        "implant_vaddr": place["vaddr"],
                         "entry_vaddr": place["vaddr"] + entry_offset,
                         "placement_strategy": place.get(
@@ -947,9 +1235,14 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
             **({"appended_pt_load": {
                 "phdr_index": appended_index,
                 "file_offset": append_offset,
-                "vaddr": next(
+                "vaddr": append_vaddr,
+                "implant_vaddr": next(
                     place["vaddr"] for place in placements
                     if place.get("placement_strategy") == "appended_pt_load"),
+                "descriptor_reused": appended_index < int(
+                    analysis.elf.header["e_phnum"]),
+                "phdr_table_relocated": appended_index >= int(
+                    analysis.elf.header["e_phnum"]),
                 "filesz": append_size,
                 "memsz": append_size,
                 "alignment": APPEND_SEGMENT_ALIGNMENT,
@@ -994,7 +1287,8 @@ def patch_phdr(data: bytearray, analysis: ElfAnalysis, segment: dict, *,
     #                    p_filesz(4) p_memsz(4) p_flags(4) p_align(4)
     filesz_off = entry + 16
     memsz_off = entry + 20
-    filesz = struct.unpack(">I", data[filesz_off:filesz_off + 4])[0]
-    memsz = struct.unpack(">I", data[memsz_off:memsz_off + 4])[0]
-    struct.pack_into(">I", data, filesz_off, filesz + filesz_delta)
-    struct.pack_into(">I", data, memsz_off, memsz + memsz_delta)
+    word_order = analysis.byte_order + "I"
+    filesz = struct.unpack(word_order, data[filesz_off:filesz_off + 4])[0]
+    memsz = struct.unpack(word_order, data[memsz_off:memsz_off + 4])[0]
+    struct.pack_into(word_order, data, filesz_off, filesz + filesz_delta)
+    struct.pack_into(word_order, data, memsz_off, memsz + memsz_delta)

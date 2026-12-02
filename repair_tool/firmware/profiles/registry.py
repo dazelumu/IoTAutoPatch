@@ -8,6 +8,10 @@ generated cases migrate to explicit profile identities.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
+
+from ...config import RepairError
+from .auto_profile import load_auto_profile
 
 
 @dataclass(frozen=True)
@@ -23,9 +27,19 @@ class DeviceProfile:
     model: str
     firmware_version: str
     protocols: tuple[str, ...] = ()
+    process_target: str = ""
+    source: str = "builtin"
+    profile_artifact: str | None = None
+    supervisor_template: str | None = None
+    supervisor_config: dict | None = None
 
     def supported_protocols(self) -> tuple[str, ...]:
         return tuple(dict.fromkeys((self.protocol, *self.protocols)))
+
+
+@dataclass(frozen=True)
+class _AutoProfileView(DeviceProfile):
+    pass
 
 
 DIR825_B_2_03 = DeviceProfile(
@@ -69,6 +83,10 @@ def profile_names() -> tuple[str, ...]:
 
 
 def resolve_profile(value: str) -> DeviceProfile:
+    """Resolve a builtin profile or a verified case-local automatic profile."""
+    if value.startswith("auto:"):
+        return _resolve_auto_profile(value.split(":", 1)[1],
+                                     verified_only=False)
     try:
         return _BY_ALIAS[value]
     except KeyError as exc:
@@ -76,3 +94,31 @@ def resolve_profile(value: str) -> DeviceProfile:
             f"unsupported firmware profile {value!r}; registered profiles: "
             f"{list(profile_names())}"
         ) from exc
+
+
+def _resolve_auto_profile(path_text: str, *, verified_only: bool = True) -> DeviceProfile:
+    try:
+        artifact = load_auto_profile(
+            Path(path_text), require_boot_trial=verified_only)
+    except (OSError, ValueError) as exc:
+        raise RepairError("preparation_failed",
+                          f"Invalid automatic profile path: {path_text}") from exc
+    config = artifact["supervisor_config"]
+    return DeviceProfile(
+        name=artifact["profile_name"],
+        aliases=(artifact["firmware_sha256"],),
+        runtime=artifact["runtime"],
+        architecture=artifact["architecture"],
+        protocol=artifact["protocol"],
+        protocols=tuple(artifact.get("protocols", ())),
+        target=artifact["target"],
+        process_target=artifact.get("process_target", artifact["target"]),
+        supervisor_module="repair_tool.firmware.profiles.generic_daemon",
+        brand=artifact["brand"],
+        model=artifact["brand"] + "-auto",
+        firmware_version="auto",
+        source="auto",
+        profile_artifact=str(Path(path_text).resolve()),
+        supervisor_template=artifact["supervisor_template"],
+        supervisor_config=config,
+    )

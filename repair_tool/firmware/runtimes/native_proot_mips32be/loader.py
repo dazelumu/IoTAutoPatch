@@ -1,32 +1,39 @@
-"""ELF loader facts for the native PRoot/QEMU MIPS32BE runtime."""
+"""ELF loader facts for the native PRoot/QEMU MIPS32 runtimes."""
 from __future__ import annotations
 
 import struct
 import shutil
 from pathlib import Path
 
-ELF32_HEADER = struct.Struct(">HHIIIIIHHHHHH")
+ELF32_HEADER_BE = struct.Struct(">HHIIIIIHHHHHH")
+ELF32_HEADER_LE = struct.Struct("<HHIIIIIHHHHHH")
 ELF32_HEADER_NAMES = (
     "type", "machine", "version", "entry", "phoff", "shoff", "flags",
     "ehsize", "phentsize", "phnum", "shentsize", "shnum", "shstrndx",
 )
-ELF32_PROGRAM_HEADER = struct.Struct(">IIIIIIII")
+ELF32_PROGRAM_HEADER_BE = struct.Struct(">IIIIIIII")
+ELF32_PROGRAM_HEADER_LE = struct.Struct("<IIIIIIII")
+ELF32_HEADER_SIZE = 52
 
 
 def executable_mappings_from_bytes(data: bytes) -> tuple[list[dict], dict]:
     """Strictly parse file-backed LOAD mappings of an ELF32 BE MIPS image."""
-    elf_header_size = 16 + ELF32_HEADER.size
+    elf_header_size = ELF32_HEADER_SIZE
     if len(data) < elf_header_size:
         raise RuntimeError("target has a truncated ELF32 header")
     ident = data[:16]
     if ident[:4] != b"\x7fELF":
         raise RuntimeError("target is not an ELF image")
-    if ident[4] != 1 or ident[5] != 2:
-        raise RuntimeError("target is not ELF32 big-endian")
+    if ident[4] != 1 or ident[5] not in (1, 2):
+        raise RuntimeError("target is not ELF32")
+    endian = ">" if ident[5] == 2 else "<"
+    elf32_header = ELF32_HEADER_BE if endian == ">" else ELF32_HEADER_LE
+    program_header = (ELF32_PROGRAM_HEADER_BE if endian == ">"
+                      else ELF32_PROGRAM_HEADER_LE)
     if ident[6] != 1:
         raise RuntimeError("target has an unsupported ELF identification version")
 
-    values = ELF32_HEADER.unpack_from(data, 16)
+    values = elf32_header.unpack_from(data, 16)
     header = dict(zip(ELF32_HEADER_NAMES, values, strict=True))
     if header["machine"] != 8:
         raise RuntimeError("target is not MIPS")
@@ -39,7 +46,7 @@ def executable_mappings_from_bytes(data: bytes) -> tuple[list[dict], dict]:
     phoff = header["phoff"]
     phentsize = header["phentsize"]
     if phnum:
-        if phentsize < ELF32_PROGRAM_HEADER.size:
+        if phentsize < program_header.size:
             raise RuntimeError("target has an invalid ELF32 program-header size")
         if phoff < header["ehsize"]:
             raise RuntimeError("target has an invalid ELF32 program-header offset")
@@ -51,7 +58,7 @@ def executable_mappings_from_bytes(data: bytes) -> tuple[list[dict], dict]:
     for index in range(phnum):
         offset = phoff + index * phentsize
         (p_type, file_offset, vaddr, paddr, filesz, memsz,
-         flags, alignment) = ELF32_PROGRAM_HEADER.unpack_from(data, offset)
+         flags, alignment) = program_header.unpack_from(data, offset)
         if filesz > memsz:
             raise RuntimeError(f"program header {index} has filesz larger than memsz")
         if file_offset + filesz > len(data):
@@ -74,7 +81,7 @@ def executable_mappings_from_bytes(data: bytes) -> tuple[list[dict], dict]:
 
 
 def executable_mappings(target: Path) -> tuple[list[dict], dict]:
-    """Extract validated LOAD mappings and header fields from a MIPS32BE ELF."""
+    """Extract validated LOAD mappings and header fields from a MIPS32 ELF."""
     return executable_mappings_from_bytes(Path(target).read_bytes())
 
 

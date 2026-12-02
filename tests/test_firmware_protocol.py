@@ -6,7 +6,9 @@ import pytest
 from repair_tool.config import RepairError
 from repair_tool.firmware.protocol import (HTTP_ASCII_GET_HEAD_PORT80,
                                            HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
+                                           HTTP_ASCII_HNAP_SESSION_PORT80,
                                            HTTP_ASCII_HNAP_SOAPACTION_PORT80,
+                                           HTTP_ASCII_SOAP_MULTI_PORT,
                                            PROTOCOL_CAPABILITY_SCHEMA,
                                            capability_report,
                                            protocol_driver, protocol_names,
@@ -19,10 +21,11 @@ FORM_DRIVER = protocol_driver(HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80)
 HNAP_DRIVER = protocol_driver(HTTP_ASCII_HNAP_SOAPACTION_PORT80)
 
 
-def test_registry_contains_exactly_the_three_http_drivers() -> None:
+def test_registry_contains_the_registered_http_drivers() -> None:
     assert protocol_names() == (
         HTTP_ASCII_GET_HEAD_PORT80, HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
-        HTTP_ASCII_HNAP_SOAPACTION_PORT80)
+        HTTP_ASCII_HNAP_SOAPACTION_PORT80, HTTP_ASCII_HNAP_SESSION_PORT80,
+        HTTP_ASCII_SOAP_MULTI_PORT)
     assert supports_protocol(HTTP_ASCII_GET_HEAD_PORT80)
     assert not supports_protocol(None)
     assert not supports_protocol("http-with-body")
@@ -37,7 +40,8 @@ def test_registry_is_closed_for_mutation() -> None:
         PROTOCOL_DRIVERS["udp"] = object()
     assert protocol_names() == (
         HTTP_ASCII_GET_HEAD_PORT80, HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
-        HTTP_ASCII_HNAP_SOAPACTION_PORT80)
+        HTTP_ASCII_HNAP_SOAPACTION_PORT80, HTTP_ASCII_HNAP_SESSION_PORT80,
+        HTTP_ASCII_SOAP_MULTI_PORT)
 
 
 def test_capability_report_declares_exact_phase_one_boundaries() -> None:
@@ -96,6 +100,35 @@ def test_request_boundaries_reject_ambiguities(invalid_request: dict,
     assert message in str(caught.value)
 
 
+def test_form_driver_encodes_bounded_basic_auth() -> None:
+    request = {
+        "method": "POST",
+        "path": "/setform/setSystemWireless",
+        "basic_auth": {"username": "admin", "password": "admin"},
+        "form": {"ConfigSystemWireless": "1", "WEPEncryption": "A"},
+    }
+    encoded = FORM_DRIVER.encode_request(request)
+
+    assert b"Authorization: Basic YWRtaW46YWRtaW4=\r\n" in encoded
+    assert FORM_DRIVER.validate_request(
+        {"method": "GET", "path": "/", "basic_auth": {"username": "a",
+                                                      "password": "b"}}) is None
+    encoded = FORM_DRIVER.encode_request(
+        {"method": "GET", "path": "/", "user_agent": "Mozilla/5.0"})
+    assert b"User-Agent: Mozilla/5.0\r\n" in encoded
+    encoded = FORM_DRIVER.encode_request(
+        {"method": "GET", "path": "/",
+         "basic_auth": {"username": "admin", "password": ""}})
+    assert b"Authorization: Basic YWRtaW46\r\n" in encoded
+    with pytest.raises(RepairError, match="basic_auth username"):
+        FORM_DRIVER.validate_request(
+            {"method": "GET", "path": "/", "basic_auth": {"username": "a b",
+                                                          "password": "b"}})
+    with pytest.raises(RepairError, match="basic_auth requires exactly"):
+        FORM_DRIVER.validate_request(
+            {"method": "GET", "path": "/", "basic_auth": {"username": "a"}})
+
+
 def test_port_errors_keep_their_existing_semantics() -> None:
     with pytest.raises(RepairError, match="port must be an integer"):
         DRIVER.validate_request({"path": "/", "port": True})
@@ -145,6 +178,7 @@ def test_form_driver_capability_is_explicit_and_bounded() -> None:
         "ports": [80],
         "multi_step": True,
         "cookie_capture_replay": True,
+        "basic_auth": True,
         "max_form_fields": 32,
         "max_form_value_bytes": 4096,
         "max_body_bytes": 16384,
@@ -203,16 +237,17 @@ def test_hnap_driver_capability_is_closed_to_soapaction() -> None:
         "schema": PROTOCOL_CAPABILITY_SCHEMA,
         "protocol": "http",
         "methods": ["POST"],
-        "paths": ["/HNAP1"],
+        "paths": ["/HNAP1", "/HNAP1/"],
         "ascii_path_only": True,
         "body": "xml",
         "xml_body_optional": True,
-        "max_xml_body_bytes": 16384,
+        "max_xml_body_bytes": 131072,
         "content_types": ["text/xml"],
         "ports": [80],
         "multi_step": False,
         "soap_action": "bounded-ascii",
         "soap_action_compact_repeat": True,
+        "soap_action_quoted": "optional",
         "max_soap_action_bytes": 4096,
         "raw_tcp": False,
     }
@@ -235,6 +270,42 @@ def test_hnap_soapaction_is_deterministically_encoded() -> None:
         + body
     )
 
+
+def test_hnap_soapaction_quoted_form_is_opt_in() -> None:
+    """Some HNAP CGI binaries only dispatch a quoted SOAPAction; the
+    default keeps the archived unquoted bytes."""
+    request = {
+        "soap_action": "http://purenetworks.com/HNAP1/SetWanSettings",
+        "soap_action_quoted": True,
+        "xml_body": "<SetWanSettings/>",
+    }
+
+    encoded = HNAP_DRIVER.encode_request(request)
+
+    assert b'SOAPAction: "http://purenetworks.com/HNAP1/SetWanSettings"\r\n' in encoded
+    request.pop("soap_action_quoted")
+    assert b'SOAPAction: http://purenetworks.com/HNAP1/SetWanSettings\r\n' \
+        in HNAP_DRIVER.encode_request(request)
+    with pytest.raises(RepairError, match="soap_action_quoted must be a boolean"):
+        HNAP_DRIVER.encode_request({**request, "soap_action_quoted": "yes"})
+
+
+def test_hnap_trailing_slash_path_is_encoded_verbatim() -> None:
+    """lighttpd's fastcgi.server routes on ``/HNAP1/`` and answers 301 to
+    the bare form, so the declared path must reach the wire unchanged."""
+    request = {
+        "path": "/HNAP1/",
+        "soap_action": "http://purenetworks.com/HNAP1/SetWanSettings",
+        "xml_body": "<SetWanSettings/>",
+    }
+    encoded = HNAP_DRIVER.encode_request(request)
+    assert encoded.startswith(b"POST /HNAP1/ HTTP/1.1\r\n")
+
+
+def test_hnap_rejects_other_paths() -> None:
+    for path in ("/HNAP2", "/HNAP1/../x", "/hnap1"):
+        with pytest.raises(RepairError):
+            HNAP_DRIVER.validate_request({"path": path, "soap_action": "a"})
 
 def test_hnap_compact_repeat_expands_to_a_bounded_action() -> None:
     request = {"soap_action": {

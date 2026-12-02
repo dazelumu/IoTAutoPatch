@@ -103,7 +103,11 @@ def test_import_only_config_does_not_require_model_or_poc(tmp_path, monkeypatch)
         str((tmp_path / "triage-results").resolve())
 
 
-def test_import_only_default_output_may_not_overlap_source_rootfs(tmp_path) -> None:
+def test_import_only_default_output_may_not_overlap_source_rootfs(
+        tmp_path, monkeypatch) -> None:
+    # A software-level config supplies an absolute triage.output_root, which
+    # replaces the default this test is about.
+    monkeypatch.setenv("REPAIR_GLOBAL_CONFIG", "")
     rootfs = tmp_path / "rootfs"
     (rootfs / "sbin").mkdir(parents=True)
     (rootfs / "sbin" / "httpd").write_bytes(b"target")

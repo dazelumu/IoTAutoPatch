@@ -18,11 +18,15 @@ import threading
 import time
 from pathlib import Path
 
+from types import SimpleNamespace
+
 import pytest
 
 from repair_tool.config import DEFAULTS, RepairError, public_config
 from repair_tool.firmware.loop import FirmwareWorkflow
-from repair_tool.firmware.protocol import HTTP_ASCII_HNAP_SOAPACTION_PORT80
+from repair_tool.firmware.query import EvidenceSession
+from repair_tool.firmware.protocol import (
+    HTTP_ASCII_GET_HEAD_PORT80, HTTP_ASCII_HNAP_SOAPACTION_PORT80)
 from repair_tool.storage import save_json, sha
 from repair_tool.firmware.tests import (baseline_oracle, run_one_test,
                                         validate_tests, verdict)
@@ -35,6 +39,19 @@ from tests.test_firmware_implant import (
 
 def _sha_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _use_fake_analysis(flow: FirmwareWorkflow, analysis_cls) -> None:
+    class FakeArchitectureBackend:
+        def analyze_elf(self, path):
+            return analysis_cls(path)
+
+    flow.architecture_backend = FakeArchitectureBackend()
+
+
+def _disable_runtime_hit_gate(flow: FirmwareWorkflow) -> None:
+    """Keep older proposal-contract tests independent of the hit gate."""
+    flow.cfg["repair"]["firmware_patch_site_hit_gate"] = False
 
 
 def _length_truncation_error() -> RepairError:
@@ -813,6 +830,7 @@ def test_propose_uses_firmware_repair_stage_budget(fake_session, tmp_path):
     poc.write_text(POC_SOURCE)
     flow = make_workflow(tmp_path, session / "rootfs", poc)
     _wire_session(flow, session, adapter)
+    _disable_runtime_hit_gate(flow)
     ledger = flow.ledger_for_target()
     selected = _add_model_code_site(ledger)
     result = {"evidence": [selected], "reasoning": "selected", "queries": []}
@@ -847,6 +865,24 @@ def test_propose_uses_firmware_repair_stage_budget(fake_session, tmp_path):
     assert captured["deadline"] <= flow.deadline
 
 
+def test_fault_summary_normalizes_legacy_memory_fault(fake_session, tmp_path):
+    """Legacy SIGSEGV reports remain valid fatal inputs to outcome gates."""
+    session, _adapter = fake_session
+    poc = tmp_path / "legacy-fault-poc.py"
+    poc.write_text(POC_SOURCE)
+    flow = make_workflow(tmp_path, session / "rootfs", poc)
+    summary_path = flow.root / "reproduce" / "1" / "fault-summary.json"
+    save_json(summary_path, {
+        "request": {"method": "GET", "path": "/trigger"},
+        "signal": "SIGSEGV",
+        "exit_record": {"pid": 1},
+    })
+
+    assert flow.fault_summary()["outcome"] == "fatal_exit"
+    persisted = json.loads(summary_path.read_text())
+    assert "outcome" not in persisted
+
+
 def _set_repair_localization(flow, result: dict):
     _mark_localization_valid(flow, result)
 
@@ -857,6 +893,7 @@ def test_propose_retries_model_json_error_inside_stage(fake_session, tmp_path):
     poc.write_text(POC_SOURCE)
     flow = make_workflow(tmp_path, session / "rootfs", poc)
     _wire_session(flow, session, adapter)
+    _disable_runtime_hit_gate(flow)
     ledger = flow.ledger_for_target()
     selected = _add_model_code_site(ledger)
     result = {"evidence": [selected], "reasoning": "selected", "queries": []}
@@ -937,7 +974,7 @@ def test_firmware_round_cap_and_shared_repair_deadline(tmp_path, monkeypatch):
     flow.repair_rounds()
 
     assert len(flow.report["rounds"]) == 2
-    assert relocalizations == [True, True]
+    assert relocalizations == [True]
     assert proposal_deadlines == implant_deadlines == [100.0, 200.0]
 
 
@@ -1034,6 +1071,7 @@ def test_localize_registers_model_selected_site_and_keeps_history(
     flow = make_workflow(tmp_path, rootfs, poc,
                          analysis_target=runner.read_bytes())
     _wire_session(flow, session, adapter)
+    _disable_runtime_hit_gate(flow)
     from repair_tool.arch.mips32 import ElfAnalysis
     with ElfAnalysis(flow.session_dir / "rootfs" / "sbin" / "httpd") as analysis:
         site = analysis.call_sites(("concat_impl",))[0]["vaddr"]
@@ -1051,7 +1089,7 @@ def test_localize_registers_model_selected_site_and_keeps_history(
         "localize",
         {"query": {"op": "elf_info"}},
         {"query": {"op": "register_patch_site", "address": site}},
-        {"evidence": ["e2"], "reasoning": "selected after ELF inspection"},
+        {"evidence": ["e3"], "reasoning": "selected after ELF inspection"},
     )
 
     flow.localize()
@@ -1069,10 +1107,10 @@ def test_localize_registers_model_selected_site_and_keeps_history(
     registered_answer = result["queries"][-1]["answer"]
     assert set(registered_answer) == {"op", "evidence", "site", "site_hex",
                                       "bytes_hex"}
-    assert result["evidence"] == ["e2"]
+    assert result["evidence"] == ["e3"]
     assert [entry["query"]["op"] for entry in result["queries"]] == [
-        "elf_info", "register_patch_site"]
-    assert flow.ledger_for_target().get("e2")["kind"] == "model_code_site"
+        "containing_function", "elf_info", "register_patch_site"]
+    assert flow.ledger_for_target().get("e3")["kind"] == "model_code_site"
     queries = flow.ledger_for_target().by_kind("model_query")
     assert [item["status"] for item in queries] == ["answered", "answered"]
 
@@ -1106,6 +1144,7 @@ def test_localize_accepts_command_injection_marker_fault(
     flow = make_workflow(tmp_path, rootfs, poc,
                          analysis_target=runner.read_bytes())
     _wire_session(flow, session, adapter)
+    _disable_runtime_hit_gate(flow)
     from repair_tool.arch.mips32 import ElfAnalysis
     with ElfAnalysis(flow.session_dir / "rootfs" / "sbin" / "httpd") as analysis:
         site = analysis.call_sites(("concat_impl",))[0]["vaddr"]
@@ -1207,7 +1246,8 @@ def test_marker_handler_coverage_requires_nearby_data_table_handlers():
         fault, reproduction, None,
         [*answers, {
             "query": {"op": "function_calls", "address": right_handler},
-            "answer": {"calls": []},
+                "answer": {"calls": [], "offset": 0, "total": 0,
+                           "returned": 0},
         }],
         fallback_request={"method": "POST", "path": "/apc_client_pin.cgi",
                           "form": {"wps_pin": "12345670"}})
@@ -1320,8 +1360,8 @@ def test_crash_handler_coverage_follows_second_level_dispatch_table():
         {"op": "localization_conclusion"}, result)
     assert gate is not None
     assert gate["required_queries"][0]["suggested"] == (
-        "contains=strcpy, sprintf, snprintf, memcpy, or nvram_set; "
-        "use one decisive filter per query")
+        "contains=strcpy, sprintf, snprintf, memcpy, buffer_copy, "
+        "or nvram_set; use one decisive filter per query")
 
     one_right_handler_covered = FirmwareWorkflow._marker_handler_coverage(
         {"outcome": "fatal_exit"}, reproduction, None,
@@ -1347,6 +1387,7 @@ def test_crash_handler_coverage_follows_second_level_dispatch_table():
             "answer": {
                 "function": {"start": handlers[1],
                              "end": handlers[1] + 0xb8},
+                "offset": 0, "total": 0, "returned": 0,
                 "calls": [],
             },
         }, {
@@ -1355,6 +1396,7 @@ def test_crash_handler_coverage_follows_second_level_dispatch_table():
             "answer": {
                 "function": {"start": handlers[2],
                              "end": handlers[2] + 0x1c0},
+                "offset": 0, "total": 1, "returned": 1,
                 "calls": [{"vaddr": 0x43236C, "callee": "sprintf",
                            "redirectable": True}],
             },
@@ -1553,7 +1595,7 @@ def test_fatal_gp_route_prefers_input_to_state_chain_over_render_sink():
     render_rejection = FirmwareWorkflow._marker_handler_gate(
         {"op": "register_patch_site", "address": 0x40F590}, coverage)
     assert render_rejection is not None
-    assert render_rejection["stage_category"] == "fatal_sink_address_required"
+    assert render_rejection["stage_category"] == "site_contract_mismatch"
     assert render_rejection["eligible_fatal_sink_calls"] == ["0x00410618"]
     assert render_rejection["candidate_priority"]["basis"] == (
         "call_argument_matches_confirmed_request_field")
@@ -1873,6 +1915,155 @@ def test_function_call_interval_can_seed_crash_route():
         0x412050, 0x4121C4]
 
 
+def _dcs_style_inventory_and_disassembly():
+    """Reproduce the DCS-960L shape: sink is inventoried and disassembled.
+
+    The controller's static inventory lists the strcpy call, the model reads
+    it in a disassembly window, but never issues a function_calls page for
+    the enclosing Login function.
+    """
+    sink = {"vaddr": 0x404154, "callee": "strcpy",
+            "sequence": "split_t9_jalr", "redirectable": True,
+            "jalr_vaddr": 0x404158}
+    inventory = {
+        "query": {"op": "function_calls", "address": None,
+                  "controller_inventory": True},
+        "answer": {"op": "function_calls", "calls": [
+            {"vaddr": 0x402324, "callee": "strcpy",
+             "redirectable": True},
+            sink,
+            {"vaddr": 0x4043A0, "callee": "strcpy",
+             "redirectable": True},
+            {"vaddr": 0x4041E8, "callee": "getenv",
+             "redirectable": True},
+        ]},
+    }
+    disassembly = {
+        "query": {"op": "disassemble", "address": 0x404158, "around": 4},
+        "answer": {"op": "disassemble", "address": 0x404158, "window": {
+            "start": 0x404148,
+            "instructions": [
+                {"vaddr": 0x404148, "mnemonic": "move"},
+                {"vaddr": 0x40414C, "mnemonic": "addiu"},
+                {"vaddr": 0x404154, "mnemonic": "lw"},
+                {"vaddr": 0x404158, "mnemonic": "jalr"},
+                {"vaddr": 0x40415C, "mnemonic": "addiu"},
+            ]}},
+    }
+    return [inventory, disassembly]
+
+
+def test_disassembled_inventoried_sink_becomes_registerable():
+    """Reading a sink in disassembly is evidence; no calls page required."""
+    coverage = FirmwareWorkflow._marker_handler_coverage(
+        {"outcome": "fatal_exit"}, None, None,
+        _dcs_style_inventory_and_disassembly(),
+        crash_contexts=[{"pc_static": 0x40415C, "ra_static": 0x40415C}])
+
+    route = coverage["crash_route"]
+    assert route["available"] is True
+    assert 0x404154 in route["eligible_calls"]
+    record = next(item for item in route["patch_site_capability_index"]
+                  if item["site"] == 0x404154)
+    assert record["source_query"] == "disassemble"
+    assert record["callee"] == "strcpy"
+    # The sink that was inventoried but never shown to the model stays out.
+    assert 0x4043A0 not in route["eligible_calls"]
+    assert FirmwareWorkflow._marker_handler_gate(
+        {"op": "register_patch_site", "address": 0x404154}, coverage) is None
+
+
+def test_uncovered_inventoried_sink_is_rejected_with_actionable_feedback():
+    """An un-nominateable address is refused with the covered alternatives."""
+    answers = _dcs_style_inventory_and_disassembly()
+    coverage = FirmwareWorkflow._marker_handler_coverage(
+        {"outcome": "fatal_exit"}, None, None, answers,
+        crash_contexts=[{"pc_static": 0x40415C, "ra_static": 0x40415C}])
+    # Pretend the model nominated an address it never saw.
+    rejection = FirmwareWorkflow._marker_handler_gate(
+        {"op": "register_patch_site", "address": 0x4043A0}, coverage)
+    assert rejection is not None
+    assert rejection["stage_category"] == "site_contract_mismatch"
+    assert "0x004043a0" in rejection["error"]
+    assert rejection["eligible_fatal_sink_calls"] == ["0x00404154"]
+    assert rejection["nearest_eligible_call"]["address_hex"] == "0x00404154"
+    assert rejection["nearest_eligible_call"]["offset_from_submitted"] == (
+        0x4043A0 - 0x404154)
+    assert "lw $t9" in rejection["rule"]
+
+
+def test_call_queries_accept_call_key_and_normalize_slot_addresses():
+    """``call`` is a documented key; jalr/delay picks name the same call."""
+    analysis = SimpleNamespace()
+    call_start = {
+        "vaddr": 0x404154, "sequence": "split_t9_jalr", "redirectable": True,
+        "redirect_vaddr": 0x404150, "jalr_vaddr": 0x404158,
+        "callee": "strcpy",
+    }
+
+    def indirect_call_at(address):
+        if address == 0x404154:
+            return call_start
+        raise ValueError("patch site must be the initial lw $t9")
+
+    analysis.indirect_call_at = indirect_call_at
+    analysis.call_arguments = lambda site: {"site": site}
+    analysis.request_source_dataflow = lambda field: {
+        "decision": "none", "warnings": [], "input_lookups": []}
+    analysis._inline_copy_function = lambda *a, **k: {
+        "direct_calls": [], "loads": [], "stores": [],
+        "loop_backedges": [], "window": {}}
+    analysis._stack_destination_capacity = lambda arguments: None
+    analysis.argument_flow = lambda site, field, max_instructions: {
+        "site": site, "field": field}
+    session = EvidenceSession.__new__(EvidenceSession)
+    session.analysis = analysis
+    session._log = lambda *a, **k: None
+
+    # The documented ``call`` key resolves the jalr back to the lw start.
+    answer = session._argument_flow(
+        {"op": "argument_flow", "call": 0x404158, "field": "Action"})
+    assert answer["address"] == 0x404154
+    assert answer["site"] == 0x404154
+    # An unrelated address is passed through untouched, never reinterpreted.
+    assert session._call_address_from_query(
+        {"call": 0x500000}) == 0x500000
+
+
+def test_argument_flow_counts_as_sibling_argument_evidence():
+    """A sink inspected with argument_flow needs no weaker repeat query."""
+    answers = _dcs_style_inventory_and_disassembly()
+    # The model then pages every strcpy in Login, which surfaces two more
+    # redirectable sinks, and inspects the right one with argument_flow.
+    answers.append({
+        "query": {"op": "function_calls", "address": 0x403FD0,
+                  "contains": "strcpy"},
+        "answer": {"op": "function_calls", "function": {
+            "start": 0x403FD0, "end": 0x404C00, "name": "Login"},
+            "calls": [
+                {"vaddr": 0x404154, "callee": "strcpy", "redirectable": True},
+                {"vaddr": 0x4043A0, "callee": "strcpy", "redirectable": True},
+            ], "total": 2, "returned": 2, "offset": 0},
+    })
+    answers.append({
+        "query": {"op": "argument_flow", "address": 0x404158, "field": "Action"},
+        "answer": {"op": "argument_flow", "address": 0x404154,
+                   "address_hex": "0x00404154", "site": 0x404154,
+                   "field": "Action", "callee": "strcpy",
+                   "arguments": [{"register": 4, "name": "$a0",
+                                  "kind": "register_offset"}]},
+    })
+    coverage = FirmwareWorkflow._marker_handler_coverage(
+        {"outcome": "fatal_exit"}, None, None, answers)
+    assert 0x404154 in coverage["call_arguments"]
+    # The deliberately inspected sink is settled; the uninspected sibling
+    # would still need a tie-break, but with the inspected one removed the
+    # set is no longer ambiguous.
+    assert coverage["argument_flow_answers"][0]["address"] == 0x404154
+    assert FirmwareWorkflow._ambiguous_argument_seed_sites(coverage) == []
+    assert FirmwareWorkflow._marker_handler_gate(
+        {"op": "register_patch_site", "address": 0x404154}, coverage) is None
+
 def test_request_source_dataflow_seeds_shared_source_handlers():
     """A direct source consumer outside the crash function stays visible."""
     reproduction = {
@@ -1938,6 +2129,176 @@ def test_request_source_dataflow_seeds_shared_source_handlers():
     }]
     assert coverage["request_source_dataflows"][0][
         "candidate_source_normalizers"][0]["site"] == 0x40E3DC
+
+
+def test_short_query_growth_preserves_confirmed_source_dataflow():
+    reproduction = {
+        "confirmed": True, "outcome": "fatal_exit",
+        "protocol": "http-ascii-auth-form-multi-step-port80",
+        "detail": [
+            {"status": "ok", "request": {
+                "method": "GET", "path": "/wireless.htm"}},
+            {"status": "fault_confirmed", "request": {
+                "method": "GET",
+                "path": "/wireless.htm?WEPEncryption=" + "A" * 64}},
+        ],
+    }
+    answers = [{
+        "query": {"op": "request_source_dataflow",
+                  "field": "WEPEncryption"},
+        "answer": {
+            "decision": "direct_source_available",
+            "candidate_source_normalizers": [{"site": 0x421C74}],
+        },
+    }, {
+        "query": {"op": "register_patch_site", "address": 0x421C74},
+        "answer": {
+            "op": "register_patch_site",
+            "evidence": "e-site",
+            "site": 0x421C74,
+        },
+    }]
+
+    coverage = FirmwareWorkflow._marker_handler_coverage(
+        {"outcome": "fatal_exit"}, reproduction, None, answers)
+
+    distinctive = FirmwareWorkflow._crash_distinctive_requests(reproduction)
+    assert distinctive == [{
+        "method": "GET", "path": "/wireless.htm",
+        "form": {"WEPEncryption": "A" * 64},
+    }]
+    assert FirmwareWorkflow._fatal_route_seed_terms(distinctive)[0] == (
+        "WEPEncryption")
+    assert coverage["request_source_dataflows"][0]["field"] == (
+        "WEPEncryption")
+    assert FirmwareWorkflow._marker_handler_gate(
+        {"op": "register_patch_site", "address": 0x421C74}, coverage) is None
+    assert FirmwareWorkflow._marker_handler_gate({
+        "op": "localization_conclusion", "evidence": ["e-site"],
+    }, coverage) is None
+
+
+def test_confirmed_request_source_field_preserves_model_case(tmp_path):
+    from repair_tool.firmware.loop import FirmwareWorkflow
+
+    workflow = object.__new__(FirmwareWorkflow)
+    workflow.reproduction = {
+        "confirmed": True,
+        "outcome": "fatal_exit",
+        "detail": [
+            {"status": "ok", "request": {
+                "method": "GET", "path": "/wireless.htm"}},
+            {"status": "fault_confirmed", "request": {
+                "method": "GET",
+                "path": "/wireless.htm?WEPEncryption=" + "A" * 64}},
+        ],
+    }
+
+    assert workflow._confirmed_request_source_field() == "WEPEncryption"
+
+
+def test_covered_handlers_reject_unrelated_site_with_source_guidance():
+    coverage = {
+        "active": True,
+        "fault_outcome": "fatal_exit",
+        "handlers": [{
+            "address": 0x421B40, "covered": True,
+            "sources": [{"reference_kind": "request_source_dataflow"}],
+            "function": {"start": 0x421B40},
+            "calls": [],
+        }],
+        "request_source_dataflows": [{
+            "field": "WEPEncryption",
+            "decision": "direct_source_available",
+            "candidate_source_normalizers": [{"site": 0x421C74}],
+        }],
+    }
+
+    rejection = FirmwareWorkflow._marker_handler_gate(
+        {"op": "register_patch_site", "address": 0x4443C0}, coverage)
+
+    assert rejection["stage_category"] == "site_contract_mismatch"
+    assert rejection["confirmed_source_normalizers"] == ["0x00421c74"]
+    assert FirmwareWorkflow._marker_handler_gate(
+        {"op": "register_patch_site", "address": 0x421C74}, coverage) is None
+
+
+def test_request_source_handler_overflow_ranks_without_table_distance():
+    reproduction = {
+        "confirmed": True, "outcome": "fatal_exit",
+        "protocol": "http-ascii-hnap-soapaction-port80",
+        "detail": [
+            {"status": "ok", "request": {"path": "/HNAP1", "soap_action": {
+                "prefix": "http://x/", "text": "A", "count": 1}}},
+            {"status": "fault_confirmed",
+             "request": {"path": "/HNAP1", "soap_action": {
+                 "prefix": "http://x/", "text": "A", "count": 4000}}},
+        ],
+    }
+    functions = [{
+        "start": 0x410000 + index * 0x1000,
+        "end": 0x410000 + index * 0x1000 + 0x100,
+        "name": f"handler_{index}",
+    } for index in range(9)]
+    answers = [{
+        "query": {"op": "request_source_dataflow",
+                  "field": "HTTP_SOAPACTION"},
+        "answer": {
+            "decision": "direct_source_available",
+            "functions": functions,
+            "input_lookups": [],
+        },
+    }]
+
+    coverage = FirmwareWorkflow._marker_handler_coverage(
+        {"outcome": "fatal_exit"}, reproduction, None, answers)
+
+    assert coverage["candidate_limit_applied"] is True
+    assert len(coverage["handlers"]) == 8
+
+
+def test_reference_prologue_allows_function_calls_before_handler_recovery():
+    coverage = {
+        "active": True,
+        "fault_outcome": "fatal_exit",
+        "handlers": [],
+        "pending_reference_addresses": [0x44432C],
+        "reference_prologue_addresses": [0x44431C],
+    }
+
+    assert FirmwareWorkflow._marker_handler_gate({
+        "op": "function_calls", "address": 0x44431C,
+    }, coverage) is None
+
+
+def test_confirmed_source_normalizer_registration_bypasses_unrelated_handler_gate():
+    coverage = {
+        "active": True,
+        "fault_outcome": "fatal_exit",
+        "handlers": [{
+            "address": 0x40E2AC, "covered": False,
+            "sources": [{"reference_kind": "gp_base_offset"}],
+        }],
+        "rejected_sites": [0x40FA00],
+        "request_source_dataflows": [{
+            "field": "HTTP_SOAPACTION",
+            "decision": "direct_source_available",
+            "candidate_source_normalizers": [
+                {"site": 0x40E3DC},
+                {"site": 0x40FA00},
+            ],
+        }],
+    }
+
+    assert FirmwareWorkflow._marker_handler_gate(
+        {"op": "register_patch_site", "address": 0x40E3DC}, coverage) is None
+    rejected = FirmwareWorkflow._marker_handler_gate(
+        {"op": "register_patch_site", "address": 0x40FA00}, coverage)
+    derived = FirmwareWorkflow._marker_handler_gate(
+        {"op": "register_patch_site", "address": 0x412350}, coverage)
+
+    assert rejected["stage_category"] == "previously_semantically_rejected_site"
+    assert derived["stage_category"] == "marker_handler_coverage_required"
 
 
 def test_local_runtime_context_is_available_without_diagnostics():
@@ -2057,10 +2418,14 @@ def test_direct_jal_covered_function_allows_inline_copy_sequence():
         "site_hex": "0x00413b38",
         "target": 0x413A64,
         "target_hex": "0x00413a64",
+        "original_call_recovery": "j original target; nop",
+        "delay_slot_policy": "preserve_inline",
+        "trampoline_contract_version": 2,
         "function": function_start,
         "function_hex": f"0x{function_start:08x}",
         "contains_crash_address": True,
         "contains_fault_pc": True,
+        "source_query": "function_calls",
     }]
     priority, evidence = FirmwareWorkflow._gp_input_field_sink_candidates(
         coverage)
@@ -2233,8 +2598,9 @@ def test_fatal_generic_sink_waits_for_uncovered_gp_handler():
     assert rejection["required_queries"] == [{
         "op": "function_calls", "address": 0x410518,
         "address_hex": "0x00410518",
-        "suggested": ("contains=strcpy, sprintf, snprintf, memcpy, or "
-                      "nvram_set; use one decisive filter per query"),
+        "suggested": ("contains=strcpy, sprintf, snprintf, memcpy, "
+                      "buffer_copy, or nvram_set; use one decisive "
+                      "filter per query"),
     }]
 
 
@@ -2807,8 +3173,7 @@ def test_read_only_pointer_initializer_seeds_and_authorizes_arguments(
                         },
                     }]}
 
-    monkeypatch.setattr("repair_tool.firmware.loop.ElfAnalysis",
-                        FakeAnalysis)
+    _use_fake_analysis(flow, FakeAnalysis)
     proposal = {"edits": [{
         "site": 0x4122E0, "mode": "wrapper", "evidence": [site_evidence],
         "source": (
@@ -2976,8 +3341,7 @@ def test_missing_exact_arguments_are_seeded_after_marker_hit(
             return {"site": site, "site_hex": "0x004122e0",
                     "callee": "sprintf", "arguments": arguments}
 
-    monkeypatch.setattr("repair_tool.firmware.loop.ElfAnalysis",
-                        FakeAnalysis)
+    _use_fake_analysis(flow, FakeAnalysis)
     proposal = {"edits": [{
         "site": 0x4122E0, "mode": "wrapper", "evidence": [site_evidence],
         "contract": {"bounds": "bounded read; no writes"},
@@ -3111,7 +3475,7 @@ def test_unowned_arguments_retire_all_patch_modes(tmp_path, monkeypatch):
 def test_runtime_retirement_is_mode_scoped_until_both_modes_fail():
     """Block-only failure preserves the structured normalization option."""
     flow = object.__new__(FirmwareWorkflow)
-    flow._query_address = FirmwareWorkflow._query_address
+    flow._query_address = staticmethod(FirmwareWorkflow._query_address)
     flow._runtime_retired_sites = set()
     flow._runtime_block_only_retired_sites = set()
     flow._runtime_structured_retired_sites = set()
@@ -3478,6 +3842,19 @@ def test_fatal_probe_distinguishes_delivered_no_fault_from_delivery_failure():
     }, scenario)
     assert legacy["status"] == "inconclusive"
     assert legacy["dominance"] is None
+
+    confirmed_fault = flow._fatal_exit_probe_observation({
+        "stable_identity": True,
+        "requests": [{
+            "id": "trigger", "expect": "fatal_exit",
+            "status": "fault_confirmed",
+            "exit_record": {"signal": "SIGSEGV"},
+        }],
+    }, scenario)
+    assert confirmed_fault["status"] == "completed"
+    assert confirmed_fault["passed"] is False
+    assert confirmed_fault["dominance"] == "path_relevant_non_dominating"
+    assert confirmed_fault["failure_kind"] == "fatal_exit_not_dominating"
 
 
 def test_request_scoped_capacity_separates_delivery_failure_reasons():
@@ -4341,6 +4718,7 @@ def test_propose_carries_exact_site_argument_evidence(
     assert candidate["call_arguments_evidence"] == {
         "evidence": argument_evidence, "site": 0x4121C4,
         "site_hex": "0x004121c4", "callee": "sprintf",
+        "op": "call_arguments",
         "arguments": [{"register": 7, "name": "$a3", "kind": "unknown"}],
     }
     assert "must drive the wrapper" in prompt["prompt"]
@@ -4442,6 +4820,123 @@ def test_soapaction_growth_seeds_and_merges_filtered_call_pages():
     assert filtered_call in covered["calls"]
     assert FirmwareWorkflow._marker_handler_gate(
         {"op": "register_patch_site", "address": sink}, coverage) is None
+
+
+def test_xml_body_growth_seeds_field_name_and_measured_length():
+    """The DCS-960L HNAP trigger carries the overflow inside ``<Action>``.
+
+    The normal control (GetDeviceSettings) has no such element, and both
+    requests are declarative SOAP without method/path.  The field name and
+    its measured length must still reach the seed terms and the proposal
+    payload so the model can compare it with the destination capacity.
+    """
+    trigger = "<Login><Action>" + "A" * 84600 + "</Action></Login>"
+    reproduction = {
+        "confirmed": True,
+        "outcome": "fatal_exit",
+        "protocol": "http-ascii-hnap-soapaction-port80",
+        "detail": [
+            {"status": "ok", "request": {
+                "soap_action": "http://purenetworks.com/HNAP1/GetDeviceSettings",
+                "xml_body": "<soap:Envelope><soap:Body><GetDeviceSettings/>"
+                            "</soap:Body></soap:Envelope>"}},
+            {"status": "fault_confirmed", "request": {
+                "soap_action": "http://purenetworks.com/HNAP1/Login",
+                "xml_body": "<soap:Envelope><soap:Body>" + trigger +
+                            "</soap:Body></soap:Envelope>"}},
+        ],
+    }
+
+    distinctive = FirmwareWorkflow._crash_distinctive_requests(reproduction)
+    assert len(distinctive) == 1
+    assert distinctive[0]["body_field"] == "Action"
+    assert distinctive[0]["body_field_length"] == 84600
+    assert distinctive[0]["baseline_field_length"] is None
+    assert distinctive[0]["path"] == "http://purenetworks.com/HNAP1/Login"
+    terms = FirmwareWorkflow._fatal_route_seed_terms(distinctive)
+    # The SOAPAction itself is the normal Login route; seeding the header
+    # name here would send the model down the unrelated SOAPAction-overflow
+    # path.  The anomalous XML element and the handler name are the seeds.
+    assert "HTTP_SOAPACTION" not in terms
+    assert terms == ["Action", "Login"]
+    assert "Action" in terms
+    # A normal-length element is not an anomalous route.
+    normal = copy.deepcopy(reproduction)
+    normal["detail"][1]["request"]["xml_body"] = (
+        "<Login><Action>login</Action></Login>")
+    assert FirmwareWorkflow._crash_distinctive_requests(normal) == []
+
+
+def test_xml_element_name_growth_is_crash_distinctive():
+    """The anomalous value can be the element *name*, not its text.
+
+    The DCS-960L CVE-2024-48168 path copies the local name of the first
+    ``soap:Body`` child.  A run of ``A`` as the tag name never matches the
+    bounded leaf pattern, so without explicit support the trigger request
+    yields no body field, no growth comparison and no seed.
+    """
+    envelope = ("<soap:Envelope xmlns:soap=\"http://schemas.xmlsoap.org/"
+                "soap/envelope/\"><soap:Body>{body}</soap:Body>"
+                "</soap:Envelope>")
+    long_name = "A" * 800
+    reproduction = {
+        "confirmed": True,
+        "outcome": "fatal_exit",
+        "protocol": "http-ascii-hnap-soapaction-port80",
+        "detail": [
+            {"status": "ok", "request": {
+                "soap_action": "http://purenetworks.com/HNAP1/GetDeviceSettings",
+                "xml_body": envelope.format(body="<GetDeviceSettings/>")}},
+            {"status": "fault_confirmed", "request": {
+                "soap_action": "http://purenetworks.com/HNAP1/Login",
+                "xml_body": envelope.format(
+                    body=f"<{long_name}><Action>login</Action></{long_name}>")}},
+        ],
+    }
+
+    distinctive = FirmwareWorkflow._crash_distinctive_requests(reproduction)
+    # The ordinary <Action> text is normal-length and must not be reported;
+    # only the element name grew.
+    assert [item["body_field"] for item in distinctive] == [
+        "xml element name"]
+    assert distinctive[0]["body_field_length"] == 800
+    assert distinctive[0]["baseline_field_length"] is None
+    assert distinctive[0]["body_field_container"] == "soap:Body"
+    assert distinctive[0]["path"] == "http://purenetworks.com/HNAP1/Login"
+
+    terms = FirmwareWorkflow._fatal_route_seed_terms(distinctive)
+    # The payload run is never a seed; the parent element and the handler
+    # route are.
+    assert long_name not in terms
+    assert terms == ["soap:Body", "Login"]
+
+    flow = object.__new__(FirmwareWorkflow)
+    flow.reproduction = reproduction
+    fields = flow._anomalous_request_fields()
+    assert fields == [{
+        "field": "xml element name", "location": "xml_body",
+        "trigger_length_bytes": 800, "baseline_length_bytes": None,
+        "container": "soap:Body",
+    }]
+
+    # A normal element name on the same route is not distinctive.
+    normal = copy.deepcopy(reproduction)
+    normal["detail"][1]["request"]["xml_body"] = envelope.format(
+        body="<Login><Action>login</Action></Login>")
+    assert FirmwareWorkflow._crash_distinctive_requests(normal) == []
+
+
+def test_xml_element_name_container_ignores_self_closing_and_siblings():
+    body = ("<soap:Envelope><soap:Body><GetDeviceSettings/>"
+            f"<{'A' * 200}></{'A' * 200}><Login/></soap:Body>"
+            "</soap:Envelope>")
+    assert (FirmwareWorkflow._xml_anomalous_element_container(body)
+            == "soap:Body")
+    nested = f"<a><b><c><{'B' * 300}></{'B' * 300}></c></b></a>"
+    assert FirmwareWorkflow._xml_anomalous_element_container(nested) == "c"
+    assert FirmwareWorkflow._xml_anomalous_element_container(
+        "<plain>text</plain>") is None
+    assert FirmwareWorkflow._xml_anomalous_element_container(None) is None
 
 
 def test_relocalization_scope_gate_uses_recovered_stripped_function():
@@ -5014,6 +5509,73 @@ def test_runtime_probe_candidates_handle_empty_call_page(tmp_path):
     assert candidates == []
 
 
+def test_runtime_probe_candidates_do_not_replay_completed_probes(tmp_path):
+    """Every observed verdict retires its site; a non-dominating cut is
+    already an answer and must not consume another multi-minute probe."""
+    from repair_tool.firmware.evidence import EvidenceLedger
+
+    target = tmp_path / "probe-target"
+    target.write_bytes(b"baseline")
+    ledger = EvidenceLedger(tmp_path / "probe-ledger", target)
+    sites = (0x402324, 0x402470, 0x404154)
+    ledger.add("controller_query", {
+        "target_kind": "baseline",
+        "query": {"op": "function_calls", "address": None,
+                  "controller_inventory": True},
+        "answer": {"calls": [{
+            "vaddr": site, "callee": "strcpy",
+            "bytes_hex": f"{site:08x}", "redirectable": True,
+        } for site in sites]},
+    })
+    for site, verdict in ((0x402324, "inconclusive"),
+                          (0x402470, "path_relevant_non_dominating")):
+        ledger.add("runtime_sink_probe", {
+            "site": site, "status": "completed" if verdict != "inconclusive"
+            else "inconclusive", "dominance": verdict,
+            "marker_present": None,
+        })
+
+    candidates = FirmwareWorkflow._runtime_probe_candidate_sinks(
+        ledger, {}, {"outcome": "fatal_exit"})
+
+    assert [item["site"] for item in candidates] == [0x404154]
+
+
+def test_runtime_probe_candidates_prefer_model_inspected_sinks(tmp_path):
+    """The controller inventory lists the whole executable by address; the
+    handler the model inspected must be probed before that address tail."""
+    from repair_tool.firmware.evidence import EvidenceLedger
+
+    target = tmp_path / "probe-target"
+    target.write_bytes(b"baseline")
+    ledger = EvidenceLedger(tmp_path / "probe-ledger", target)
+    inventory = (0x402324, 0x402470, 0x40249C, 0x4024DC, 0x4025A8,
+                 0x4025E0, 0x404154)
+    ledger.add("controller_query", {
+        "target_kind": "baseline",
+        "query": {"op": "function_calls", "address": None,
+                  "controller_inventory": True},
+        "answer": {"calls": [{
+            "vaddr": site, "callee": "strcpy",
+            "bytes_hex": f"{site:08x}", "redirectable": True,
+        } for site in inventory]},
+    })
+    ledger.add("model_query", {
+        "target_kind": "baseline",
+        "query": {"op": "function_calls", "address": 0x403FD0},
+        "answer": {"calls": [{
+            "vaddr": 0x404154, "callee": "strcpy",
+            "bytes_hex": "8f99826c0320f80900402821", "redirectable": True,
+        }]},
+    })
+
+    candidates = FirmwareWorkflow._runtime_probe_candidate_sinks(
+        ledger, {}, {"outcome": "fatal_exit"})
+
+    assert [item["site"] for item in candidates][:3] == [
+        0x404154, 0x402324, 0x402470]
+
+
 def test_patch_site_hit_probe_uses_valid_controller_wrapper(tmp_path):
     from repair_tool.firmware.implant import (
         _wrapper_source, compile_repair_object, validate_repair_object)
@@ -5148,27 +5710,6 @@ def test_patch_probe_diagnostic_layer_failure_is_terminal(monkeypatch):
     result = FirmwareWorkflow._refine_patch_probe_observation(observation)
     assert result["failure_layer"] == "redirect_passthrough"
     assert result["failure_kind"] == "probe_redirect_contract_failed"
-
-
-    def fake_find(_site):
-        calls.append(_site)
-        return {"found": True, "marker": "PATCH_SITE_HIT:00413b38",
-                "guest_path": "/tmp/PSH00413b38"}
-
-    object.__setattr__(flow, "_find_patch_site_hit", fake_find)
-    # The exact same marker observation returned by the marker layer must be
-    # reused for the final outcome.  The file is deleted on first read, so a
-    # second read would silently turn a real hit into not_observed.
-    observation = {
-        "found": False,
-        "layers": [{
-            "layer": "marker_wrapper", "control_status": "ok",
-            "marker_found": True, "failed_steps": [],
-        }],
-    }
-    refined = FirmwareWorkflow._refine_patch_probe_observation(observation)
-    assert refined["found"] is False  # refine itself must not fabricate a hit
-    assert calls == []
 
 
 def test_patch_site_hit_marker_is_found_in_target_log(tmp_path):
@@ -5308,12 +5849,19 @@ def test_fatal_runtime_sink_probe_classifies_dominance_and_rolls_back(
     def fake_execute(_control, plan, **_kwargs):
         assert [item["id"] for item in plan["requests"]] == [
             "normal", "trigger"]
+        # A cut that prevents the exit is the observation this probe exists
+        # to make.  The strict reproduction path would raise
+        # reproduction_failed and record the decisive result as an error.
+        assert _kwargs.get("allow_fault_absent") is True
         return {
             "confirmed": True,
             "stable_identity": True,
             "requests": [
                 {"id": "normal", "status": "ok"},
-                {"id": "trigger", "expect": "fatal_exit", "status": "ok"},
+                {"id": "trigger", "expect": "fatal_exit",
+                 "status": "trigger_delivered_no_fault", "delivered": True,
+                 "exits": []},
+                # classifier requires explicit no-fault proof
             ],
         }
 
@@ -5333,11 +5881,163 @@ def test_fatal_runtime_sink_probe_classifies_dominance_and_rolls_back(
     assert results[0]["dominance"] == "dominating"
     assert results[0]["failure_kind"] is None
     assert results[0]["rollback_status"] == "baseline_restored"
-    assert proposal_bytes == b"int repair_entry(void) { return 1; }\n"
+    proposal_source = proposal_bytes.decode("ascii")
+    assert "REPAIR_SYSCALL4(" in proposal_source
+    assert "4288" in proposal_source
+    assert "if (descriptor < 0) { return 0; }" in proposal_source
+    assert "return 1;" in proposal_source
     evidence = flow.ledger_for_target().by_kind("runtime_sink_probe")[-1]
     assert evidence["probe_semantics"] == "fatal_exit_cut_dominance"
     assert evidence["dominance"] == "dominating"
     assert "marker_blocked" not in evidence
+    assert adapter.target_file.read_bytes() == flow.baseline_bytes.read_bytes()
+
+
+def test_fatal_probe_absent_exit_is_not_reproduction_failure(
+        fake_session, tmp_path, monkeypatch):
+    """The real HNAP executor must report a delivered no-exit cut as a
+
+    ``trigger_delivered_no_fault`` record rather than raising.  On the
+    DCS-960L per-request CGI the first probe cut the executable's
+    lowest-address copy, the target stayed alive, and the strict path
+    turned that decisive observation into ``reproduction_failed``.
+    """
+    from repair_tool.firmware import reproduce as reproduce_module
+    from repair_tool.firmware.protocol import HTTP_ASCII_HNAP_SOAPACTION_PORT80
+    session, adapter = fake_session
+    poc = tmp_path / "fatal-no-exit-poc.py"
+    poc.write_text(POC_SOURCE)
+    flow = make_workflow(tmp_path, session / "rootfs", poc)
+    _wire_session(flow, session, adapter)
+    flow.plan = {
+        "protocol": HTTP_ASCII_HNAP_SOAPACTION_PORT80,
+        "outcome": "fatal_exit",
+        "requests": [
+            {"id": "normal", "expect": "response", "soap_action": "normal"},
+            {"id": "trigger", "expect": "fatal_exit",
+             "soap_action": "http://purenetworks.com/HNAP1/Login"},
+        ],
+        "confirmations": ["trigger"],
+    }
+    flow.reproduction = {"confirmed_ids": ["trigger"], "detail": []}
+    save_json(flow.root / "reproduce" / "1" / "fault-summary.json", {
+        "outcome": "fatal_exit", "protocol": flow.plan["protocol"],
+    })
+    candidate = tmp_path / "fatal-no-exit-candidate"
+    candidate.write_bytes(b"fatal-no-exit-candidate")
+    built = {"candidate": candidate, "record": {
+        "candidate_sha256": _sha_bytes(candidate.read_bytes())}}
+
+    def fake_build(_target, edits, out_dir, **_kwargs):
+        out_dir.mkdir(parents=True, exist_ok=True)
+        return built
+
+    strict_calls: list[dict] = []
+
+    def fake_crash_evidence(*_args, **_kwargs):
+        strict_calls.append(dict(_kwargs))
+        raise RepairError("reproduction_failed",
+                          "Request delivered but target did not exit; no "
+                          "fault evidence")
+
+    def fake_deliver(_control, request, **_kwargs):
+        return {"sent": True, "receive": "complete", "bytes": 19,
+                # A complete, well-formed control response is required: a
+                # bare status line is classified control_no_response and
+                # makes the whole probe inconclusive.
+                "response_hex": "485454502f312e3120323030204f4b0d0a0d0a",
+                "protocol": HTTP_ASCII_HNAP_SOAPACTION_PORT80}
+
+    monkeypatch.setattr("repair_tool.firmware.loop.build_candidate", fake_build)
+    monkeypatch.setattr(reproduce_module, "crash_evidence", fake_crash_evidence)
+    monkeypatch.setattr(reproduce_module, "deliver_request", fake_deliver)
+    monkeypatch.setattr(reproduce_module, "_observe_exits",
+                        lambda *_a, **_k: [])
+    record = {
+        "site": 0x402324, "site_hex": "0x00402324", "callee": "strcpy",
+        "bytes_hex": "41" * 16, "source_evidence": "e1",
+    }
+
+    results = flow._runtime_sink_probe(
+        {}, [record], flow.root / "runtime-sink-probes" / "001")
+
+    assert strict_calls == [], (
+        "a diagnostic cut must not demand a fresh crash from the strict "
+        "reproduction routine")
+    assert len(results) == 1
+    assert results[0]["status"] == "completed"
+    assert results[0]["dominance"] == "dominating"
+    assert "error" not in results[0]
+    assert results[0]["rollback_status"] == "baseline_restored"
+
+
+def test_simple_get_fatal_runtime_sink_probe_uses_generic_replay(
+        fake_session, tmp_path, monkeypatch):
+    from repair_tool.firmware.protocol import HTTP_ASCII_GET_HEAD_PORT80
+    session, adapter = fake_session
+    poc = tmp_path / "simple-fatal-sink-probe-poc.py"
+    poc.write_text(POC_SOURCE)
+    flow = make_workflow(tmp_path, session / "rootfs", poc)
+    _wire_session(flow, session, adapter)
+    flow.plan = {
+        "protocol": HTTP_ASCII_GET_HEAD_PORT80,
+        "outcome": "fatal_exit",
+        "requests": [
+            {"id": "control", "method": "GET", "path": "/A",
+             "expect": "response"},
+            {"id": "trigger", "method": "GET", "path": "/" + "A" * 1200,
+             "expect": "fatal_exit"},
+        ],
+        "confirmations": ["trigger"],
+    }
+    flow.reproduction = {"confirmed_ids": ["trigger"], "detail": []}
+    save_json(flow.root / "reproduce" / "1" / "fault-summary.json", {
+        "outcome": "fatal_exit", "protocol": flow.plan["protocol"],
+    })
+    candidate = tmp_path / "simple-fatal-probe-candidate"
+    candidate.write_bytes(b"simple-fatal-probe-candidate")
+    built = {"candidate": candidate, "record": {
+        "candidate_sha256": _sha_bytes(candidate.read_bytes())}}
+    executed_protocols = []
+
+    def fake_build(_target, _edits, out_dir, **_kwargs):
+        out_dir.mkdir(parents=True, exist_ok=True)
+        return built
+
+    def fake_hnap(*_args, **_kwargs):
+        raise AssertionError("simple GET fatal probe must not use HNAP replay")
+
+    def fake_execute(_control, plan, **_kwargs):
+        executed_protocols.append((plan["protocol"], plan["outcome"]))
+        assert [item["id"] for item in plan["requests"]] == ["trigger"]
+        return {
+            "confirmed": True,
+            "stable_identity": True,
+            "requests": [
+                {"id": "trigger", "expect": "fatal_exit",
+                 "status": "trigger_delivered_no_fault", "delivered": True,
+                 "exits": []},
+            ],
+        }
+
+    monkeypatch.setattr("repair_tool.firmware.loop.build_candidate", fake_build)
+    monkeypatch.setattr(
+        "repair_tool.firmware.loop._execute_hnap_fatal_plan", fake_hnap)
+    monkeypatch.setattr("repair_tool.firmware.loop.execute_plan",
+                        fake_execute)
+    record = {
+        "site": 0x2364, "site_hex": "0x00002364", "callee": "sprintf",
+        "bytes_hex": "41" * 16, "source_evidence": "e1",
+    }
+
+    results = flow._runtime_sink_probe(
+        {}, [record], flow.root / "runtime-sink-probes" / "001")
+
+    assert executed_protocols == [(
+        HTTP_ASCII_GET_HEAD_PORT80, "fatal_exit")]
+    assert len(results) == 1
+    assert results[0]["status"] == "completed"
+    assert results[0]["rollback_status"] == "baseline_restored"
     assert adapter.target_file.read_bytes() == flow.baseline_bytes.read_bytes()
 
 
@@ -5619,7 +6319,7 @@ def test_source_boundary_candidates_accept_only_direct_redirectable_sites(
             return {"sequence": "split_t9_jalr", "callee": "strlen",
                     "bytes_hex": "bb" * 16}
 
-    monkeypatch.setattr("repair_tool.firmware.loop.ElfAnalysis", FakeAnalysis)
+    _use_fake_analysis(flow, FakeAnalysis)
 
     candidates = flow._source_boundary_candidates()
 
@@ -5695,7 +6395,7 @@ def test_source_boundary_prefers_confirmed_lookup_on_actual_crash_handler(
             return {"sequence": "split_t9_jalr", "callee": "strlen",
                     "bytes_hex": "bb" * 16}
 
-    monkeypatch.setattr("repair_tool.firmware.loop.ElfAnalysis", FakeAnalysis)
+    _use_fake_analysis(flow, FakeAnalysis)
     monkeypatch.setattr(
         flow, "_source_boundary_crash_functions",
         lambda: {(crash["start"], crash["end"]): crash})
@@ -5766,7 +6466,7 @@ def test_source_boundary_falls_back_to_connected_input_lookup_without_route(
             return {"sequence": "direct_jal", "callee": "getenv",
                     "bytes_hex": "dd" * 4}
 
-    monkeypatch.setattr("repair_tool.firmware.loop.ElfAnalysis", FakeAnalysis)
+    _use_fake_analysis(flow, FakeAnalysis)
     monkeypatch.setattr(flow, "_source_boundary_crash_functions", lambda: {})
 
     candidates = flow._source_boundary_candidates()
@@ -5826,7 +6526,7 @@ def test_source_boundary_keeps_confirmed_lookup_when_route_recovers_other_functi
             return {"sequence": "split_t9_jalr", "callee": "getenv",
                     "bytes_hex": "dd" * 12}
 
-    monkeypatch.setattr("repair_tool.firmware.loop.ElfAnalysis", FakeAnalysis)
+    _use_fake_analysis(flow, FakeAnalysis)
     monkeypatch.setattr(
         flow, "_source_boundary_crash_functions",
         lambda: {(unrelated["start"], unrelated["end"]): unrelated})
@@ -6358,9 +7058,10 @@ def test_source_boundary_probe_promotes_only_proven_dominating_cut(
         "safe_to_write": True, "normal_samples": 1}}
     built = {
         "candidate": tmp_path / "candidate-httpd",
-        "record": {"candidate_sha256": "c" * 64},
+        "record": {},
     }
     built["candidate"].write_bytes(b"candidate")
+    built["record"]["candidate_sha256"] = sha(built["candidate"])
     monkeypatch.setattr(flow, "_runtime_capacity_probe",
                         lambda *_args, **_kwargs: capacity)
     monkeypatch.setattr(
@@ -6390,12 +7091,14 @@ def test_source_boundary_probe_promotes_only_proven_dominating_cut(
         timeout = 35
         session = tmp_path
 
-        def replace_target(self, _candidate, transaction=None):
-            return {"target": {"sha256": built["record"][
-                "candidate_sha256"]}}
+        def replace_target(self, source, transaction=None, target_rel=None):
+            (tmp_path / "rootfs" / "sbin" / "httpd").write_bytes(
+                source.read_bytes())
+            return {"target": {"sha256": sha(source)}}
 
         def current_target(self):
-            return {"sha256": built["record"]["candidate_sha256"]}
+            return {"sha256": sha(
+                tmp_path / "rootfs" / "sbin" / "httpd")}
 
         def target_sha(self):
             return sha(flow.baseline_bytes)
@@ -6638,11 +7341,15 @@ def test_multi_site_replay_failure_leaves_no_authorized_transaction(
         timeout = 35
         session = tmp_path
 
-        def replace_target(self, _candidate, transaction=None):
+        def replace_target(self, _candidate, transaction=None, **kwargs):
             return {"target": {"sha256": built["record"][
                 "candidate_sha256"]}}
 
     flow.control = Control()
+    monkeypatch.setattr(
+        FirmwareWorkflow, "_deploy_verified_target",
+        lambda self, candidate, expected_sha256, **kwargs: {
+            "status": "verified"})
     monkeypatch.setattr(
         FirmwareWorkflow, "_execute_patch_probe_plan",
         lambda self, directory, control_only=False: ({
@@ -7227,6 +7934,245 @@ def test_localization_marker_gate_rejects_bypass_without_charging_budget(
     assert flow.localized is not None
 
 
+def test_conclusion_rejected_by_handler_gate_releases_nomination_lock(
+        fake_session, tmp_path, monkeypatch):
+    """A conclusion blocked by handler coverage must let the model query again.
+
+    The DCS-960L run registered ``0x00402324`` through an evidence-bound
+    ``call_arguments`` answer while the neighbouring handler was still
+    uncovered.  Registration passed, the nomination lock then forbade every
+    query, and the conclusion gate rejected the conclusion for that same
+    uncovered handler.  The model could only resubmit the conclusion until
+    the budget was gone.
+    """
+    import repair_tool.firmware.loop as loop_module
+    from repair_tool.arch.mips32 import ElfAnalysis
+    from repair_tool.firmware.query import EvidenceSession as RealSession
+
+    monkeypatch.setattr(
+        FirmwareWorkflow, "_command_marker_sink_eligibility",
+        classmethod(lambda cls, _entry: None))
+    real_gate = FirmwareWorkflow._marker_handler_gate.__func__
+
+    def registration_passing_gate(cls, query, coverage):
+        # Keep the real conclusion gate.  Registration is allowed through the
+        # evidence-bound path the real fatal route provides; reproducing a
+        # full fatal crash route here would test that gate instead of the
+        # nomination lock.
+        if query.get("op") == "register_patch_site":
+            return None
+        return real_gate(cls, query, coverage)
+
+    monkeypatch.setattr(
+        FirmwareWorkflow, "_marker_handler_gate",
+        classmethod(registration_passing_gate))
+
+    session, adapter = fake_session
+    rootfs = tmp_path / "rootfs" / "gate-unlock"
+    rootfs.mkdir(parents=True)
+    runner = build_runner(rootfs)
+    (rootfs / "sbin").mkdir()
+    (rootfs / "sbin" / "httpd").write_bytes(runner.read_bytes())
+    poc = tmp_path / "gate-unlock-poc.py"
+    poc.write_text(POC_SOURCE)
+    flow = make_workflow(tmp_path, rootfs, poc,
+                         analysis_target=runner.read_bytes())
+    _wire_session(flow, session, adapter)
+    with ElfAnalysis(flow.session_dir / "rootfs" / "sbin" / "httpd") as analysis:
+        site = analysis.call_sites(("concat_impl",))[0]["vaddr"]
+
+    string_address = 0x457E84
+    table_address = 0x100007C8
+    left_handler = 0x41322C
+    right_handler = site - 0x10
+
+    class UnlockSession(RealSession):
+        def _ascii_search(self, query):
+            answer = ({"matches": [{"address": string_address}]}
+                      if query.get("text") == "apc_client_pin.cgi"
+                      else {"matches": []})
+            self._log(query, answer)
+            return answer
+
+        def _data_references(self, query):
+            answer = ({"references": [
+                {"kind": "word", "vaddr": table_address}]}
+                if query.get("address") == string_address
+                else {"references": []})
+            self._log(query, answer)
+            return answer
+
+        def _data_table_context(self, query):
+            answer = ({"words": [
+                {"vaddr": table_address - 4, "value": left_handler,
+                 "classification": "executable_pointer",
+                 "function": {"start": left_handler,
+                              "end": left_handler + 0x1000}},
+                {"vaddr": table_address, "value": string_address,
+                 "classification": "ascii_pointer"},
+                {"vaddr": table_address + 4, "value": right_handler,
+                 "classification": "executable_pointer",
+                 "function": {"start": right_handler,
+                              "end": right_handler + 0x1000}},
+            ]} if query.get("address") == table_address else {"words": []})
+            self._log(query, answer)
+            return answer
+
+        def _function_calls(self, query):
+            calls = []
+            if query.get("address") == right_handler:
+                calls = [{
+                    "vaddr": site, "callee": "concat_impl",
+                    "redirectable": True, "bytes_hex": "41" * 16,
+                }]
+            answer = {"op": "function_calls",
+                      "address": query.get("address"),
+                      "offset": 0, "total": len(calls), "returned": len(calls),
+                      "function": {"start": query.get("address"),
+                                   "end": query.get("address") + 0x1000},
+                      "calls": calls}
+            self._log(query, answer)
+            return answer
+
+        def _disassemble(self, query):
+            if query.get("address") == site or query.get("site") == site:
+                answer = {"window": {
+                    "start": site, "end": site + 4,
+                    "instructions": [{"vaddr": site}]}}
+                self._log(query, answer)
+                return answer
+            raise RepairError("model_output_invalid", "unexpected disassembly")
+
+    monkeypatch.setattr(loop_module, "EvidenceSession", UnlockSession)
+
+    flow.reproduction = {
+        "confirmed_ids": ["trigger"],
+        "detail": [{"id": "trigger", "request": {
+            "method": "POST", "path": "/apc_client_pin.cgi",
+            "form": {"wps_pin": "12345670"}}}],
+    }
+    save_json(flow.root / "reproduce" / "1" / "fault-summary.json", {
+        "outcome": "command_injection_marker",
+        "request": {"method": "POST", "path": "/apc_client_pin.cgi"},
+        "marker": {"guest_path": "/Q", "created": True, "empty": True},
+    })
+
+    conclusion = {"evidence": ["__REGISTRATION__"],
+                  "reasoning": "the covered handler holds the site"}
+
+    class UnlockModel(ScriptedModel):
+        def ask(self, stage, payload, directory, **_):
+            reply = super().ask(stage, payload, directory)
+            if reply == conclusion and payload.get("registered_patch_sites"):
+                registration = payload["registered_patch_sites"][0]
+                reply["evidence"] = [registration["evidence"]]
+            return reply
+
+    flow.model = UnlockModel(flow.cfg, flow.root)
+    flow.model.script(
+        "localize",
+        {"query": {"op": "ascii_search", "text": "apc_client_pin.cgi"}},
+        {"query": {"op": "data_references", "address": string_address}},
+        {"query": {"op": "data_table_context", "address": table_address}},
+        # The right handler exposes the site; the left neighbour stays
+        # uncovered, exactly like the real DCS-960L trace.
+        {"query": {"op": "function_calls", "address": right_handler}},
+        {"query": {"op": "disassemble", "address": site, "around": 8}},
+        {"query": {"op": "register_patch_site", "address": site}},
+        conclusion,
+        # After the gate rejects the conclusion the model must be allowed to
+        # run the missing page and register again.
+        {"query": {"op": "function_calls", "address": left_handler}},
+        {"query": {"op": "disassemble", "address": site, "around": 8}},
+        {"query": {"op": "register_patch_site", "address": site}},
+        conclusion,
+    )
+
+    flow.localize()
+
+    calls = [call for call in flow.model.calls if call["stage"] == "localize"]
+    trace = [json.loads(line) for line in
+             (flow.root / "evidence" / "query-trace.jsonl").read_text(
+                 ).splitlines()]
+    ops = [(item["status"], item["query"].get("op")) for item in trace]
+    # Registration passed before the rejected conclusion: this is the real
+    # nomination-lock path, not the plain "registration rejected" path.
+    first_register = ops.index(("answered", "register_patch_site"))
+    first_rejected_conclusion = next(
+        index for index, item in enumerate(trace)
+        if item["status"] == "rejected"
+        and isinstance(item.get("query"), dict)
+        and "evidence" in item["query"])
+    assert first_register < first_rejected_conclusion, [
+        (item["status"], (item.get("query") or {}).get("op"),
+         (item.get("error") or "")[:60]) for item in trace]
+    gated = next(
+        (index, call) for index, call in enumerate(calls)
+        if call["payload"].get("query_error", {}).get("stage_category")
+        == "marker_handler_coverage_required"
+        and call["payload"]["query_error"].get("submitted_query", {}).get("op")
+        == "localization_conclusion")
+    index, call = gated
+    assert call["payload"]["query_error"][
+        "required_queries"], "the gate must name the missing page"
+    # The rebuilt prompt must permit queries again and still name the
+    # uncovered handler, so the model can run exactly that page.
+    rebuilt = call["payload"]
+    assert "conclusion_required" not in rebuilt
+    assert "conclusion_error" not in rebuilt
+    assert rebuilt["marker_handler_coverage"][
+        "uncovered_addresses"] == [left_handler]
+    assert flow.localized is not None
+    assert ops.count(("answered", "register_patch_site")) == 2
+
+def test_evidence_bound_fatal_site_can_register_without_handler_sweep():
+    from repair_tool.firmware.loop import FirmwareWorkflow
+
+    query = {"op": "register_patch_site", "address": 0x19D0}
+    coverage = {
+        "active": True,
+        "fault_outcome": "fatal_exit",
+        "handlers": [{"address": 0x16B4, "covered": False}],
+        "evidence_bound_registration_sites": [0x19D0],
+        "rejected_sites": [],
+        "runtime_retired_sites": [],
+        "runtime_not_observed_sites": [],
+    }
+    assert FirmwareWorkflow._marker_handler_gate(query, coverage) is None
+
+    restricted = {**coverage,
+                  "evidence_bound_registration_sites": []}
+    rejection = FirmwareWorkflow._marker_handler_gate(query, restricted)
+    assert rejection is not None
+    assert rejection["stage_category"] == "marker_handler_coverage_required"
+
+
+def test_patch_probe_plan_passes_null_protocol_for_simple_get(
+        fake_session, tmp_path, monkeypatch):
+    session, _adapter = fake_session
+    poc = tmp_path / "null-protocol-poc.py"
+    poc.write_text(POC_SOURCE)
+    flow = make_workflow(tmp_path, session / "rootfs", poc)
+    flow.plan = {
+        "requests": [{"id": "trigger", "method": "GET", "path": "/A",
+                      "expect": "fatal_exit"}],
+        "confirmations": ["trigger"],
+    }
+    captured = {}
+
+    def fake_execute(_control, requests, *, protocol, **_kwargs):
+        captured["protocol"] = protocol
+        captured["request_ids"] = [item["id"] for item in requests]
+        return {"passed": True, "stable_identity": True, "results": []}
+
+    monkeypatch.setattr("repair_tool.firmware.loop.execute_steps",
+                        fake_execute)
+    execution, results = flow._execute_patch_probe_plan(tmp_path)
+    assert captured == {"protocol": None, "request_ids": ["trigger"]}
+    assert execution["passed"] is True
+    assert results == []
+
+
 def test_duplicate_deferred_nomination_does_not_burn_query_budget(
         fake_session, tmp_path, monkeypatch):
     import repair_tool.firmware.loop as loop_module
@@ -7244,6 +8190,7 @@ def test_duplicate_deferred_nomination_does_not_burn_query_budget(
     flow = make_workflow(tmp_path, rootfs, poc,
                          analysis_target=runner.read_bytes())
     _wire_session(flow, session, adapter)
+    _disable_runtime_hit_gate(flow)
     with ElfAnalysis(flow.session_dir / "rootfs" / "sbin" / "httpd") as analysis:
         site = analysis.call_sites(("concat_impl",))[0]["vaddr"]
 
@@ -7291,6 +8238,8 @@ def test_duplicate_deferred_nomination_does_not_burn_query_budget(
                       if query.get("address") == handler_address
                       and not query.get("contains")
                       else {"calls": []})
+            answer.update({"offset": 0, "total": len(answer["calls"]),
+                           "returned": len(answer["calls"])})
             self._log(query, answer)
             return answer
 
@@ -7553,6 +8502,7 @@ def test_localize_prompt_does_not_duplicate_current_answer(
     flow = make_workflow(tmp_path, rootfs, poc,
                          analysis_target=runner.read_bytes())
     _wire_session(flow, session, adapter)
+    _disable_runtime_hit_gate(flow)
     save_json(flow.root / "reproduce" / "1" / "fault-summary.json", {
         "request": {"method": "GET", "path": "/trigger"},
         "signal": "SIGSEGV",
@@ -7564,7 +8514,7 @@ def test_localize_prompt_does_not_duplicate_current_answer(
         "localize",
         {"query": {"op": "elf_info"}},
         {"query": {"op": "register_patch_site", "address": site}},
-        {"evidence": ["e2"], "reasoning": "selected site"})
+        {"evidence": ["e3"], "reasoning": "selected site"})
 
     flow.localize()
 
@@ -7572,12 +8522,13 @@ def test_localize_prompt_does_not_duplicate_current_answer(
              if call["stage"] == "localize"]
     second = calls[1]["payload"]
     assert second["query_answer"] is not None
-    assert second["query_history"] == []
+    assert [item["query"]["op"] for item in second["query_history"]] == [
+        "containing_function"]
     assert "query_answer" not in calls[-1]["payload"]
     assert "query_history" not in calls[-1]["payload"]
     result = json.loads(
         (flow.root / "localize" / "result.json").read_text(encoding="utf-8"))
-    assert result["queries"][0]["answer"] == second["query_answer"]
+    assert result["queries"][1]["answer"] == second["query_answer"]
 
 
 def test_localize_batch_delivers_every_current_answer_before_compaction(
@@ -7593,6 +8544,7 @@ def test_localize_batch_delivers_every_current_answer_before_compaction(
     flow = make_workflow(tmp_path, rootfs, poc,
                          analysis_target=runner.read_bytes())
     _wire_session(flow, session, adapter)
+    _disable_runtime_hit_gate(flow)
     flow.cfg["repair"]["firmware_decisive_site_inspections"] = 3
     save_json(flow.root / "reproduce" / "1" / "fault-summary.json", {
         "request": {"method": "GET", "path": "/trigger"},
@@ -7731,6 +8683,7 @@ def test_relocalize_also_seeds_neutral_request_route(
     flow = make_workflow(tmp_path, rootfs, poc,
                          analysis_target=runner.read_bytes())
     _wire_session(flow, session, adapter)
+    _disable_runtime_hit_gate(flow)
     flow.reproduction = None
     save_json(flow.root / "reproduce" / "1" / "fault-summary.json", {
         "outcome": "fatal_exit",
@@ -7805,6 +8758,7 @@ def test_relocalize_invocations_keep_separate_attempt_directories(
     flow = make_workflow(tmp_path, rootfs, poc,
                          analysis_target=runner.read_bytes())
     _wire_session(flow, session, adapter)
+    _disable_runtime_hit_gate(flow)
     from repair_tool.arch.mips32 import ElfAnalysis
     with ElfAnalysis(flow.session_dir / "rootfs" / "sbin" / "httpd") as analysis:
         site = analysis.call_sites(("concat_impl",))[0]["vaddr"]
@@ -7908,6 +8862,7 @@ def test_localization_instruction_requires_efficient_investigation(
     flow = make_workflow(tmp_path, rootfs, poc,
                          analysis_target=runner.read_bytes())
     _wire_session(flow, session, adapter)
+    _disable_runtime_hit_gate(flow)
     save_json(flow.root / "reproduce" / "1" / "fault-summary.json", {
         "request": {"method": "GET", "path": "/trigger"},
         "signal": "SIGSEGV", "exit_record": {"pid": 10}})
@@ -7944,6 +8899,7 @@ def test_localize_feeds_back_invalid_query_without_leaking_candidates(
     flow = make_workflow(tmp_path, rootfs, poc,
                          analysis_target=runner.read_bytes())
     _wire_session(flow, session, adapter)
+    _disable_runtime_hit_gate(flow)
     save_json(flow.root / "reproduce" / "1" / "fault-summary.json", {
         "request": {"method": "GET", "path": "/trigger"},
         "signal": "SIGSEGV", "exit_record": {"pid": 10}})
@@ -7992,6 +8948,7 @@ def test_last_register_query_allows_one_conclusion_turn(
     flow = make_workflow(tmp_path, rootfs, poc,
                          analysis_target=runner.read_bytes())
     _wire_session(flow, session, adapter)
+    _disable_runtime_hit_gate(flow)
     save_json(flow.root / "reproduce" / "1" / "fault-summary.json", {
         "request": {"method": "GET", "path": "/trigger"},
         "signal": "SIGSEGV", "exit_record": {"pid": 10}})
@@ -8025,6 +8982,7 @@ def test_localize_prompt_exposes_budget_and_final_registration_turn(
     flow = make_workflow(tmp_path, rootfs, poc,
                          analysis_target=runner.read_bytes())
     _wire_session(flow, session, adapter)
+    _disable_runtime_hit_gate(flow)
     save_json(flow.root / "reproduce" / "1" / "fault-summary.json", {
         "request": {"method": "GET", "path": "/trigger"},
         "signal": "SIGSEGV", "exit_record": {"pid": 10}})
@@ -8076,6 +9034,7 @@ def test_decisive_site_inspections_force_compact_registration_decision(
     flow = make_workflow(tmp_path, rootfs, poc,
                          analysis_target=runner.read_bytes())
     _wire_session(flow, session, adapter)
+    _disable_runtime_hit_gate(flow)
     flow.cfg["model"]["reasoning_effort"] = "high"
     flow.cfg["repair"]["firmware_decisive_site_discoveries"] = 999
     save_json(flow.root / "reproduce" / "1" / "fault-summary.json", {
@@ -8159,6 +9118,7 @@ def test_discovered_sites_focus_followup_before_registration(
     flow = make_workflow(tmp_path, rootfs, poc,
                          analysis_target=runner.read_bytes())
     _wire_session(flow, session, adapter)
+    _disable_runtime_hit_gate(flow)
     flow.cfg["model"]["reasoning_effort"] = "high"
     save_json(flow.root / "reproduce" / "1" / "fault-summary.json", {
         "request": {"method": "GET", "path": "/trigger"},
@@ -8270,6 +9230,7 @@ def test_localize_length_recovery_uses_compact_prompt_and_global_reasoning(
     flow = make_workflow(tmp_path, rootfs, poc,
                          analysis_target=runner.read_bytes())
     _wire_session(flow, session, adapter)
+    _disable_runtime_hit_gate(flow)
     flow.cfg["model"]["reasoning_effort"] = "high"
     flow.cfg["repair"]["firmware_localize_queries"] = 2
     save_json(flow.root / "reproduce" / "1" / "fault-summary.json", {
@@ -8304,7 +9265,7 @@ def test_localize_length_recovery_uses_compact_prompt_and_global_reasoning(
                 reply = {"query": {"op": "register_patch_site",
                                    "address": site}}
             else:
-                reply = {"evidence": ["e2"], "reasoning": "recovered site"}
+                reply = {"evidence": ["e3"], "reasoning": "recovered site"}
             (directory / "response.json").write_text(
                 json.dumps(reply), encoding="utf-8")
             return copy.deepcopy(reply)
@@ -8312,7 +9273,7 @@ def test_localize_length_recovery_uses_compact_prompt_and_global_reasoning(
     flow.model = LengthRecoveryModel(flow.cfg, flow.root)
     flow.localize()
 
-    assert flow.localized == ["e2"]
+    assert flow.localized == ["e3"]
     assert len(flow.model.calls) == 4
     original, failed, recovery, conclusion = flow.model.calls
     assert original["reasoning_effort"] == "high"
@@ -8322,7 +9283,7 @@ def test_localize_length_recovery_uses_compact_prompt_and_global_reasoning(
     assert recovery["payload"]["length_recovery_required"][
         "finish_reason"] == "length"
     assert recovery["payload"]["response_contract"]["batching_allowed"] is False
-    assert recovery["payload"]["query_history"][0]["query"]["op"] == "elf_info"
+    assert recovery["payload"]["query_history"][-1]["query"]["op"] == "elf_info"
     assert "instruction" not in recovery["payload"]
     assert "query_answer" not in recovery["payload"]
     assert '"meaning"' not in json.dumps(recovery["payload"])
@@ -8330,7 +9291,7 @@ def test_localize_length_recovery_uses_compact_prompt_and_global_reasoning(
     assert conclusion["payload"]["compact_localization_mode"][
         "reason"] == "enabled_after_finish_reason_length"
     assert conclusion["payload"]["registered_patch_sites"][0][
-        "evidence"] == "e2"
+        "evidence"] == "e3"
     assert "instruction" not in conclusion["payload"]
     assert "query_history" not in conclusion["payload"]
 
@@ -8456,6 +9417,7 @@ def test_localize_second_length_recovery_uses_low_reasoning(
     flow = make_workflow(tmp_path, rootfs, poc,
                          analysis_target=runner.read_bytes())
     _wire_session(flow, session, adapter)
+    _disable_runtime_hit_gate(flow)
     flow.cfg["model"]["reasoning_effort"] = "high"
     flow.cfg["repair"]["firmware_localize_queries"] = 2
     save_json(flow.root / "reproduce" / "1" / "fault-summary.json", {
@@ -8486,7 +9448,7 @@ def test_localize_second_length_recovery_uses_low_reasoning(
                 reply = {"query": {"op": "register_patch_site",
                                    "address": site}}
             else:
-                reply = {"evidence": ["e2"], "reasoning": "second retry"}
+                reply = {"evidence": ["e3"], "reasoning": "second retry"}
             (directory / "response.json").write_text(
                 json.dumps(reply), encoding="utf-8")
             return copy.deepcopy(reply)
@@ -8494,7 +9456,7 @@ def test_localize_second_length_recovery_uses_low_reasoning(
     flow.model = TwiceTruncatedModel(flow.cfg, flow.root)
     flow.localize()
 
-    assert flow.localized == ["e2"]
+    assert flow.localized == ["e3"]
     assert len(flow.model.calls) == 5
     first_recovery, failed_conclusion, second_recovery = \
         flow.model.calls[2:]
@@ -8518,6 +9480,7 @@ def test_localization_budget_failure_is_not_reproduction_failure(
     flow = make_workflow(tmp_path, rootfs, poc,
                          analysis_target=runner.read_bytes())
     _wire_session(flow, session, adapter)
+    _disable_runtime_hit_gate(flow)
     save_json(flow.root / "reproduce" / "1" / "fault-summary.json", {
         "request": {"method": "GET", "path": "/trigger"},
         "signal": "SIGSEGV", "exit_record": {"pid": 10}})
@@ -8539,6 +9502,98 @@ def test_localization_budget_failure_is_not_reproduction_failure(
         "querying_allowed"] == "register_patch_site only"
 
 
+def test_gdbstub_profile_extends_fatal_observation_budget() -> None:
+    class Profile:
+        supervisor_config = {"fault_debug": True,
+                             "fault_debug_port": 12345}
+
+    flow = object.__new__(FirmwareWorkflow)
+    flow.profile = Profile()
+    flow.cfg = {"firmware": {"poc_request_timeout": 10}}
+
+    flow._apply_gdbstub_observation_budget()
+    assert flow.cfg["firmware"]["poc_request_timeout"] == 30.0
+
+    flow.profile.supervisor_config = {
+        "fault_debug": False, "fault_debug_port": 0}
+    flow.cfg["firmware"]["poc_request_timeout"] = 10
+    flow._apply_gdbstub_observation_budget()
+    assert flow.cfg["firmware"]["poc_request_timeout"] == 10.0
+
+
+def test_confirmed_fatal_without_context_runs_one_cpu_diagnostic_replay(
+        tmp_path: Path, monkeypatch):
+    import repair_tool.firmware.loop as loop_mod
+
+    class Profile:
+        source = "auto"
+
+    class Lock:
+        id = "tx-diagnostic"
+
+    class Control:
+        def __init__(self):
+            self.timeout = 10.0
+            self.modes = []
+
+        def restart_debug(self, transaction, *, fault_debug,
+                          fault_debug_port):
+            assert transaction == "tx-diagnostic"
+            self.modes.append((fault_debug, fault_debug_port))
+
+        def target_sha(self):
+            return "baseline-sha"
+
+    flow = object.__new__(FirmwareWorkflow)
+    flow.root = tmp_path
+    flow.profile = Profile()
+    flow.lock = Lock()
+    flow.control = Control()
+    flow.cfg = {"firmware": {"poc_request_timeout": 10}}
+    flow.report = {"stages": []}
+    flow.event = lambda stage, **details: FirmwareWorkflow.event(
+        flow, stage, **details)
+    flow.plan = {"requests": []}
+    flow.deadline = None
+    flow.reproduction = {
+        "target_start": {"sha256": "baseline-sha"},
+        "detail": [{"id": "trigger", "status": "fault_confirmed",
+                    "exit_record": {}}],
+    }
+    attempt = tmp_path / "reproduce" / "1"
+    attempt.mkdir(parents=True)
+    context = {"source": "qemu execution log tail", "pc": 0x445850,
+               "ra": 0x445850}
+    save_json(attempt / "fault-summary.json", {
+        "outcome": "fatal_exit", "signal": "SIGSEGV",
+        "exit_record": {"signal_name": "SIGSEGV"},
+    })
+
+    def replay(_control, plan, directory, **kwargs):
+        assert directory.name == "fault-context-replay"
+        assert kwargs["exit_timeout"] == 90.0
+        save_json(directory / "fault-summary.json", {
+            "outcome": "fatal_exit", "debug_context": context})
+        return {"confirmed": True, "outcome": "fatal_exit"}
+
+    monkeypatch.setattr(loop_mod, "reproduce_and_report", replay)
+    flow._augment_missing_fault_context(1)
+
+    assert flow.control.modes == [(True, 0), (False, 0)]
+    assert flow.control.timeout == 10.0
+    summary = json.loads(
+        (attempt / "fault-summary.json").read_text(encoding="utf-8"))
+    assert summary["debug_context"]["pc"] == 0x445850
+    assert flow.reproduction["detail"][-1]["exit_record"][
+        "debug_context"]["ra"] == 0x445850
+    diagnostic = json.loads((
+        tmp_path / "reproduce" / "fault-context-replay" /
+        "diagnostic-replay.json").read_text(encoding="utf-8"))
+    assert diagnostic["context_collected"] is True
+    assert "error" not in diagnostic
+    assert flow.report["stages"][-1]["context_collected"] is True
+
+
 def test_localization_failure_cannot_discard_confirmed_field_candidate(
         fake_session, tmp_path, monkeypatch):
     session, adapter = fake_session
@@ -8552,6 +9607,7 @@ def test_localization_failure_cannot_discard_confirmed_field_candidate(
     flow = make_workflow(tmp_path, rootfs, poc,
                          analysis_target=runner.read_bytes())
     _wire_session(flow, session, adapter)
+    _disable_runtime_hit_gate(flow)
     save_json(flow.root / "reproduce" / "1" / "fault-summary.json", {
         "request": {"method": "POST", "path": "/dhcp_release.cgi"},
         "signal": "SIGSEGV", "exit_record": {"pid": 10}})
@@ -8598,6 +9654,123 @@ def test_localization_failure_cannot_discard_confirmed_field_candidate(
     assert retry_error["eligible_fatal_sink_calls"] == ["0x00410618"]
     assert retry_error["candidate_priority"]["basis"] == (
         "call_argument_matches_confirmed_request_field")
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"),
+                    reason="loop fixture requires a Unix session socket")
+def test_explicit_localization_failure_stops_without_credible_candidate(
+        fake_session, tmp_path, monkeypatch):
+    session, adapter = fake_session
+    rootfs = tmp_path / "rootfs" / "speculative-only"
+    rootfs.mkdir(parents=True)
+    runner = build_runner(rootfs)
+    (rootfs / "sbin").mkdir()
+    (rootfs / "sbin" / "httpd").write_bytes(runner.read_bytes())
+    poc = tmp_path / "speculative-only-poc.py"
+    poc.write_text(POC_SOURCE)
+    flow = make_workflow(tmp_path, rootfs, poc,
+                         analysis_target=runner.read_bytes())
+    _wire_session(flow, session, adapter)
+    save_json(flow.root / "reproduce" / "1" / "fault-summary.json", {
+        "request": {"method": "GET", "path": "/wireless.htm"},
+        "signal": "SIGSEGV", "exit_record": {"pid": 10}})
+    coverage = {
+        "active": True,
+        "fault_outcome": "fatal_exit",
+        "route_seed_required": False,
+        "route_seed_terms": ["WEPEncryption"],
+        "call_arguments": {},
+        "runtime_hit_sites": [],
+        "runtime_not_observed_sites": [0x00444540],
+        "handlers": [{
+            "address": 0x0044438c,
+            "covered": True,
+            "sources": [{
+                "reference_kind": "gp_base_addend",
+                "request_string": "WEPEncryption",
+                "reference_address": 0x00444430,
+            }],
+            "calls": [
+                {"vaddr": 0x00444510, "callee": "get_cgi"},
+                {"vaddr": 0x00444540, "callee": "strcpy",
+                 "redirectable": True},
+            ],
+        }],
+    }
+    monkeypatch.setattr(flow, "_marker_handler_coverage",
+                        lambda *args, **kwargs: coverage)
+    flow.cfg["repair"]["firmware_localize_queries"] = 1
+    flow.model.script(
+        "localize",
+        {"query": {"op": "elf_info"}},
+        {"localization_failed": True,
+         "reasoning": "the only visible call is speculative and unobserved"})
+
+    with pytest.raises(RepairError) as caught:
+        flow.localize()
+
+    assert caught.value.status == "localization_failed"
+    assert "speculative and unobserved" in str(caught.value)
+    calls = [call for call in flow.model.calls
+             if call["stage"] == "localize"]
+    assert len(calls) == 2
+    assert flow.report["localization_terminal_reason"] == (
+        "model_explicit_localization_failure")
+    assert flow.report["localization_failure_evidence"][
+        "missing_evidence"] == [
+            "debug_context",
+            "runtime_hit_or_confirmed_request_field_chain",
+        ]
+
+
+def test_credible_registration_candidates_require_runtime_or_field_evidence():
+    speculative = {
+        "active": True,
+        "fault_outcome": "fatal_exit",
+        "handlers": [{
+            "covered": True,
+            "sources": [{
+                "reference_kind": "gp_base_addend",
+                "request_string": "WEPEncryption",
+                "reference_address": 0x00444430,
+            }],
+            "calls": [
+                {"vaddr": 0x00444510, "callee": "get_cgi"},
+                {"vaddr": 0x00444540, "callee": "strcpy",
+                 "redirectable": True},
+            ],
+        }],
+        "call_arguments": {},
+        "runtime_hit_sites": [],
+        "runtime_not_observed_sites": [0x00444540],
+    }
+    confirmed = {
+        **speculative,
+        "runtime_not_observed_sites": [],
+        "call_arguments": {
+            0x00444540: [{"kind": "address",
+                          "ascii": "WEPEncryption"}],
+        },
+    }
+    runtime_confirmed = {
+        **speculative,
+        "runtime_not_observed_sites": [],
+        "runtime_hit_sites": [0x00444540],
+    }
+
+    assert FirmwareWorkflow._credible_registration_candidates(
+        speculative) == set()
+    assert FirmwareWorkflow._credible_registration_candidates(
+        confirmed) == {0x00444540}
+    assert FirmwareWorkflow._credible_registration_candidates(
+        runtime_confirmed) == {0x00444540}
+    speculative_gate = FirmwareWorkflow._marker_handler_gate(
+        {"op": "localization_conclusion"}, speculative)
+    confirmed_gate = FirmwareWorkflow._marker_handler_gate(
+        {"op": "localization_conclusion"}, confirmed)
+    assert speculative_gate is not None
+    assert confirmed_gate["stage_category"] == (
+        "fatal_sink_registration_required")
 
 
 def test_final_registration_decision_cannot_bypass_marker_gate(
@@ -8650,7 +9823,7 @@ def test_final_registration_decision_cannot_bypass_marker_gate(
         {"query": {"op": "register_patch_site", "address": wrong_site}},
         {"query": {"op": "register_patch_site", "address": wrong_site}})
 
-    with pytest.raises(RepairError, match="bypassed marker-handler"):
+    with pytest.raises(RepairError, match="remained ineligible"):
         flow.localize()
 
     calls = [call for call in flow.model.calls if call["stage"] == "localize"]
@@ -8716,7 +9889,7 @@ def test_no_progress_does_not_mask_returned_eligible_registration(
         {"query": {"op": "register_patch_site", "address": wrong_site}},
         {"query": {"op": "register_patch_site", "address": wrong_site}})
 
-    with pytest.raises(RepairError, match="bypassed marker-handler"):
+    with pytest.raises(RepairError, match="remained ineligible"):
         flow.localize()
 
     calls = [call for call in flow.model.calls if call["stage"] == "localize"]
@@ -8907,6 +10080,7 @@ def test_ambiguous_gp_priority_requires_model_argument_followup(
     flow = make_workflow(tmp_path, rootfs, poc,
                          analysis_target=runner.read_bytes())
     _wire_session(flow, session, adapter)
+    _disable_runtime_hit_gate(flow)
     save_json(flow.root / "reproduce" / "1" / "fault-summary.json", {
         "request": {"method": "POST", "path": "/dhcp_release.cgi"},
         "signal": "SIGSEGV", "exit_record": {"pid": 10}})
@@ -9009,6 +10183,7 @@ def test_conclusion_only_rejects_extra_query_without_executing_it(
     flow = make_workflow(tmp_path, rootfs, poc,
                          analysis_target=runner.read_bytes())
     _wire_session(flow, session, adapter)
+    _disable_runtime_hit_gate(flow)
     save_json(flow.root / "reproduce" / "1" / "fault-summary.json", {
         "request": {"method": "GET", "path": "/trigger"},
         "signal": "SIGSEGV", "exit_record": {"pid": 10}})
@@ -9056,6 +10231,7 @@ def test_successful_batch_registration_locks_conclusion_immediately(
     flow = make_workflow(tmp_path, rootfs, poc,
                          analysis_target=runner.read_bytes())
     _wire_session(flow, session, adapter)
+    _disable_runtime_hit_gate(flow)
     save_json(flow.root / "reproduce" / "1" / "fault-summary.json", {
         "request": {"method": "GET", "path": "/trigger"},
         "signal": "SIGSEGV", "exit_record": {"pid": 10}})
@@ -9101,6 +10277,7 @@ def test_localization_output_invalid_is_distinct_from_budget_exhaustion(
     flow = make_workflow(tmp_path, rootfs, poc,
                          analysis_target=runner.read_bytes())
     _wire_session(flow, session, adapter)
+    _disable_runtime_hit_gate(flow)
     save_json(flow.root / "reproduce" / "1" / "fault-summary.json", {
         "request": {"method": "GET", "path": "/trigger"},
         "signal": "SIGSEGV", "exit_record": {"pid": 10}})
@@ -9190,6 +10367,7 @@ def test_localization_accepts_narrow_string_evidence_normalization(
     flow = make_workflow(tmp_path, rootfs, poc,
                          analysis_target=runner.read_bytes())
     _wire_session(flow, session, adapter)
+    _disable_runtime_hit_gate(flow)
     save_json(flow.root / "reproduce" / "1" / "fault-summary.json", {
         "request": {"method": "GET", "path": "/trigger"},
         "signal": "SIGSEGV", "exit_record": {"pid": 10}})
@@ -9242,6 +10420,7 @@ def test_propose_rejects_unselected_registered_site(fake_session, tmp_path):
     poc.write_text(POC_SOURCE)
     flow = make_workflow(tmp_path, session / "rootfs", poc)
     _wire_session(flow, session, adapter)
+    _disable_runtime_hit_gate(flow)
     ledger = flow.ledger_for_target()
     selected_id = _add_model_code_site(
         ledger, site=0x400000, bytes_hex="11" * 16)
@@ -9285,6 +10464,7 @@ def test_wrapper_refinement_requires_previous_site_and_mode(
     poc.write_text(POC_SOURCE)
     flow = make_workflow(tmp_path, session / "rootfs", poc)
     _wire_session(flow, session, adapter)
+    _disable_runtime_hit_gate(flow)
     ledger = flow.ledger_for_target()
     selected_id = _add_model_code_site(
         ledger, site=0x400000, bytes_hex="11" * 16)
@@ -9362,6 +10542,7 @@ def test_full_pipeline_happy_path(fake_session, tmp_path):
     poc.write_text(POC_SOURCE)
     flow = make_workflow(tmp_path, rootfs, poc)
     _wire_session(flow, session, adapter)
+    _disable_runtime_hit_gate(flow)
     flow.cfg["repair"]["firmware_max_rounds"] = 2
     model = flow.model
     model.script("poc-analysis", PLAN_REPLY)
@@ -9479,6 +10660,7 @@ def test_pipeline_rolls_back_on_failed_candidate(fake_session, tmp_path):
     flow = make_workflow(tmp_path, rootfs, poc,
                          analysis_target=mips_target.read_bytes())
     _wire_session(flow, session, adapter)
+    _disable_runtime_hit_gate(flow)
     flow.cfg["repair"]["firmware_max_rounds"] = 2
     model = flow.model
     model.script("poc-analysis", PLAN_REPLY)
@@ -9557,7 +10739,7 @@ def test_pipeline_rolls_back_on_failed_candidate(fake_session, tmp_path):
     records = flow.report["rounds"]
     assert records and records[0]["status"] in {
         "verification_failed", "functional_failed", "generated_test_failed"}
-    assert len(relocalizations) == 3
+    assert len(relocalizations) == 1
     assert relocalizations[0]["candidate"] == candidate_file
     assert relocalizations[0]["candidate_sha256"] == \
         built_record["candidate_sha256"]
@@ -9739,7 +10921,7 @@ def test_pre_ready_candidate_exit_relocalizes_with_sanitized_fault(
     assert feedback["fault_context"] == {"pc": 0x404040, "ra": 0x505050}
     assert feedback["candidate_runtime_exits"][0]["phase"] == "starting"
     assert "/tmp/" not in json.dumps(feedback)
-    assert len(relocalizations) == 3
+    assert len(relocalizations) == 1
     assert relocalizations[0]["candidate"] == candidate
     assert relocalizations[0]["candidate_sha256"] == candidate_sha
     assert flow.report["rounds"][0]["status"] == "candidate_launch_failed"
@@ -9869,8 +11051,7 @@ def test_semantic_rejection_relocalizes_without_deploying_candidate(
 
     flow.repair_rounds()
 
-    assert flow.report["rounds"][0]["status"] == (
-        "static_runtime_conflict_relocalization")
+    assert flow.report["rounds"][0]["status"] == "site_semantics_rejected"
     assert flow.report["rounds"][0]["site_semantics_rejected"][
         "retry_scope"] == "relocalize"
     assert flow.report["rounds"][1]["status"] == "candidate_accepted"
@@ -9896,6 +11077,16 @@ def test_fatal_copy_leaf_rejection_gets_one_wrapper_retry(tmp_path, monkeypatch)
     evidence = flow.ledger_for_target().add("model_code_site", {
         "annotation": "model-supplied address; redirectable shape verified",
         "site": 0x4122E0, "bytes_hex": "22" * 16, "callee": "sprintf"})
+    flow.ledger_for_target().add("model_query", {
+        "query": {"op": "argument_flow", "address": 0x4122E0,
+                  "field": "uid"},
+        "answer": {
+            "request_source_decision": "direct_source_available",
+            "wrapper_guard_evidence": {"destination_capacity": {
+                "decision": "destination_stack_frame_established",
+                "bytes": 64}},
+        },
+        "status": "answered", "target_kind": "baseline"})
     _mark_localization_valid(flow, {
         "evidence": [evidence], "reasoning": "confirmed field sink",
         "selected_sites": [{
@@ -9985,6 +11176,16 @@ def test_exact_site_semantic_rejection_retries_inside_round(
                                       }],
                                   }}]},
     })
+    ledger.add("model_query", {
+        "query": {"op": "argument_flow", "address": 0x4122E0,
+                  "field": "HTTP_SOAPACTION"},
+        "answer": {
+            "request_source_decision": "direct_source_available",
+            "wrapper_guard_evidence": {"destination_capacity": {
+                "decision": "destination_stack_frame_established",
+                "bytes": 64}},
+        },
+        "status": "answered", "target_kind": "baseline"})
     ledger.add("patch_site_probe", {
         "code_site_evidence": evidence, "site": 0x4122E0,
         "site_hex": "0x004122e0", "outcome": "hit",
@@ -10067,6 +11268,16 @@ def test_failed_hit_site_does_not_force_wrapper_after_relocalize(
         "query": {"op": "call_arguments", "address": 0x4122E0},
         "answer": {"arguments": [{"register": 7, "name": "$a3"}]},
     })
+    ledger.add("model_query", {
+        "query": {"op": "argument_flow", "address": 0x4122E0,
+                  "field": "uid"},
+        "answer": {
+            "request_source_decision": "direct_source_available",
+            "wrapper_guard_evidence": {"destination_capacity": {
+                "decision": "destination_stack_frame_established",
+                "bytes": 64}},
+        },
+        "status": "answered", "target_kind": "baseline"})
     _mark_localization_valid(flow, {
         "evidence": [evidence], "reasoning": "exact argument evidence",
         "selected_sites": [{"evidence": evidence, "site": 0x4122E0,
@@ -10129,23 +11340,22 @@ def test_failed_hit_site_does_not_force_wrapper_after_relocalize(
         lambda feedback, **_args: relocalizations.append(feedback))
 
     with pytest.raises(RepairError,
-                       match="Repeated static/runtime localization conflict"):
+                       match="Relocalization ended without a valid fresh patch site"):
         flow.repair_rounds()
 
-    assert len(feedback_seen) == 4
+    assert len(feedback_seen) == 2
     assert feedback_seen[1]["patch_site_hit_probe"]["outcome"] == "hit"
     assert feedback_seen[1]["failure_triage"]["category"] == (
         "trigger_still_crashes")
-    assert feedback_seen[3]["category"] == "static_runtime_conflict"
-    assert "controller_required_edits" not in feedback_seen[3]
-    assert len(relocalizations) == 3
+    assert "controller_required_edits" not in feedback_seen[1]
+    assert len(relocalizations) == 1
     assert flow.report["localization_conflicts"][0]["runtime_rule"] == (
         "runtime_hit_but_unfixed")
 
 
 def test_hit_but_unfixed_retires_site_before_next_proposal(
         tmp_path, monkeypatch):
-    """A confirmed hit with the baseline fault cannot be proposed again."""
+    """A confirmed hit retires block-only wrapper mode before relocalizing."""
     poc = tmp_path / "runtime-retired-poc.py"
     poc.write_text(POC_SOURCE)
     flow = make_workflow(tmp_path, tmp_path / "unused-rootfs", poc,
@@ -10212,17 +11422,18 @@ def test_hit_but_unfixed_retires_site_before_next_proposal(
 
     monkeypatch.setattr(flow, "relocalize", relocalize)
 
-    with pytest.raises(RepairError, match="runtime-retired patch site"):
-        flow.repair_rounds()
+    flow.repair_rounds()
 
-    assert len(relocalizations) == 1
-    assert flow._runtime_retired_sites == {0x4122E0}
+    assert len(relocalizations) == 2
+    assert flow._runtime_block_only_retired_sites == {0x4122E0}
+    assert flow._runtime_retired_sites == set()
     assert flow.report["runtime_site_failures"][0x4122E0][0][
         "status"] == "hit_but_unfixed"
     safe = flow._safe_relocalization_feedback(
         relocalizations[0]["feedback"])
     assert "previous_patch_context" not in safe
-    assert "0x004122e0" not in json.dumps(safe)
+    assert safe["rejected_sites"] == [0x4122E0]
+    assert safe["rejected_sites_hex"] == ["0x004122e0"]
     assert "old_layer" not in json.dumps(safe)
 
 
@@ -10263,7 +11474,8 @@ def test_relocalization_prompt_hides_internal_failed_site_context(
     }
     safe = flow._safe_relocalization_feedback(feedback)
     assert "internal_previous_patch_context" not in safe
-    assert "0x004122e0" not in json.dumps(safe)
+    assert safe["rejected_sites"] == [0x4122E0]
+    assert "old_layer" not in json.dumps(safe)
 
     gate = flow._copy_feedback_for_gate(feedback)
     assert gate["internal_previous_patch_context"]["site"] == 0x4122E0
@@ -10277,6 +11489,26 @@ def test_relocalization_prompt_hides_internal_failed_site_context(
         {"op": "register_patch_site", "address": 0x4122E0}, coverage)
     assert gate_result["stage_category"] == \
         "previously_semantically_rejected_site"
+
+
+def test_previously_rejected_registration_is_query_feedback():
+    """A rejected address must not reach the final conclusion validator."""
+    from repair_tool.firmware.loop import FirmwareWorkflow
+
+    gate = FirmwareWorkflow._previously_rejected_registration_gate(
+        {"op": "register_patch_site", "address": 0x412814},
+        {"rejected_sites": [0x412814]},
+    )
+    assert gate is not None
+    assert gate["stage_category"] == "previously_semantically_rejected_site"
+    assert gate["rejected_sites"] == ["0x00412814"]
+    assert gate["budget_charged"] is False
+
+    fresh = FirmwareWorkflow._previously_rejected_registration_gate(
+        {"op": "register_patch_site", "address": 0x412920},
+        {"rejected_sites": [0x412814]},
+    )
+    assert fresh is None
 
 
 def test_runtime_retired_site_is_not_forced_for_registration(tmp_path):
@@ -10618,6 +11850,46 @@ def test_soap_action_without_prefix_is_still_crash_distinctive():
     assert distinctive == [{"soap_action": {"text": "A", "count": 4000}}]
     assert FirmwareWorkflow._fatal_route_seed_terms(distinctive) == [
         "HTTP_SOAPACTION", "SOAPACTION"]
+
+
+def test_repeated_uri_path_growth_is_crash_distinctive():
+    from repair_tool.firmware.loop import FirmwareWorkflow
+
+    reproduction = {
+        "confirmed": True,
+        "outcome": "fatal_exit",
+        "detail": [
+            {"status": "ok", "request": {
+                "method": "GET", "path": "/" + "A" * 60}},
+            {"status": "fault_confirmed", "request": {
+                "method": "GET", "path": "/" + "A" * 1200}},
+        ],
+    }
+
+    distinctive = FirmwareWorkflow._crash_distinctive_requests(reproduction)
+    assert distinctive == [{
+        "method": "GET", "path": "/" + "A" * 1200,
+    }]
+
+
+def test_confirmed_fatal_detail_implies_path_growth_outcome():
+    from repair_tool.firmware.loop import FirmwareWorkflow
+
+    reproduction = {
+        "confirmed": True,
+        "detail": [
+            {"status": "ok", "request": {
+                "method": "GET", "path": "/" + "A" * 60}},
+            {"status": "fault_confirmed", "request": {
+                "method": "GET", "path": "/" + "A" * 1200}},
+        ],
+    }
+    distinctive = FirmwareWorkflow._crash_distinctive_requests(reproduction)
+    assert distinctive == [{
+        "method": "GET", "path": "/" + "A" * 1200,
+    }]
+    terms = FirmwareWorkflow._fatal_route_seed_terms(distinctive)
+    assert terms[:2] == ["path", "uri"]
 def test_relocalized_site_reuses_prior_runtime_hit_by_address(tmp_path):
     """A fresh evidence id does not erase an earlier same-site marker hit."""
     poc = tmp_path / "runtime-hit-cache-poc.py"
@@ -10711,7 +11983,7 @@ def test_hit_with_incomplete_control_is_wrapper_contract_failure(
     assert flow._runtime_conflict_reason(0x413B38, mode="leaf") is None
 
 
-def test_probe_infrastructure_failure_is_report_only_evidence(
+def test_probe_infrastructure_failure_is_structured_fail_fast(
         tmp_path, monkeypatch):
     from repair_tool.firmware.evidence import EvidenceLedger
     from repair_tool.config import RepairError
@@ -10742,10 +12014,12 @@ def test_probe_infrastructure_failure_is_report_only_evidence(
 
     monkeypatch.setattr(flow, "_patch_site_hit_probe", fail_probe)
 
-    gate = flow._patch_site_runtime_reachability(
-        {"evidence": evidence}, ledger.get(evidence), "relocalize")
+    with pytest.raises(RepairError) as caught:
+        flow._patch_site_runtime_reachability(
+            {"evidence": evidence}, ledger.get(evidence), "relocalize")
 
-    assert gate is None
+    assert caught.value.status == "infrastructure_failed"
+    assert "Patch-site probe infrastructure failed" in str(caught.value)
     probe = ledger.by_kind("patch_site_probe")[-1]
     assert probe["outcome"] == "inconclusive"
     assert probe["failure_kind"] == "probe_infrastructure_failed"
@@ -10882,6 +12156,38 @@ def test_crash_function_recovery_gate_takes_priority_over_exact_site():
 
     assert gate is not None
     assert gate["stage_category"] == "crash_function_recovery_required"
+
+
+def test_repeated_rejected_nomination_becomes_fatal_after_second_attempt():
+    from repair_tool.firmware.loop import FirmwareWorkflow
+
+    attempts = {}
+    query = {"op": "register_patch_site", "address": 0x420400}
+    gate = {
+        "stage_category": "previously_semantically_rejected_site",
+        "error": "rejected site",
+    }
+
+    first = FirmwareWorkflow._record_rejected_nomination(
+        attempts, query, gate)
+    assert first is None
+    assert attempts == {0x420400: 1}
+
+    second = FirmwareWorkflow._record_rejected_nomination(
+        attempts, query, gate)
+    assert second["stage_category"] == "repeated_rejected_patch_site"
+    assert second["rejected_sites"] == ["0x00420400"]
+
+
+def test_non_rejected_gate_does_not_count_nomination_attempts():
+    from repair_tool.firmware.loop import FirmwareWorkflow
+
+    attempts = {}
+    gate = {"stage_category": "handler_coverage_required"}
+
+    assert FirmwareWorkflow._record_rejected_nomination(
+        attempts, {"address": 0x420400}, gate) is None
+    assert attempts == {}
 
 
 def test_marker_gate_blocks_repeated_probe_only_nominations():
@@ -11050,6 +12356,13 @@ def test_inline_copy_direct_jal_enters_patch_capability_index():
     assert "direct_redirect" in index[0]["capabilities"]
 
 
+def test_firmware_buffer_copy_string_is_fatal_copy_boundary():
+    from repair_tool.firmware.loop import FATAL_COPY_CALLEE_NAMES
+
+    assert "buffer_copy_string" in FATAL_COPY_CALLEE_NAMES
+    assert "buffer_copy_string_buffer" in FATAL_COPY_CALLEE_NAMES
+
+
 def test_priority_registration_and_marker_gate_accept_same_direct_jal():
     """The forced prompt and final arbitration must not use two allow-lists."""
     from repair_tool.firmware.loop import FirmwareWorkflow
@@ -11215,7 +12528,7 @@ def test_capability_index_snapshot_parses_all_index_entries(tmp_path):
             if address is not None
         }
     finally:
-        FirmwareWorkflow._query_address = original
+        FirmwareWorkflow._query_address = staticmethod(original)
 
     assert flow._patch_site_capability_sites == {
         0x413B38, 0x420100}
@@ -11591,6 +12904,7 @@ def test_failed_candidate_relocalizes_before_next_proposal(
     flow = make_workflow(tmp_path, rootfs, poc,
                          analysis_target=mips_target.read_bytes())
     _wire_session(flow, session, adapter)
+    _disable_runtime_hit_gate(flow)
     flow.cfg["repair"]["firmware_max_rounds"] = 2
     model = flow.model
     model.script("poc-analysis", PLAN_REPLY)
@@ -11863,8 +13177,12 @@ def test_independent_failure_stops_rounds_without_feedback(fake_session, tmp_pat
     built = {"candidate": candidate, "record": {
         "candidate_sha256": _sha_bytes(adapter.REPAIRED)}}
     proposals = []
-    monkeypatch.setattr(flow, "propose",
-                        lambda *args, **kwargs: proposals.append((args, kwargs)))
+
+    def propose(*args, **kwargs):
+        proposals.append((args, kwargs))
+        return {"edits": []}
+
+    monkeypatch.setattr(flow, "propose", propose)
     monkeypatch.setattr(flow, "implant", lambda *args, **kwargs: built)
     def no_feedback(*args):
         pytest.fail("Independent failure leaked into repair feedback")
@@ -12148,7 +13466,7 @@ def test_finish_preserves_primary_error_when_rollback_fails(tmp_path):
     flow.lock = type("Lock", (), {"id": "tx-test", "release": lambda self: None})()
 
     class DeadControl:
-        def replace_target(self, source, transaction=None):
+        def replace_target(self, source, transaction=None, **kwargs):
             raise RepairError("infrastructure_failed",
                               "Adapter reports no live target instance")
 
@@ -12263,6 +13581,8 @@ def test_tests_prompt_carries_trigger_requests():
         "trigger path missing from generate-tests prompt"
     rendered = json.dumps(payload["reproduction"])
     assert "path" in rendered and "method" in rendered
+    assert 'every test MUST use "steps"' in payload["instruction"]
+    assert '"steps": [{"id": "control"' in payload["instruction"]
 
 
 def test_generate_tests_preserves_historical_baseline_observations(tmp_path,
@@ -12325,6 +13645,571 @@ def test_generate_tests_preserves_historical_baseline_observations(tmp_path,
         "observed_http_status": 401, "observed_passed": False,
         "reason": "HTTP response assertion failed"}
     assert "never guess 200" in feedback["baseline_observation_rule"]
+
+
+def test_baseline_http_normalization_only_rewrites_pass_status_guesses():
+    """Complete baseline status is controller evidence, not a model guess."""
+    tests = [
+        {"id": "regression", "kind": "regression", "expect": "pass",
+         "request": {"method": "GET", "path": "/short"},
+         "response": {"statuses": [200]}},
+        {"id": "holdout", "kind": "independent", "expect": "pass",
+         "request": {"method": "GET", "path": "/short-holdout"},
+         "response": {"statuses": [200]}},
+        {"id": "vulnerability", "kind": "vulnerability",
+         "expect": "fatal_exit",
+         "request": {"method": "GET", "path": "/crash"}},
+        {"id": "incomplete", "kind": "regression", "expect": "pass",
+         "request": {"method": "GET", "path": "/hangs"},
+         "response": {"statuses": [200]}},
+        {"id": "content-only", "kind": "regression", "expect": "pass",
+         "request": {"method": "GET", "path": "/wrong-body"},
+         "response": {"statuses": [404], "contains": "home"}},
+    ]
+    oracle = {"results": [
+        {"id": "regression", "passed": False,
+         "reason": "HTTP response assertion failed", "http_status": 404},
+        {"id": "holdout", "passed": False,
+         "reason": "HTTP response assertion failed", "http_status": 404},
+        {"id": "vulnerability", "passed": False,
+         "reason": "expected stateful fatal exit, none observed"},
+        {"id": "incomplete", "passed": False,
+         "reason": "HTTP response did not complete"},
+        {"id": "content-only", "passed": False,
+         "reason": "HTTP response assertion failed", "http_status": 404},
+    ]}
+    changes = FirmwareWorkflow._normalize_baseline_http_expectations(
+        tests, oracle)
+
+    assert changes == [
+        {"id": "regression", "kind": "regression",
+         "from_statuses": [200], "to_status": 404,
+         "evidence": "complete HTTP baseline response"},
+        {"id": "holdout", "kind": "independent",
+         "from_statuses": [200], "to_status": 404,
+         "evidence": "complete HTTP baseline response"},
+    ]
+    assert tests[0]["response"]["statuses"] == [404]
+    assert tests[1]["response"]["statuses"] == [404]
+    assert tests[3]["response"]["statuses"] == [200]
+    assert tests[4]["response"]["statuses"] == [404]
+
+
+def test_repeated_trigger_canonicalization_is_narrow():
+    """A near-miss retyped long URI is replaced only for the controller fact."""
+    from repair_tool.firmware.protocol import HTTP_ASCII_GET_HEAD_PORT80
+    required = "/" + "A" * 1200
+    scenarios = [{"protocol": HTTP_ASCII_GET_HEAD_PORT80,
+                  "request": {"method": "GET", "path": required}}]
+    exact = {"tests": [{
+        "id": "vuln", "kind": "vulnerability", "expect": "fatal_exit",
+        "protocol": HTTP_ASCII_GET_HEAD_PORT80,
+        "request": {"method": "GET", "path": required}}]}
+    near = {"tests": [{
+        "id": "vuln", "kind": "vulnerability", "expect": "fatal_exit",
+        "protocol": HTTP_ASCII_GET_HEAD_PORT80,
+        "request": {"method": "GET", "path": "/" + "A" * 1000}}]}
+    wrong_char = {"tests": [{
+        "id": "vuln", "kind": "vulnerability", "expect": "fatal_exit",
+        "protocol": HTTP_ASCII_GET_HEAD_PORT80,
+        "request": {"method": "GET", "path": "/" + "B" * 1000}}]}
+    wrong_length = {"tests": [{
+        "id": "vuln", "kind": "vulnerability", "expect": "fatal_exit",
+        "protocol": HTTP_ASCII_GET_HEAD_PORT80,
+        "request": {"method": "GET", "path": "/" + "A" * 600}}]}
+
+    assert FirmwareWorkflow._canonicalize_repeated_trigger(
+        {"tests": [dict(test) for test in exact["tests"]]}, scenarios) == []
+    changes = FirmwareWorkflow._canonicalize_repeated_trigger(near, scenarios)
+    assert changes == [{
+        "id": "vuln", "reason": "model retyped a repeated long URI",
+        "from_path_pattern": {"character": "A", "length": 1000},
+        "to_path_pattern": {"character": "A", "length": 1200}}]
+    assert near["tests"][0]["request"]["path"] == required
+    assert FirmwareWorkflow._canonicalize_repeated_trigger(
+        wrong_char, scenarios) == []
+    assert FirmwareWorkflow._canonicalize_repeated_trigger(
+        wrong_length, scenarios) == []
+
+
+def test_structured_trigger_canonicalization_restores_long_body():
+    """HNAP overflow lives in xml_body; models truncate it to a few KB."""
+    from repair_tool.firmware.protocol import HTTP_ASCII_HNAP_SOAPACTION_PORT80
+    envelope = ('<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/'
+                'envelope/"><soap:Body><Login><Action>{}</Action>'
+                '<Username>admin</Username><LoginPassword></LoginPassword>'
+                '</Login></soap:Body></soap:Envelope>')
+    full = envelope.format("A" * 84600)
+    required = {"method": "POST", "path": "/HNAP1",
+                "soap_action": "http://purenetworks.com/HNAP1/Login",
+                "xml_body": full}
+    scenarios = [{"protocol": HTTP_ASCII_HNAP_SOAPACTION_PORT80,
+                  "request": required}]
+
+    def model_output(body: str, **override) -> dict:
+        request = {**required, "xml_body": body, **override}
+        return {"tests": [{
+            "id": "vuln", "kind": "vulnerability", "expect": "fatal_exit",
+            "protocol": HTTP_ASCII_HNAP_SOAPACTION_PORT80,
+            "request": request}]}
+
+    truncated = model_output(envelope.format("A" * 5000) + "<Login>")
+    changes = FirmwareWorkflow._canonicalize_repeated_trigger(
+        truncated, scenarios)
+
+    assert changes == [{
+        "id": "vuln", "reason": "model retyped a long structured body",
+        "from_body_chars": len(envelope.format("A" * 5000) + "<Login>"),
+        "to_body_chars": len(full)}]
+    assert truncated["tests"][0]["request"]["xml_body"] == full
+    # Exact transcription: nothing to change.
+    assert FirmwareWorkflow._canonicalize_repeated_trigger(
+        model_output(full), scenarios) == []
+    # A different structural identity is a real model error, not a retyping.
+    assert FirmwareWorkflow._canonicalize_repeated_trigger(
+        model_output(full, soap_action="http://purenetworks.com/HNAP1/Other"),
+        scenarios) == []
+    assert FirmwareWorkflow._canonicalize_repeated_trigger(
+        model_output(envelope.format("A" * 5000), path="/HNAP2"),
+        scenarios) == []
+
+
+def test_runtime_sink_probe_supports_simple_get_fatal():
+    from repair_tool.firmware.protocol import HTTP_ASCII_GET_HEAD_PORT80
+    flow = object.__new__(FirmwareWorkflow)
+    trigger = {"id": "trigger", "method": "GET", "path": "/" + "A" * 1200,
+               "expect": "fatal_exit"}
+    flow.plan = {"protocol": HTTP_ASCII_GET_HEAD_PORT80,
+                 "outcome": "fatal_exit", "requests": [
+                     {"id": "home", "method": "GET", "path": "/",
+                      "expect": "response"}, trigger]}
+    flow.reproduction = {"confirmed_ids": ["trigger"]}
+    assert FirmwareWorkflow._runtime_sink_probe_scenario(flow) == [trigger]
+
+
+def test_runtime_sink_probe_derives_legacy_simple_get_fatal_summary():
+    """Older parsed GET plans omit protocol/outcome summary fields."""
+    flow = object.__new__(FirmwareWorkflow)
+    trigger = {"id": "trigger", "method": "GET", "path": "/" + "A" * 1200,
+               "expect": "fatal_exit"}
+    flow.plan = {"requests": [
+        {"id": "control", "method": "GET", "path": "/",
+         "expect": "response"}, trigger]}
+    flow.reproduction = {"confirmed_ids": ["trigger"]}
+
+    assert FirmwareWorkflow._runtime_sink_probe_scenario(flow) == [trigger]
+
+
+def test_runtime_sink_probe_does_not_derive_legacy_post_fatal():
+    flow = object.__new__(FirmwareWorkflow)
+    flow.plan = {"requests": [{
+        "id": "trigger", "method": "POST", "path": "/x.cgi",
+        "body": "a=1", "expect": "fatal_exit"}]}
+    flow.reproduction = {"confirmed_ids": ["trigger"]}
+
+    assert FirmwareWorkflow._runtime_sink_probe_scenario(flow) is None
+
+
+def test_runtime_sink_probe_mode_selects_replay_engine_by_protocol():
+    flow = object.__new__(FirmwareWorkflow)
+    flow.plan = {
+        "protocol": HTTP_ASCII_HNAP_SOAPACTION_PORT80,
+        "outcome": "fatal_exit",
+        "requests": [],
+    }
+    flow.reproduction = {}
+    assert flow._runtime_sink_probe_mode() == "hnap_fatal"
+
+    flow.plan = {
+        "protocol": HTTP_ASCII_GET_HEAD_PORT80,
+        "outcome": "fatal_exit",
+        "requests": [{
+            "id": "trigger", "method": "GET", "path": "/A",
+            "expect": "fatal_exit"}],
+    }
+    flow.reproduction = {"confirmed_ids": ["trigger"]}
+    assert flow._runtime_sink_probe_mode() == "simple_http_fatal"
+
+
+def test_fatal_runtime_sink_probe_wrapper_is_readiness_gated():
+    flow = object.__new__(FirmwareWorkflow)
+    flow.fault_summary = lambda: {"outcome": "fatal_exit"}
+    proposal = flow._runtime_sink_probe_proposal({
+        "site": 0x2374,
+        "bytes_hex": "64" * 16,
+        "source_evidence": "e1",
+    })
+    edit = proposal["edits"][0]
+
+    assert "volatile char gate_path[33]" in edit["source"]
+    assert "4288, -100, (long) gate_path" in edit["source"]
+    assert "if (descriptor < 0) { return 0; }" in edit["source"]
+    assert edit["contract"]["preserve"] == (
+        "before HTTP readiness, return 0 and call the original callee; "
+        "diagnostic only, not a repair")
+
+
+def test_controller_repeated_uri_normalizer_is_narrow(tmp_path):
+    class FakeLedger:
+        def __init__(self):
+            self.entries = []
+
+        def get(self, evidence_id):
+            return {
+                "e1": {
+                    "site": 9060,
+                    "callee": "sprintf",
+                    "bytes_hex": "a" * 40,
+                },
+            }.get(evidence_id)
+
+        def add(self, kind, record):
+            assert kind == "runtime_capacity_observation"
+            evidence_id = f"e{len(self.entries) + 2}"
+            self.entries.append(record)
+            return evidence_id
+
+    class FakeAnalysis:
+        def __init__(self, target):
+            self.target = target
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def indirect_call_at(self, site):
+            assert site == 9060
+            return {"callee": "sprintf", "redirectable": True,
+                    "bytes_hex": "a" * 40}
+
+    class FakeBackend:
+        def analyze_elf(self, target):
+            return FakeAnalysis(target)
+
+    flow = object.__new__(FirmwareWorkflow)
+    flow.root = tmp_path
+    flow.baseline_bytes = tmp_path / "baseline.so"
+    flow.baseline_bytes.write_bytes(b"fake-elf")
+    flow.architecture_backend = FakeBackend()
+    flow.ledger = FakeLedger()
+    flow.ledger_for_target = lambda: flow.ledger
+    flow.reproduction = {"requests": [
+        {"status": "fault_confirmed",
+         "request": {"method": "GET", "path": "/" + "A" * 1384}}]}
+    flow._crash_distinctive_requests = lambda *_: flow.reproduction["requests"]
+    flow.fault_summary = lambda: {
+        "length_differential": {
+            "lower_bound_run_length": 1039,
+            "upper_bound_run_length": 1125,
+        }}
+    (tmp_path / "localize").mkdir()
+    save_json(tmp_path / "localize" / "result.json", {
+        "selected_sites": [{
+            "site": 9060, "evidence": "e1", "bytes_hex": "a" * 40}]})
+
+    result = flow._controller_repeated_uri_normalizer()
+    assert result is not None
+    edit = result["proposal"]["edits"][0]
+    assert edit["mode"] == "wrapper"
+    assert "source[1023] = 0" in edit["source"]
+    assert result["feedback"]["inplace_normalization"]["max_bound"] == 1024
+    FirmwareWorkflow._validate_inplace_normalization_proposal(
+        result["proposal"], result["feedback"])
+
+    flow.fault_summary = lambda: {"length_differential": {
+        "lower_bound_run_length": 600,
+        "upper_bound_run_length": 1125}}
+    assert flow._controller_repeated_uri_normalizer() is None
+
+
+def test_simple_repeated_request_plan_owns_literal_poc_fact():
+    from repair_tool.firmware.plan import validate_plan
+    source = (
+        'request = (b"GET /" + b"A" * 1200 + b" HTTP/1.0\\r\\n"'
+        ' b"Host: x\\r\\n\\r\\n")')
+    plan = FirmwareWorkflow._simple_repeated_request_plan(source)
+    assert plan is not None
+    clean = validate_plan(plan)
+    assert clean["requests"][0]["path"] == "/" + "A" * 60
+    assert clean["requests"][1]["path"] == "/" + "A" * 1200
+    assert clean["confirmations"] == ["trigger_long_uri"]
+    assert FirmwareWorkflow._simple_repeated_request_plan(
+        'b"GET /" + b"A" * 4') is None
+
+
+def test_authoritative_poc_plan_adopts_declared_hnap_build_plan():
+    """An 84 KB repeated Action must reach the wire byte-for-byte.
+
+    Models retyped the 84,600-byte value as 1..4 KB; the controller now
+    takes the PoC's declarative build_plan directly when it validates.
+    """
+    envelope = ('<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/'
+                'envelope/"><soap:Body>{}</soap:Body></soap:Envelope>')
+    body = envelope.format("<Login><Action>" + "A" * 84600 + "</Action>"
+                           "<Username>admin</Username>"
+                           "<LoginPassword></LoginPassword></Login>")
+    document = {
+        "schema": "prepared-poc-plan-v1",
+        "cve": "CVE-x",
+        "build_plan": {
+            "protocol": "http-ascii-hnap-soapaction-port80",
+            "outcome": "fatal_exit",
+            "trigger_length": 84600,
+            "trigger_note": "controller-only annotation",
+            "requests": [
+                {"id": "control", "expect": "response",
+                 "soap_action": "http://purenetworks.com/HNAP1/GetDeviceSettings",
+                 "xml_body": envelope.format("<GetDeviceSettings/>")},
+                {"id": "trigger", "expect": "fatal_exit",
+                 "soap_action": "http://purenetworks.com/HNAP1/Login",
+                 "xml_body": body},
+            ],
+            "confirmations": ["trigger"],
+        },
+    }
+
+    plan = FirmwareWorkflow._authoritative_poc_plan(json.dumps(document))
+
+    assert plan is not None
+    assert plan["requests"][1]["xml_body"] == body
+    assert "trigger_length" not in plan
+    assert plan["confirmations"] == ["trigger"]
+
+
+def test_authoritative_poc_plan_rejects_incomplete_or_script_pocs():
+    python_poc = "import socket\ns = socket.create_connection(('x', 80))\n"
+    assert FirmwareWorkflow._authoritative_poc_plan(python_poc) is None
+    assert FirmwareWorkflow._authoritative_poc_plan("{}") is None
+    assert FirmwareWorkflow._authoritative_poc_plan(
+        json.dumps({"build_plan": {"requests": []}})) is None
+    # A declared plan whose request violates the protocol is not adopted.
+    bad = {"build_plan": {
+        "protocol": "http-ascii-hnap-soapaction-port80",
+        "outcome": "fatal_exit",
+        "requests": [{"id": "trigger", "expect": "fatal_exit",
+                      "soap_action": "http://purenetworks.com/HNAP1/Login"}],
+        "confirmations": ["trigger"]}}
+    assert FirmwareWorkflow._authoritative_poc_plan(json.dumps(bad)) is None
+
+
+def test_authoritative_poc_plan_materializes_python_build_plan(tmp_path):
+    """The team Python PoC format must not be retyped by the model.
+
+    A 48168 PoC declared an 800-byte soap:Body element name.  The JSON-only
+    loader rejected the .py file, the model transcribed the name as a
+    22-byte marker, and the trigger could not overflow anything.
+    """
+    long_name = "A" * 800
+    poc = tmp_path / "poc_trigger.py"
+    envelope = ('<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/'
+                'envelope/"><soap:Body>{}</soap:Body></soap:Envelope>')
+    poc.write_text(
+        "import json\n"
+        "def build_plan():\n"
+        "    return {\n"
+        "        'protocol': 'http-ascii-hnap-soapaction-port80',\n"
+        "        'outcome': 'fatal_exit',\n"
+        "        'requests': [\n"
+        "            {'id': 'control', 'expect': 'response',\n"
+        "             'soap_action': "
+        "'http://purenetworks.com/HNAP1/GetDeviceSettings',\n"
+        "             'xml_body': " + repr(envelope.format(
+            "<GetDeviceSettings/>")) + "},\n"
+        f"            {{'id': 'trigger', 'expect': 'fatal_exit',\n"
+        "             'soap_action': 'http://purenetworks.com/HNAP1/Login',\n"
+        "             'xml_body': " + repr(envelope.format(
+            f"<{long_name}><Action>login</Action></{long_name}>")) + "},\n"
+        "        ],\n"
+        "        'confirmations': ['trigger'],\n"
+        "    }\n")
+    text = poc.read_text()
+
+    plan = FirmwareWorkflow._authoritative_poc_plan(text, poc)
+
+    assert plan is not None
+    assert plan["requests"][1]["xml_body"] == (
+        envelope.format(f"<{long_name}><Action>login</Action></{long_name}>"))
+    assert plan["confirmations"] == ["trigger"]
+    # Without a path, or with a path that does not exist, nothing is
+    # imported or executed and the model path is used.
+    assert FirmwareWorkflow._authoritative_poc_plan(text) is None
+    assert FirmwareWorkflow._authoritative_poc_plan(
+        text, tmp_path / "missing.py") is None
+    # A declared plan whose trigger lacks the required soap_action is not
+    # adopted.
+    bad = tmp_path / "bad.py"
+    bad.write_text(
+        "def build_plan():\n"
+        "    return {'protocol': 'http-ascii-hnap-soapaction-port80',\n"
+        "            'outcome': 'fatal_exit',\n"
+        "            'requests': [{'id': 't', 'expect': 'fatal_exit'}],\n"
+        "            'confirmations': ['t']}\n")
+    assert FirmwareWorkflow._authoritative_poc_plan(bad.read_text(), bad) is None
+
+
+def test_controller_seeds_fatal_copy_sink_inventory(tmp_path):
+    class FakeLedger:
+        def __init__(self):
+            self.entries = []
+            self.target_sha = "baseline"
+
+        def by_kind(self, kind):
+            return [item for item in self.entries if item.get("kind") == kind]
+
+        def add(self, kind, record):
+            self.entries.append({"kind": kind, **record})
+
+    class FakeAnalysis:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def call_sites(self, names):
+            assert "sprintf" in names
+            return [{"site": 9060, "callee": "sprintf",
+                     "vaddr": 9060,
+                     "redirectable": True, "bytes_hex": "ab" * 20}]
+
+    class FakeBackend:
+        def analyze_elf(self, _target):
+            return FakeAnalysis()
+
+    flow = object.__new__(FirmwareWorkflow)
+    flow.baseline_bytes = tmp_path / "baseline.so"
+    flow.baseline_bytes.write_bytes(b"elf")
+    flow.architecture_backend = FakeBackend()
+    ledger = FakeLedger()
+    flow.ledger = ledger
+    flow.ledger_for_target = lambda: ledger
+    ledger.entries.append({
+        "kind": "model_query",
+        "query": {"op": "function_calls", "address": 3732},
+        "answer": {"calls": []},
+    })
+
+    flow._seed_runtime_fatal_copy_candidates()
+    candidates = FirmwareWorkflow._runtime_probe_candidate_sinks(
+        ledger, None, {"outcome": "fatal_exit"})
+    assert [item["site"] for item in candidates] == [9060]
+
+
+def test_model_inspected_fatal_copy_sites_requires_a_real_sink(tmp_path):
+    """A function_calls page with no copy sink proves nothing was inspected.
+
+    The delayed fatal probe used to fire as soon as the model issued any
+    ``function_calls`` page, even one returning no calls.  The ranking then
+    fell back to the controller's address-ordered inventory and cut the
+    executable's lowest-address unrelated copy.
+    """
+    from repair_tool.firmware.evidence import EvidenceLedger
+
+    target = tmp_path / "inspected-target"
+    target.write_bytes(b"baseline")
+    ledger = EvidenceLedger(tmp_path / "inspected-ledger", target)
+    # The controller's own inventory must never count as model inspection.
+    ledger.add("controller_query", {
+        "target_kind": "baseline",
+        "query": {"op": "function_calls", "address": None,
+                  "controller_inventory": True},
+        "answer": {"calls": [{
+            "vaddr": 0x402324, "callee": "strcpy",
+            "redirectable": True, "bytes_hex": "41" * 16}]},
+    })
+    # An unrelated handler page with no redirectable copy sink.
+    ledger.add("model_query", {
+        "target_kind": "baseline",
+        "query": {"op": "function_calls", "address": 0x403FD0},
+        "answer": {"calls": []},
+    })
+    assert FirmwareWorkflow._model_inspected_fatal_copy_sites(ledger) == set()
+
+    # A page that exposes a non-redirectable or non-copy call still proves
+    # nothing about a probeable sink.
+    ledger.add("model_query", {
+        "target_kind": "baseline",
+        "query": {"op": "function_calls", "address": 0x402280},
+        "answer": {"calls": [
+            {"vaddr": 0x402324, "callee": "strcpy",
+             "redirectable": False, "bytes_hex": "41" * 16},
+            {"vaddr": 0x402328, "callee": "malloc",
+             "redirectable": True, "bytes_hex": "42" * 16},
+        ]},
+    })
+    assert FirmwareWorkflow._model_inspected_fatal_copy_sites(ledger) == set()
+
+    ledger.add("model_query", {
+        "target_kind": "baseline",
+        "query": {"op": "function_calls", "address": 0x402280},
+        "answer": {"calls": [
+            {"vaddr": 0x402470, "callee": "sprintf",
+             "redirectable": True, "bytes_hex": "43" * 16},
+            {"vaddr": 0x40249C, "callee": "nvram_set",
+             "redirectable": True, "bytes_hex": "44" * 16},
+        ]},
+    })
+    assert (FirmwareWorkflow._model_inspected_fatal_copy_sites(ledger)
+            == {0x402470, 0x40249C})
+
+
+def test_generate_tests_replays_normalized_baseline_once(tmp_path,
+                                                         monkeypatch):
+    """A complete 404 baseline observation replaces a guessed 200 assertion."""
+    import repair_tool.firmware.loop as loop_mod
+
+    rootfs = tmp_path / "rootfs" / "dummy"
+    rootfs.mkdir(parents=True)
+    poc = tmp_path / "poc.py"
+    poc.write_text(POC_SOURCE)
+    flow = make_workflow(tmp_path, rootfs, poc)
+    flow.model = flow.model_factory(flow.cfg, flow.root)
+    flow.lock = type("Lock", (), {"id": "tx-test"})()
+    flow.reproduction = {"requests": [], "detail": []}
+    flow.plan = PLAN_REPLY
+    flow.baseline_bytes.parent.mkdir(parents=True, exist_ok=True)
+    flow.baseline_bytes.write_bytes(b"baseline")
+    flow.model.script("generate-tests", TESTS_REPLY)
+    calls = []
+
+    def fake_oracle(_control, tests, logs, **_):
+        logs.mkdir(parents=True, exist_ok=True)
+        calls.append(([test["id"] for test in tests], logs))
+        holdout = tests[2]
+        if len(calls) == 1:
+            assert holdout["response"]["statuses"] == [200]
+            result = {"id": "holdout-home", "kind": "independent",
+                      "expect": "pass", "http_status": 404,
+                      "passed": False,
+                      "reason": "HTTP response assertion failed"}
+            save_json(logs / "test-results.json", [result])
+            save_json(logs / "baseline-oracle.json", {
+                "baseline_sha256": "baseline", "failures": [
+                    {"id": "holdout-home",
+                     "reason": "HTTP response assertion failed"}],
+                "results": [result]})
+            raise RepairError(
+                "baseline_oracle_failed",
+                json.dumps([{"id": "holdout-home",
+                             "reason": "HTTP response assertion failed"}]))
+        assert holdout["response"]["statuses"] == [404]
+        save_json(logs / "test-results.json", [])
+        save_json(logs / "baseline-oracle.json", {
+            "baseline_sha256": "baseline", "failures": [], "results": []})
+        return []
+
+    monkeypatch.setattr(loop_mod, "baseline_oracle", fake_oracle)
+    flow.generate_tests()
+
+    assert len(calls) == 2
+    assert flow.holdout[0]["response"]["statuses"] == [404]
+    normalized = json.loads((calls[0][1] / "normalized-tests.json")
+                            .read_text())
+    assert normalized["schema"] == "baseline-test-normalization-v1"
+    assert normalized["changes"][0]["to_status"] == 404
+    assert (calls[0][1] / "initial-baseline-oracle.json").is_file()
 
 
 def test_marker_tests_must_preserve_confirmed_trigger_scenario():
@@ -12489,6 +14374,7 @@ def test_propose_payload_carries_localization_and_tests(fake_session, tmp_path):
     poc.write_text(POC_SOURCE)
     flow = make_workflow(tmp_path, session / "rootfs", poc)
     _wire_session(flow, session, adapter)
+    _disable_runtime_hit_gate(flow)
     from repair_tool.firmware.tests import split_holdouts
     flow.tests, flow.holdout = split_holdouts(validate_tests(TESTS_REPLY))
     flow.plan = PLAN_REPLY
@@ -12610,7 +14496,10 @@ def test_prepare_stages_session_on_non_native_fs(fake_session, tmp_path,
     started = {}
 
     class _RecordingLauncher:
-        def __init__(self, rootfs, session_dir, adapter=None):
+        def __init__(self, rootfs, session_dir, adapter=None,
+                     fault_debug_port=None, qemu_user_dir=None):
+            started["fault_debug_port"] = fault_debug_port
+            started["qemu_user_dir"] = qemu_user_dir
             started["session_dir"] = session_dir
 
         def start(self, deadline=None):
@@ -12651,6 +14540,9 @@ def test_prepare_stages_session_on_non_native_fs(fake_session, tmp_path,
     # The session lives on a NATIVE path (not under the run root) and the
     # run directory records where.
     assert started.get("ready") is True
+    # The installation-level qemu-user directory reaches the launcher.
+    assert started.get("qemu_user_dir") == \
+        flow.cfg["repair"].get("firmware_qemu_user_dir")
     staged = Path(started["session_dir"])
     assert staged != flow.root / "session"
     assert staged.is_absolute()

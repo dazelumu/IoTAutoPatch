@@ -29,7 +29,8 @@ def test_firmware_mode_uses_firmware_system_prompt(tmp_path, monkeypatch):
     monkeypatch.setattr(client, "receive", fake_receive)
     client.ask("localize", {}, tmp_path / "call")
     system = seen["body"]["messages"][0]["content"]
-    assert "rehosted MIPS32 big-endian firmware" in system
+    assert "rehosted MIPS32 firmware" in system
+    assert "byte order" in system
     assert "read_files" not in system and "needs_build_change" not in system
 
 
@@ -402,6 +403,67 @@ def test_timeout_never_replays_non_idempotent_generation(tmp_path, monkeypatch):
     assert client.calls[-1]["error_status"] == "infrastructure_failed"
     assert json.loads((tmp_path / "model-calls.json").read_text())[-1][
         "status"] == "failed"
+
+
+def test_provider_error_code_is_surfaced_and_redacted(tmp_path, monkeypatch):
+    """Zhipu 1113 (balance) must be distinguishable from plain rate limiting."""
+    import io
+    import urllib.error
+
+    body = json.dumps({"error": {
+        "code": "1113",
+        "message": "余额不足或无可用资源包,请充值。 key=test-secret",
+    }}).encode("utf-8")
+
+    def receive(*args):
+        raise urllib.error.HTTPError(
+            "https://example.test/v1/chat/completions", 429, "Too Many Requests",
+            {"Content-Type": "application/json"}, io.BytesIO(body))
+
+    cfg = copy.deepcopy(DEFAULTS)
+    cfg["firmware"]["mode"] = True
+    cfg["model"].update({"base_url": "https://example.test/v1",
+                         "total_timeout_seconds": 900,
+                         "request_timeout_seconds": 600,
+                         "retries": 0})
+    cfg["project"]["path"], cfg["poc"]["path"] = "project", "poc"
+    monkeypatch.setenv("REPAIR_API_KEY", "test-secret")
+    client = ModelClient(cfg, tmp_path)
+    monkeypatch.setattr(client, "receive", receive)
+
+    with pytest.raises(RepairError) as caught:
+        client.ask("test", {}, tmp_path / "call")
+
+    message = str(caught.value)
+    assert caught.value.status == "infrastructure_failed"
+    assert "Model HTTP 429" in message
+    assert "code=1113" in message
+    assert "余额不足" in message
+    assert "test-secret" not in message
+    assert "<redacted>" in message
+    assert "generation request was not replayed" in message
+
+
+def test_provider_error_detail_tolerates_non_json_body(tmp_path, monkeypatch):
+    import io
+    import urllib.error
+
+    def receive(*args):
+        raise urllib.error.HTTPError(
+            "https://example.test/v1/chat/completions", 503, "Unavailable",
+            {}, io.BytesIO(b"<html>busy</html>"))
+
+    cfg = copy.deepcopy(DEFAULTS)
+    cfg["firmware"]["mode"] = True
+    cfg["model"].update({"base_url": "https://example.test/v1",
+                         "retries": 0})
+    cfg["project"]["path"], cfg["poc"]["path"] = "project", "poc"
+    monkeypatch.setenv("REPAIR_API_KEY", "test-secret")
+    client = ModelClient(cfg, tmp_path)
+    monkeypatch.setattr(client, "receive", receive)
+
+    with pytest.raises(RepairError, match=r"Model HTTP 503; generation"):
+        client.ask("test", {}, tmp_path / "call")
 
 
 def test_request_timeout_limits_socket_waits_not_total_generation(

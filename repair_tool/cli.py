@@ -100,6 +100,15 @@ def main(argv=None) -> int:
                            help="Materialized firmware rootfs directory")
     boot_plan.add_argument("--target", action="append", default=[],
                            help="Safe rootfs-relative target hint; repeatable")
+    boot_trial = sub.add_parser("boot-trial")
+    boot_trial.add_argument("--profile", required=True,
+                            help="Automatic draft or verified profile artifact")
+    boot_trial.add_argument("--rootfs", required=True,
+                            help="Materialized rootfs bound to the profile")
+    boot_trial.add_argument("--output", required=True,
+                            help="New or empty boot-trial output directory")
+    boot_trial.add_argument("--timeout", type=float, default=150.0,
+                            help="Readiness timeout in seconds")
     for action in ("inspect", "verify"):
         command = sub.add_parser(action)
         command.add_argument("--run", required=True, help="Run ID or absolute run directory")
@@ -214,22 +223,56 @@ def main(argv=None) -> int:
             from .config import load_intake_config as _load_intake_config
             from .firmware.case import firmware_doctor
             from .firmware.profiles.registry import resolve_profile
-            from .firmware.triage import run_auto_rehost_workflow
-            cfg = _load_intake_config(args.config)
-            profile = resolve_profile(cfg["firmware"]["adapter"])
-            brand = args.brand or profile.brand
-            service = args.service or profile.target
+            from .firmware.triage import (
+                run_auto_rehost_workflow, write_auto_rehost_report,
+            )
+            try:
+                cfg = _load_intake_config(args.config)
+                if cfg["firmware"]["adapter"] == "auto":
+                    if not args.brand:
+                        raise RepairError("preparation_failed",
+                                          "auto rehost requires --brand")
+                    brand = args.brand
+                    service = args.service or "sbin/httpd"
+                else:
+                    profile = resolve_profile(cfg["firmware"]["adapter"])
+                    brand = args.brand or profile.brand
+                    service = args.service or profile.target
+            except Exception as exc:
+                status = (exc.status if isinstance(exc, RepairError)
+                          else "infrastructure_failed")
+                report = {
+                    "schema": "auto-rehost-workflow-v1",
+                    "status": status,
+                    "error": (str(exc) if isinstance(exc, RepairError)
+                              else f"{type(exc).__name__}: {exc}"),
+                    "order": ["firmae", "greenhouse", "firmwell"],
+                    "attempts": [],
+                    "selected_backend": None,
+                    "generated_case": None,
+                    "output": str(Path(args.output_root)),
+                    "next_action": "fix the intake template or capability error",
+                }
+                write_auto_rehost_report(args.output_root, report)
+                print(json.dumps(report, ensure_ascii=False, indent=2))
+                return exit_code(report["status"])
             report = run_auto_rehost_workflow(
                 cfg, args.firmware, brand=brand, service=service,
                 output_root=args.output_root)
             if report.get("status") == "intake_ready":
-                generated_cfg = _load_generated_config(report["generated_case"])
-                doctor = firmware_doctor(generated_cfg)
+                try:
+                    generated_cfg = _load_generated_config(report["generated_case"])
+                    doctor = firmware_doctor(generated_cfg)
+                except Exception as exc:
+                    doctor = {
+                        "status": "doctor_failed",
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
                 report["doctor"] = doctor
-                if doctor.get("status") == "ready":
-                    report["status"] = "ready_for_repair_run"
-                else:
-                    report["status"] = "doctor_not_ready"
+                report["status"] = ("ready_for_repair_run"
+                                    if doctor.get("status") == "ready"
+                                    else "doctor_not_ready")
+                write_auto_rehost_report(args.output_root, report)
             print(json.dumps(report, ensure_ascii=False, indent=2))
             if report.get("status") == "adaptation_required":
                 return exit_code("adaptation_required")
@@ -239,6 +282,16 @@ def main(argv=None) -> int:
             report = infer_boot_plan(args.rootfs, tuple(args.target))
             print(json.dumps(report, ensure_ascii=False, indent=2))
             return 0 if report["status"] == "candidates_found" else 2
+        if args.action == "boot-trial":
+            from .firmware.profiles.auto_profile import run_boot_trial
+            output = Path(args.output)
+            if output.exists() and any(output.iterdir()):
+                raise RepairError("preparation_failed",
+                                  "Boot-trial output must be a new or empty directory")
+            report = run_boot_trial(args.profile, args.rootfs, output,
+                                    timeout=args.timeout)
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0
         if args.action == "probe-site":
             cfg = load_config(args.config)
             if not cfg["firmware"]["mode"]:

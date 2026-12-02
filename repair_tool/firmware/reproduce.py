@@ -20,7 +20,9 @@ from .rehost import (FATAL_SIGNALS, SessionControl, crash_evidence,
                      deliver_request, request_bytes)
 from .protocol import (HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
                        HTTP_ASCII_GET_HEAD_PORT80,
-                       HTTP_ASCII_HNAP_SOAPACTION_PORT80)
+                       HTTP_ASCII_HNAP_SESSION_PORT80,
+                       HTTP_ASCII_HNAP_SOAPACTION_PORT80,
+                       HTTP_ASCII_SOAP_MULTI_PORT)
 from .tests import _http_status, _observe_exits, delivery_complete
 
 MAX_RESPONSE_HEX = 4096  # stored per request
@@ -206,7 +208,9 @@ def execute_plan(control: SessionControl, plan: dict, *,
         return _execute_hnap_fatal_plan(
             control, plan, stage_dir=stage_dir, exit_timeout=exit_timeout,
             deadline=deadline)
-    if plan.get("protocol") == HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80:
+    if plan.get("protocol") in {HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
+                                HTTP_ASCII_SOAP_MULTI_PORT,
+                                HTTP_ASCII_HNAP_SESSION_PORT80}:
         if plan.get("outcome") != "command_injection_marker":
             if plan.get("outcome") == "fatal_exit":
                 return _execute_fatal_step_plan(
@@ -318,7 +322,8 @@ def execute_plan(control: SessionControl, plan: dict, *,
 
 def _hnap_request_view(item: dict) -> dict:
     return {key: item.get(key)
-            for key in ("method", "path", "host", "soap_action", "xml_body")
+            for key in ("method", "path", "host", "soap_action",
+                        "soap_action_quoted", "xml_body")
             if key in item}
 
 
@@ -550,7 +555,7 @@ def _execute_marker_plan(control: SessionControl, plan: dict, *,
     """Run a command-injection differential and judge its marker evidence."""
     execution = execute_steps(
         control, plan["requests"],
-        protocol=HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
+        protocol=plan["protocol"],
         phase="baseline", marker=plan["marker"],
         exit_timeout=exit_timeout, deadline=deadline)
     confirmed_ids = [
@@ -599,9 +604,13 @@ def _execute_marker_plan(control: SessionControl, plan: dict, *,
 
 def _marker_request_view(item: dict) -> dict:
     """Model-safe view: captured cookie values remain local evidence only."""
-    return {key: item[key] for key in
-            ("method", "path", "form", "referer", "capture_cookies",
-             "capture_fields") if key in item}
+    request = item.get("request")
+    source = request if isinstance(request, dict) else item
+    view = {key: source[key] for key in
+            ("method", "path", "form", "referer") if key in source}
+    view.update({key: item[key] for key in
+                 ("capture_cookies", "capture_fields") if key in item})
+    return view
 
 
 def _execute_fatal_step_plan(control: SessionControl, plan: dict, *,
@@ -610,7 +619,7 @@ def _execute_fatal_step_plan(control: SessionControl, plan: dict, *,
     """Run a stateful crash scenario and require an attributable exit."""
     execution = execute_steps(
         control, plan["requests"],
-        protocol=HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
+        protocol=plan.get("protocol", HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80),
         phase="baseline", marker=None,
         exit_timeout=exit_timeout, deadline=deadline)
     fault_records = [
@@ -664,6 +673,11 @@ def reproduce_and_report(control: SessionControl, plan: dict, stage_dir: Path,
     reproduction = execute_plan(control, plan, stage_dir=stage_dir,
                                 exit_timeout=exit_timeout,
                                 transaction=transaction, deadline=deadline)
+    if reproduction.get("outcome") is None and any(
+            item.get("status") == "fault_confirmed"
+            for item in reproduction.get("detail", [])
+            if isinstance(item, dict)):
+        reproduction["outcome"] = "fatal_exit"
     if not reproduction["confirmed"]:
         reasons = []
         if reproduction["missing"] and reproduction.get("outcome") == "command_injection_marker":

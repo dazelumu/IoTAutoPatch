@@ -10,11 +10,13 @@ from __future__ import annotations
 from copy import deepcopy
 from types import MappingProxyType
 
-from ..arch.names import MIPS32BE, architecture_names
+from ..arch.names import MIPS32BE, MIPS32LE, architecture_names
 from ..config import RepairError
 from .protocol import (HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
                        HTTP_ASCII_GET_HEAD_PORT80,
-                       HTTP_ASCII_HNAP_SOAPACTION_PORT80, protocol_names)
+                       HTTP_ASCII_HNAP_SESSION_PORT80,
+                       HTTP_ASCII_HNAP_SOAPACTION_PORT80,
+                       HTTP_ASCII_SOAP_MULTI_PORT, protocol_names)
 
 
 RUNTIME_CAPABILITY_SCHEMA = "runtime-capability-v1"
@@ -29,6 +31,8 @@ NATIVE_PROOT_MIPS32BE = {
         "deliver_http_body": True,
         "deliver_http_form_post": True,
         "deliver_http_hnap_soapaction": True,
+        "deliver_http_hnap_session": True,
+        "deliver_http_soap_multi_port": True,
         "multi_step_http": True,
         "cookie_session": True,
         "side_effect_marker": True,
@@ -44,17 +48,27 @@ NATIVE_PROOT_MIPS32BE = {
     "supported_architectures": [MIPS32BE],
     "supported_protocols": [HTTP_ASCII_GET_HEAD_PORT80,
                             HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
-                            HTTP_ASCII_HNAP_SOAPACTION_PORT80],
+                            HTTP_ASCII_HNAP_SOAPACTION_PORT80,
+                            HTTP_ASCII_HNAP_SESSION_PORT80,
+                            HTTP_ASCII_SOAP_MULTI_PORT],
     "limits": {
         "http_port": 80,
+        "http_ports_vendor_declared": True,
         "request_ascii_only": True,
         "request_body": "form-urlencoded",
+        "request_body_xml": True,
         "max_form_fields": 32,
         "max_form_body_bytes": 16384,
         "max_soap_action_bytes": 4096,
         "max_xml_body_bytes": 16384,
         "marker_kinds": ["empty_file"],
     },
+}
+
+NATIVE_PROOT_MIPS32LE = {
+    **NATIVE_PROOT_MIPS32BE,
+    "runtime": "native-proot-mips32le",
+    "supported_architectures": [MIPS32LE],
 }
 
 FIRMAE = {
@@ -145,6 +159,7 @@ FIRMWELL = {
 
 _RUNTIME_DEFINITIONS = {
     NATIVE_PROOT_MIPS32BE["runtime"]: NATIVE_PROOT_MIPS32BE,
+    NATIVE_PROOT_MIPS32LE["runtime"]: NATIVE_PROOT_MIPS32LE,
     FIRMAE["runtime"]: FIRMAE,
     GREENHOUSE["runtime"]: GREENHOUSE,
     FIRMWELL["runtime"]: FIRMWELL,

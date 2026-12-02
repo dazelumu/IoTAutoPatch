@@ -120,6 +120,30 @@ def test_exec_and_same_process_dso_mapping_pass(binaries):
     assert {r["kind"] for r in result["process_bindings"]} == {"exec", "load"}
 
 
+def test_hash_matched_artifact_metadata_is_reused(binaries, monkeypatch):
+    """One authoritative ELF ledger is enough for an unchanged artifact."""
+    from repair_tool import execution
+
+    fresh = binaries / "fresh"
+    artifacts = artifact_inventory(binaries)
+    trace_path = binaries.parent / "trace"
+    trace_path.write_text(exec_line(fresh))
+    original = execution.elf_evidence
+
+    def reparsed_as_uninstrumented(path):
+        info = dict(original(path))
+        if Path(path).resolve() == fresh.resolve():
+            info["asan"] = False
+            info["asan_evidence"] = {"needed": [], "symbols": []}
+        return info
+
+    monkeypatch.setattr(execution, "elf_evidence", reparsed_as_uninstrumented)
+    result = execution.binding_evidence(
+        {"trace": str(trace_path), "cwd": str(binaries)}, binaries, artifacts)
+    assert result["passed"]
+    assert result["fresh_asan_targets"] == ["fresh"]
+
+
 def test_as_an_library_can_bind_to_python_driver(binaries):
     result = bind(binaries, exec_line(binaries.parent / "launcher") + load_line(binaries / "fresh.so"),
                   sanitizer_pids=[100], sanitizer_error=True)

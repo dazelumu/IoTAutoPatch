@@ -13,6 +13,7 @@ import inspect
 import json
 import os
 import signal
+import shutil
 import socket
 import stat
 import subprocess
@@ -22,6 +23,7 @@ from pathlib import Path
 
 from ..config import RepairError
 from ..storage import sha
+from .deployment import replacement_failure, verify_replacement
 from .protocol import protocol_driver
 
 FATAL_SIGNALS = {"SIGSEGV", "SIGBUS", "SIGILL", "SIGABRT", "SIGFPE"}
@@ -30,6 +32,19 @@ FIRMWARE_DEADLINE_MESSAGE = "firmware.total_timeout_seconds exceeded"
 FRAMED_ENVELOPE_GRACE_SECONDS = 1.0
 HTTP_DRIVER = protocol_driver("http-ascii-get-head-port80")
 DEFAULT_HTTP_PROTOCOL = HTTP_DRIVER.name
+
+
+def _self_delimited(data: bytes, method: str) -> bool:
+    """True when the bytes already hold one fully framed HTTP response."""
+    from .http import parse_response
+    parsed = parse_response(data, method)
+    if parsed is None:
+        return False
+    return bool(
+        parsed.headers.get(b"content-length")
+        or parsed.headers.get(b"transfer-encoding")
+        or method == "HEAD"
+        or parsed.status in {204, 304})
 
 
 def firmware_deadline_exceeded(exc: Exception) -> bool:
@@ -125,7 +140,7 @@ class SessionControl:
     # Mutating RPCs drive a full service restart inside the adapter (stop,
     # replace bytes, boot, readiness poll, one crash-recovery retry); the
     # default short timeout would cut them off mid-flight.
-    SLOW_COMMANDS = {"replace", "restart", "stop"}
+    SLOW_COMMANDS = {"replace", "restart", "restart_debug", "stop"}
 
     def rpc(self, command: str, **fields) -> dict:
         timeout = max(self.timeout, MUTATION_RPC_TIMEOUT_SECONDS) \
@@ -190,13 +205,30 @@ class SessionControl:
     def target_sha(self) -> str:
         return self.current_target()["sha256"]
 
-    def replace_target(self, source: Path, transaction: str | None = None) -> dict:
-        return self.rpc("replace", source=str(Path(source).resolve()),
-                        **({"transaction": transaction} if transaction else {}))
+    def replace_target(self, source: Path, transaction: str | None = None,
+                       *, target_rel: str | None = None) -> dict:
+        source = Path(source)
+        result = self.rpc("replace", source=str(source.resolve()),
+                          **({"transaction": transaction} if transaction else {}))
+        expected_sha = sha(source)
+        verify_replacement(
+            source=source, expected_sha256=expected_sha,
+            rpc_result=result, control=self,
+            target_rel=target_rel or "",
+            phase="replace_target", require_live_and_disk=target_rel is not None)
+        return result
 
     def restart(self, transaction: str | None = None) -> dict:
         return self.rpc("restart",
                         **({"transaction": transaction} if transaction else {}))
+
+    def restart_debug(self, transaction: str | None, *, fault_debug: bool,
+                      fault_debug_port: int) -> dict:
+        """Restart an adapter that supports explicit fault diagnostics."""
+        return self.rpc(
+            "restart_debug",
+            **{"transaction": transaction, "fault_debug": fault_debug,
+               "fault_debug_port": fault_debug_port})
 
     def check(self) -> dict:
         return self.rpc("check")
@@ -214,6 +246,13 @@ class SessionControl:
         if self._transport_protocol is None:
             self._transport_protocol = self.status().get("transport_protocol", "raw")
         framed = self._transport_protocol == "framed-v1"
+        # A request that names a vendor port (UPnP 49152, SSDP 1900) can
+        # only be routed through the framed envelope; a raw byte stream
+        # would silently reach the readiness port instead.
+        requested_port = request.get("port")
+        if isinstance(requested_port, int) and not isinstance(requested_port, bool) \
+                and requested_port not in (0, 80) and self._transport_protocol == "raw":
+            framed = True
         upstream_deadline = time.monotonic() + self._bounded_timeout(timeout)
         operation_deadline = upstream_deadline
         if framed:
@@ -229,11 +268,13 @@ class SessionControl:
             client.settimeout(self._remaining(operation_deadline))
             if framed:
                 client.sendall(b"REPAIR-TUNNEL/1\n" + json.dumps({
-                    "request_hex": raw.hex(), "deadline": upstream_deadline}).encode() + b"\n")
+                    "request_hex": raw.hex(), "deadline": upstream_deadline,
+                    "port": int(request.get("port") or 0)}).encode() + b"\n")
             else:
                 client.sendall(raw)
             response = bytearray()
             receive = "eof"
+            method = request.get("method", "GET")
             try:
                 limit = 256 * 1024 if framed else 65536
                 while len(response) <= limit:
@@ -243,6 +284,15 @@ class SessionControl:
                         break
                     response.extend(block)
                     if framed and b"\n" in response:
+                        break
+                    # Self-delimiting responses (Content-Length, chunked, HEAD,
+                    # 204, 304) are complete as soon as their framing is; some
+                    # embedded servers announce "Connection: close" but keep
+                    # the socket open, so waiting for EOF would only burn the
+                    # request timeout. Close-delimited bodies still need EOF.
+                    if not framed and _self_delimited(
+                            bytes(response), method):
+                        receive = "complete"
                         break
                 if len(response) > limit:
                     receive = "size_limit"
@@ -261,7 +311,7 @@ class SessionControl:
                 "receive": receive, "response_hex": bytes(response).hex(),
                 "protocol": selected_protocol,
                 "http_complete": response_complete(
-                    bytes(response), request.get("method", "GET"), receive),
+                    bytes(response), method, receive),
                 "transport": str(self.http)}
 
     def _remaining(self, operation_deadline: float) -> float:
@@ -306,7 +356,9 @@ class SessionSupervisor:
     """
 
     def __init__(self, rootfs: Path, session_dir: Path, adapter: str = "dir825",
-                 trace: bool = False, activity_timeout: float = 900.0):
+                 trace: bool = False, activity_timeout: float = 900.0,
+                 fault_debug_port: int | None = None,
+                 qemu_user_dir: str | None = None):
         import sys
         from .profiles.registry import resolve_profile
         self.rootfs = rootfs
@@ -315,6 +367,8 @@ class SessionSupervisor:
         self.profile = resolve_profile(adapter)
         self.trace = trace
         self.activity_timeout = activity_timeout
+        self.fault_debug_port = fault_debug_port
+        self.qemu_user_dir = qemu_user_dir
         self.module = self.profile.supervisor_module
         self.package_parent = Path(sys.modules["repair_tool"].__file__).resolve().parent.parent
         self.process: subprocess.Popen | None = None
@@ -354,6 +408,34 @@ class SessionSupervisor:
                 "--rootfs", str(self.rootfs), "--session", str(self.session)]
         if self.trace:
             argv.append("--trace")
+        if self.fault_debug_port is not None:
+            argv.extend(("--fault-debug-port", str(self.fault_debug_port)))
+        # Installation-level setting: directory holding the patched
+        # qemu-user build (unaligned access emulation).  Never part of a
+        # case or profile.  Only the generic supervisor accepts it; the
+        # device-specific supervisors select qemu themselves.
+        qemu_user_dir = self.qemu_user_dir or os.environ.get(
+            "REPAIR_QEMU_USER_DIR")
+        if qemu_user_dir and self.module.endswith(".generic_daemon"):
+            argv.extend(("--qemu-user-dir", qemu_user_dir))
+        if self.profile.source == "auto":
+            shutil.copy2(self.profile.profile_artifact,
+                         self.session / "auto-profile.json")
+            from .profiles.generic_daemon import (
+                compile_runtime_nvram_wrapper,
+            )
+            try:
+                profile_artifact = json.loads(
+                    (self.session / "auto-profile.json").read_text(
+                        encoding="utf-8"))
+                runtime_dir = self.session / "runtime"
+                runtime_dir.mkdir(parents=True, exist_ok=True)
+                compile_runtime_nvram_wrapper(
+                    profile_artifact, runtime_dir / "nvram-wrapper")
+            except (OSError, json.JSONDecodeError, subprocess.SubprocessError):
+                # The vendor command remains in place when a compatibility
+                # reader cannot be prepared; readiness diagnostics report it.
+                pass
         self._log_handle = (self.session / "supervisor.log").open("wb")
         try:
             self.process = subprocess.Popen(argv, stdout=self._log_handle,
@@ -509,8 +591,30 @@ def crash_evidence(control: SessionControl, request: dict, *,
     record = wait_target_exit(control, before, timeout=exit_timeout,
                               deadline=deadline)
     if record is None:
-        raise RepairError("reproduction_failed",
-                          "Request delivered but target did not exit; no fault evidence")
+        detail = {
+            "delivery": {key: delivery.get(key) for key in
+                         ("sent", "bytes", "receive", "protocol",
+                          "http_complete")},
+            "response_bytes": len(delivery.get("response_hex", "")) // 2,
+            "target": {key: target.get(key) for key in
+                       ("pid", "resident_pid", "lifecycle", "launch_id",
+                        "sha256")},
+            "exits_total": len(control.target_exits()),
+            "exits_before": before,
+            "exit_timeout": exit_timeout,
+        }
+        try:
+            status = control.status()
+            detail["adapter_status"] = {
+                key: status.get(key) for key in ("target",)
+            }
+        except (RepairError, OSError):
+            detail["adapter_status"] = None
+        error = RepairError(
+            "reproduction_failed",
+            "Request delivered but target did not exit; no fault evidence")
+        error.details = detail
+        raise error
     signal_name = record.get("signal_name")
     identity_matches = (
         target.get("lifecycle") == "per-request-cgi"
@@ -545,7 +649,8 @@ def crash_evidence(control: SessionControl, request: dict, *,
 def restore(control: SessionControl, baseline: Path, target_rel: str,
             transaction: str | None = None) -> dict:
     """Rollback: replace with baseline bytes, verify hashes and health."""
-    control.replace_target(baseline, transaction=transaction)
+    control.replace_target(baseline, transaction=transaction,
+                           target_rel=target_rel)
     rootfs_file = control.session / "rootfs" / target_rel
     if control.target_sha() != sha(baseline) or sha(rootfs_file) != sha(baseline):
         raise RepairError("integrity_failed", "Rollback hash mismatch")

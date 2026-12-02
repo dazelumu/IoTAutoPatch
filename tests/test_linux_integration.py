@@ -259,6 +259,52 @@ def test_source_modification_during_execution_rejected(tmp_path, monkeypatch):
     assert inventory(root) == flow.original_inventory
 
 
+def test_existing_tests_use_build_env_and_cannot_replace_artifacts(
+        tmp_path, monkeypatch):
+    from repair_tool.execution import FLAGS, artifact_inventory
+
+    path, root = make_case(tmp_path)
+    monkeypatch.setenv("REPAIR_API_KEY", "local-test")
+    flow = Workflow(load_config(path), model_factory=FakeModel)
+    flow.prepare()
+    from repair_tool.storage import fresh_project
+    from repair_tool.config import RepairError
+    project = flow.root / "scratch" / "project"
+    fresh_project(flow.baseline, project)
+    real_build = flow.build(project, flow.root / "scratch" / "build-logs")
+    build = {"project_tests": [{"id": "project:check", "command": ["make", "check"],
+                                "count": None}],
+             "artifacts": real_build["artifacts"]}
+    captured_commands = []
+
+    def fake_execute(command, cwd, log, timeout, extra_env=None):
+        captured_commands.append(command)
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text("1 passed\n", encoding="utf-8")
+        return {"command": command, "cwd": str(cwd), "returncode": 0, "reason": None,
+                "seconds": 0.1, "log": str(log), "sanitizer_error": False, "passed": True}
+
+    flow.execute = fake_execute
+    results = flow.run_existing(project, build, flow.root / "scratch" / "test-logs")
+    assert results[0]["passed"]
+    assert captured_commands == [[
+        "env", f"CFLAGS={FLAGS}", f"CXXFLAGS={FLAGS}",
+        "LDFLAGS=-fsanitize=address", "make", "check",
+    ]]
+
+    def replace_execute(command, cwd, log, timeout, extra_env=None):
+        result = fake_execute(command, cwd, log, timeout, extra_env)
+        (project / "app").write_bytes((project / "app").read_bytes() + b"replaced")
+        return result
+
+    flow.execute = replace_execute
+    with pytest.raises(RepairError) as caught:
+        flow.run_existing(project, build, flow.root / "scratch" / "replace-logs")
+    assert caught.value.status == "integrity_failed"
+    assert "replaced controller-built artifacts" in str(caught.value)
+    assert artifact_inventory(project)["app"]["sha256"] != build["artifacts"]["app"]["sha256"]
+
+
 @pytest.mark.skipif(not shutil.which("cmake") or not shutil.which("ctest"), reason="CMake and CTest unavailable")
 def test_real_cmake_build_and_ctest_discovery(tmp_path, monkeypatch):
     path, root = make_case(tmp_path)

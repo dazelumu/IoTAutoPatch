@@ -2,8 +2,62 @@
 
 本文件保留压缩后的版本历史。详细历史证据和旧发布记录保存在被忽略的本机归档中，不进入团队源码树。
 
+## 0.3.3 - 2026-11-13
+
+- 2026-12-02 新增通用 HNAP session 协议
+  `http-ascii-hnap-session-port80`：允许 `/HNAP1/` 与 `/HNAP1/Login`，支持
+  Cookie、`HNAP_AUTH`、XML 字段捕获和 HMAC-MD5 派生；所有多步输入有界并经过
+  header 注入校验。lighttpd FastCGI 路由仅在 CGI 二进制自身声明更深 URI 时关闭
+  对应前缀的 `check-local`。DIR-1960 `/HNAP1/Login` 已在真实 rehost 中返回
+  HTTP 200 空体；厂商认证状态仍未初始化，该路径没有用于漏洞 PoC。该协议已绑定
+  到 MIPS32BE/LE 权威 runtime capability。
+- 修复固定功能检查的协议默认值不一致：doctor 将未显式声明协议的 check 解释为
+  `firmware.protocol`，执行层此前却固定使用 GET/HEAD，导致合法 HNAP 检查在发出
+  请求前报 `Invalid request fields`。基线、轮内、回滚和独立 verify 现在统一继承
+  案例协议，并把适用默认值贯穿 `redeploy_and_verify`。
+- DIR-1960 / CVE-2022-31414 真实 run `20261202-115134-6e9cba10` 已完成 PoC
+  `fatal_exit`、故障上下文回放和固定基线检查，随后因智谱账号额度
+  `HTTP 429 / code 1310` 停在首次 `localize` 请求；未产生定位结论或候选补丁。
+- 新增 MIPS32LE 动态共享对象修复链路：`ET_DYN` 使用 first-RX-LOAD-tail 位置无关植入，redirect 和 wrapper 内部调用使用 PC-relative `BAL`；PIC wrapper 编译、PC16 relocation、unsafe delay replay 拒绝和 canonical call 保留均已收口。
+- destination-capacity 证据支持 `buffer_copy_string` / `buffer_copy_string_buffer`，相关 fatal copy callee 进入 patch-site capability index；evidence-bound 注册路径可由 `argument_flow`、`call_sequence` 和 destination capacity 授权精确位点，不再只依赖 indirect calls。
+- fatal-route 定位支持重复 URI path 自身长度差分：不把超长字面量作为协议字段，而是生成 `path`/`uri` seed；缺少 `outcome` 字段时从 `fault_confirmed` detail 推断 `fatal_exit`。
+- controller seed 会跳过未对齐地址，避免 `data_references` 诊断异常；evidence-bound exact site 可通过 handler gate，不被 handler sweep 阻挡。
+- 新增 controller repeated-URI normalizer：在已证明 request source、capacity 和 site 证据后，扫描 source 最多到授权边界；已终止 source 保留原 `sprintf` 行为，无终止符 source 在边界内单写 NUL 后继续调用原函数。
+- wrapper 的 `same_fault_unfixed` / `trigger_still_crashes` 结果立即 retire 并做 semantic reject，避免重复提名已反证位点。
+- 完成 DAP-1620 A1 1.03b08 / CVE-2025-2620 首个 MIPS32LE DSO 真实闭环：FirmAE 自动接入 `sbin/lighttpd` 加载的 `lib/mod_graph_auth.so`，模型定位 `0x00002364`，真实 run `20261113-192239-03921eec` 一轮达到 `validated_candidate`，独立 verify 为 `verified`。
+- 团队案例 `cases/dlink/dap-1620-a1-1.03b08/cve-2025-2620/` 已按可分享契约归档；支持矩阵、路线图、架构说明和数据集清单同步到六个真实闭环。
+- 2026-11-18 追加 DCS-5020L A1 1.15b12 / CVE-2019-10999 MIPS32LE 独立 web daemon 真实闭环：FirmAE intake + auto profile 接入 `bin/alphapd`，认证 GET 查询参数 `WEPEncryption` 触发渲染栈溢出，模型定位 `0x00444538`，静态容量收敛到 16 字节 destination stack slot，wrapper 只做 source predicate 后保留或跳过原 `strcpy`。真实 run `20261118-212916-c82bbbec` 一轮修复达到 `validated_candidate`，独立 verify 为 `verified`。
+- 2026-11-18 修复真实 DCS run 暴露的三项问题：栈 destination 容量截止到下一个更高栈保存槽；workflow `event()` 支持结构化详情；generic daemon 每次目标启动都重建 isolated HTTP tunnel 并移除旧 socket，避免长会话 restart/replace 后复用旧传输边界。
+- 团队案例 `cases/dlink/dcs-5020l-a1-1.15b12/cve-2019-10999/` 已按可分享契约归档；支持矩阵和数据集清单同步到七个真实闭环。
+- 收敛 0.3.3 回归阻断：compact length recovery 保留紧凑提示并正确分类显式失败；项目测试继承构建期 ASan 环境且不得替换 build artifacts；生成测试绑定复用哈希一致产物的构建期 ELF 证据。
+- 保持内部测试替身兼容：项目测试通过 `env` 前缀注入 ASan 变量，append-tests 仅在真实 build 返回产物账本时复用该账本。
+- 团队案例 `cases/dlink/dcs-960l-a1-1.09b02/cve-2024-44589/` 已按可分享契约归档；支持矩阵、路线图和数据集清单同步到八个真实闭环。
+- 2026-11-25 追加同一固件 CVE-2024-48168 真实闭环：异常值是 `soap:Body` 子元素的元素名，落在认证前分发器 `0x00402324`；真实 run `20261125-174230-05fbc870` 一轮修复达到 `validated_candidate`，独立 verify 为 `verified`。
+- 2026-11-25 修复 48168 暴露的五项控制器缺陷：(1) Python PoC 的权威 `build_plan()` 未加载，模型转录把 800 字节触发缩成 22 字节——现用 importlib 加载 PoC 文件并走同一 `validate_plan`；(2) `caller_argument` 目的容量恒为 `not_established`——现仅当 callee 恰有一个直接调用者时回溯一层，在调用者帧算容量并报告 `via_caller`，prologue 扫描同时支持 `lui/ori($zero)` 常量 + `subu $sp,$sp,$k`；(3) 结论被 handler gate 拒绝后 nomination lock 不释放，模型连续 20 次提交同一结论直到轮次耗尽——现拒绝时释放 lock；(4) handler coverage 与 registration recovery 互锁，一个门禁要求先 `disassemble(site)`、另一个要求先 `function_calls(handler)`——`_registration_recovery_gate` 现放行 handler coverage 明确要求的 `function_calls`；(5) runtime sink probe 在 localize 首轮模型查询前触发，探到地址最小的无关 sink 后 inconclusive 停止——现延迟到模型 `function_calls` 实际看到 redirectable copy sink 且与候选有交集后再探。
+- 容量语义变化：跨调用者解析只影响 destination 为 `caller_argument` 的调用点；CVE-2024-44589 的 `0x00404154` 不走此路径，其历史归档数值不变。
+- XML 元素名作为异常字段：元素名达到 128 字节即进入 `xml element name` 异常字段，其父元素作为中性定位种子；44589 的 `<Action>` 值形状回归不变。
+- 团队案例 `cases/dlink/dcs-960l-a1-1.09b02/cve-2024-48168/` 已按可分享契约归档；支持矩阵、路线图和数据集清单同步到九个真实闭环。
+- 2026-11-28 追加 DIR-865L A1 1.00B24 / CVE-2018-6530 真实闭环：第一个 MIPS32LE 命令注入、第一个非 80 端口 SOAP 协议闭环。`soapcgi_main` 把 `?service=` 之后的全部内容经 `sprintf` 拼成 `sh /var/run/<service>_<pid>.sh` 交给 `system`（`0x00416208`）；wrapper 只读扫描完整命令串，遇 `;` `|` `` ` `` `$` `<` 换行 `\` `"` 跳过 `system`，保留原调用。真实 run `20261128-143723-28f8bbce` 一轮修复达到 `validated_candidate`，独立 verify 为 `verified`。
+- 2026-11-28 修复 6530 暴露的五项控制器缺陷：(1) `http_tunnel.framed_delivery` 误调 `connect()`，非 80 请求全被送到 80 端口——改为 `connect_upstream()`，raw 会话下请求声明非 80 端口时自动走 framed envelope；(2) 命令注入门禁强制 URL 字面量链——`call_arguments` 含请求拥有参数即以 `marker_argument_flow` 接受，控制器在普通注册路径主动 seed `call_arguments`；(3) `generate-tests` 校验和示例只认 form/HNAP——放行 `http-ascii-soap-multi-port` 并给 SOAP steps 示例；(4) 良性 SOAP 请求 baseline 返回 500，模型猜 200 被 oracle 拒、接受 500 又被“非 marker 测试不能声明 marker”拒——reproduce 实测 `http_status` 喂给模型并说明以 baseline 为准，纯 `marker_absent` 的 pass 测试允许声明 marker，pass 测试的 marker 和顶层 `response.statuses` 真正传到步骤执行器；(5) **静态分析器不失效 caller-saved 寄存器**——`call_arguments` 的 backward slice 遇到 `jal/jalr` 不失效 `$a0-$a3/$t*`，错误声称 `sprintf` 之后的 `$a3` 仍是请求加载值，导致前一次 run 第一轮 wrapper 守错寄存器；现在调用后标 `clobbered_by_call`（保留 `previous`），调用者重载与上一调用 `$a0` 相同常量地址时标 `call_output_buffer` 并附 producer 参数链，门禁的 `_binding_request_strings` / `_binding_from_confirmed_input` / `_marker_site_evidence_eligibility` 同步识别。
+- 新增协议驱动 `http-ascii-soap-multi-port`（49152 端口 SOAP POST，`SOAPAction` + XML body + 查询串）；通用 daemon 启动链补齐 xmldb socket 等长补丁、`tmp -> var/tmp` 链接物化、UPNP.LAN-1 服务先决条件和独立 httpd 实例。
+- 团队案例 `cases/dlink/dir-865l-a1-1.00b24/cve-2018-6530/` 已按可分享契约归档；支持矩阵、路线图和数据集清单同步到十个真实闭环。
+- 2026-11-28 追加 DCS-935L A1 1.10B01 / CVE-2026-13545 真实闭环：第一个 `popen` 命令注入，第一个靠 httpd 二进制内内置 `runcgi` 前缀表完成自动接入的 per-request CGI。`setconf.cgi` 把未校验的 `UID` 经 `strcpy` 送入调用者栈缓冲区，`sprintf` 拼进 `/mydlink/localrec -f 25 -n %d -v %s -o %d` 后 `popen`（`0x00400f10`）；wrapper 只读扫描完整命令串，命中 shell 元字符即跳过 `popen` 并返回空指针。真实 run `20261128-184612-f2a6ebc3` 一轮修复达到 `validated_candidate`，独立 verify 为 `verified`。
+- 2026-11-28 修复 13545 暴露的六项控制器缺陷：(1) 自动接入不认内置 `runcgi` 映射——`boot_plan._httpd_cgi_map` 新增内置前缀映射，二进制含 `runcgi` + `/<name>/` 且 `cgi-bin/<name>/` 存在即绑定；(2) 栈缓冲区重载不识别为 producer 输出——`call_arguments` 的 `same_buffer` 按同一 `$sp+offset` 识别 `call_output_buffer`，`recent_calls` 回看最近 8 次调用；(3) 失效寄存器跨调用仍算请求参数——clobber 阈值改为 `call_vaddr+4`，带 `moved_from_register` 的 `caller_argument` 跨调用失效；(4) `request_owned` 门禁不认 producer 参数链——producer 参数含 `caller_argument` 即视为请求拥有；(5) **植入区与 `.data` 同 64 KiB 页**——loader 把整页改成不可执行，候选 ELF 启动即 SIGSEGV，`implant._plan_appended_placement` 现在把 vaddr 抬到 `mapped_end` 之后的下一个 64 KiB 页；(6) trampoline 拦截分支返回调用前的 `$v0`，调用者对它调 `fgets` 导致良性请求也崩——现在返回 `$v0=$v1=0`。
+- 团队案例 `cases/dlink/dcs-935l-a1-1.10b01/cve-2026-13545/` 已按可分享契约归档；支持矩阵、路线图和数据集清单同步到十一个真实闭环。
+- 2026-11-28 新增内置提取后端 `shrs`（`repair_tool/firmware/triage_adapters/shrs.py`）：对 D-Link SHRS 加密镜像（AES-128-CBC → uImage → LZMA 内核 → LZMA cpio initramfs）做纯本地、进程内解包，三个 SHA512 完整性检查全部通过才接受明文；不执行镜像内容，输出 Greenhouse/Firmwell 同款的 `export/shrs/minimal/fs`，intake/boot-plan/修复闭环无需改动。级联顺序改为 `shrs -> firmae -> greenhouse -> firmwell`，`shrs` 被禁用时跳过而不记为失败。新增依赖 `pycryptodome`。FirmAE、Greenhouse、Firmwell 对这类镜像全部失败，DIR-3060 是首个受益者。
+- 2026-11-28 通用 boot-plan 规则补齐 lighttpd + FastCGI 链路（不含设备名或地址白名单）：(1) `bin/lighttpd` 成为注册启动目标；(2) 新增 `_lighttpd_cgi_map`，从厂商 `fastcgi.server` 的 `bin-path` 与 `cgi.assign` 把 CGI 二进制（含符号链接）绑定到拉起它的 lighttpd；(3) 厂商配置含 `mod_fastcgi`/`mod_cgi`/`mod_scgi` 时，不再退回只服务静态文件的 `lighttpd-minimal`，而是以厂商配置 + 厂商 init 脚本的 `-m` 模块目录启动；(4) 从厂商配置收集 pid-file / error log / upload-dirs / FastCGI socket 的父目录作为 `runtime_dirs`；(5) 会话副本以 `runtime_config: {vendor_config}` 表达，supervisor 生成去掉 TLS 服务器块、把运行时路径指向私有 /tmp、关闭 IPv6 双栈并删除与 `server.port` 重复的 `$SERVER["socket"] == "0.0.0.0:<port>"` 块的副本。
+- 2026-11-28 DIR-3060 / CVE-2021-28144 一条龙进度：`shrs` 提取、intake、boot-plan、lighttpd 启动、`mod_fastcgi` 经 Unix socket 拉起 `prog.cgi` 已真实打通；目前阻断在 `prog.cgi` 的依赖 `libapson_nbapi.so`：该库 `.got` 只有 197 个条目，但 MIPS ABI 要求 `GOTSYM+SYMTABNO = 328` 个，uClibc 0.9.33.2 的 `_dl_parse_relocation_information` 越过 `.got` 写入 `.bss` 的 2 字节对齐地址，qemu-user 对未对齐 `sw` 直接发 SIGBUS（`BUS_ADRALN`），而真实 MIPS 内核会模拟该访问。这是厂商二进制缺陷 + qemu-user 不模拟未对齐访问的环境问题，尚未解决；`repair run` 未调用模型。
+- 2026-11-29 qemu-user 未对齐访存模拟：`scripts/qemu-user-unaligned/` 提供 QEMU 8.2.2 `target/mips/tcg/translate.c` 的补丁（`CONFIG_USER_ONLY` 下 `ctx->default_tcg_memop_mask = MO_UNALN`，复用 R6 慢路径；系统模式不变）与构建脚本，二进制不进源码树。supervisor 新增 `resolve_qemu_user_dir`（显式参数 > profile `qemu_user_dir` > `REPAIR_QEMU_USER_DIR` > `~/tools/qemu-user-unaligned` > 系统）和汇编探针 `probe_unaligned_emulation`（rc=0 表示模拟生效，系统版 rc=135 SIGBUS），会话报告 `runtime_compatibility` 记录 qemu 路径/来源/SHA/探针结果；`repair.firmware_qemu_user_dir` 为全局配置项，`repair rehost --qemu-user-dir` 为命令行覆盖。未改动的 1960 `prog.cgi` 在系统 qemu 下 SIGBUS `0x2b8066de`，补丁版通过加载期进入 FastCGI 初始化。
+- 2026-11-29 修复 1960 暴露的六项通用缺陷：(1) intake 归一化绝对符号链接时用 `os.path.relpath(destination, path)`（以链接文件自身为基准），嵌套目录下多一个 `..`，链接越出 rootfs 且越界检查同基准自洽通过——改为 `path.parent`；(2) lighttpd 的 `fastcgi.server` 路由键是 `"/HNAP1/"`，裸 `/HNAP1` 被 301——协议驱动放行 `HNAP_PATHS = {"/HNAP1", "/HNAP1/"}` 并原样编码请求 path；(3) lighttpd readiness 探测命中 `Index.html`，而 `.html` 被 `fastcgi.map-extensions` 接管——`_lighttpd_static_readiness_path` 从 docroot 挑扩展名不被 map/exclude 接管的静态文件；(4) CGI 身份匹配——lighttpd 按厂商 `bin-path`（符号链接 `prog.fcgi -> /bin/prog.cgi`）exec，包装器按真实路径匹配不上——`boot_plan._cgi_exec_aliases` 收集指向目标的 in-rootfs 符号链接，intake 写入 `supervisor_config.cgi_aliases`，supervisor 把别名加入包装器目标列表并把退出行归一到 `cgi_target`；(5) 包装器 `cgi_match` 只看 `argv[1]`，而 PRoot 以 `qemu -U NAME -0 <guest> ...` 调用——改为对所有 argv 做 skip-first 匹配；包装器在 exec QEMU 前 `unsetenv` 了 `REPAIR_QEMU_WRAPPER_*`，导致常驻进程再 exec CGI 时包装器读不到配置——只清 DEBUG；`REPAIR_CGI_EXIT_LOG` 必须是 guest 路径（包装器在 PRoot 路径翻译下运行）——改为 `/runtime-log/cgi-exits.jsonl`；(6) auto-profile 的 `runtime_dirs` 只收 lighttpd 自己的 socket 目录，漏掉厂商 init 在 `etc/init.d/boot` 里 `mkdir -p` 的 `/var/log` `/var/lock` `/var/state`，且 `mkdir -p` 跨行写法不识别——`_INIT_CANDIDATES` 补 `boot`，正则支持跨行，lighttpd 候选合并 `_init_runtime_dirs`；supervisor 对 per-request-cgi 生命周期补 FHS 标准目录 `/tmp` `/var/tmp` `/var/log` `/run`（缺 `/var/tmp` 时 prog.cgi 解析 XML 落到 `(null)Response` + `SET_JSON_FORMAT_ERROR`）。
+- 2026-11-29 协议驱动（HNAP 与 multi-port SOAP）新增请求字段 `soap_action_quoted`（默认 false，旧案例字节不变）：1960 的 `prog.cgi` 只在 `SOAPAction` 带 RFC 3278 引号时才解析出 action 名；GO-RT 的 SOAPAction 本身是溢出载体，不能全局改默认。`plan.py` / `http_multi_step.py` / `loop.py` 的请求重建和 `_hnap_request_view` 同步透传该字段。
+- 2026-11-29 DIR-1960 A1 1.11B03 / CVE-2022-31414 一条龙进度：`shrs` 提取 → intake → `repair rehost`（`ready_for_repair_run`，doctor `ready`）→ PoC 验证（`fatal_exit`，`confirmed: true`，退出账本 `cgi / SIGSEGV / pid 38 / source: qemu-wrapper CGI child wait status`）已真实打通，未调用模型。PoC 触发长度实测为 200 字节 `ConfigDNS/Primary`（600 字节不崩：`strcat` 越过栈帧写到无害区域）；`repair run` 待授权。
 ## 0.3.2 - 2026-10-31
 
+- 新增 `mips32le` 封闭架构后端和 `native-proot-mips32le` 权威 runtime：ELF/指令按端序解析，LE 使用 `mipsel-linux-gnu` 交叉编译目标、`qemu-mipsel` 执行和对应的对象/植入校验；合成 MIPS32LE 多 call-site 候选已在真实 QEMU 中通过崩溃前/修复后差分验证。
+- 自动设备接入支持 MIPS32LE 常驻 HTTP daemon，并为 lighttpd 生成受控最小配置（`select` event handler），不执行厂商 init 或信任厂商配置。DAP-1620 A1 1.03b08 的 Greenhouse 导出可自动物化、识别 `sbin/lighttpd`、通过 Boot Trial 和 doctor ready。
+- 植入布局支持无空闲 `PT_NULL` 的 ELF：复制并扩展 program header table 后追加 RX `PT_LOAD`，追加区与 QEMU/uClibc 的 `AT_PHDR` 推导保持一致；真实 DAP `lighttpd` 对照候选已通过动态加载和 `-h` 执行验证。
+- `request_source_dataflow` 支持有界协议别名和非对齐字段字面量，`uid` 可自动选择 `?uid=` 并恢复真实 handler；relocalize 失败后的无效定位不再误报为完整性错误，重复语义拒绝位点带结构化类别。
+- `repair rehost` 的最终 `auto-rehost-workflow.json` 保证失败也落盘：准备、后端、intake、Boot Trial 和 doctor 异常均写入结构化状态/原因；单个后端普通异常会记录为 `infrastructure_failed` 并继续 FirmAE → Greenhouse → Firmwell 级联。
 - 新增修复规划升级设计和分阶段任务书；Phase 1 离线回放器可从历史 firmware run 中提取 `hit_but_unfixed`、probe infrastructure failure、重复位点和语义拒绝策略，为 Source–Copy–Sink–Capacity 图和 Repair IR v2 提供可复现数据。
 - 新增 `repair-plan-v1` 独立数据合同：七类 Repair IR v2 策略、Action/EvidenceRef/CapacityClaim/CoverageClaim、状态机、canonical `plan_id` 和 closed-strategy 防复活；旧单点 proposal 可归一为 compatibility plan，尚不改变线上模型工作流。
 - 新增只读 `repair-graph-v1` 融合器：从既有 evidence ledger 合并 request source、function calls、inline copy、argument flow 和 runtime capacity，输出有界候选索引；回放器可附带该图，尚未接入线上工作流。
@@ -33,6 +87,8 @@
 - capacity trigger 调用显式绑定原始 request。首次真实复测发现的漏传 `request` P0 已修复，并用调用合同测试覆盖，避免 HNAP 容量 replay 在运行期才抛出 `TypeError`。
 - 模块间证据合同收口：`allow_fault_absent` 下 confirmed fault 同步进入执行汇总；capacity replay 不再硬编码 `stable_identity=true`；只读容量 oracle 把 trigger no-fault、delivery/observation failure 和 target identity change 全部归类为 controller diagnostic failure；静态 HNAP URI 清单改用 URI 边界扫描并保留未知更长客户端 action 风险。
 - 完成首个 GO-RT AC750 真实闭环：CVE-2024-27683 的下游 wrapper 候选被 runtime 反证后，控制器在 `hnap_main:getenv("HTTP_SOAPACTION")` 返回边界生成容量受限的 `return_normalization`；真实 run `20261110-222246-ef8b1acd` 达到 `validated_candidate`，3/3 最终测试通过，独立 verify 为 `verified` 且无 cleanup warning。
+- 完成 DAP-1620 A1 1.03b08 / CVE-2025-2621 首个真实 MIPS32LE 闭环：Greenhouse 自动接入 `sbin/lighttpd`，模型定位 `0x00412814` 的 `strcpy` 并生成 88 字节容量 wrapper；真实 run `20261113-021732-6494d4c1` 一轮达到 `validated_candidate`，独立 verify 为 `verified`。
+- 修复 MIPS32LE split-JALR replay 的端序错误：`replayed_gap_hex` 按目标字节序解码为指令 word，再交给汇编器，不再把小端原始字节串误当 big-endian 数值导致反转后的非法指令；relocalize prompt 始终暴露已拒绝地址并保持“fresh site”约束，系统提示不再硬编码 big-endian。
 
 - 支持安全可重放的 MIPS32BE `split_t9_jalr` 调用点：保留并重定向 `jalr` 前两个参数准备指令，扩展 wrapper、证据、提案和植入记录。
 - 对 redirect 窗口内存在直接分支目标的 split/canonical 调用保持 evidence-only，防止跳过新调用序列设置。
@@ -194,3 +250,4 @@
 - HNAP 候选/诊断 replay 允许记录 confirmed trigger `fault_not_observed`；
   baseline 复现仍严格要求崩溃。源头截断让 trigger 不再崩时可继续分类为
   dominating，而不是在异常处理中丢失状态。
+- 2026-11-25 追加 DCS-960L A1 1.09b02 / CVE-2024-44589 MIPS32BE per-request CGI 真实闭环：FirmAE intake + auto profile 接入 `hnap_service`，未认证 HNAP `Login` 请求 84,600 字节 `<Action>` 触发栈溢出，模型定位 `0x00404154`，静态容量 32,596 字节。请求字段来源改为按数据形状识别（不依赖 `getenv` / `get_cgi` 等函数名白名单），`argument_flow` 历史裁剪保留门禁依赖的 `arguments` / `wrapper_guard_evidence`，修复提案向模型说明控制器实测触发长度，XML body 叶子元素进入异常字段种子，sink probe 不重探已观察位点。真实 run `20261125-151724-a6329abc` 一轮修复达到 `validated_candidate`，独立 verify 为 `verified`。

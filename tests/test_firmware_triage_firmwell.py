@@ -6,6 +6,7 @@ import importlib.util
 import json
 from pathlib import Path
 
+from repair_tool.config import RepairError
 from repair_tool.firmware import triage
 from repair_tool.firmware.triage import run_firmwell_triage, run_rehost_cascade
 from repair_tool.firmware.triage_adapters import firmwell as firmwell_adapter
@@ -133,7 +134,9 @@ def test_firmwell_detects_controller_copy_mutation(tmp_path, monkeypatch):
 def test_rehost_cascade_uses_fixed_order_and_stops_on_success(tmp_path, monkeypatch):
     calls = []
     cfg = {"config_path": str(tmp_path / "case.yaml"),
-           "triage": {"output_root": str(tmp_path / "results")}}
+           "triage": {"output_root": str(tmp_path / "results"),
+                      # these cases exercise the external-backend cascade
+                      "shrs": {"enabled": False}}}
 
     def result(backend, status):
         calls.append(backend)
@@ -157,7 +160,9 @@ def test_rehost_cascade_uses_fixed_order_and_stops_on_success(tmp_path, monkeypa
 def test_rehost_cascade_requires_adaptation_only_after_all_fail(tmp_path, monkeypatch):
     calls = []
     cfg = {"config_path": str(tmp_path / "case.yaml"),
-           "triage": {"output_root": str(tmp_path / "results")}}
+           "triage": {"output_root": str(tmp_path / "results"),
+                      # these cases exercise the external-backend cascade
+                      "shrs": {"enabled": False}}}
     for backend, name in (("firmae", "run_firmae_triage"),
                           ("greenhouse", "run_greenhouse_triage"),
                           ("firmwell", "run_firmwell_triage")):
@@ -179,6 +184,159 @@ def test_rehost_cascade_requires_adaptation_only_after_all_fail(tmp_path, monkey
     assert report["next_action"].startswith("create_declarative_profile")
 
 
+def test_auto_rehost_workflow_continues_when_firmae_intake_boot_trial_fails(
+        tmp_path, monkeypatch):
+    from repair_tool.firmware.triage import run_auto_rehost_workflow
+
+    calls = []
+    cfg = {"config_path": str(tmp_path / "case.yaml"),
+           "triage": {"output_root": str(tmp_path / "results"),
+                      # these cases exercise the external-backend cascade
+                      "shrs": {"enabled": False}}}
+
+    def firmae(*args, **kwargs):
+        calls.append("firmae-triage")
+        return {"backend": "firmae", "status": "diagnostics_generated",
+                "run_id": "firmae", "output": str(tmp_path / "firmae")}
+
+    def greenhouse(*args, **kwargs):
+        calls.append("greenhouse-triage")
+        return {"backend": "greenhouse", "status": "diagnostics_generated",
+                "run_id": "greenhouse", "output": str(tmp_path / "greenhouse")}
+
+    intake_calls = []
+
+    def failing_intake(cfg, run, output):
+        intake_calls.append((Path(run).name, Path(output).name))
+        if Path(run).name == "firmae":
+            raise RepairError("adaptation_required", "all boot candidates failed")
+        return {"schema": "firmware-intake-v1", "status": "intake_ready",
+                "generated_case": str(Path(output) / "case.generated.yaml")}
+
+    monkeypatch.setattr(triage, "run_firmae_triage", firmae)
+    monkeypatch.setattr(triage, "run_greenhouse_triage", greenhouse)
+    monkeypatch.setattr(
+        triage, "run_firmwell_triage",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("firmwell must not run after greenhouse succeeds")))
+    monkeypatch.setattr("repair_tool.firmware.intake.run_intake", failing_intake)
+
+    report = run_auto_rehost_workflow(
+        cfg, tmp_path / "firmware.bin", brand="dlink", service="sbin/httpd",
+        output_root=tmp_path / "auto-case")
+
+    assert calls == ["firmae-triage", "greenhouse-triage"]
+    assert intake_calls == [("firmae", "intake-firmae"),
+                            ("greenhouse", "intake-greenhouse")]
+    assert report["status"] == "intake_ready"
+    assert report["selected_backend"] == "greenhouse"
+    assert report["attempts"][0]["intake_status"] == "adaptation_required"
+    assert report["attempts"][0]["failure_reason"] == "all boot candidates failed"
+    assert report["attempts"][1]["intake_status"] == "intake_ready"
+    assert (tmp_path / "auto-case" / "auto-rehost-workflow.json").is_file()
+
+
+def test_auto_rehost_workflow_writes_report_when_backend_raises(
+        tmp_path, monkeypatch):
+    from repair_tool.firmware.triage import run_auto_rehost_workflow
+
+    cfg = {"config_path": str(tmp_path / "case.yaml"),
+           "triage": {"output_root": str(tmp_path / "results"),
+                      # these cases exercise the external-backend cascade
+                      "shrs": {"enabled": False}}}
+    monkeypatch.setattr(
+        triage, "run_firmae_triage",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            RuntimeError("launcher crashed")))
+
+    report = run_auto_rehost_workflow(
+        cfg, tmp_path / "firmware.bin", brand="dlink", service="sbin/httpd",
+        output_root=tmp_path / "auto-case")
+
+    assert report["status"] == "adaptation_required"
+    assert report["attempts"][0]["triage_status"] == "infrastructure_failed"
+    assert report["attempts"][0]["failure_reason"] == "RuntimeError: launcher crashed"
+    artifact = tmp_path / "auto-case" / "auto-rehost-workflow.json"
+    assert json.loads(artifact.read_text(encoding="utf-8")) == report
+
+
+def test_auto_rehost_workflow_records_backend_exception_and_continues(
+        tmp_path, monkeypatch):
+    from repair_tool.firmware.triage import run_auto_rehost_workflow
+
+    cfg = {"config_path": str(tmp_path / "case.yaml"),
+           "triage": {"output_root": str(tmp_path / "results"),
+                      # these cases exercise the external-backend cascade
+                      "shrs": {"enabled": False}}}
+
+    monkeypatch.setattr(
+        triage, "run_firmae_triage",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            RuntimeError("launcher crashed")))
+    monkeypatch.setattr(
+        triage, "run_greenhouse_triage",
+        lambda *args, **kwargs: {
+            "status": "diagnostics_generated", "run_id": "greenhouse",
+            "output": str(tmp_path / "greenhouse")})
+    monkeypatch.setattr(
+        triage, "run_firmwell_triage",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("firmwell must not run after greenhouse succeeds")))
+    monkeypatch.setattr(
+        "repair_tool.firmware.intake.run_intake",
+        lambda cfg_value, run, output: {
+            "status": "intake_ready",
+            "generated_case": str(Path(output) / "case.generated.yaml")})
+
+    report = run_auto_rehost_workflow(
+        cfg, tmp_path / "firmware.bin", brand="dlink", service="sbin/httpd",
+        output_root=tmp_path / "auto-case")
+
+    assert report["status"] == "intake_ready"
+    assert report["attempts"][0] == {
+        "backend": "firmae",
+        "triage_status": "infrastructure_failed",
+        "failure_reason": "RuntimeError: launcher crashed",
+    }
+    assert report["selected_backend"] == "greenhouse"
+    assert (tmp_path / "auto-case" / "auto-rehost-workflow.json").is_file()
+
+
+def test_rehost_cascade_runs_local_shrs_first_and_stops_on_success(
+        tmp_path, monkeypatch):
+    from repair_tool.firmware.triage import run_auto_rehost_workflow
+
+    calls: list[str] = []
+    monkeypatch.setattr(triage, "run_shrs_triage",
+                        lambda *args, **kwargs: calls.append("shrs-triage") or {
+                            "status": "diagnostics_generated", "run_id": "shrs",
+                            "output": str(tmp_path / "shrs")})
+    monkeypatch.setattr(
+        triage, "run_firmae_triage",
+        lambda *args, **kwargs: calls.append("firmae-triage") or {
+            "status": "diagnostics_generated", "run_id": "firmae",
+            "output": str(tmp_path / "firmae")})
+    monkeypatch.setattr(
+        "repair_tool.firmware.intake.run_intake",
+        lambda cfg_value, run, output: {
+            "status": "intake_ready",
+            "generated_case": str(Path(output) / "case.generated.yaml")})
+    cfg = {"config_path": str(tmp_path / "case.yaml"),
+           "triage": {"output_root": str(tmp_path / "results")}}
+
+    report = run_auto_rehost_workflow(
+        cfg, tmp_path / "firmware.bin", brand="dlink", service="sbin/httpd",
+        output_root=tmp_path / "auto-case")
+
+    # The deterministic local extractor wins; no external tool is launched.
+    assert calls == ["shrs-triage"]
+    assert report["status"] == "intake_ready"
+    assert report["selected_backend"] == "shrs"
+    assert report["order"] == ["shrs", "firmae", "greenhouse", "firmwell"]
+    assert report["attempts"][0]["backend"] == "shrs"
+    assert report["attempts"][0]["intake_output"].endswith("intake-shrs")
+
+
 def test_wrapper_rejects_firmware_outside_firmware_lab(tmp_path, monkeypatch):
     wrapper_path = Path(__file__).parents[1] / "scripts" / "firmwell_wrapper.py"
     spec = importlib.util.spec_from_file_location("firmwell_wrapper", wrapper_path)
@@ -196,4 +354,20 @@ def test_wrapper_rejects_firmware_outside_firmware_lab(tmp_path, monkeypatch):
         assert "outside firmware-lab" in str(exc)
     else:
         raise AssertionError("unsafe firmware path was accepted")
+
+
+def test_firmwell_wrapper_accepts_global_rehost_work_copy(
+        tmp_path, monkeypatch):
+    wrapper_path = Path(__file__).parents[1] / "scripts" / "firmwell_wrapper.py"
+    spec = importlib.util.spec_from_file_location("firmwell_wrapper", wrapper_path)
+    assert spec and spec.loader
+    wrapper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(wrapper)
+    root = tmp_path / "firmware-lab"
+    monkeypatch.setattr(wrapper, "FIRMWARE_ROOT", root)
+    accepted = root / "rehost-global-work" / "firmwell" / "run" / "firmware.bin"
+    accepted.parent.mkdir(parents=True)
+    accepted.write_bytes(b"firmware")
+
+    assert wrapper.validate_firmware(str(accepted)) == accepted.resolve()
 

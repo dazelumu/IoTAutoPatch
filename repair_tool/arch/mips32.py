@@ -1,4 +1,4 @@
-"""MIPS32 (big-endian, o32) architecture backend.
+"""MIPS32 (big/little-endian, o32) architecture backends.
 
 Owns everything CPU-specific: ELF32 MIPS segment/symbol/GOT parsing, opcode
 encoding (lw/jalr/lui/ori/nop), validation of a model-selected indirect call
@@ -28,7 +28,7 @@ import os
 import struct
 from pathlib import Path
 
-from .names import (MIPS32BE, MIPS32BE_E_FLAGS_ABI_MASK,
+from .names import (MIPS32BE, MIPS32LE, MIPS32BE_E_FLAGS_ABI_MASK,
                     MIPS32BE_E_FLAGS_ABI_O32, MIPS32BE_E_FLAGS_MICROMIPS)
 from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
@@ -46,11 +46,16 @@ FUNCT_ADDU = 0x21
 INSTRUCTION_JR_RA = 0x03E00008
 REG_GP = 28
 REG_V0 = 2
+REG_V1 = 3
 REG_T0 = 8
 REG_T9 = 25
 REG_SP = 29
 REG_RA = 31
 ARGUMENT_REGISTERS = (4, 5, 6, 7)
+# o32 caller-saved registers: a callee may destroy any of them, so a
+# binding recorded before a call does not describe the register after it.
+CALLER_SAVED_REGISTERS = frozenset(
+    (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 31))
 NOP = 0x00000000
 MAX_LITERAL_PAIR_DISTANCE = 8
 MAX_GP_BASE_OFFSET_DISTANCE = 4
@@ -74,8 +79,15 @@ STORE_OPCODES = {
     0x2E,  # swr
     0x38,  # sc
 }
-REQUEST_SOURCE_INPUT_CALLEES = {
-    "getenv", "get_cgi", "websgetvar", "httpgetenv",
+# Helpers that receive a field literal only to compare, copy, or format it.
+# They never produce the request value, so they are not input lookups.
+# ``strstr`` is deliberately absent: locating a field marker inside the
+# request URL yields the pointer from which the field value is derived.
+REQUEST_SOURCE_LITERAL_CONSUMERS = {
+    "strlen", "strcmp", "strcasecmp", "strncmp", "strncasecmp",
+    "strcpy", "strncpy", "strcat", "strncat", "sprintf", "snprintf",
+    "memcpy", "memmove", "memset", "strchr", "strrchr",
+    "buffer_copy_string", "buffer_copy_string_buffer",
 }
 MAX_REQUEST_SOURCE_MATCHES = 8
 MAX_REQUEST_SOURCE_REFERENCES = 40
@@ -97,7 +109,8 @@ def _contains_request_field_literal(value: object, field: str) -> bool:
     if not isinstance(value, dict):
         return False
     if (value.get("kind") == "address"
-            and value.get("ascii") == field):
+            and value.get("ascii") in {
+                field, f"?{field}=", f"&{field}=", f"{field}="}):
         return True
     return any(_contains_request_field_literal(item, field)
                for item in value.values())
@@ -122,8 +135,11 @@ def _request_source_class(value: object, field: str) -> str | None:
     if value.get("kind") == "callee_return":
         callee = str(value.get("callee") or "").lower()
         arguments = value.get("arguments")
-        if (callee in REQUEST_SOURCE_INPUT_CALLEES
-                and _contains_request_field_literal(arguments, field)):
+        # Same data-shape rule as the lookup recovery: a callee that is
+        # handed the confirmed field literal and returns the value a sink
+        # copies is the direct source, regardless of its firmware name.
+        if (_contains_request_field_literal(arguments, field)
+                and callee not in REQUEST_SOURCE_LITERAL_CONSUMERS):
             return "direct"
         classes = [_request_source_class(item, field)
                    for item in (arguments if isinstance(arguments, list)
@@ -208,7 +224,8 @@ def _control_transfer(word: int, pc: int) -> dict | None:
 
 
 def validate_trampoline_code(code: bytes, base_vaddr: int, *,
-                             allowed_writes: set[int] | None = None) -> dict:
+                             allowed_writes: set[int] | None = None,
+                             byte_order: str = ">") -> dict:
     """Validate controller-generated MIPS trampoline structure.
 
     This is deliberately a structural proof, not a general disassembler.  It
@@ -226,7 +243,7 @@ def validate_trampoline_code(code: bytes, base_vaddr: int, *,
     delay_slots: list[dict] = []
     writes: set[int] = set()
     for offset in range(0, len(code), 4):
-        word = struct.unpack_from(">I", code, offset)[0]
+        word = struct.unpack_from(byte_order + "I", code, offset)[0]
         pc = base_vaddr + offset
         destination = (word >> 16) & 0x1F
         opcode = word >> 26
@@ -252,7 +269,8 @@ def validate_trampoline_code(code: bytes, base_vaddr: int, *,
         delay_offset = offset + 4
         if delay_offset + 4 > len(code):
             raise ValueError("trampoline control transfer lacks a delay slot")
-        delay_word = struct.unpack_from(">I", code, delay_offset)[0]
+        delay_word = struct.unpack_from(
+            byte_order + "I", code, delay_offset)[0]
         delay_transfer = _control_transfer(delay_word, base_vaddr + delay_offset)
         if delay_transfer is not None:
             raise ValueError(
@@ -281,7 +299,8 @@ def validate_trampoline_code(code: bytes, base_vaddr: int, *,
 def build_patch_trampoline(site: dict, operation: str,
                            implant_vaddr: int, *,
                            entry_offset: int = 0,
-                           intent: object = None) -> dict:
+                           intent: object = None,
+                           byte_order: str = ">") -> dict:
     """Build one sequence-specific controller trampoline from patch IR.
 
     Firmware orchestration names the operation and passes the registered call
@@ -377,7 +396,9 @@ def build_patch_trampoline(site: dict, operation: str,
             if not isinstance(replay_hex, str) or len(replay_hex) % 8:
                 raise ValueError("split gap replay is malformed")
             replay_words = [
-                int(replay_hex[index:index + 8], 16)
+                int.from_bytes(
+                    bytes.fromhex(replay_hex[index:index + 8]),
+                    "big" if byte_order == ">" else "little")
                 for index in range(0, len(replay_hex), 8)
             ]
             if any(_control_transfer(word, 0) is not None
@@ -488,9 +509,10 @@ def build_patch_trampoline(site: dict, operation: str,
             policy = "lui $t9; ori $t9; jr $t9; nop"
     else:
         raise ValueError(f"unsupported call sequence: {sequence!r}")
-    code = b"".join(word_to_bytes(word) for word in words)
+    code = b"".join(word_to_bytes(word, byte_order) for word in words)
     proof = validate_trampoline_code(
-        code, implant_vaddr, allowed_writes=allowed_writes)
+        code, implant_vaddr, allowed_writes=allowed_writes,
+        byte_order=byte_order)
     return {
         "schema": "mips32-patch-ir-v1",
         "source_sequence": sequence,
@@ -1247,6 +1269,16 @@ def _writes_sp(word: int) -> bool:
     return False
 
 
+def _writes_register(word: int, register: int) -> bool:
+    opcode = word >> 26
+    if opcode in {OPCODE_ORI, OPCODE_ADDIU, OPCODE_LUI, OPCODE_LW}:
+        return ((word >> 16) & 0x1F) == register
+    if opcode == OPCODE_SPECIAL and (word & 0x3F) in {
+            0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x2A}:
+        return ((word >> 11) & 0x1F) == register
+    return False
+
+
 def _is_safe_split_tail_word(word: int) -> bool:
     """Allow only non-control-flow words that preserve call control state.
 
@@ -1259,7 +1291,8 @@ def _is_safe_split_tail_word(word: int) -> bool:
     if word == NOP:
         return True
     if (_writes_t9(word) or _writes_ra(word) or _writes_gp(word)
-            or _writes_sp(word)):
+            or _writes_sp(word) or _writes_register(word, REG_V0)
+            or _writes_register(word, REG_V1)):
         return False
     opcode = word >> 26
     if opcode in {0x02, 0x03, 0x04, 0x05, 0x06, 0x07}:  # j/jal/branches
@@ -1303,24 +1336,25 @@ def _is_safe_split_delay_word(word: int) -> bool:
     return _is_safe_split_tail_word(word)
 
 
-def word_to_bytes(word: int) -> bytes:
-    return struct.pack(">I", word & 0xFFFFFFFF)
+def word_to_bytes(word: int, byte_order: str = ">") -> bytes:
+    return struct.pack(byte_order + "I", word & 0xFFFFFFFF)
 
 
 def bytes_to_word(data: bytes) -> int:
     return struct.unpack(">I", data)[0]
 
 
-class Mips32BigEndianBackend:
-    """Capability and dispatch boundary for the existing MIPS32/o32 backend."""
+class Mips32Backend:
+    """Capability and dispatch boundary for one MIPS32/o32 byte order."""
 
-    name = MIPS32BE
+    name: str
     elf_machine = "MIPS"
     elf_class = "ELF32"
-    endianness = "big"
+    endianness: str
     abi = "o32"
-    compiler_target = "mips-linux-gnu"
-    compiler_flags = ("-march=mips32", "-mabi=32", "-EB", "-G0")
+    compiler_target: str
+    compiler_flags: tuple[str, ...]
+    byte_order: str
     call_sequence = "lw $t9; nop; jalr $t9; delay"
     split_call_sequence = "lw $t9; replayable gaps; jalr $t9; delay"
     direct_call_sequence = "jal target; delay"
@@ -1328,6 +1362,14 @@ class Mips32BigEndianBackend:
     split_redirect_sequence = "replay tail gaps; wrapper; lui/ori/jalr at tail"
     direct_redirect_sequence = "direct JAL immediate target replacement"
     call_sequence_span = CALL_SEQUENCE_SPAN
+
+    def __init__(self, *, name: str, endianness: str, compiler_target: str,
+                 compiler_flags: tuple[str, ...], byte_order: str):
+        self.name = name
+        self.endianness = endianness
+        self.compiler_target = compiler_target
+        self.compiler_flags = compiler_flags
+        self.byte_order = byte_order
 
     def capability_report(self) -> dict:
         return {
@@ -1360,7 +1402,7 @@ class Mips32BigEndianBackend:
         }
 
     def analyze_elf(self, path: Path) -> ElfAnalysis:
-        return ElfAnalysis(path)
+        return ElfAnalysis(path, byte_order=self.byte_order)
 
     def register_patch_site(self, analysis: ElfAnalysis, address: int) -> dict:
         return analysis.indirect_call_at(address)
@@ -1374,38 +1416,38 @@ class Mips32BigEndianBackend:
         if sequence == "canonical_16_byte":
             if len(original) != self.call_sequence_span:
                 raise ValueError("patch site has the wrong call-sequence size")
-            lw, gap, jalr, _ = struct.unpack(">4I", original)
+            lw, gap, jalr, _ = struct.unpack(self.byte_order + "4I", original)
             if ((lw >> 26) != OPCODE_LW
                     or ((lw >> 21) & 0x1F) != REG_GP
                     or ((lw >> 16) & 0x1F) != REG_T9
                     or gap != NOP
                     or jalr != encode_jalr(REG_T9)):
                 raise ValueError(
-                    "patch site is not the supported MIPS32BE call sequence")
+                    "patch site is not the supported MIPS32 call sequence")
         elif sequence == "split_t9_jalr":
             jalr_offset = int(site["jalr_vaddr"] - site["vaddr"])
             if len(original) < jalr_offset + 8 or jalr_offset < 4:
                 raise ValueError("split patch site is malformed")
-            lw = struct.unpack(">I", original[:4])[0]
-            jalr = struct.unpack(">I",
-                                 original[jalr_offset:jalr_offset + 4])[0]
+            lw = struct.unpack_from(self.byte_order + "I", original)[0]
+            jalr = struct.unpack_from(
+                self.byte_order + "I", original, jalr_offset)[0]
             if ((lw >> 26) != OPCODE_LW
                     or ((lw >> 21) & 0x1F) != REG_GP
                     or ((lw >> 16) & 0x1F) != REG_T9
                     or jalr != encode_jalr(REG_T9)):
                 raise ValueError(
-                    "patch site is not the supported MIPS32BE split call")
+                    "patch site is not the supported MIPS32 split call")
         elif sequence == "direct_jal":
             if len(original) != 8:
                 raise ValueError("direct JAL patch site has the wrong size")
-            jal = struct.unpack(">I", original[:4])[0]
+            jal = struct.unpack_from(self.byte_order + "I", original)[0]
             site_vaddr = site.get("vaddr")
             original_target = site.get("target")
             if (jal >> 26 != OPCODE_JAL
                     or type(site_vaddr) is not int
                     or type(original_target) is not int):
                 raise ValueError(
-                    "patch site is not the supported direct MIPS32BE JAL")
+                    "patch site is not the supported direct MIPS32 JAL")
             decoded_target = ((site_vaddr + 4) & 0xF0000000) | (
                 (jal & 0x03FFFFFF) << 2)
             if original_target != decoded_target:
@@ -1427,18 +1469,21 @@ class Mips32BigEndianBackend:
                 if redirect_vaddr != jalr_vaddr:
                     raise ValueError("four-byte split redirect must replace jalr")
                 return word_to_bytes(
-                    encode_jal(redirect_vaddr, implant_address))
+                    encode_jal(redirect_vaddr, implant_address),
+                    self.byte_order)
             if (redirect_span != SPLIT_REDIRECT_SPAN
                     or redirect_vaddr != jalr_vaddr - 8):
                 raise ValueError("split patch site has invalid redirect geometry")
         if sequence == "direct_jal":
             return word_to_bytes(
-                encode_jal(int(site["vaddr"]), implant_address))
+                encode_jal(int(site["vaddr"]), implant_address),
+                self.byte_order)
         hi = (implant_address >> 16) & 0xFFFF
         lo = implant_address & 0xFFFF
         words = [encode_lui(REG_T9, hi), encode_ori(REG_T9, REG_T9, lo),
                  encode_jalr(REG_T9)]
-        redirect = b"".join(word_to_bytes(word) for word in words)
+        redirect = b"".join(
+            word_to_bytes(word, self.byte_order) for word in words)
         return redirect + (original[12:16]
                            if sequence == "canonical_16_byte" else b"")
 
@@ -1450,10 +1495,32 @@ class Mips32BigEndianBackend:
         # Compile execution remains in the firmware implant stage; the backend
         # owns its target and flags without duplicating subprocess handling.
         from ..firmware.implant import compile_repair_object
-        return compile_repair_object(source, workdir, deadline=deadline)
+        return compile_repair_object(
+            source, workdir, deadline=deadline, architecture=self.name)
+
+
+class Mips32BigEndianBackend(Mips32Backend):
+    def __init__(self) -> None:
+        super().__init__(
+            name=MIPS32BE,
+            endianness="big",
+            compiler_target="mips-linux-gnu",
+            compiler_flags=("-march=mips32", "-mabi=32", "-EB", "-G0"),
+            byte_order=">")
+
+
+class Mips32LittleEndianBackend(Mips32Backend):
+    def __init__(self) -> None:
+        super().__init__(
+            name=MIPS32LE,
+            endianness="little",
+            compiler_target="mipsel-linux-gnu",
+            compiler_flags=("-march=mips32", "-mabi=32", "-EL", "-G0"),
+            byte_order="<")
 
 
 MIPS32BE_BACKEND = Mips32BigEndianBackend()
+MIPS32LE_BACKEND = Mips32LittleEndianBackend()
 
 
 def _sign_extend16(value: int) -> int:
@@ -1461,20 +1528,27 @@ def _sign_extend16(value: int) -> int:
 
 
 class ElfAnalysis:
-    """Static view of an ELF32 MIPS BE executable used by the pipeline."""
+    """Static view of one byte-order-specific ELF32 MIPS executable."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, byte_order: str = ">"):
         self.path = Path(path)
+        if byte_order not in {">", "<"}:
+            raise ValueError("MIPS32 byte order must be '>' or '<'")
+        self.byte_order = byte_order
+        self.word_struct = struct.Struct(byte_order + "I")
         self.data = self.path.read_bytes()
-        if self.data[:6] != b"\x7fELF\x01\x02":
-            raise ValueError("Target must be ELF32 big-endian")
-        if self.data[18:20] != b"\x00\x08":
+        expected_ident = b"\x7fELF\x01" + (
+            b"\x02" if byte_order == ">" else b"\x01")
+        if self.data[:6] != expected_ident:
+            raise ValueError("Target ELF32 byte order does not match backend")
+        machine = self.data[19] if byte_order == ">" else self.data[18]
+        if machine != 8:
             raise ValueError("Target must be MIPS (e_machine=8)")
-        e_flags = struct.unpack(">I", self.data[36:40])[0]
+        e_flags = self.word_struct.unpack(self.data[36:40])[0]
         if e_flags & EF_MIPS_MICROMIPS:
-            raise ValueError("Target uses microMIPS; only MIPS32BE o32 is supported")
+            raise ValueError("Target uses microMIPS; only MIPS32 o32 is supported")
         if e_flags & EF_MIPS_ABI_MASK != EF_MIPS_ABI_O32:
-            raise ValueError("Target ABI is not o32; only MIPS32BE o32 is supported")
+            raise ValueError("Target ABI is not o32; only MIPS32 o32 is supported")
         self.elf = ELFFile(open(self.path, "rb"))     # closed in close()
         self.sections = {s.name: s for s in self.elf.iter_sections()}
         # Prefer full symbols with values; fall back to dynamic symbols.
@@ -1498,7 +1572,11 @@ class ElfAnalysis:
                             seen_symbols.add(identity)
                             self.symbol_records.append(record)
         self.symbol_records.sort(key=lambda item: (item["value"], item["name"]))
+        self._load_segments_cache: list[dict] | None = None
+        self._elf_segments_cache: list | None = None
         self._indirect_calls_cache: dict[str, list[dict]] = {}
+        self._dynsym_by_value_cache: dict[int, str] | None = None
+        self._relocation_got_map_cache: dict[int, str] | None = None
         self._function_starts_cache: list[int] | None = None
         self._all_indirect_calls_cache: list[dict] | None = None
         self._branch_targets_cache: set[int] | None = None
@@ -1516,10 +1594,18 @@ class ElfAnalysis:
         self.close()
 
     # -- segments ----------------------------------------------------------
+    def _elf_segments(self) -> list:
+        """Return pyelftools segment objects once per immutable ELF view."""
+        if self._elf_segments_cache is None:
+            self._elf_segments_cache = list(self.elf.iter_segments())
+        return self._elf_segments_cache
+
     def load_segments(self) -> list[dict]:
         """All file-backed PT_LOAD mappings, without interpreting their use."""
+        if self._load_segments_cache is not None:
+            return self._load_segments_cache
         result = []
-        for segment in self.elf.iter_segments():
+        for segment in self._elf_segments():
             header = segment.header
             if header["p_type"] == "PT_LOAD":
                 result.append({"vaddr": header["p_vaddr"],
@@ -1527,6 +1613,7 @@ class ElfAnalysis:
                                "memsz": header["p_memsz"],
                                "offset": header["p_offset"],
                                "flags": header["p_flags"]})
+        self._load_segments_cache = result
         return result
 
     def executable_segments(self) -> list[dict]:
@@ -1535,13 +1622,10 @@ class ElfAnalysis:
                 if segment["flags"] & 0x1]
 
     def _file_offset(self, vaddr: int) -> int | None:
-        for segment in self.elf.iter_segments():
-            header = segment.header
-            if header["p_type"] != "PT_LOAD":
-                continue
-            base = header["p_vaddr"]
-            if base <= vaddr < base + header["p_filesz"]:
-                return header["p_offset"] + (vaddr - base)
+        for segment in self.load_segments():
+            base = segment["vaddr"]
+            if base <= vaddr < base + segment["filesz"]:
+                return segment["offset"] + (vaddr - base)
         return None
 
     def vaddr_to_offset(self, vaddr: int) -> int:
@@ -1566,7 +1650,7 @@ class ElfAnalysis:
             data = self.bytes_at(vaddr, 4)
         except ValueError:
             return None
-        return struct.unpack(">I", data)[0]
+        return self.word_struct.unpack(data)[0]
 
     def symbol(self, name: str) -> int | None:
         return self.symbols.get(name)
@@ -1609,7 +1693,7 @@ class ElfAnalysis:
         reginfo = self.sections.get(".reginfo")
         if reginfo is not None and reginfo["sh_size"] >= 24:
             offset = reginfo["sh_offset"] + 20
-            value = struct.unpack(">I", self.data[offset:offset + 4])[0]
+            value = self.word_struct.unpack(self.data[offset:offset + 4])[0]
             if value:
                 return value
         if "_GLOBAL_OFFSET_TABLE_" in self.symbols:
@@ -1620,7 +1704,7 @@ class ElfAnalysis:
         got = self.sections.get(".got")
         if got is not None and got["sh_addr"]:
             return got["sh_addr"] + 0x7FF0
-        for segment in self.elf.iter_segments():
+        for segment in self._elf_segments():
             if segment.header["p_type"] == "PT_DYNAMIC":
                 for tag in segment.iter_tags():
                     if tag.entry.d_tag == "DT_PLTGOT" and tag.entry.d_val:
@@ -1628,6 +1712,8 @@ class ElfAnalysis:
         raise ValueError("Cannot locate $gp base for GOT addressing")
 
     def _dynsym_by_value(self) -> dict[int, str]:
+        if self._dynsym_by_value_cache is not None:
+            return self._dynsym_by_value_cache
         mapping: dict[int, str] = {}
         for section in self.elf.iter_sections():
             # Both .dynsym and .symtab: lld-built executables keep locally
@@ -1638,9 +1724,12 @@ class ElfAnalysis:
                 for symbol in section.iter_symbols():
                     if symbol.name and symbol["st_value"]:
                         mapping.setdefault(symbol["st_value"], symbol.name)
+        self._dynsym_by_value_cache = mapping
         return mapping
 
     def _relocation_got_map(self) -> dict[int, str]:
+        if self._relocation_got_map_cache is not None:
+            return self._relocation_got_map_cache
         got_map: dict[int, str] = {}
         for section in self.elf.iter_sections():
             if isinstance(section, RelocationSection):
@@ -1648,6 +1737,7 @@ class ElfAnalysis:
                 for rel in section.iter_relocations():
                     got_map[rel["r_offset"]] = table.get_symbol(
                         rel["r_info_sym"]).name
+        self._relocation_got_map_cache = got_map
         return got_map
 
     def direct_call_at(self, vaddr: int) -> dict:
@@ -1664,7 +1754,7 @@ class ElfAnalysis:
                 "direct JAL and its delay slot are not both file-backed "
                 "executable instructions")
         original = self.bytes_at(vaddr, 8)
-        jal, delay = struct.unpack(">2I", original)
+        jal, delay = struct.unpack(self.byte_order + "2I", original)
         if jal >> 26 != OPCODE_JAL:
             raise ValueError("patch site is not a direct JAL instruction")
         target = ((vaddr + 4) & 0xF0000000) | ((jal & 0x03FFFFFF) << 2)
@@ -1693,20 +1783,28 @@ class ElfAnalysis:
             "target": target,
             "target_hex": f"0x{target:08x}",
             "callee": callee,
-            "delay_slot_hex": word_to_bytes(delay).hex(),
+            "delay_slot_hex": word_to_bytes(delay, self.byte_order).hex(),
             "replayed_gap_hex": "",
-            "replayed_delay_hex": (word_to_bytes(delay).hex()
+            "replayed_delay_hex": (word_to_bytes(delay, self.byte_order).hex()
                                    if _is_safe_split_delay_word(delay) else ""),
-            "preserved_delay_hex": word_to_bytes(delay).hex(),
+            "preserved_delay_hex": word_to_bytes(delay, self.byte_order).hex(),
         }
 
-    def indirect_call_at(self, vaddr: int) -> dict:
-        """Validate and describe one model-selected redirectable call site.
+    def indirect_calls(self, contains: str) -> list[dict]:
+        """Resolved indirect calls matching model-provided text.
 
-        The caller supplies the address.  This method never searches for or
-        ranks sites.  Canonical sites use the 16-byte o32 sequence.  Split
-        sites are supported when the two words before jalr are safe to replay.
+        This is a neutral index, not a vulnerability candidate scan: callers
+        choose the text and receive matching resolved callees in address order.
+        Canonical 16-byte sites are redirectable; split load/call sequences are
+        evidence only and are explicitly marked non-redirectable.
         """
+        if self._all_indirect_calls_cache is None:
+            self._all_indirect_calls_cache = self._scan_indirect_calls()
+        return [site for site in self._all_indirect_calls_cache
+                if contains in site["callee"]]
+
+    def indirect_call_at(self, vaddr: int) -> dict:
+        """Validate and describe one model-selected redirectable call site."""
         if type(vaddr) is not int or vaddr <= 0 or vaddr % 4:
             raise ValueError("patch site must be a positive 4-byte-aligned address")
         word = self.read_word(vaddr)
@@ -1719,7 +1817,7 @@ class ElfAnalysis:
         if not home:
             raise ValueError("patch site is not a 16-byte file-backed executable range")
         original = self.bytes_at(vaddr, CALL_SEQUENCE_SPAN)
-        lw, gap, jalr, delay = struct.unpack(">4I", original)
+        lw, gap, jalr, delay = struct.unpack(self.byte_order + "4I", original)
         if (lw >> 26) != OPCODE_LW \
                 or ((lw >> 21) & 0x1F) != REG_GP \
                 or ((lw >> 16) & 0x1F) != REG_T9:
@@ -1727,11 +1825,14 @@ class ElfAnalysis:
                 "patch site must be the initial lw $t9,off($gp) instruction "
                 "of the 16-byte sequence (use the function_calls entry vaddr; "
                 "do not submit the jalr or delay slot)")
-        matching = next((item for item in self.indirect_calls("")
-                         if item["vaddr"] == vaddr), None)
+        matching = next((
+            item for item in self.indirect_calls("")
+            if item["vaddr"] == vaddr), None)
         if matching is not None and matching["sequence"] == "split_t9_jalr":
             jalr_vaddr = matching["jalr_vaddr"]
-            if matching["gap_instruction_count"] == 0:
+            if matching["gap_instruction_count"] in {0, 1}:
+                # Zero gaps are lw/jalr.  One non-NOP gap is argument setup
+                # before jalr; it stays in place and only jalr is redirected.
                 delay_word = self.read_word(matching["jalr_vaddr"] + 4)
                 blocker = self._one_word_redirect_blocker(
                     matching["jalr_vaddr"])
@@ -1749,7 +1850,8 @@ class ElfAnalysis:
                     "redirect_span": 4,
                     "replayed_gap_hex": "",
                     "replayed_delay_hex": "",
-                    "preserved_delay_hex": word_to_bytes(delay_word).hex(),
+                    "preserved_delay_hex": word_to_bytes(
+                        delay_word, self.byte_order).hex(),
                 })
                 return record
             blocker = self._split_redirect_blocker(jalr_vaddr)
@@ -1778,9 +1880,11 @@ class ElfAnalysis:
                 "redirect_vaddr": jalr_vaddr - 8,
                 "redirect_span": SPLIT_REDIRECT_SPAN,
                 "replayed_gap_hex": b"".join(
-                    word_to_bytes(word) for word in tail_words).hex(),
+                    word_to_bytes(word, self.byte_order)
+                    for word in tail_words).hex(),
                     "replayed_delay_hex": "",
-                    "preserved_delay_hex": word_to_bytes(delay_word).hex(),
+                    "preserved_delay_hex": word_to_bytes(
+                        delay_word, self.byte_order).hex(),
             })
             return record
         if gap != NOP:
@@ -1799,28 +1903,24 @@ class ElfAnalysis:
             raise ValueError(
                 "canonical call redirect window contains a direct branch "
                 "target after its first word")
+        position_independent = self.elf.header["e_type"] == "ET_DYN"
         return {"vaddr": vaddr, "bytes_hex": original.hex(),
                 "sequence": "canonical_16_byte",
                 "redirectable": True,
                 "redirect_vaddr": vaddr,
-                "redirect_span": CALL_SEQUENCE_SPAN,
+                "redirect_span": 8 if position_independent else CALL_SEQUENCE_SPAN,
+                "got_vaddr": got_vaddr,
+                "got_value": slot_value,
+                "callee": callee,
+                "delay_slot_hex": word_to_bytes(delay, self.byte_order).hex(),
+                "position_independent": position_independent,
                 "replayed_gap_hex": "",
-                "replayed_delay_hex": "",
-                "got_vaddr": got_vaddr, "got_value": slot_value,
-                "callee": callee, "delay_slot_hex": word_to_bytes(delay).hex()}
-
-    def indirect_calls(self, contains: str) -> list[dict]:
-        """Resolved indirect calls matching model-provided text.
-
-        This is a neutral index, not a vulnerability candidate scan: callers
-        choose the text and receive matching resolved callees in address order.
-        Canonical 16-byte sites are redirectable; split load/call sequences are
-        evidence only and are explicitly marked non-redirectable.
-        """
-        if self._all_indirect_calls_cache is None:
-            self._all_indirect_calls_cache = self._scan_indirect_calls()
-        return [site for site in self._all_indirect_calls_cache
-                if contains in site["callee"]]
+                "replayed_delay_hex": (
+                    word_to_bytes(delay, self.byte_order).hex()
+                    if _is_safe_split_delay_word(delay) else ""),
+                "preserved_delay_hex": word_to_bytes(
+                    delay, self.byte_order).hex(),
+                }
 
 
     def _scan_indirect_calls(self) -> list[dict]:
@@ -1863,7 +1963,8 @@ class ElfAnalysis:
                 gap_words = (jalr_vaddr - vaddr - 4) // 4
                 if gap_words == 1:
                     original = self.bytes_at(vaddr, CALL_SEQUENCE_SPAN)
-                    lw2, gap, jalr, delay = struct.unpack(">4I", original)
+                    lw2, gap, jalr, delay = struct.unpack(
+                        self.byte_order + "4I", original)
                     if _is_lw_t9_from_gp(lw2) and gap == NOP \
                             and _is_jalr_t9(jalr):
                         blocker = self._split_redirect_blocker(vaddr + 8)
@@ -1872,15 +1973,19 @@ class ElfAnalysis:
                             "got_vaddr": got_vaddr,
                             "got_value": got_value,
                             "bytes_hex": original.hex(),
-                            "delay_slot_hex": word_to_bytes(delay).hex(),
+                            "delay_slot_hex": word_to_bytes(
+                                delay, self.byte_order).hex(),
                             "sequence": "canonical_16_byte",
                             "redirectable": blocker is None,
                             **({"redirect_blocker": blocker}
                                if blocker is not None else {}),
                         })
-                    continue
+                        continue
                 delay = self.read_word(jalr_vaddr + 4)
-                if gap_words == 0:
+                if gap_words in {0, 1}:
+                    # A non-NOP one-word gap is argument setup before the
+                    # call, not a replayable tail.  Preserve it in place and
+                    # replace only jalr with a direct JAL to the wrapper.
                     tail_words = []
                     redirectable = delay is not None \
                         and _is_safe_split_delay_word(delay)
@@ -1909,16 +2014,19 @@ class ElfAnalysis:
                     "got_value": got_value,
                     "bytes_hex": self.bytes_at(
                         vaddr, jalr_vaddr + 8 - vaddr).hex(),
-                    "delay_slot_hex": (word_to_bytes(delay).hex()
+                    "delay_slot_hex": (word_to_bytes(
+                        delay, self.byte_order).hex()
                                        if delay is not None else None),
                     "sequence": "split_t9_jalr",
                     "redirectable": redirectable,
                     **({"redirect_vaddr": redirect_vaddr,
                         "redirect_span": redirect_span,
                         "replayed_gap_hex": b"".join(
-                            word_to_bytes(word) for word in tail_words).hex(),
+                            word_to_bytes(word, self.byte_order)
+                            for word in tail_words).hex(),
                         "replayed_delay_hex": "",
-                        "preserved_delay_hex": word_to_bytes(delay).hex()}
+                        "preserved_delay_hex": word_to_bytes(
+                            delay, self.byte_order).hex()}
                        if redirectable else {}),
                     **({"redirect_blocker": redirect_blocker}
                        if redirect_blocker is not None else {}),
@@ -1929,11 +2037,10 @@ class ElfAnalysis:
 
     def _split_redirect_blocker(self, jalr_vaddr: int) -> dict | None:
         """Reject redirected windows that still receive a direct branch."""
-        for target in sorted(self._branch_targets()):
-            # Entry at the first replacement word is valid: it executes the
-            # new redirect from its start.  Any later target skips setup or
-            # lands on the preserved delay slot without making the call.
-            if jalr_vaddr - 4 <= target <= jalr_vaddr + 4:
+        targets = self._branch_targets()
+        for offset in (0, 4, -4):
+            target = jalr_vaddr + offset
+            if target in targets:
                 return {
                     "kind": "branch_target_in_redirect_window",
                     "target": target,
@@ -1994,7 +2101,6 @@ class ElfAnalysis:
                     callers.append({
                         "vaddr": site, "target": target,
                         "bytes_hex": self.bytes_at(site, 8).hex(),
-                        "delay_slot_hex": self.bytes_at(site + 4, 4).hex(),
                     })
         return callers
 
@@ -2184,9 +2290,8 @@ class ElfAnalysis:
         $gp slot and add a signed offset.  All are evidence references, not
         claims about how the value is used.
         """
-        if type(address) is not int or address <= 0 or address % 4:
-            raise ValueError("data reference target must be a positive "
-                             "4-byte-aligned address")
+        if type(address) is not int or address <= 0:
+            raise ValueError("data reference target must be a positive address")
         references: list[dict] = []
         for segment in self.executable_segments():
             start = segment["vaddr"]
@@ -2229,7 +2334,7 @@ class ElfAnalysis:
         references.extend(self._gp_base_offset_references().get(address, []))
         references.extend(self._gp_base_addend_references(address))
 
-        needle = struct.pack(">I", address)
+        needle = self.word_struct.pack(address)
         for segment in self.load_segments():
             file_start = segment["offset"]
             file_end = min(file_start + segment["filesz"], len(self.data))
@@ -2832,6 +2937,52 @@ class ElfAnalysis:
                     result["moved_from_register"] = rt
                     result["move_vaddr"] = vaddr
                     return result
+                # Stack-buffer addresses are commonly built in two steps:
+                # ``addiu $r, $sp, 0x28`` then ``addu $r, $r, $k`` where
+                # ``$k`` is a ``lui``/``ori`` constant.  Fold the constant
+                # into the stack offset so a caller-provided destination can
+                # be resolved to ``$sp + constant`` in the caller's frame.
+                left, right = bindings.get(rs), bindings.get(rt)
+                if isinstance(left, dict) and isinstance(right, dict):
+                    def constant_value(binding: dict) -> int | None:
+                        # ``lui``/``ori`` pairs synthesize an ``address``
+                        # binding even for small frame offsets; both it and
+                        # a plain ``immediate`` are usable as an offset.
+                        if binding.get("kind") == "immediate":
+                            return binding.get("value")
+                        if binding.get("kind") == "address":
+                            value = binding.get("value")
+                            if type(value) is int and 0 <= value < 0x100000:
+                                return value
+                        return None
+
+                    left_constant = constant_value(left)
+                    right_constant = constant_value(right)
+                    offset_binding, immediate_binding = (
+                        (left, right)
+                        if left.get("kind") == "register_offset"
+                        and right_constant is not None
+                        else ((right, left)
+                              if right.get("kind") == "register_offset"
+                              and left_constant is not None
+                              else (None, None)))
+                    if (offset_binding is not None
+                            and type(offset_binding.get("offset")) is int
+                            and offset_binding.get("base_register") == REG_SP):
+                        return {
+                            "kind": "register_offset",
+                            "base_register": offset_binding["base_register"],
+                            "base_binding": offset_binding.get("base_binding"),
+                            "offset": (offset_binding["offset"]
+                                       + (right_constant
+                                          if offset_binding is left
+                                          else left_constant)),
+                            "source_vaddr": vaddr,
+                            "folded_from": [
+                                offset_binding.get("source_vaddr"),
+                                (right if offset_binding is left
+                                 else left).get("source_vaddr")],
+                        }
             return {"kind": "unknown", "source_vaddr": vaddr}
 
         def call_callee(word: int) -> str | None:
@@ -2858,13 +3009,33 @@ class ElfAnalysis:
                 return self._dynsym_by_value().get(target)
             return None
 
+        def same_buffer(left: dict, right: dict) -> bool:
+            """Whether two $a0 bindings denote the same storage.
+
+            A global command buffer reloads as the same constant address; a
+            stack command buffer reloads as the same ``$sp + offset`` (often
+            through a saved ``move $a0, $s0``).  Both identify the producer's
+            output being handed to the next call.
+            """
+            lk, rk = left.get("kind"), right.get("kind")
+            if lk == "address" and rk == "address":
+                return left.get("value") == right.get("value")
+            if lk == "register_offset" and rk == "register_offset":
+                return (left.get("base_register") == REG_SP
+                        and right.get("base_register") == REG_SP
+                        and type(left.get("offset")) is int
+                        and left.get("offset") == right.get("offset"))
+            return False
+
         pending_return: dict | None = None
+        recent_calls: list[list[dict]] = []
         previous_word: int | None = None
 
         def call_arguments_snapshot() -> list[dict]:
             return [
-                dict(binding) for binding in
-                (bindings.get(register) for register in ARGUMENT_REGISTERS)
+                {"register": register, **dict(binding)} for register in
+                ARGUMENT_REGISTERS
+                for binding in (bindings.get(register),)
                 if isinstance(binding, dict)
             ]
 
@@ -2941,6 +3112,28 @@ class ElfAnalysis:
             if target is not None:
                 value = derive(word, vaddr)
                 value = branch_target_merge(value, vaddr, target)
+                if target == 4 and isinstance(value, dict):
+                    # The caller reloads the very buffer it passed as the
+                    # previous call's $a0 (sprintf/snprintf/strcpy output):
+                    # the current $a0 carries that callee's output, which
+                    # may embed request-owned arguments.
+                    prior_a0 = next(
+                        (item for call in reversed(recent_calls)
+                         for item in call if item.get("register") == 4
+                         and same_buffer(item, value)), None)
+                    if isinstance(prior_a0, dict) \
+                            and same_buffer(prior_a0, value):
+                        value = {
+                            **value,
+                            "kind": "call_output_buffer",
+                            "produced_by": {
+                                "callee": prior_a0.get("producer_callee"),
+                                "call_vaddr": prior_a0.get(
+                                    "producer_call_vaddr"),
+                                "arguments": prior_a0.get(
+                                    "producer_arguments"),
+                            },
+                        }
                 record_binding(target, value, vaddr)
             # Finalize a return only after its delay slot has executed.  MIPS
             # compilers commonly place the next argument move in that slot, so
@@ -2948,6 +3141,58 @@ class ElfAnalysis:
             if pending_return is not None and previous_word is not None:
                 completed = dict(pending_return)
                 completed["arguments"] = call_arguments_snapshot()
+                last_call_arguments = [dict(item) for item in
+                                       completed["arguments"]]
+                recent_calls.append(last_call_arguments)
+                del recent_calls[:-8]
+                for item in last_call_arguments:
+                    item["producer_callee"] = completed["callee"]
+                    item["producer_call_vaddr"] = completed["return_vaddr"]
+                    item["producer_arguments"] = [
+                        {k: v for k, v in other.items()
+                         if not k.startswith("producer_")}
+                        for other in last_call_arguments]
+                # The callee returned: every caller-saved register not
+                # rewritten in the delay slot now holds the callee's
+                # leftovers, not the caller's binding.  Keep the previous
+                # binding as evidence so the model can still see what the
+                # caller had loaded, but mark the register as unreliable.
+                call_vaddr_done = completed["return_vaddr"]
+                if call_vaddr_done >= call_vaddr:
+                    # This is the model-selected call itself; its return
+                    # is beyond the argument slice.
+                    record_binding(2, completed, vaddr)
+                    pending_return = None
+                    previous_word = word
+                    continue
+                for register in CALLER_SAVED_REGISTERS:
+                    if register == REG_V0:
+                        continue
+                    history = register_history[register]
+                    last_vaddr = history[-1][0] if history else None
+                    # A delay-slot write (call_vaddr+4) feeds the callee and is
+                    # already stale when it returns; only a write after the
+                    # call completes (at vaddr, the first post-call
+                    # instruction) is the caller's new binding.
+                    if last_vaddr is None or last_vaddr > call_vaddr_done + 4:
+                        continue
+                    previous_binding = history[-1][1]
+                    if previous_binding.get("kind") in {
+                            "clobbered_by_call"} or (
+                            previous_binding.get("kind") == "caller_argument"
+                            and "moved_from_register" not in previous_binding):
+                        # The function's own incoming arguments and an
+                        # already-invalidated binding are not re-marked; a
+                        # moved caller_argument is a caller-saved value like
+                        # any other and does go stale across the call.
+                        continue
+                    record_binding(register, {
+                        "kind": "clobbered_by_call",
+                        "clobbering_callee": completed["callee"],
+                        "clobbering_call_vaddr": call_vaddr_done,
+                        "previous": previous_binding,
+                        "source_vaddr": last_vaddr,
+                    }, vaddr)
                 record_binding(2, completed, vaddr)
                 pending_return = None
             previous_word = word
@@ -2977,7 +3222,7 @@ class ElfAnalysis:
                 **(binding if isinstance(binding, dict)
                    else {"kind": "unknown"}),
             })
-        return {
+        result = {
             "site": site,
             "site_hex": f"0x{site:08x}",
             "call_vaddr": call_vaddr,
@@ -2988,8 +3233,51 @@ class ElfAnalysis:
             "arguments": arguments,
             "analysis": "bounded_static_backward_slice",
         }
+        capacity = self._stack_destination_capacity(result)
+        if capacity is not None:
+            result["capacity"] = capacity
+        return result
 
     def request_source_dataflow(self, field: str) -> dict:
+        """Resolve a request field using bounded, protocol-shaped aliases.
+
+        Model conclusions often name the semantic field (``uid``) while the
+        firmware literal includes its URL delimiter (``?uid=``).  Prefer the
+        more specific literal so a substring inside unrelated symbols such as
+        ``getuid`` cannot hide the real handler.
+        """
+        self._validate_request_field(field)
+        literals: list[str] = []
+        for literal in (f"?{field}=", f"&{field}=", f"{field}=", field):
+            if literal not in literals:
+                literals.append(literal)
+        selected: dict | None = None
+        for literal in literals:
+            if not self.ascii_matches(literal):
+                continue
+            selected = self._request_source_dataflow_literal(literal, field)
+            selected["literal"] = literal
+            if (selected.get("functions")
+                    or selected.get("input_lookups")
+                    or selected.get("direct_source_consumers")
+                    or selected.get("derived_source_consumers")):
+                return selected
+        if selected is not None:
+            return selected
+        result = self._request_source_dataflow_literal(field, field)
+        result["literal"] = field
+        return result
+
+    @staticmethod
+    def _validate_request_field(field: str) -> None:
+        if (not isinstance(field, str) or not field
+                or len(field) > 128
+                or not field.isascii()
+                or any(character.isspace() for character in field)):
+            raise ValueError("request field must be bounded non-space ASCII text")
+
+    def _request_source_dataflow_literal(self, literal: str,
+                                         field: str) -> dict:
         """Recover bounded provenance for one confirmed request field.
 
         This is deliberately read-only and conservative.  It distinguishes an
@@ -2998,27 +3286,16 @@ class ElfAnalysis:
         not a safe in-place normalization target without additional ownership
         evidence.
         """
-        if (not isinstance(field, str) or not field
-                or len(field) > 128
-                or not field.isascii()
-                or any(character.isspace() for character in field)):
-            raise ValueError("request field must be bounded non-space ASCII text")
+        self._validate_request_field(field)
 
         matches: list[dict] = []
         unresolved: list[dict] = []
         functions: dict[tuple[int, int], dict] = {}
         function_references: dict[tuple[int, int], list[dict]] = {}
-        for address in self.ascii_matches(field)[:MAX_REQUEST_SOURCE_MATCHES]:
+        for address in self.ascii_matches(literal)[:MAX_REQUEST_SOURCE_MATCHES]:
             matches.append({"address": address,
                             "address_hex": f"0x{address:08x}",
                             "aligned": address % 4 == 0})
-            if address % 4:
-                unresolved.append({
-                    "field_address": address,
-                    "field_address_hex": f"0x{address:08x}",
-                    "reason": "literal_address_is_not_word_aligned",
-                })
-                continue
             try:
                 references = self.data_references(address)
             except ValueError as exc:
@@ -3068,8 +3345,15 @@ class ElfAnalysis:
                     continue
                 callee = str(call.get("callee") or "").lower()
                 field_lookup = (
-                    callee in REQUEST_SOURCE_INPUT_CALLEES
-                    and _contains_request_field_literal(arguments, field))
+                    # Identify the lookup by data shape, not by a vendor or
+                    # protocol function name: a call handed the confirmed field
+                    # literal is that field's lookup whatever the firmware
+                    # calls it (get_cgi, websGetVar,
+                    # ixmlGetElementValueByTag, ...).  Comparison/copy/format
+                    # helpers are excluded: they consume the literal without
+                    # producing the field value.
+                    _contains_request_field_literal(arguments, field)
+                    and callee not in REQUEST_SOURCE_LITERAL_CONSUMERS)
                 record = {
                     "site": site,
                     "site_hex": f"0x{site:08x}",
@@ -3173,6 +3457,7 @@ class ElfAnalysis:
 
         return {
             "field": field,
+            "requested_field": field,
             "literal_matches": matches,
             "functions": [{
                 **functions[key],
@@ -3233,6 +3518,10 @@ class ElfAnalysis:
             item.get("target") for item in inline["direct_calls"]
             if isinstance(item, dict) and type(item.get("target")) is int
         }
+        destination_capacity = self._stack_destination_capacity(
+            arguments_answer)
+        source_direct = source_answer.get("decision") == (
+            "direct_source_available")
         return {
             "site": site,
             "site_hex": f"0x{site:08x}",
@@ -3257,12 +3546,24 @@ class ElfAnalysis:
                     input_lookup_sites),
                 "later_copy_proof": "not_established",
             },
-            "capacity": {
+            "capacity": (destination_capacity or {
                 "decision": "not_established",
                 "reason": (
                     "static evidence has no bounded allocation or observed "
                     "destination capacity"),
-            },
+            }),
+            **({"wrapper_guard_evidence": {
+                "request_source_decision": source_answer["decision"],
+                "destination_capacity": destination_capacity,
+                "source_argument_index": next((
+                    index for index, argument
+                    in enumerate(argument_summaries)
+                    if argument.get("request_source_class") == "direct"), None),
+                "use": (
+                    "A call-layer wrapper may reject only an argument that "
+                    "exceeds the statically established destination capacity; "
+                    "this is evidence, not automatic patch authorization"),
+            }} if destination_capacity is not None and source_direct else {}),
             "normalization": {
                 "ownership": ("request_owned_pointer_candidate"
                               if any(argument.get("request_source_class")
@@ -3275,6 +3576,169 @@ class ElfAnalysis:
             "analysis": "bounded_argument_flow_slice",
         }
 
+    def _stack_destination_capacity(self, arguments_answer: dict) -> dict | None:
+        """Derive a conservative remaining stack capacity for a call destination.
+
+        Firmware copy/format calls commonly receive a destination at
+        ``$sp + offset`` in a fixed frame.  When the destination extends to the
+        top of that frame, the bytes from its offset to the frame boundary are
+        a static destination bound.  This does not authorize an in-place edit;
+        it only supplies a wrapper predicate with a non-guessed threshold.
+        """
+        callee = str(arguments_answer.get("callee") or "").lower()
+        destination_index = {
+            "strcpy": 0, "strcat": 0, "sprintf": 0, "snprintf": 0,
+            "memcpy": 0, "memmove": 0,
+            # Firmware libraries commonly wrap string copies under a buffer
+            # API.  These names imply the same destination-first ABI; capacity
+            # remains a stack-frame observation and never authorizes an edit.
+            "buffer_copy_string": 0,
+            "buffer_copy_string_buffer": 0,
+        }.get(callee)
+        if destination_index is None:
+            return None
+        arguments = arguments_answer.get("arguments")
+        if not isinstance(arguments, list) or destination_index >= len(arguments):
+            return None
+        destination = arguments[destination_index]
+        function = arguments_answer.get("function")
+        if not isinstance(function, dict):
+            return None
+
+        caller_chain: list[dict] = []
+        # A handler often receives the destination buffer from its caller
+        # (the dispatcher passes ``main``'s stack slot).  The capacity then
+        # lives in the caller's frame.  Follow exactly one caller, and only
+        # when the callee has a single direct caller so the resolved slot is
+        # unambiguous; otherwise the destination is not statically bounded.
+        hops = 0
+        while (isinstance(destination, dict)
+               and destination.get("kind") == "caller_argument"
+               and hops < 2):
+            callers = self.direct_callers(function["start"])
+            if len(callers) != 1:
+                return None
+            caller_vaddr = callers[0]["vaddr"]
+            try:
+                caller_answer = self.call_arguments(caller_vaddr)
+            except ValueError:
+                return None
+            caller_function = caller_answer.get("function")
+            if not isinstance(caller_function, dict):
+                return None
+            argument_index = {
+                "$a0": 0, "$a1": 1, "$a2": 2, "$a3": 3}.get(
+                destination.get("argument"))
+            caller_arguments = caller_answer.get("arguments")
+            if (argument_index is None or not isinstance(caller_arguments, list)
+                    or argument_index >= len(caller_arguments)):
+                return None
+            caller_chain.append({
+                "call_vaddr": caller_vaddr,
+                "call_vaddr_hex": f"0x{caller_vaddr:08x}",
+                "function_start": caller_function.get("start"),
+                "function_start_hex": (
+                    f"0x{caller_function['start']:08x}"
+                    if type(caller_function.get("start")) is int else None),
+                "argument": destination.get("argument"),
+            })
+            destination = caller_arguments[argument_index]
+            function = caller_function
+            hops += 1
+
+        if not isinstance(destination, dict) or destination.get("kind") != (
+                "register_offset") or destination.get("base_register") != REG_SP:
+            return None
+        offset = destination.get("offset")
+        if type(offset) is not int or offset < 0:
+            return None
+        start, end = function.get("start"), function.get("end")
+        if type(start) is not int or type(end) is not int:
+            return None
+        frame_size: int | None = None
+        prologue_vaddr: int | None = None
+        variable_frame_part = 0
+        variable_frame_vaddr: int | None = None
+        constants: dict[int, int] = {}
+        for vaddr in range(start, min(start + 64, end), 4):
+            word = self.read_word(vaddr)
+            if word is None:
+                continue
+            opcode = word >> 26
+            rt = (word >> 16) & 0x1F
+            rs = (word >> 21) & 0x1F
+            if opcode == OPCODE_LUI:
+                constants[rt] = (word & 0xFFFF) << 16
+                continue
+            if opcode == OPCODE_ORI and rs == 0:
+                constants[rt] = word & 0xFFFF
+                continue
+            if opcode == OPCODE_ORI and rs == rt and rt in constants:
+                constants[rt] |= word & 0xFFFF
+                continue
+            if opcode == OPCODE_ADDIU and rs == rt and rt in constants:
+                constants[rt] += _sign_extend16(word & 0xFFFF)
+                continue
+            # A variable-length frame is a fixed-size ``addiu`` followed by a
+            # ``subu $sp, $sp, $k`` with a ``lui``/``ori`` constant; both
+            # parts belong to the frame the destination offset refers to.
+            rd = (word >> 11) & 0x1F
+            if (opcode == OPCODE_SPECIAL and (word & 0x3F) == 0x23
+                    and rs == REG_SP and rd == REG_SP
+                    and frame_size is not None):
+                amount_register = rt
+                if amount_register not in constants:
+                    break
+                frame_size += constants[amount_register]
+                variable_frame_part += constants[amount_register]
+                variable_frame_vaddr = vaddr
+                continue
+            if opcode != OPCODE_ADDIU:
+                continue
+            immediate = _sign_extend16(word & 0xFFFF)
+            if rs == REG_SP and rt == REG_SP and immediate < 0:
+                frame_size = -immediate
+                prologue_vaddr = vaddr
+                continue
+        if frame_size is None or offset >= frame_size:
+            return None
+        saved_offsets: list[int] = []
+        for saved_vaddr in range(start, min(start + 64, end), 4):
+            saved_word = self.read_word(saved_vaddr)
+            if saved_word is None or saved_word >> 26 != 0x2B:  # sw
+                continue
+            base = (saved_word >> 21) & 0x1F
+            saved_offset = _sign_extend16(saved_word & 0xFFFF)
+            if base == REG_SP:
+                # Stores before the variable-size ``subu`` are relative to
+                # the upper frame; shift them into the final frame so they
+                # can be compared with the destination offset.
+                if variable_frame_part and saved_vaddr < variable_frame_vaddr:
+                    saved_offset += variable_frame_part
+                if saved_offset > offset:
+                    saved_offsets.append(saved_offset)
+        boundary = min([frame_size, *saved_offsets])
+        available = boundary - offset
+        if available <= 0:
+            return None
+        return {
+            "decision": "destination_stack_frame_established",
+            "bytes": available,
+            "frame_size": frame_size,
+            "destination_stack_offset": offset,
+            **({"via_caller": caller_chain} if caller_chain else {}),
+            **({"next_stack_store_offset": min(saved_offsets)}
+               if saved_offsets else {}),
+            "prologue_vaddr": prologue_vaddr,
+            "prologue_vaddr_hex": (
+                f"0x{prologue_vaddr:08x}" if prologue_vaddr is not None else None),
+            "evidence": (
+                "negative addiu $sp adjustment and the nearest higher "
+                "stack store/frame boundary in the function prologue"
+                + (" of the single caller that owns the destination slot"
+                   if caller_chain else "")),
+        }
+
     def _iter_words(self, start: int, end: int):
         for segment in sorted(self.load_segments(), key=lambda item: item["vaddr"]):
             segment_end = segment["vaddr"] + segment["filesz"]
@@ -3284,8 +3748,8 @@ class ElfAnalysis:
                 continue
             offset = segment["offset"] + lo - segment["vaddr"]
             for index in range(0, hi - lo - 3, 4):
-                yield lo + index, struct.unpack_from(
-                    ">I", self.data, offset + index)[0]
+                yield lo + index, self.word_struct.unpack_from(
+                    self.data, offset + index)[0]
 
     def _ascii_at(self, address: int, *, maximum: int = 128) -> str | None:
         if address <= 0:
@@ -3377,7 +3841,7 @@ class ElfAnalysis:
             file_end = min(segment["offset"] + segment["filesz"],
                            len(self.data))
             for offset in range(segment["offset"], file_end - 3, 4):
-                value = struct.unpack_from(">I", self.data, offset)[0]
+                value = self.word_struct.unpack_from(self.data, offset)[0]
                 if is_executable_address(value):
                     starts.add(value)
         self._function_starts_cache = sorted(starts)
@@ -3409,7 +3873,8 @@ class ElfAnalysis:
                 if site["callee"] in names]
 
     # -- patch encoding ----------------------------------------------------
-    def redirect_words(self, site_vaddr: int, target_vaddr: int) -> bytes:
+    def redirect_words(self, site_vaddr: int, target_vaddr: int, *,
+                       position_independent: bool = False) -> bytes:
         """Encode `lui $t9,hi; ori $t9,$t9,lo; jalr $t9; <original delay>`
         replacing its redirect window. The original delay slot word is
         preserved verbatim: it executes before the jump both before and after
@@ -3417,15 +3882,45 @@ class ElfAnalysis:
         site = self.indirect_call_at(site_vaddr)
         redirect_vaddr = site["redirect_vaddr"]
         original = self.bytes_at(redirect_vaddr, site["redirect_span"])
+        if position_independent:
+            delta = target_vaddr - (redirect_vaddr + 4)
+            if delta % 4 or not -131068 <= delta <= 131068:
+                raise ValueError(
+                    "position-independent redirect leaves branch range")
+            bal = 0x04110000 | (((delta // 4) & 0xFFFF))
+            if (site.get("sequence") != "split_t9_jalr"
+                    or site["redirect_span"] not in (4, 8, 12)):
+                if (site.get("sequence") != "canonical_16_byte"
+                        or site["redirect_span"] != 8):
+                    raise ValueError(
+                        "position-independent redirect requires an 8-byte "
+                        "canonical window or supported split call window")
+                return b"".join(word_to_bytes(word, self.byte_order)
+                                for word in (bal, 0))
+            words = [bal, 0]
+            if site["redirect_span"] == 4:
+                preserved_delay = site["preserved_delay_hex"]
+                if not isinstance(preserved_delay, str) or len(
+                        preserved_delay) != 8:
+                    raise ValueError(
+                        "position-independent zero-gap redirect lacks a "
+                        "preserved delay word")
+                words[1] = int(preserved_delay, 16)
+            if site["redirect_span"] == 12:
+                words.append(0)
+            return b"".join(word_to_bytes(word, self.byte_order)
+                            for word in words)
         if site["redirect_span"] == 4:
-            return word_to_bytes(encode_jal(redirect_vaddr, target_vaddr))
+            return word_to_bytes(
+                encode_jal(redirect_vaddr, target_vaddr), self.byte_order)
         delay = original[12:16]
         hi = (target_vaddr >> 16) & 0xFFFF
         lo = target_vaddr & 0xFFFF
         # ori zero-extends: (hi<<16)|lo reconstructs target exactly.
         words = [encode_lui(REG_T9, hi), encode_ori(REG_T9, REG_T9, lo),
                  encode_jalr(REG_T9)]
-        return b"".join(word_to_bytes(w) for w in words) + delay
+        return b"".join(
+            word_to_bytes(w, self.byte_order) for w in words) + delay
 
     def redirect_region(self, site_vaddr: int) -> dict:
         """Return the exact file-backed window replaced by redirect_words."""

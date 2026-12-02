@@ -1,12 +1,814 @@
-# 0.3.2 验证状态
+# 0.3.3 验证状态
 
-日期：2026-10-31（Asia/Shanghai）
+日期：2026-11-28（Asia/Shanghai）
+
+## 2026-12-02 DIR-1960 HNAP session、固定检查协议继承与真实 run
+
+已实现：
+
+- 注册 `http-ascii-hnap-session-port80`。该驱动在既有 HNAP SOAPAction 能力上
+  放行 `/HNAP1/` 和 `/HNAP1/Login`，允许多步 Cookie、`HNAP_AUTH` 与
+  `HmacID timestamp` 头值，支持 XML 字段捕获及 HMAC-MD5 派生。
+- `validate_steps`、`execute_steps`、Repair Plan 与 fatal multi-step 执行器统一
+  支持该协议；cookie 名称/值、认证头和 XML/HMAC 声明均有长度、字符集和引用顺序
+  校验。
+- FastCGI 会话配置仅在 CGI 二进制内出现声明前缀下的更深 URI 时关闭对应路由的
+  `check-local`，避免 `/HNAP1/Login` 被 lighttpd 在进入 CGI 前返回 404。
+- `run_fixed_checks` 新增案例默认协议参数；基线检查、候选验证、回滚检查和独立
+  `repair verify` 都继承 `firmware.protocol`。此前 doctor 按案例协议验证通过，
+  执行层却固定按 GET 发送，真实 HNAP 检查因此以 `Invalid request fields` 提前失败。
+
+定向验证：
+
+- HNAP session/protocol/plan/multi-step/reproduce/verification/runtime capability
+  与 doctor 定向集合：**119 passed**。运行能力注册表已把
+  `http-ascii-hnap-session-port80` 同时绑定到 MIPS32BE/LE 权威 runtime。
+- 真实 rehost：`repair doctor` 为 `ready`，模块从固定安装目录加载。
+- `/HNAP1/Login` 经 session driver 返回 HTTP 200 空体，证明 FastCGI 路径可达；
+  未出现 CGI 崩溃。由于镜像没有初始化登录处理器依赖的 xmldb/session 状态，
+  challenge-response 登录未完成，漏洞 PoC 继续使用已确认的未认证
+  `SetWanSettings` 路径。
+
+真实 run：
+
+- run `20261202-115134-6e9cba10`；200 字节 `ConfigDNS/Primary` 产生
+  `prog.cgi` `SIGSEGV`，`fatal_exit` 确认。
+- 故障上下文回放和固定基线检查通过；流程进入 `localize`。
+- 首次 GLM-5.3 请求返回 `HTTP 429 / code 1310`，账号额度提示在
+  `2026-12-04 22:37:34` 重置，生成请求没有重放。
+- 未产生定位结论、修复提案、候选二进制、`validated_candidate` 或独立
+  `repair verify`；额度恢复后需从新一轮 `repair run` 开始。
+
+## 2026-11-29 DIR-1960 A1 1.11B03 / CVE-2022-31414 一条龙到 PoC 验证（未调用模型）
+
+已实现（均为通用逻辑）：
+
+- 补丁版 qemu-user（未对齐访存模拟）接入 supervisor：`resolve_qemu_user_dir`、汇编探针、
+  `runtime_compatibility` 事件；补丁与构建脚本在 `scripts/qemu-user-unaligned/`，二进制不进源码树。
+- intake 绝对符号链接归一化改用 `path.parent` 作基准（嵌套目录下原实现越出 rootfs）。
+- HNAP 驱动放行 `/HNAP1/`，新增 `soap_action_quoted`（默认 false，旧案例字节不变）。
+- lighttpd readiness 跳过被 `fastcgi.map-extensions` 接管的扩展名。
+- CGI exec 别名：`boot_plan._cgi_exec_aliases` 收集指向目标的 in-rootfs 符号链接，intake 写
+  `supervisor_config.cgi_aliases`，supervisor 包装器按别名匹配并把退出行归一到 `cgi_target`。
+- qemu 包装器：`cgi_match` 对所有 argv 做 skip-first 匹配（PRoot 以 `qemu -U NAME -0 <guest>` 调用）；
+  只 `unsetenv` DEBUG，常驻进程再 exec CGI 时包装器才能读到配置；`REPAIR_CGI_EXIT_LOG` 用 guest 路径。
+- `runtime_dirs`：`_INIT_CANDIDATES` 补 `etc/init.d/boot`，`mkdir -p` 支持跨行；lighttpd 候选合并
+  `_init_runtime_dirs`；supervisor 对 per-request-cgi 补 `/tmp` `/var/tmp` `/var/log` `/run`。
+
+验证：
+
+- 定向：boot_plan + auto_profile 63 passed；protocol 43 passed；plan/multi-step/quoted 67 passed, 4 skipped；
+  intake/rehost/reproduce 32 passed, 1 skipped；generic_daemon 39 passed；包装器在 WSL `cc -Wall -Werror`
+  编译通过，CGI 调用写出退出行、daemon 调用不写。
+- 全量回归（本版本部署后一次）：WSL 安装目录 `python -m pytest -q` → **1376 passed, 3 skipped**（689 s）。
+- 真实一条龙（WSL 安装目录作为 cwd）：`repair rehost` → `ready_for_repair_run`；`repair doctor` → `ready`；
+  PoC 验证 → `fatal_exit`，`confirmed: true`，退出账本 `cgi / SIGSEGV / pid 38 /
+  source: qemu-wrapper CGI child wait status`，lighttpd 日志 `child signaled: 11`。
+- PoC 长度实测：200 字节 `Primary` 崩；400/600/1000/2000/4000 不崩。
+
+未验证：
+
+- `repair run` 未执行（未授权模型调用）；定位、修复、`validated_candidate`、独立 verify 均无证据。
+- 当时的通用 HNAP session 登录能力尚未接入；2026-12-02 已补路由与 challenge-response 执行契约，但 1960 的厂商认证状态仍未初始化，PoC 只证明溢出而非认证绕过。
+- 补丁版 qemu 对其它 MIPS 固件的行为未回归；supervisor 只在探针确认模拟生效时使用它。
+- 报告 `target_exit` 记录里 lighttpd 的 `sha256` 字段取的是 patch target（`prog.cgi`）的 digest，
+  是报告标签瑕疵，不影响归因（归因用 `program` + `lifecycle` + `actual_pid`）。待修。
+
+## 2026-11-28 DIR-3060 / CVE-2021-28144 一条龙（未完成，阻断在运行时）
+
+已实现（均为通用逻辑）：
+
+- 内置 `shrs` 提取后端，级联 `shrs -> firmae -> greenhouse -> firmwell`；
+- boot-plan 的 `bin/lighttpd` 目标、lighttpd CGI/FastCGI 映射、厂商配置启动、
+  `runtime_dirs` 收集、会话副本的 TLS/IPv6/重复 socket 处理。
+
+定向测试：WSL venv 上 boot-plan + triage + intake + doctor 73 passed，
+auto_profile 38 passed，shrs/firmwell/intake 40 passed；本版本部署后全量回归
+一次 1350 passed, 3 skipped（在 shrs 首次部署后执行，后续小修只跑定向）。
+
+真实验证（WSL 固定安装目录，`repair rehost`）：
+
+- `shrs` 对 `DIR-3060_RevA_Firmware111B01.bin` 2.7 秒完成解包，三个 SHA512 全部
+  通过，rootfs 1643 文件 / 263 符号链接，与数据集记录一致；FirmAE 报
+  `artifact export failed`，Greenhouse 报 `rehost_failed`，Firmwell 的 FACT 容器
+  挂起（CPU 0%）。
+- intake、boot-plan 通过：`bin/lighttpd` 以厂商配置 + `-m /etc_ro/lighttpd/lib/` 启动，
+  `bin/prog.cgi` 绑定为 per-request CGI（`served_by = bin/lighttpd`）。
+- lighttpd 真实启动、绑定 80、加载 `mod_fastcgi`，经 `unix:/var/prog.fcgi.socket-0`
+  拉起 `prog.fcgi -> /bin/prog.cgi`。
+- 阻断：`prog.cgi` 启动即 SIGBUS。用 `LD_PRELOAD` 逐库定位到唯一肇事的
+  `libapson_nbapi.so`；`qemu -d cpu,in_asm` 显示故障在 uClibc `_dl_parse_relocation_information`
+  的 `sw v0,0(t0)`，目标 `lib+0x296de`（2 字节对齐，位于 `.bss` 对象 `clt_act`）。
+  该库 `.got` 0x314 字节 = 197 条目，而 `DT_MIPS_GOTSYM(0x4c)+DT_MIPS_SYMTABNO(252)`
+  要求 328 条目；所有 `-cpu` 型号（24Kf/34Kf/74Kf/4KEc/XBurstR1）结果相同。
+- 未调用模型，未运行 `repair run`，未产生 PoC 复现结论。
+
+## 2026-11-28 DCS-935L / CVE-2026-13545 真实闭环成功
+
+已实现（均为控制器通用逻辑，不含设备名/函数名/地址白名单）：
+
+- 自动接入：`boot_plan._httpd_cgi_map` 识别 httpd 二进制内内置的 `runcgi` +
+  `/<name>/` 前缀表，把 `cgi-bin/<name>/` 下的 ELF 绑定到常驻 httpd；
+- 静态分析：`call_arguments` 的 `same_buffer` 按同一 `$sp+offset` 把栈缓冲区重载
+  识别为 `call_output_buffer`；`recent_calls` 回看最近 8 次调用；调用后失效的
+  寄存器不再跨调用保留 `caller_argument`；
+- 门禁：`request_owned` 接受 producer 参数链中含 `caller_argument`；
+- 植入：`_plan_appended_placement` 把植入区抬到 `mapped_end` 之后的下一个 64 KiB 页；
+- trampoline：拦截分支返回 `$v0=$v1=0`。
+
+定向测试：WSL 上 arch/implant/boot_plan 139 passed，implant/arch 114 passed，
+soap/boot_plan 44 passed；Windows 上 loop 59 passed（errors 为既有 AF_UNIX 限制）。
+未运行全量回归。
+
+真实 run `20261128-184612-f2a6ebc3`（FirmAE 接入，`native-proot-mips32be`）：
+
+- 固件 `DCS-935L_A1_FW_1.10.01_20161128_r4156.bin`，SHA256
+  `4e27027de45b7d9715cdcae454c1598c95489f41365fa758685e05ca35bf1b06`；目标
+  `setconf.cgi` baseline SHA256
+  `0d28c18ebac72d6a4456219d2464f61b5d389aad95777f1a9bde7440919a6c65`。
+- PoC：两条未认证表单 POST `/localrecording/setconf.cgi`，合法表单 `UID=1`
+  marker 不存在，`UID=1;>Q;#` 创建 `/web/Q`；两条都返回 HTTP 200。
+- 309.11 秒，9 次模型调用（定位 6 / 生成测试 2 / 修复 1），3 个定位轮次，
+  1 轮修复。模型查询：`ascii_search("/mydlink/localrec")`、`function_calls(0x00400e40,
+  contains=popen)`、`register_patch_site(0x00400f10)`、`call_arguments(0x00400f10)`。
+- 补丁：site `0x00400f10`，wrapper 守 `$a0`（`sprintf` 拼好的完整命令串），
+  黑名单 `; & | > < \` $ ( ) \\ " '` 换行回车，良性返回 0 保留原 `popen`，否则
+  返回 1 跳过 `popen`；植入区 `0x00424990`，624 字节；候选 SHA256
+  `abf28f7dae7a0bee87d149ba3529c3929bbd964e589b2caccf42caa57e3eac49`。
+- 结果：`validated_candidate`；fixed checks 1/1、replay 稳定、轮内测试 2/2、
+  最终验证 3/3 通过；独立 `repair verify` 回滚 baseline、复现原漏洞、重部署候选、
+  3/3 测试通过，结论 `verified`，无清理警告。
+- 前三次真实 run 失败：`20261128-160313-63d585d1` `localization_output_invalid`
+  （门禁不认 producer 参数链），`20261128-161001-594dfdd9` 和
+  `20261128-161604-029cd4d9` `localization_failed`（wrapper 守 `$a3`；候选 ELF
+  因植入区与 `.data` 同页而启动即崩）。修复后归档 run 一轮通过。
+
+已验证：上述 run 和独立 verify 的结论限于声明的未认证表单 POST、一个良性控制请求和
+一个只差一位数字的 holdout（`UID=2`）；命令注入的验收对象是 marker 文件；per-request
+CGI 不提供 PC/RA。
+
+未验证：已认证路径、HTTPS、其他 CGI、其他 935L 版本、物理硬件。
+
+## 2026-11-28 DIR-865L / CVE-2018-6530 真实闭环成功
+
+已实现（均为控制器通用逻辑，不含设备名/函数名/地址白名单）：
+
+- 隧道端口路由：`http_tunnel.framed_delivery` 原误调 `connect()`，所有非 80
+  请求被送到 80 端口；改为 `connect_upstream()`，raw 会话下请求声明非 80
+  端口时自动走 framed envelope；
+- 新协议驱动 `http-ascii-soap-multi-port`：49152 端口 SOAP POST，`SOAPAction`
+  + XML body + 查询串；`validate_steps` / `validate_tests` / `tests_prompt` /
+  reproduce / verify / loop 的 marker 路径全部按 plan 自身协议分派；
+- 通用 daemon 启动链：rootfs `tmp -> var/tmp` 链接物化为目录、xmldb socket
+  等长补丁、`Export { * }`、UPNP.LAN-1 服务先决条件与 runtime seed、readiness
+  只看 readiness 端口的 Server 块、per-request-cgi profile；
+- 命令注入门禁：`call_arguments` 含请求拥有参数即以 `marker_argument_flow`
+  接受；控制器在普通注册路径主动 seed `call_arguments`；
+- `generate-tests`：允许 `http-ascii-soap-multi-port` 与 SOAP steps 示例；
+  reproduce 实测 `http_status` 进入 prompt 并说明以 baseline 为准；纯
+  `marker_absent` 的 pass 测试允许声明顶层 marker；pass 测试的 marker 和顶层
+  `response.statuses` 真正传到 `execute_steps`（新增 `final_statuses`）；
+- **静态分析器 caller-saved 失效**：`call_arguments` 每个调用完成后把未被
+  延迟槽重写的 caller-saved 寄存器标为 `clobbered_by_call`（保留
+  `previous`）；调用者重载的 `$a0` 与上一调用 `$a0` 同一常量地址时标为
+  `call_output_buffer` 并附 producer 参数链；`_binding_request_strings` /
+  `_binding_from_confirmed_input` / `_marker_site_evidence_eligibility` 同步识别。
+
+定向测试（未跑全量回归）：
+
+- Windows：`test_firmware_soap_multi_port.py` + `test_firmware_plan.py` +
+  `test_firmware_http_multi_step.py` 48 passed；`test_firmware_loop.py -k
+  "marker or soap or sink or registration or caller_argument or capacity or
+  argument"` 79 passed（24 errors 为 Windows 无 `AF_UNIX` 的既有 fixture 问题）；
+- WSL 源码：`test_firmware_arch.py` + `test_arch_registry.py` +
+  `test_firmware_implant.py` 122 passed（含新增
+  `test_call_arguments_mark_stale_registers_and_output_buffer`）；
+- WSL 部署后定向：108 passed。
+
+真实 run：`20261128-143723-28f8bbce`，`validated_candidate`，1007.088 秒，6 次
+模型调用（localize 4 / generate-tests 1 / repair 1），4 个定位轮次后 **1 轮
+修复**；fixed checks 1/1、replay 稳定、轮内测试 2/2、最终验证 3/3 通过。
+补丁点 `0x00416208`（wrapper，植入区 `0x00432630`，判定函数 `0x00432790`，
+484 字节），候选 SHA256
+`2dcf0aaa77b12301fdc36277e6c06623662645b1ce927b608dc03a95fd20b3e3`。
+
+独立 `repair verify --run`：回滚 baseline、复现原漏洞（marker 再次出现）、
+候选重部署、fixed check、replay 和 3/3 测试全部通过，结论 `verified`，无
+cleanup warning。
+
+前一次真实 run `20261128-140950-76b385f3` 也达到 `validated_candidate` /
+`verified`，但用了两轮：第一轮 wrapper 守 `$a3`（`sprintf` 后已失效），marker
+仍被创建；relocalize 后第二轮守 `$a0` 才通过。分析器修复后归档 run 一轮通过。
+更早四次失败：`20261128-132147` localization_output_invalid（门禁强制 URL
+字面量链）；`20261128-133613` localization_failed（模型未查 call_arguments）；
+`20261128-134941` contract_information_required（协议写死）；
+`20261128-135712-8f1fe5dc` contract_information_required（baseline 500 与格式
+校验互锁）。
+
+归档：
+
+- 团队案例 `cases/dlink/dir-865l-a1-1.00b24/cve-2018-6530/` 已同步案例卡、
+  声明式 PoC、候选/来源摘要、生成测试摘要、run 摘要和独立 verify 摘要；
+- `docs/SUPPORTED_FIRMWARE.md` 更新为 10 个真实闭环；
+- `docs/DATASET_TEST_PLAN.md` 将 `05_DIR-865L` / CVE-2018-6530 标记为
+  `completed`，下一个目标为 `22_DCS-935L` / CVE-2026-13545。
+
+边界：
+
+- 结论只覆盖受控 PRoot/QEMU 中的该固件样本、`htdocs/cgibin`、MIPS32LE o32、
+  49152 端口 SOAP POST 和声明的 `?service=` 注入请求；
+- 良性 SOAP 请求在 baseline 和候选上都返回 HTTP 500，状态码不是本案例的判据；
+- 独立 holdout 与回归请求字节相同，是重复观测；
+- `call_output_buffer` 只识别“重载与上一调用 `$a0` 相同常量地址”，栈缓冲区
+  重载尚未覆盖；
+- 不证明其他 UPnP 服务、已认证路径、其他端口、其他 DIR-865L 版本或物理硬件可用。
+
+## 2026-11-25 DCS-960L / CVE-2024-48168 真实闭环成功
+
+已实现（均为控制器通用逻辑，不含设备名/函数名/地址白名单）：
+
+- Python PoC 的权威计划加载：JSON 解析失败且源码含 `build_plan` 时，用
+  importlib 加载 PoC 文件取 `build_plan()`，走同一 `validate_plan`；
+- 跨调用者栈容量：`call_arguments` 折叠 `register_offset($sp)+常量`；destination
+  为 `caller_argument` 且 callee 恰有一个直接调用者时回溯一层，在调用者帧算
+  容量并报告 `via_caller`；prologue 支持 `lui/ori($zero)` 常量 + `subu` 累加帧；
+- XML 元素名异常字段：元素名 ≥128 字节作为 `xml element name` 异常字段，父元素
+  作为中性种子；
+- nomination lock：结论被 marker gate 拒绝时释放 `nomination_locked` /
+  `conclusion_pending`；
+- registration recovery 与 handler coverage 互锁：`_registration_recovery_gate`
+  放行 handler coverage 明确要求的 `function_calls`；
+- runtime sink probe：localize 首轮不再对 `fatal_exit` 预探，延迟到模型
+  `function_calls` 实际看到 redirectable copy sink 且与候选有交集后再探；
+  HNAP 调用 `allow_fault_absent=True`，「已送达未崩溃」分类为 `dominating`；
+- 全局 `triage:` 配置：WSL 与 D 盘 `config.yaml` 补齐 firmae/greenhouse/firmwell
+  的 `enabled/executable/work_root`（安装配置，不入 Git）。
+
+定向测试（WSL 固定安装目录，未跑全量回归）：
+
+- `tests/test_firmware_loop.py -k "conclusion_rejected_by_handler_gate or
+  marker_gate_rejects_bypass or handler_coverage or sink_probe or runtime_sink or
+  fatal_copy or xml_element or authoritative_poc or registration_recovery or
+  deferred"`：34 passed；
+- `tests/test_firmware_arch.py -k "caller or capacity or stack_destination or
+  prologue or subu"`：7 passed。
+
+真实 run：`20261125-174230-05fbc870`，`validated_candidate`，822.701 秒，7 次模型
+调用（localize 3 / generate-tests 3 / repair 1），3 个定位轮次后 1 轮修复；
+fixed checks 1/1、replay 稳定、轮内测试 2/2、最终验证 3/3 通过。补丁点
+`0x00402324`（wrapper，植入区 `0x00431a48`，wrapper 入口 `0x00431ae4`，284 字节），容量 716 字节，候选
+SHA256 `b60ef115836f8ede5c7f6d89c4b3dd5d078685c69087a90e0bc19a9b27a181ad`。
+
+独立 `repair verify --run`：回滚 baseline、复现原漏洞、候选重部署、fixed check、
+replay 和 3/3 测试全部通过，结论 `verified`，无 cleanup warning。
+
+前三次真实 run 失败原因：`20261125-164213-34801d9f` reproduction_failed（PoC
+转录缩水）；`20261125-164845-77c38097` localization_failed（容量
+not_established）；`20261125-170912-b4c9c626` localization_failed（nomination
+lock 死锁，20 次相同结论被拒）。
+
+归档：
+
+- 团队案例 `cases/dlink/dcs-960l-a1-1.09b02/cve-2024-48168/` 已同步案例卡、
+  声明式 PoC、guard/capacity 摘要、生成测试摘要、run 摘要和独立 verify 摘要；
+- `docs/SUPPORTED_FIRMWARE.md` 更新为 9 个真实闭环；
+- `docs/DATASET_TEST_PLAN.md` 将 `21_DCS-960L` / CVE-2024-48168 标记为
+  `completed`。
+
+边界：
+
+- 结论只覆盖受控 PRoot/QEMU 中的该固件样本、`hnap_service`、MIPS32BE o32、
+  80 端口未认证 HNAP 请求 `soap:Body` 子元素元素名输入和已声明的三项测试；
+- guard 不处理 `ixmlNode_getLocalName` 返回空指针的情况（与原代码一致）；
+- 生成测试中的 independent holdout 与 regression 请求字节相同，是重复观测；
+- 跨调用者容量解析只在 callee 恰有一个直接调用者时生效；多调用者情况仍为
+  `not_established`；
+- 不证明其他 HNAP 动作、已认证路径、其他 DCS 型号或物理硬件已验证。
+## 2026-11-25 DCS-960L / CVE-2024-44589 真实闭环成功
+
+已实现：
+
+- 请求字段 input lookup 改为按数据形状识别（被调用函数接收已确认字段字面量），
+  不再依赖 `getenv` / `get_cgi` 等函数名白名单；HNAP 的
+  `ixmlGetElementValueByTag(doc, "Action")` 因此能进入来源证明；
+- `argument_flow` 的历史裁剪保留 `arguments`、`wrapper_guard_evidence`、
+  `input_lookup_sites` 和容量；账本是语义拒绝门禁的读取源，裁剪丢键会静默
+  关闭同 site wrapper 回退；
+- 修复提案把 `argument_flow` 的来源类别、容量和 guard 证据挂到选定 site，
+  并向模型说明控制器实测的触发字段长度（本例 84,600 字节）与基线长度；
+- `_crash_distinctive_requests` 支持 XML body `<tag>text</tag>` 叶子元素，
+  声明式 SOAP 请求无 method/path 时按 protocol + SOAPAction 归组；
+- runtime sink probe 对已探过的 site 不重探，且优先探模型已查过的 sink；
+- 修复 `tests.py` 复现断言失配分支的 `KeyError: 'baseline_source'`。
+
+定向验证（WSL Ubuntu 24.04 固定 venv）：
+
+- 架构集合：55 passed，1 skipped；
+- loop 受影响集合：41 passed；
+- query / gort / evidence audit / arch / registry：130 passed，1 skipped；
+- implant proposal / candidate payload：9 passed；
+- 本版本在版本号未变更时未重复全量回归。
+
+真实模型结果：
+
+- 用户批准外发 DCS 固件证据、PoC 和分析数据后执行 run
+  `20261125-151724-a6329abc`；
+- FirmAE intake + auto profile 绑定 `web/cgi-bin/hnap/hnap_service`；baseline
+  SHA256 `ae932e738c46846d5faaf010464a6bfe0a7b2f8cf9cf33bb1571f5530baef903`；
+- `GetDeviceSettings` 控制请求返回 200；`Login` SOAPAction 与 84,600 字节
+  `<Action>` 元素触发目标身份绑定 `SIGSEGV`（per-request CGI，无 PC/RA）；
+- 模型用 4 个定位轮次注册 fresh site `0x00404154`
+  （`strcpy($sp+116, ixmlGetElementValueByTag(doc, "Action"))`，
+  split-t9-jalr）。第 1 轮直接注册被控制器拒绝（site 尚无确认的
+  request-source lookup），模型补 `argument_flow` 后第 3 轮注册通过；
+  `argument_flow` 证明来源类别 direct、destination stack
+  offset 116、next stack store offset 32712、capacity 32,596 字节；
+- wrapper 只读扫描 source 最多 32,596 字节，有终止符返回 0 并保留原
+  `strcpy`，无终止符返回 1 并跳过写入；guard 自身零写内存；candidate
+  SHA256
+  `aa5febfca2cd8fdf36cc020ae4647d652e0f02a7c8f395a6771f0866d11e1d34`；
+- run 结果 `validated_candidate`（`final-verification:complete`），1092.597
+  秒，9 次模型调用，1 个修复轮；
+  fixed checks 1/1、replay 稳定、轮内测试 2/2、最终验证 3/3 通过。
+
+独立验证：
+
+- `repair verify --run` 结果 `verified`；
+- 回滚恢复 baseline SHA 并通过 fixed check；baseline 原漏洞复现
+  `reproduction_confirmed=true`（SIGSEGV，`intentional=false`）；
+- 候选重部署后 fixed check、replay 和
+  `reg-hnap-getdevicesettings`、`vuln-login-action-overflow`、
+  `indep-hnap1-root-get` 三项测试全部通过，触发请求返回 HTTP 200；
+- cleanup 完成，无 warning。
+
+归档：
+
+- 团队案例 `cases/dlink/dcs-960l-a1-1.09b02/cve-2024-44589/` 已同步案例卡、
+  声明式 PoC、guard/capacity 摘要、生成测试摘要、run 摘要和独立 verify 摘要；
+- `docs/SUPPORTED_FIRMWARE.md` 更新为 8 个真实闭环；
+- `docs/DATASET_TEST_PLAN.md` 将 `21_DCS-960L` / CVE-2024-44589 标记为
+  `completed`，下一个目标为同固件的 CVE-2024-48168。
+
+边界：
+
+- 结论只覆盖受控 PRoot/QEMU 中的该固件样本、`hnap_service`、MIPS32BE o32、
+  80 端口未认证 HNAP `Login` 请求 `<Action>` 输入和已声明的三项测试；
+- 不证明其他 HNAP 动作、已认证路径、CVE-2024-48168、其他 DCS 型号或物理
+  硬件已验证；
+- 同一 run 中 runtime sink probe 探测了 6 个分发器区域 sink：`0x00402324`
+  `strcpy` inconclusive，五个 `snprintf` 为 `path_relevant_non_dominating`，
+  均未指向真实位点；本例定位依赖请求来源与静态容量，不依赖 sink probe。
+  随后的 patch-site probe 在 `0x00404154` 上 marker 命中（`outcome=hit`），
+  证实该位点在触发路径上。
+
+## 2026-11-18 DCS-5020L / CVE-2019-10999 真实闭环成功
+
+已实现：
+
+- stack destination capacity 从整个剩余 frame 收敛到 destination 与下一个更高栈
+  保存槽之间的边界；`call_arguments()` 直接携带该 capacity；
+- `FirmwareWorkflow.event()` 支持结构化详情，不再把 `context_collected` 误当
+  位置参数；
+- generic daemon 每次 `start_target()` 都关闭旧 isolated HTTP tunnel、删除
+  `http.sock` 并重建，restart / replace 后不再复用旧 target transport。
+
+定向验证：
+
+- WSL Ubuntu 24.04 固定 venv 架构集合：6 passed；
+- workflow 受影响集合：2 passed；
+- generic daemon restart / rebuild tunnel：1 passed；
+- `py_compile` 和 `git diff --check` 通过；
+- 本版本在版本号未变更时未重复全量回归。
+
+真实模型结果：
+
+- 用户批准外发 DCS 固件证据、PoC 和分析数据后执行 run
+  `20261118-212916-c82bbbec`；
+- FirmAE intake + auto profile 绑定 `bin/alphapd`；baseline SHA256
+  `3c989fb67804e02e72de358d90b7604dad38b5b83f9790494907606cb27ca81e`；
+- 认证 `GET /wireless.htm` 控制请求返回 200；认证
+  `GET /wireless.htm?WEPEncryption=<64 A>` 在渲染回调触发目标身份绑定
+  `SIGSEGV`；
+- 模型经过 9 个定位轮次后注册 fresh site `0x00444538`
+  （`strcpy(sp+24, WEPEncryption)`，split-t9-jalr，redirect `0x00444540`）；evidence
+  `e52/e51/e54` 证明 destination stack offset 24、next stack store offset 40、
+  capacity 16 字节；
+- wrapper 只读扫描 source 前 16 字节，有终止符返回 0 并保留原 `strcpy`，无终止符
+  返回非 0 并跳过写入；guard 自身零写内存；candidate SHA256
+  `4be6bf1a4092f87bfc35d502057045f713f7e8f54c911e669f42195349fe1804`；
+- run 结果 `validated_candidate`（`final-verification:complete`），464.133 秒，
+  12 次模型调用，1 个修复轮；
+  fixed checks 1/1、replay 稳定、轮内测试 2/2 通过。
+
+独立验证：
+
+- `repair verify --run` 结果 `verified`；
+- 回滚恢复 baseline SHA 并通过 fixed check；baseline 原漏洞复现
+  `reproduction_confirmed=true`；
+- 候选重部署后 fixed check、replay 和
+  `reg-wireless-page-loads`、`vuln-wepencryption-overflow`、
+  `indep-short-wep-value` 三项测试全部通过；
+- cleanup 完成，无 warning；run 结束后无遗留 DCS / QEMU / proot / generic daemon
+  进程。
+
+归档：
+
+- 团队案例 `cases/dlink/dcs-5020l-a1-1.15b12/cve-2019-10999/` 已同步案例卡、PoC
+  契约、guard/capacity 摘要、生成测试摘要、run 摘要和独立 verify 摘要；
+- `docs/SUPPORTED_FIRMWARE.md` 更新为 7 个真实闭环；
+- `docs/DATASET_TEST_PLAN.md` 将 `15_DCS-5020L` / CVE-2019-10999 标记为
+  `completed`。
+
+边界：
+
+- 结论只覆盖受控 PRoot/QEMU 中的该固件样本、`bin/alphapd`、MIPS32LE o32、80 端口
+  认证 GET `WEPEncryption` 查询参数输入和声明的 3 项独立测试；
+- 不证明 shellcode / 返回地址利用、HTTPS、其他 DCS 型号、其他固件版本或物理硬件
+  可用；
+- wrapper 只守卫已证明的 `0x00444538` 复制点，不声明 alphapd 其他复制点已加固。
+
+归档核对（2026-11-24）：
+
+- WSL `Ubuntu-24.04` 入口可用；此前“无发行版”是沙箱内调用被拦截造成的误判，
+  提权调用后正常；
+- 逐项复核真实 run 的 `final/report.json`、`rounds/001/proposal.json`、
+  `patch-record.json`、`final-verify/rollback` 与 `final-verify/redeploy`：site
+  `4474168` / `0x00444538`、redirect `0x00444540`、implant `0x004f00c0` / 296 字节、
+  candidate SHA、464.133 秒、12 次模型调用与归档一致；
+- 修正了首轮归档中的两处错误：PoC 是认证 GET 查询参数（64 字节 `A`），不是
+  `POST /setform/setSystemWireless` 的 2040 字节表单写入；site 十进制应为
+  `4474168`。案例卡、PoC、模板和全部引用该 CVE 的文档已同步修正；
+- run 结束后无遗留 `qemu` / `proot` / `generic_daemon` / `alphapd` 进程。
+
+## 2026-11-18 DCS ELF 分析热点与手动中断 run 审计
+
+两次 run `20261118-145143-9a6733e2`、`20261118-151717-71176b8b` 均为用户手动
+停止的中断任务，不能作为成功或最终失败结论。中断前的热点定位显示：
+
+- 旧 `ElfAnalysis.load_segments()` 每次 `bytes_at()` / `read_word()` 都重新执行
+  `elf.iter_segments()`；pyelftools 重建 `PT_DYNAMIC` segment 时又会反复解析
+  dynamic section。cProfile 记录约 81 万次 byte/read 调用，真实 DCS ELF 上仅第一层
+  candidate 构建即占用约 75 秒 CPU；
+- `_split_redirect_blocker()` 对约 1.1 万个 branch targets 逐候选排序，额外消耗数秒；
+- 固定安装目录仍是旧代码。若从 `/tmp/profile_build.py` 直接执行，editable
+  安装会加载固定目录旧代码；只有显式 `PYTHONPATH=/mnt/d/IoT` 才加载当前源码。
+  此前 75 秒与 0.25 秒两个相互矛盾的结论即来自该路径差异。
+
+本轮修复：
+
+- `ElfAnalysis` 缓存 pyelftools segment 对象与归一化后的 `PT_LOAD` 映射；
+- `_gp_value()` 的 `PT_DYNAMIC` 兜底遍历复用同一 segment 缓存；
+- `_split_redirect_blocker()` 改为 `{jalr, jalr+4, jalr-4}` 的 set membership；
+- 删除迁移过程中误留下的第一个 `indirect_call_at()` 死定义，保留包含
+  `preserved_delay_hex` / `replayed_delay_hex` / `replayed_gap_hex` 的完整实现。
+
+当前源码验证：
+
+- 真实 DCS `alphapd` SHA256
+  `3c989fb67804e02e72de358d90b7604dad38b5b83f9790494907606cb27ca81e`；
+- WSL 当前源码执行第一层 candidate 构建：`0.60s`，CPU `85%`；
+- cProfile 复测：`1.569s`，剩余主体为一次性 indirect-call 扫描和约 79 万次
+  `read_word`，无重复 dynamic section 解析热点；
+- candidate SHA256 保持
+  `6f20e8bd72b93a7997acb81d9728ab4775f89589be5158331216963a562af945`；
+- WSL 定向架构与植入集合：**103 passed, 1 skipped**。Windows 同集合中 7 个
+  失败为本机缺少 `clang` 的既有工具链用例，不能作为产品回归结论；
+- `py_compile` 与 `git diff --check` 通过。
+
+部署与验证：
+
+- 最终包 SHA256
+  `5b96ee8b5a736190719babc9be0396dde6971a385dc9edd8f10c1f81fb6357b0`；
+- 已按固定路径部署到 `/home/lumu/tools/project-vuln-repair/`，旧程序备份到
+  `/home/lumu/tools/project-vuln-repair-backup-20261118-current/`；
+- `pip install -e '.[dev]'`、`pip check`、版本 `0.3.3` 与模块加载路径检查通过；
+- 本部署版本唯一一次部署后全量回归：**1251 passed, 3 skipped**。26 个 warning
+  均为 pytest 清理临时 rootfs 时的 `Directory not empty` 噪声，未造成测试失败；
+- `repair doctor --config .../case.generated.yaml` 返回 `ready`，确认加载固定
+  安装路径的 0.3.3、`native-proot-mips32le`、协议与 API key 均有效。
+
+真实 GLM-5.3 结果：
+
+- 用户明确批准外发 DCS 固件证据、PoC 与分析数据后，run
+  `20261118-171857-be237471` 完整执行 **295.805 秒**、16 次模型调用；
+- PoC 分析、baseline 触发 SIGSEGV、fresh site 注册和三个候选位点的三层
+  runtime probe 均完成；
+- `0x004286c0`、`0x00429694`、`0x00421c74` 三层候选的控制请求均为 200，
+  无执行失败步骤；marker 均缺失，触发请求仍保持 SIGSEGV，因此三个位点均归为
+  `not_observed`，证明它们不在本次崩溃前的实际执行路径上；
+- 第 14 轮模型自行输出 `localization_failed`，说明缺少 crash PC/debug context
+  与确认污点链；第 15 轮最终提名又重复已被拒绝的 `0x00421c74`，控制器按
+  `previously_semantically_rejected_site` 终止；
+- 最终状态 `localization_failed`，未进入生成测试或修复轮次，不能执行独立
+  candidate verify，也不能声称修复成功；
+- run 结束后未残留 `repair run`、QEMU、proot 或 generic daemon 进程。
+
+## 2026-11-17 DCS 定位循环与通用 daemon 取证修复
+
+真实失败输入：
+
+- DCS-5020L A1 1.15b12 / CVE-2019-10999 baseline 可复现：触发请求后目标
+  SIGSEGV，`fault_confirmed`；
+- run `20261117-210806-f2965b26` 中生成案例把 patch-site probe 预算写成 2，
+  `0x00421c74` 只得到 `probe_limit_reached` synthetic 记录；
+- 将案例预算临时调为 3 后，run `20261117-212606-46c58cee` 证明
+  `0x004286c0` 与 `0x00421c74` 是真实 `not_observed`，随后模型又重复提名
+  `0x004286c0`，最终 `localization_failed`。
+
+本轮修复：
+
+- generic daemon 的 CPU fault log 与 gdbstub 默认关闭；正常 repair session
+  保持轻量运行，取证必须由显式诊断配置启用；
+- gdbstub 启动握手改为主动发送 `?` 并等待初始 stop，不再等待 QEMU 不会主动
+  发出的 greeting；
+- gdb 寄存器按目标架构端序解码，`mips32le` 不再被误读为大端；
+- readiness 不再用“gdb 模式即视为已监听”的临时逻辑，必须看到 namespace
+  TCP LISTEN，并继续执行 HTTP readiness 探测；
+- 同一个已被 runtime/语义拒绝的精确位点第二次提名时，定位阶段立即以
+  `repeated_rejected_patch_site` 终止，报告列出累计拒绝地址，不再继续消耗
+  模型预算；
+- supervisor 停止时同时关闭 gdb socket，避免诊断连接跨 restart 泄漏；
+- `unshare` 参数构造固定包含 user/net/pid/mount namespace；gdbstub 与目标
+  同处隔离网络，不需要取消网络隔离，消除原先按下标删参数的脆弱逻辑；
+- 真实 run 暴露 DCS ELF 符号/重定位映射在每个候选调用点重复重扫，导致本地
+  static inventory 长时间高 CPU；已为两个映射建立分析实例级缓存，并在
+  `tests/test_firmware_arch.py` 增加回归。
+
+定向验证：
+
+- Windows 本机：auto profile/generic daemon/rehost launcher/rejected nomination
+  相关集合 **24 passed, 2 skipped**；两个 skip 为 Windows 缺 POSIX 能力；
+- `py_compile` 与 scoped `git diff --check` 通过。
+
+仍未验证：
+
+- gdbstub 诊断 replay 尚未在真实 DCS 崩溃上取得 PC/RA 现场，不能声称
+  crash-context 能力已闭环；
+- 本轮修复后未调用真实 GLM-5.3，未执行 DCS `repair run`，未运行全量回归；
+- 正式 0.3.3 ZIP 尚未因本轮代码变化重新打包部署。
 
 ## 当前范围
 
 0.3.2 收录 0.3.1 之后围绕 DIR-825 B1 2.09EU / CVE-2025-10666 的状态崩溃恢复、调用证据、启发式定位和真实修复闭环，并在发布收尾阶段加入 FirmAE → Greenhouse → Firmwell 的受控 rehost 选择链。原始 run 报告保留当时开发构建的版本字段；发布文档和当前包统一使用 0.3.2。
 
 当前已完成真实端到端修复的固件/CVE 组合见 [docs/SUPPORTED_FIRMWARE.md](docs/SUPPORTED_FIRMWARE.md)。
+
+## 2026-11-17 DCS 部署身份复审后的探针语义修正
+
+最新真实 run 的部署身份链已经通过：patch-site probe 不再出现模糊 target hash
+mismatch。后续定位失败暴露出另一层分类缺陷：候选阶段 fatal probe 因
+`execute_steps` 不允许确认崩溃，被写成 `failed / target_exited`；controller 再把
+marker 缺失归类为 `not_observed`，导致两个候选被提前退役，第三个候选又被默认
+2 次探针预算拦截。
+
+已实现修正：
+
+- candidate 阶段默认仍禁止意外崩溃；诊断 probe 显式允许 `fatal_exit`，并要求
+  PID、SHA、非 intentional 和致命信号归属一致；
+- `fault_confirmed` 在所有多步 HTTP probe 中都视为成功步骤；
+- 只有 confirmed trigger 加 control OK 且 marker 缺失才记录 `not_observed`，
+  否则记录 `scenario_trigger_not_confirmed`，不退役候选；
+- patch-site probe 默认预算从 2 调整为 3；
+- runtime miss 后保留查询预算和 `runtime_feedback`，不再立即强制 registration-only；
+- localization 每轮模型输出写入最终 `report.rounds`；
+- 重复最终提名失败分类携带真实 stage category，不再统一误写为 marker-handler
+  coverage。
+
+已验证：
+
+- `tests/test_firmware_http_multi_step.py`：**15 passed**；
+- `tests/test_firmware_deployment_verification.py`：**7 passed**；
+- WSL `tests/test_firmware_loop.py` 首跑：**292 passed, 4 failed**；失败全是旧
+  proposal/prompt fixture 与新 probe fail-fast 合同不兼容，不是产品断言错误。
+  改用 `_disable_runtime_hit_gate` 保持用例聚焦原合同后，这 4 个用例
+  **4 passed, 292 deselected**；
+- WSL `tests/test_firmware_http_multi_step.py` +
+  `tests/test_firmware_deployment_verification.py`：**22 passed**；
+- WSL `pip check`、版本 `0.3.3` 和实际模块加载路径检查通过；
+- `py_compile` 与 scoped `git diff --check` 通过。
+
+部署包最终 SHA256 以
+`dist/project-vuln-repair-0.3.3.zip.sha256` 为准；已部署到
+`/home/lumu/tools/project-vuln-repair/` 并保持固定路径。尚未验证：修正后未
+重新调用真实 GLM-5.3，未执行真实 DCS run；下文旧真实 run 证据只对应当时包
+版本，不代表本次修正后的端到端结果。
+
+## 2026-11-13 DAP-1620 / CVE-2025-2620 真实闭环与 0.3.3 发布审计
+
+真实修复闭环已完成：
+
+- run `20261113-192239-03921eec` 状态 `validated_candidate`，351.355 秒，12 次模型调用，
+  1 轮修复；
+- 修复目标是 DAP-1620 `sbin/lighttpd` 加载的 `lib/mod_graph_auth.so`，位点
+  `0x00002364`；
+- baseline SHA256
+  `5756631204cd150c6962316a9df603bdf4530dba374300c77e0fc58ca2af8ffb`；
+- candidate SHA256
+  `8b0718acbe0e2e28a174ff8ca540827dce3cfa79de393714c1fd138152894962`；
+- 独立 `repair verify --run` 完成 rollback、baseline 复现、candidate 重部署、fixed
+  check、replay 和 3/3 测试，结论 `verified`；
+- 团队案例已归档到 `cases/dlink/dap-1620-a1-1.03b08/cve-2025-2620/`。
+
+0.3.3 回归收敛与部署审计：
+
+- 第一轮修复后重新打包并部署到固定安装路径；`pip install -e '.[dev]'`、
+  `pip check`、版本 `0.3.3` 和模块加载路径检查通过。
+- 该部署包执行一次全量回归，结果 **1213 passed, 3 skipped, 1 failed**。唯一失败
+  `test_invalid_optional_batch_still_reaches_independent_evaluation` 最终仍得到
+  `validated_candidate`，但多消耗一轮；不是模型或固件运行失败。
+- 失败根因已确认：项目自带的 `make check` 在源文件 mtime 轻微超前时重编
+  `app`，且没有继承控制器的 ASan `CFLAGS/CXXFLAGS/LDFLAGS`，把已构建的 ASan
+  产物替换成普通产物。生成测试绑定层正确拒绝该替换，旧流程把问题延迟到
+  `generated_test_failed` 并触发第二轮修复。
+- 修复内容：
+  - compact length recovery 失败后保留 compact payload；违反恢复合同的显式
+    `localization_failed` 按 localization conclusion 合同错误处理，不再落入
+    no-progress 循环；
+  - `run_existing()` 继承与构建一致的 sanitizer flags，并在每个项目测试后校验
+    build artifacts；任何替换立即归类 `integrity_failed`；
+  - 生成测试消费同一轮 build artifacts，绑定层对哈希一致的产物复用构建期 ELF
+    证据，不再重复解析引入第二失败面；
+  - hash mismatch、fresh execution 和非 ASan runtime 门禁保持不变。
+- 修复后验证：
+  - `tests/test_firmware_loop.py` — **290 passed**；
+  - 架构、植入、修复模板、诊断查询与 GO-RT 相关集合 —
+    **163 passed, 2 skipped**；
+  - `tests/test_binding.py` 与 `tests/test_linux_integration.py` —
+    **76 passed**；
+  - `py_compile` 与 `git diff --check` 通过。
+- 第一次最终包复测暴露 6 个测试替身兼容失败：fake build 可不返回 `artifacts`，
+  fake execute 保持四参数调用合同。产品已改为仅在真实 build 账本存在时传入账本，
+  并用 `env CFLAGS/CXXFLAGS/LDFLAGS` 前缀保持项目测试的 ASan 环境；
+  10 个关键复现用例与受影响四文件集合 **190 passed**。
+- 代码冻结候选包 SHA256
+  `4b3ee7e3926f159652799ba724a09b5d5f41ba268f662aa6b7825f135647a097`
+  部署到固定路径后，部署校验与最终全量回归通过：
+  **1216 passed, 3 skipped**。3 个 skip 为环境能力缺失，不是失败。
+
+已定位并修复的发布阻断：
+
+- `redirect_words` 在非 PIC 分支也执行 PIC branch-range 检查，导致绝对 redirect
+  误报 `position-independent redirect leaves branch range`；范围检查已移入 PIC 分支。
+- structured effect 分支少追加一个 `branch_tables` 条目，使 `zip` 截断为空，
+  `build_candidate` 返回空 implants；已补齐，synthetic direct-JAL/split-JALR
+  定向测试恢复通过。
+- canonical PIC wrapper 需要重放被 redirect 窗口取代的 delay；split-JALR 保留原 delay，
+  不应重放。`_wrapper_source` 现按 call sequence 区分两条合同。
+- controller 没有 recovered handler/eligible calls 时不再用
+  `marker_handler_coverage_required` 阻断 fresh site 注册；后续仍保留 fresh
+  registration、semantic gate 和 runtime verification。
+- proposal runtime-probe 摘要对缺失 probe 不再访问 `None.get`；patch-site plan 缺失时
+  显式归类为 preparation failure，不再抛 `AttributeError`。
+
+当前状态：
+
+- 0.3.3 程序代码和测试冻结。随后仅更新本验证文档并重新生成团队 ZIP；程序代码、
+  测试和已执行的全量回归对象保持不变。最终分发 checksum 以
+  `dist/project-vuln-repair-0.3.3.zip.sha256` 为准。
+
+## 2026-11-13 DAP-1620 DSO 位置无关植入修复
+
+问题：
+
+- CVE-2025-2620 的 runtime sink probe 修改 `lib/mod_graph_auth.so` 后，目标在 HTTP readiness 前退出。受控 strace 显示 `open("/lib/mod_graph_auth.so")` 后立即 SIGSEGV。
+- 该 DSO 是 ELF32 MIPS LE / `ET_DYN`，运行时加载基址约为 `0x2b819000`。早期候选按静态 ELF vaddr 安放 wrapper，并用绝对 JAL / LUI+ORI 跳转；启动期调用 `0x19d0` 时跳到未重定位地址，因此 SIGSEGV。
+- 先前把 `e_phoff` 移到追加段、合成 `PT_PHDR`，或原地复用 `PT_REGINFO`，只处理了 loader 读取 header 表的位置问题；这些方案没有解决 `ET_DYN` 中绝对跳转依赖最终加载基址的问题，已被真实 loader 行为证伪。
+
+修复：
+
+- dynamic MIPS ELF（`ET_DYN`）改用位置无关植入：wrapper 安放在 first RX LOAD 后的虚拟地址空洞，策略为 `dynamic_first_load_tail`；扩展该 LOAD 的 `p_filesz` 和 `p_memsz` 覆盖新代码。
+- `ET_DYN` 的调用点 redirect 和 wrapper 内部调用 `repair_entry` 都使用 PC-relative `BAL`，不再依赖运行时重定位后的绝对地址；植入编译采用 PIC，并支持 `R_MIPS_PC16` relocation。
+- canonical `ET_DYN` 序列只替换前 8 字节 `lw $t9` / NOP 为 `BAL` / NOP，保留原 `jalr` 语义所需的 delay 作为 wrapper 决定放行原 sink 前的重放指令；skip 分支先恢复 `$v0/$v1` 再释放 wrapper 栈，避免读取已释放栈槽。
+- PIC delay replay 拒绝改写 `$v0/$v1`、`$t9`、`$ra`、`$gp` 或 `$sp` 的不安全指令，保证诊断返回值和调用状态不被重放污染。
+- 静态 `ET_EXEC` 目标保留原有迁移 program-header table 能力，避免破坏已支持的静态无 padding ELF。
+
+定向验证：
+
+- 结构测试覆盖静态 ET_EXEC fallback、DSO first-RX-LOAD-tail placement、canonical/split-call PC-relative redirect、delay replay 和 PIC wrapper 编译链路；runtime probe 分流相关检查覆盖 HNAP fatal、简单 GET fatal、协议能力选择、gate 重置和原始 localhost readiness。最终定向集合 **10 passed**；canonical 收口后最新定向集合 **6 passed**。
+- 使用真实 DAP `0xe94` canonical `strcpy` 调用静态构建 PIC 候选：redirect 为 `350b110400000000`，自动改写 original GOT offset 为 `0x80f0`，placement 为 `dynamic_first_load_tail`。
+- 部署后一次真实 run 曾从 `infrastructure_failed` 推进到 `localization_failed`：PIC probe 候选全部完成构建与回滚，没有再出现植入加载崩溃。该 run 暴露 fatal probe 分类缺陷——候选仍触发 SIGSEGV 的有效观测被误写成 inconclusive；已改为 `path_relevant_non_dominating`，并保留 completed 状态。canonical 收口和分类修复后定向集合 **9 passed**；这两个真实 run 都不是 `validated_candidate`。
+- 第三次真实 run 证明分类修复生效：`0x00000e94` 与 `0x00001c94` 均为 `path_relevant_non_dominating`，`0x000019d0` / `0x00002364` 仍是无决定性 runtime 观测。定位死锁源于控制器同时要求“必须注册”和“先完成 handler sweep”；已增加受限 evidence-bound 注册路径：exact site 必须来自 `indirect_calls`、具有 established destination capacity 的 `argument_flow`，且未被语义拒绝或 runtime 排除。正反定向测试后集合 **10 passed**；仍未得到 `validated_candidate`。
+- 第四次真实 run 进一步验证 evidence-bound 注册成功：模型注册 `0x00002364` 并生成 diagnostic patch-site probe；随后在简单 GET plan 为 null protocol 时 `_execute_patch_probe_plan` 读取 `plan["protocol"]` 触发 `KeyError`。已改为 `plan.get("protocol")` 并新增定向测试，最终相关集合 **11 passed**。
+- 使用真实 DAP-1620 `mod_graph_auth.so` 构建 `0x19d0` readiness-gated probe candidate。
+- 受控替换真实 rootfs 副本中的 DSO 后，`sbin/lighttpd` 正常加载并达到 HTTP ready；readiness gate 文件 ready 后存在。受控停止无孤儿进程。该验证没有调用模型，也没有修改正式案例结果。
+- `py_compile` 与 scoped `git diff --check` 通过。
+
+边界：
+
+- 本节只证明 DSO 位置无关植入和受控加载验证；尚未用最终 PIC 候选执行新的真实 CVE-2025-2620 `repair run`，未执行全量回归。
+
+## 2026-11-12 MIPS32LE 后端与自动接入验证
+
+已实现：
+
+- `mips32le` 加入封闭架构注册表，与 MIPS32BE 共享分析语义并显式区分 ELF 端序、指令解码、direct JAL / canonical JALR / split JALR 重定向、trampoline word 序列、implant 改写和验证链路。
+- `compile_repair_object()` 按注册 backend 选择 `mipsel-linux-gnu` / `-EL` 编译目标；repair object 与目标 ELF 端序不匹配时拒绝。`build_candidate()` 从目标 ELF ident 选择端序。
+- 注册 `native-proot-mips32le` 权威 runtime；loader 同时支持 ELF32 MIPS BE/LE，generic supervisor 按架构选择 `qemu-mips` / `qemu-mipsel`。
+- 自动 profile 支持 `mips32le`。lighttpd 候选使用私有 `/tmp/lighttpd.conf` 受控最小配置，显式 `server.event-handler = "select"`，不执行厂商 init。
+- `repair rehost` 的后端/intake 普通异常会写入 attempt 并继续级联；准备和 doctor 异常也会更新最终 `auto-rehost-workflow.json`。
+- generic daemon readiness 改为直连 127.0.0.1 的原始 HTTP status 探测 + namespace TCP LISTEN 表检查，避免 Python proxy/urllib 行为和 PRoot/QEMU 下监听 fd 归属不稳定造成误判。
+- 定位与修复提示按当前架构 backend 动态描述端序和 clang target/flags；MIPS32LE 不再接收 `mips-linux-gnu -EB` 合同。
+
+定向验证：
+
+- Ubuntu 24.04 WSL 开发环境（`/mnt/d/IoT` 源码 + 固定安装 `.venv`，仅用于开发定位，不称为部署测试）：
+  - `tests/test_firmware_auto_profile.py tests/test_arch_registry.py tests/test_firmware_triage_firmwell.py tests/test_firmware_runtime_capabilities.py tests/test_firmware_doctor_capabilities.py tests/test_firmware_implant.py` — **107 passed**；
+  - `tests/test_firmware_implant.py::test_mips32le_candidate_redirect_and_runtime` 使用真实 clang/lld 与 `qemu-mipsel`：原始合成 LE ELF 在目标调用处 SIGSEGV，两个 call-site 植入 bounded leaf 后进程正常退出码 43。
+  - 最终定向集合（auto profile、架构注册、异常报告、CLI、runtime、doctor、implant）— **123 passed**。
+- 真实 DAP-1620 A1 1.03b08 / Greenhouse run `triage-20261112-195052-4843`：
+  - intake 状态 `intake_ready`；
+  - 目标 `sbin/lighttpd`，SHA256 `071cf4d4a374055e225cfa42cc3f6d4673314ff54634aa2d854215d390c2f44c`；
+  - ELF32 little-endian MIPS/o32，架构 `mips32le`；
+  - auto profile 状态 `verified`，生成 `case.generated.yaml`；
+  - `repair doctor` 返回 `ready`，runtime `native-proot-mips32le`，工具链和 API key 均可用。
+
+边界：
+
+- 2026-11-12 后续已完成手动 PoC boundary、真实 GLM 修复 run 与失败分析，见下一节。该节中的 doctor ready 不是修复成功证明。
+- 未运行全量回归；本节验证来自开发源码和既有 Greenhouse triage 产物。
+
+## 2026-11-12 DAP-1620 / CVE-2025-2621 真实链路失败分析
+
+已执行：
+
+- 手动 declarative PoC baseline：`uid` 长度 1–64 返回 HTTP 401 且目标存活；长度 80 触发 target Bus error；长度 104 及以上触发 target SIGSEGV；重启与 fixed check 均通过。
+- 用户批准后执行一次真实 GLM-5.3 `repair run`，run `20261112-225719-4d942c68` 走完 PoC 分析、复现、定位、测试生成与 5 轮修复尝试，最终 **未生成 `validated_candidate`**，报告状态为 `integrity_failed`。
+- 失败主因不是模型网络中断：最小 wrapper 也在植入阶段报 `No executable padding for all implants`；随后 relocalize 重复提交已被语义拒绝的 `0x00412814`，无效定位又被下一轮 `propose` 误报为完整性错误。
+
+已修复并部署：
+
+- 无空闲 `PT_NULL` 的 ELF 支持复制并扩展 program header table，再追加 RX `PT_LOAD`；追加区按首个 LOAD 基址与 `e_phoff` 保持 `AT_PHDR` 一致，避免 QEMU/uClibc loader 读取未映射地址。
+- `request_source_dataflow("uid")` 支持有界协议别名，优先查找 `?uid=`、`&uid=`、`uid=`，并允许解析非 4 字节对齐的字段字面量；真实 DAP ELF 可恢复 `check_dws_cookie` 引用与内部 sink 列表。
+- relocalize 失败后不再带着无效定位进入下一轮 proposal；重复语义拒绝位点会记录结构化 `site_already_semantically_rejected` 类别，终态归类为 `localization_failed` 而非 `integrity_failed`。
+
+定向验证：
+
+- 真实 DAP `sbin/lighttpd` 布局确认：2 个 PT_LOAD 后无可执行 padding、6 个 PHDR 无空闲 `PT_NULL`。
+- 使用真实 DAP ELF 生成“仅追加 PHDR/RX LOAD、不改调用点”的对照候选，`qemu-mipsel` 加载目标 rootfs 中的 uClibc 后正常执行 `lighttpd -h` 并输出 493 字节帮助文本；这证明新增布局可被动态加载器解析。
+- 定向测试 5 passed：原有 request-source 区分、非对齐协议别名、MIPS32LE 候选真实 QEMU 差分、无 padding PHDR 扩展、rejected-site 结论审计；`py_compile` 与 `git diff --check` 通过。
+- 修复包已部署到固定安装路径并通过 `pip install -e '.[dev]'`、`pip check`、版本/模块路径检查；DAP generated case 的 `repair doctor` 返回 `ready`。未重复全量回归。
+
+仍未验证：
+
+- 2026-11-13 已运行一次新的真实 GLM 修复，但在 baseline fixed checks 前置门禁失败，尚未进入定位/修复；见下一节。
+
+## 2026-11-13 DAP-1620 复测暴露的 supervisor 生命周期缺陷
+
+已执行：
+
+- 用户批准后运行真实 GLM run `20261113-001508-39cf16c0`。PoC 分析完成，104 字节 `uid` 触发 SIGSEGV 复现成功，短请求前后均返回完整响应。
+- run 在 `baseline-fixed-checks` 终止，状态 `baseline_checks_failed`。该检查实际返回 HTTP 404 且响应完整，本身符合案例配置；失败来自同一观察窗口内的 target exit 记录。
+
+根因：
+
+- `GenericDaemonSupervisor` 以 `start_new_session=True` 启动 PRoot/QEMU 进程组，但 `stop_target()` 原来只 terminate/kill PRoot 父进程，QEMU 子进程可能留在同一 namespace 并继续占用端口；后续 baseline 重启连续秒退。
+- `stop_target()` 的 exit 记录路径存在非重入锁嵌套：外层持有 `exit_lock` 后调用 `_record_exit()`，内层再次获取同一 `Lock`，某些 target-start-failure 路径会死锁。
+
+已修复并部署：
+
+- `stop_target()` 改为对独立进程组执行 TERM、等待父进程、再对残留组 KILL，确保 PRoot 和 QEMU 子进程一起退出。
+- exit 去重与写入统一收进 `_record_exit()` 的同一把锁，外层不再嵌套加锁；`target-exits.jsonl` 不存在时按空账本处理。
+- 修复包已部署到固定路径，`pip check`、版本/模块路径和 DAP doctor 均通过。
+
+定向验证：
+
+- 新增/相关测试 3 passed：进程组 TERM→KILL 顺序与 exit 记录、QEMU target signal 恢复、长路径 AF_UNIX staging。
+- 部署后无模型真实 boot-trial：0.651 秒达到 `booted`，HTTP 404 响应完整；受控停止记录 target exit code 0 且 `intentional=true`，检查后没有新增 PRoot/QEMU 孤儿进程。
+- `py_compile` 与 `git diff --check` 通过。
+- 未运行全量回归，未再次调用模型，也未生成 `validated_candidate`。
+
+## 2026-11-13 DAP-1620 / CVE-2025-2621 真实闭环成功
+
+已执行：
+
+- 修复第二次真实 run 暴露的三个确定性问题：
+  - 固件系统提示硬编码 `MIPS32 big-endian`，与 DAP-1620 的 little-endian 用户消息冲突；
+  - relocalize 隐藏旧补丁上下文时没有携带 `rejected_sites`，但查询历史仍充满旧 `strcpy` 证据，模型最终重复注册 `0x00412814`；
+  - MIPS32LE split-JALR wrapper 把原始小端 gap 字节串当 word 数值，重放指令被反转成非法指令，造成短输入也 SIGILL。
+- 修复后 `relocalize` prompt 始终携带已拒绝地址和 fresh-site 规则；重复注册先变成不消耗查询预算的结构化 query feedback，不再进入 final conclusion validator 后终止整个 run。C wrapper 与结构化 split replay 均按目标字节序解码。
+- 重新打包并部署到 Ubuntu 固定安装路径 `$HOME/tools/project-vuln-repair`；ZIP 校验、`pip check`、版本/模块路径和 DAP doctor 均通过。
+- 用户已批准真实模型外发后执行 run `20261113-021732-6494d4c1`。
+
+定向验证：
+
+- 新增/相关定向测试 9 passed：request-source 2 项、wrapper/relocalize 关键路径 3 项、系统提示、MIPS32LE replay 端序、安全反馈与重复注册 gate。
+- `py_compile` 与 `git diff --check` 通过。
+- 使用失败 run 的真实第 6 轮 split-JALR proposal 重建候选：修复后 implant 入口 replay 字节为 `70a0a52478a0c624`，与原始 ELF gap 完全一致；旧版为反转后的 `24a5a07024c6a078`。
+- 未重复全量回归。
+
+真实结果：
+
+- run `20261113-021732-6494d4c1` 状态 `validated_candidate`，stage `final-verification:complete`，耗时 280.829 秒，12 次模型调用，1 轮修复。
+- baseline target SHA256 `071cf4d4a374055e225cfa42cc3f6d467331f9ff54634aa2d854215d390c2f44c`；candidate SHA256 `bb0447b1cc2eda4cff2a9f0dc3d517cfb72d6934ea7c3cdb97b68ba342c7a823`。
+- 修复位点 `0x00412814`，`check_dws_cookie` 的 canonical indirect `strcpy`。wrapper 只读扫描 source 最多 88 字节；短 `uid` 放行原调用，超长 `uid` 跳过写入。
+- 轮内验证：fixed checks 1/1，replay stable，生成测试 2/2 通过。
+- 独立 `repair verify --run`：回滚字节、回滚后 fixed checks、baseline 复现、baseline 重启检查、candidate 重部署和 candidate verification 全部通过，结论 `verified`，无 cleanup warning；独立验证 3/3 测试通过。
+- 团队案例已归档到 `cases/dlink/dap-1620-a1-1.03b08/cve-2025-2621/`，并同步 `docs/SUPPORTED_FIRMWARE.md` 与数据集清单。
+
+边界：
+
+- 本结论只覆盖 DAP-1620 A1 1.03b08 的 `sbin/lighttpd`、80 端口 ASCII GET、声明 `uid` 输入和 `native-proot-mips32le` 受控环境。
+- 不证明 DAP-1620 的 lighttpd 模块 CVE-2025-2620、HTTPS、其他地区固件、物理硬件或官方升级流程可用。
 
 ## 修复规划升级 Phase 7A：fatal-exit 最小线上闭环
 
@@ -789,8 +1591,15 @@ WSL 部署补充：
 - 每个探测使用控制器固定生成的 wrapper：发现 shell 元字符返回非零阻断原调用，否则返回 0 保留原调用。模型不能提供该诊断 wrapper 的判定代码。
 - 探测在私有 session 副本上部署，只重放 reproduction 已确认的 marker 触发步骤，观察 marker 是否消失、目标身份是否稳定和失败步骤状态；随后必须回滚 baseline。回滚失败记录为 `infrastructure_failed`，不允许被后续步骤掩盖。
 - 探测结果写入 `runtime_sink_probe` evidence 与 `runtime-sink-probes/` 工件，并提供给后续重定位 prompt；结果标记为 diagnostic-only，不能替代新鲜 `register_patch_site`。
-- 默认 `firmware_runtime_sink_probe_limit=3`，找到 marker 被阻断的 site 后停止后续探测。
+- 默认 `firmware_runtime_sink_probe_limit=6`，找到 marker 被阻断的 site 后停止后续探测。
 - 修复部署 RPC 哈希读取：probe 现在校验 `replace_target()` 返回的 `target.sha256`，而不是顶层不存在的 `sha256` 字段；部署后成功回滚记录为 `baseline_restored`。
+
+2026-11-13 针对 DAP-1620 / CVE-2025-2620 的简单 GET 致命溢出补充：
+
+- 兼容旧版 PoC 分析结果只包含中性 `requests`、缺少 `protocol/outcome` 汇总字段的格式；仅当所有请求都是 GET/HEAD、无 body 且存在已确认 `fatal_exit` 触发器时，推导为 `http-ascii-get-head-port80` 场景，POST/多步/HNAP 不放宽。
+- generic daemon 每次目标启动前清除私有 rootfs 的 `/tmp/.repair_runtime_probe_active`，HTTP readiness 后再创建。fatal 探针 wrapper 在 gate 不存在时返回 0 并调用原 callee，ready 后才返回 1 阻断原 callee，避免启动期必需的 `strcpy/sprintf` 让服务在 readiness 前退出。
+- wrapper 通过 MIPS o32 `openat/close` syscall 检查 gate，路径在栈上逐字节构造，避免生成 implant 不允许的 `.rodata` 节；已用真实 DAP-1620 `mod_graph_auth.so` 的 `0x19d0` redirectable call sequence 完成 MIPS32LE 交叉编译、PIC first-RX-LOAD-tail 植入和受控启动验证。
+- `firmware_runtime_sink_probe_limit` 默认从 3 调整为 6，保证小型 stripped ELF 中超过 3 个的 redirectable fatal sink 能被完整轮询；仍会尽早停止在决定性结果。
 
 2026-10-23 依据真实 run `20261023-002636-64322675` 继续收口四个控制流问题：
 
@@ -1501,6 +2310,7 @@ baseline/candidate/site/implant 身份；两次独立 verify 均为 `verified`�
 
 - Python 编译检查、测试收集、静态危险调用扫描和 `git diff --check`
   通过。
+- 自动 profile 相关源码 `py_compile` 通过。
 - 配置、intake、triage CLI、打包和 FirmAE root wrapper 定向集合：
   **54 passed, 1 skipped**。跳过项是 Windows 环境限制。
 - Ubuntu 24.04 目标环境只读语法检查通过：三个安装脚本 `bash -n` 通过，
@@ -1540,3 +2350,107 @@ baseline/candidate/site/implant 身份；两次独立 verify 均为 `verified`�
 - 后端固定顺序仍为 FirmAE → Greenhouse → Firmwell，案例配置只影响
   执行参数，不改变选择顺序。
 - 未调用真实模型，未运行全量回归，未部署 WSL，未上传 GitHub。
+
+## 2026-11-12 自动 profile 接入链路收口
+
+### 已实现
+
+- FirmAE intake 支持 `firmware.adapter: auto`：transformed image 先完整
+  物化为私有 rootfs，再推断 BootPlan，不再要求模板预先写固定 target。
+- Greenhouse/Firmwell 与 FirmAE 共用多候选 Boot Trial：按静态置信度最多
+  尝试 3 个已注册 MIPS32BE、HTTP 80 端口、常驻 daemon 候选；每个候选有
+  独立报告，成功即升级 verified auto profile，全部失败返回
+  `adaptation_required`。
+- 自动 profile 校验增加 argv[0]/target 绑定、guest 内路径约束和 readiness
+  path 约束，拒绝任意 shell 或逃逸路径。
+- `repair boot-trial` 改为真实的单 profile 受控复验命令，参数为
+  `--profile/--rootfs/--output/--timeout`；不再要求先通过 doctor，也不再是
+  “只能检查 already verified”的死接口。
+- `repair rehost` 的自动级联修正为以后端整体可接入性为准：FirmAE 诊断成功
+  但自动 intake/Boot Trial 失败时，不再提前停止，会保留失败报告并继续
+  Greenhouse、Firmwell；只有某个后端完成 `diagnostics_generated →
+  intake_ready → verified auto profile` 才算选中。
+- 自动输出根目录必须为空，避免复用目录时覆盖旧 `auto-profile.json` 或把
+  失败候选误接到已验证案例。
+- `adapter: auto` 的 `repair rehost` 必须显式提供 `--brand`。该值只是后端
+  执行提示，不能暗中把所有未知固件假定成 D-Link；最终目标仍由 rootfs
+  证据和 Boot Trial 决定。
+- 内置 DIR-825 与 GO-RT profile 的旧配置、target 校验和 supervisor 模块
+  保持兼容。
+
+### 定向验证
+
+- Windows 本机：
+  `python -m pytest tests/test_firmware_auto_profile.py tests/test_firmware_intake.py tests/test_firmware_rehost.py::test_session_supervisor_loads_auto_profile_and_generic_module -q --basetemp=tmp/pytest-auto-chain-4`
+  — **25 passed, 1 skipped**。跳过项为 Windows 缺少 Unix socket 的既有
+  环境限制。
+  `tests/test_firmware_triage_firmwell.py::test_auto_rehost_workflow_continues_when_firmae_intake_boot_trial_fails`
+  — **1 passed**。
+- 旧案例兼容集合：配置、doctor/capability、rehost 自动 profile 装载和
+  rehost CLI 汇总共 **63 passed, 5 skipped, 7 expected setup errors**；
+  7 个 error 全部来自 Windows Python 没有 `socket.AF_UNIX` 的既有 fixture
+  限制，不能作为代码回归结论。
+  另有 `tests/test_firmware_triage_cli.py::test_rehost_cli_requires_explicit_brand_for_auto_adapter`
+  — **1 passed**。
+- 相关源码与测试 `python -m py_compile` 通过；`git diff --check` 通过。
+
+### 边界
+
+- 本节只证明数据契约、模块衔接和受控接口的逻辑正确性。
+- 尚未执行真实 FirmAE/Greenhouse/Firmwell，尚未验证 DAP-1620 或其他新
+  固件真实 daemon 启动，尚未调用真实模型，未运行全量回归，未部署 WSL。
+
+## 2026-11-17 目标替换身份契约收口
+
+### 已实现
+
+- 新增 `repair_tool/firmware/deployment.py`，统一校验 candidate、RPC target、
+  live target 和 session rootfs 磁盘目标。
+- `SessionControl.replace_target` 要求替换 RPC 返回有效 target 和匹配 SHA；
+  调用方可传入 `target_rel` 启用 live/disk 复核。
+- generic resident daemon 在 replace 后立即做进程、process start id、进程文件、
+  patch target 和端口检查；身份失效返回结构化 `target_identity_invalid`。
+- patch-site、runtime capacity、runtime sink、source boundary、multi-site
+  transaction、正式候选部署和 final redeploy 统一接入身份验证。
+- patch probe 增加分阶段 `probe-audit.jsonl`；`mutation_attempted` 触发安全
+  rollback，rollback 失败保留 primary error 并写入 warning。
+- patch-site probe 的控制器基础设施失败立即升级为 `infrastructure_failed`，
+  不再进入 relocalize。
+- doctor 和 firmware run report 记录实际 `repair_tool` 加载路径；doctor 在
+  模块路径不等于当前工作安装路径时返回 `not_ready`。
+- 首次 doctor 检查发现安装根少算一层并已修正；固定路径加载检查修正后
+  通过。
+- `software_lineage.module_path` 修正为 `repair_tool/__init__.py` 的实际加载
+  位置，`install_path` 表示项目安装根。
+
+### 已验证
+
+- Windows 定向集合：
+  `tests/test_firmware_deployment_verification.py` +
+  `tests/test_firmware_gort_ac750.py::test_hnap_patch_site_probe_replays_standalone_requests`
+  — **7 passed**。
+- WSL/Linux 受影响子集覆盖 deployment/rehost、patch probe、patch site、runtime
+  capacity、source boundary、multi-site transaction、doctor、GO-RT HNAP 和
+  multi-step：
+  **59 passed, 307 deselected**。
+- 相关源码与测试 `python -m py_compile` 通过； scoped `git diff --check`
+  通过。
+
+### 真实运行证据
+
+- 第一次修复后 DCS 真实 run
+  `20261117-141436-2b593c91` 在 patch-site probe 快速返回
+  `infrastructure_failed`，未进入 relocalize 总超时。结构化证据显示
+  `process_sha_matches=false`，定位到 generic supervisor 启动 target 后仍绑定
+  初始 process SHA 的根因；baseline 已恢复并验证。
+- process SHA 修复部署后第二次真实 run
+  `20261117-142552-5f3197ed` 通过 prepare/rehost/reproduce/localize 前置，
+  随后 GLM-5.3 返回 HTTP 429。系统遵守安全规则，未重放未完成的生成请求；
+  最终状态为 `infrastructure_failed`，不能声称修复成功。
+
+### 边界
+
+- 未运行全量回归，未上传 GitHub。
+- 已完成目标替换契约相关定向测试、打包、固定路径部署和 doctor 检查。
+- 最新 DCS 真实 run 因模型端点 HTTP 429 终止；未重放未完成生成请求，
+  因此 DCS 修复闭环仍未验证成功。

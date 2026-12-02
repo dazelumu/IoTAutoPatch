@@ -7,9 +7,11 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from types import SimpleNamespace
 
 from repair_tool.arch.mips32 import (ElfAnalysis, bytes_to_word,
-                                     build_patch_trampoline, encode_j,
+                                     build_patch_trampoline, encode_addiu,
+                                     encode_j, encode_sw,
                                      encode_jalr, encode_jr, encode_jalr,
                                      encode_lui, encode_lw, encode_ori,
                                      validate_trampoline_code, word_to_bytes)
@@ -430,6 +432,95 @@ output:
     .asciz ""
 """
 
+URL_FIELD_PROVENANCE_ASM = r"""
+/* URL query lookup -> fatal copy, mirroring `?field=` request parsing. */
+    .set noreorder
+    .set noat
+
+    .text
+    .globl entry
+    .type entry, @function
+entry:
+    addiu   $sp, $sp, -128
+    sw      $ra, 120($sp)
+    sw      $s0, 80($sp)
+    move    $a0, $sp
+    lui     $a1, %hi(uid_field)
+    ori     $a1, $a1, %lo(uid_field)
+    lw      $t9, %call16(strstr)($gp)
+    nop
+    jalr    $t9
+    nop
+    move    $a1, $v0
+    addiu   $a0, $sp, 64
+    lw      $t9, %call16(strcpy)($gp)
+    nop
+    jalr    $t9
+    nop
+    lw      $ra, 120($sp)
+    lw      $s0, 80($sp)
+    addiu   $sp, $sp, 128
+    jr      $ra
+    nop
+
+    .globl strstr
+    .type strstr, @function
+strstr:
+    jr      $ra
+    nop
+    .globl strcpy
+    .type strcpy, @function
+strcpy:
+    jr      $ra
+    nop
+
+    .section .rodata
+uid_field:
+    .asciz "?uid="
+"""
+
+WRAPPER_COPY_PROVENANCE_ASM = r"""
+/* A firmware-local buffer API must still expose destination capacity. */
+    .set noreorder
+    .set noat
+
+    .text
+    .globl entry
+    .type entry, @function
+entry:
+    addiu   $sp, $sp, -128
+    lui     $a0, %hi(uid_field)
+    ori     $a0, $a0, %lo(uid_field)
+    lw      $t9, %call16(strstr)($gp)
+    nop
+    jalr    $t9
+    nop
+    move    $a1, $v0
+    addiu   $a0, $sp, 64
+    lw      $t9, %call16(buffer_copy_string)($gp)
+    nop
+    jalr    $t9
+    nop
+    addiu   $sp, $sp, 128
+    jr      $ra
+    nop
+
+    .globl strstr
+    .type strstr, @function
+strstr:
+    jr      $ra
+    nop
+    .globl buffer_copy_string
+    .type buffer_copy_string, @function
+buffer_copy_string:
+    jr      $ra
+    nop
+
+    .section .rodata
+uid_field:
+    .asciz "?uid="
+"""
+
 DIRECT_JAL_ASM = r"""
 /* A direct internal call and an executable padding tail for implant tests. */
     .set noreorder
@@ -539,6 +630,55 @@ pic_marker:
     .align 2
 pic_slot:
     .word pic_marker_base
+"""
+
+
+HNAP_FIELD_PROVENANCE_ASM = r"""
+/* XML field lookup -> fatal copy.  The lookup callee is deliberately not a
+   known name: recognition must come from the field literal it consumes. */
+    .set noreorder
+    .set noat
+
+    .text
+    .globl entry
+    .type entry, @function
+entry:
+    addiu   $sp, $sp, -128
+    sw      $ra, 120($sp)
+    sw      $s0, 80($sp)
+    move    $a0, $s0
+    lui     $a1, %hi(action_field)
+    ori     $a1, $a1, %lo(action_field)
+    lw      $t9, %call16(ixmlGetElementValueByTag)($gp)
+    nop
+    jalr    $t9
+    nop
+    move    $a1, $v0
+    addiu   $a0, $sp, 64
+    lw      $t9, %call16(strcpy)($gp)
+    nop
+    jalr    $t9
+    nop
+    lw      $ra, 120($sp)
+    lw      $s0, 80($sp)
+    addiu   $sp, $sp, 128
+    jr      $ra
+    nop
+
+    .globl ixmlGetElementValueByTag
+    .type ixmlGetElementValueByTag, @function
+ixmlGetElementValueByTag:
+    jr      $ra
+    nop
+    .globl strcpy
+    .type strcpy, @function
+strcpy:
+    jr      $ra
+    nop
+
+    .section .rodata
+action_field:
+    .asciz "Action"
 """
 
 
@@ -661,6 +801,190 @@ def test_split_indirect_call_is_redirectable_with_tail_replay(tmp_path_factory):
         assert region["span"] == 12
 
 
+def test_indirect_call_scan_reuses_symbol_and_relocation_maps():
+    """A large firmware ELF must not rescan every symbol for each candidate."""
+    analysis = object.__new__(ElfAnalysis)
+    analysis._dynsym_by_value_cache = {0: "memcpy"}
+    analysis._relocation_got_map_cache = {0x10: "memcpy"}
+    loads = [{
+        "vaddr": 0x1000, "filesz": 16, "memsz": 16,
+        "offset": 0, "flags": 1,
+    }]
+    words = {
+        0x1000: (0x23 << 26) | (28 << 21) | (25 << 16) | 0x10,
+        0x1004: 0x0320F809,
+        0x1008: (0x09 << 26) | (9 << 21) | (10 << 16),
+    }
+    analysis.load_segments = lambda: loads
+    analysis.byte_order = "<"
+    analysis._gp_value = lambda: 0
+    analysis.read_word = lambda vaddr: words.get(vaddr, 0)
+    analysis.bytes_at = lambda vaddr, size: b"\0" * size
+    analysis._split_redirect_blocker = lambda jalr_vaddr: None
+    analysis._one_word_redirect_blocker = lambda jalr_vaddr: None
+
+    calls = analysis._scan_indirect_calls()
+
+    assert [item["vaddr"] for item in calls] == [0x1000]
+    assert analysis._dynsym_by_value_cache == {0: "memcpy"}
+    assert analysis._relocation_got_map_cache == {0x10: "memcpy"}
+
+
+def test_load_segments_are_parsed_once_per_elf_analysis():
+    """Frequent byte reads must not repeatedly reparse program headers."""
+    analysis = object.__new__(ElfAnalysis)
+    loads = [{
+        "vaddr": 0x1000, "filesz": 16, "memsz": 16,
+        "offset": 0, "flags": 1,
+    }]
+
+    class CountingElf:
+        def iter_segments(self):
+            assert analysis._load_segments_cache is None
+            return iter([SimpleNamespace(
+                header={"p_type": "PT_LOAD", "p_vaddr": 0x1000,
+                        "p_filesz": 16, "p_memsz": 16, "p_offset": 0,
+                        "p_flags": 1})])
+
+    analysis.elf = CountingElf()
+    analysis._elf_segments_cache = None
+    analysis._load_segments_cache = None
+
+    assert analysis.load_segments() == loads
+    assert analysis.load_segments() == loads
+
+
+def test_stack_destination_capacity_stops_at_next_saved_slot():
+    analysis = object.__new__(ElfAnalysis)
+    words = {
+        0x1000: encode_addiu(29, 29, -128),
+        0x1004: encode_sw(31, 29, 120),
+        0x1008: encode_sw(16, 29, 80),
+    }
+    analysis.read_word = lambda vaddr: words.get(vaddr)
+    answer = {
+        "callee": "strcpy",
+        "function": {"start": 0x1000, "end": 0x1100},
+        "arguments": [{
+            "kind": "register_offset", "base_register": 29, "offset": 64,
+        }],
+    }
+
+    capacity = analysis._stack_destination_capacity(answer)
+
+    assert capacity["bytes"] == 16
+    assert capacity["next_stack_store_offset"] == 80
+
+    words.pop(0x1004)
+    words.pop(0x1008)
+    capacity = analysis._stack_destination_capacity(answer)
+    assert capacity["bytes"] == 64
+    assert "next_stack_store_offset" not in capacity
+
+
+def _encode_subu(rd: int, rs: int, rt: int) -> int:
+    return (rs << 21) | (rt << 16) | (rd << 11) | 0x23
+
+
+def test_stack_destination_capacity_sums_variable_frame_part():
+    """A ``subu $sp,$sp,$k`` after the fixed prologue belongs to the frame.
+
+    HNAP handlers reserve a fixed ``addiu`` part plus a ``lui``/``ori``
+    constant part; saved registers stored before the ``subu`` must be
+    shifted into the final frame or every offset above the fixed part
+    looks out of frame.
+    """
+    analysis = object.__new__(ElfAnalysis)
+    words = {
+        0x1000: encode_addiu(29, 29, -0x100),
+        0x1004: encode_sw(31, 29, 0xFC),
+        0x1008: encode_lui(3, 1),
+        0x100C: encode_ori(3, 3, 0x8330),
+        0x1010: _encode_subu(29, 29, 3),
+    }
+    analysis.read_word = lambda vaddr: words.get(vaddr)
+    answer = {
+        "callee": "strcpy",
+        "function": {"start": 0x1000, "end": 0x1100},
+        "arguments": [{
+            "kind": "register_offset", "base_register": 29,
+            "offset": 0x8330 + 0x40,
+        }],
+    }
+
+    capacity = analysis._stack_destination_capacity(answer)
+
+    assert capacity["frame_size"] == 0x100 + 0x18330
+    assert capacity["next_stack_store_offset"] == 0xFC + 0x18330
+    assert capacity["bytes"] == (0xFC + 0x18330) - (0x8330 + 0x40)
+
+
+def test_stack_destination_capacity_follows_single_caller_argument():
+    """A destination owned by the single caller is bounded in its frame.
+
+    The dispatcher passes ``main``'s stack slot as ``$a1``; the handler's
+    own frame knows nothing about it.  The capacity must be resolved in the
+    caller's frame and the hop must be reported.
+    """
+    analysis = object.__new__(ElfAnalysis)
+    handler = {"start": 0x2000, "end": 0x2100}
+    caller = {"start": 0x3000, "end": 0x3100}
+    words = {
+        0x3000: encode_addiu(29, 29, -0x100),
+        0x3004: encode_sw(31, 29, 0xFC),
+    }
+    analysis.read_word = lambda vaddr: words.get(vaddr)
+    analysis.direct_callers = lambda start: (
+        [{"vaddr": 0x3050, "target": handler["start"]}]
+        if start == handler["start"] else [])
+    analysis.call_arguments = lambda site: {
+        "function": caller,
+        "arguments": [
+            {"kind": "address", "value": 0x4000},
+            {"kind": "register_offset", "base_register": 29, "offset": 0x80},
+            {"kind": "register_offset", "base_register": 29, "offset": 0xA0},
+        ],
+    }
+    answer = {
+        "callee": "strcpy",
+        "function": handler,
+        "arguments": [{
+            "kind": "caller_argument", "argument": "$a1",
+        }],
+    }
+
+    capacity = analysis._stack_destination_capacity(answer)
+
+    assert capacity["decision"] == "destination_stack_frame_established"
+    assert capacity["bytes"] == 0xFC - 0x80
+    assert capacity["destination_stack_offset"] == 0x80
+    assert capacity["via_caller"] == [{
+        "call_vaddr": 0x3050, "call_vaddr_hex": "0x00003050",
+        "function_start": 0x3000, "function_start_hex": "0x00003000",
+        "argument": "$a1",
+    }]
+
+    # Two callers make the slot ambiguous; no capacity may be claimed.
+    analysis.direct_callers = lambda start: (
+        [{"vaddr": 0x3050}, {"vaddr": 0x3060}]
+        if start == handler["start"] else [])
+    assert analysis._stack_destination_capacity(answer) is None
+
+
+def test_split_redirect_blocker_uses_target_set_membership():
+    """Blocker semantics must not depend on target container order."""
+    analysis = object.__new__(ElfAnalysis)
+    analysis._branch_targets_cache = {0x2000, 0x1004, 0x3000}
+
+    blocker = analysis._split_redirect_blocker(0x1000)
+
+    assert blocker == {
+        "kind": "branch_target_in_redirect_window",
+        "target": 0x1004,
+        "target_hex": "0x00001004",
+    }
+
+
 def test_zero_gap_split_call_redirect_preserves_delay_slot(tmp_path_factory):
     try:
         probe = subprocess.run(
@@ -715,6 +1039,58 @@ def test_zero_gap_split_call_redirect_preserves_delay_slot(tmp_path_factory):
         assert region["span"] == 4
         backend = architecture_backend("mips32be")
         assert backend.encode_redirect(registered, target) == redirect
+
+
+def test_one_gap_split_call_with_argument_setup_is_redirectable(
+        tmp_path_factory):
+    """Real DCS firmware puts one argument move between lw/jalr."""
+    try:
+        probe = subprocess.run(
+            ["sh", "-c", "command -v clang && clang --version | head -1"],
+            capture_output=True, text=True)
+    except FileNotFoundError:
+        pytest.skip("POSIX shell/clang not available for synthetic ELF")
+    if probe.returncode != 0:
+        pytest.skip("clang not available for synthetic ELF")
+    source_text = SPLIT_SYNTHETIC_ASM.replace(
+        "    lw      $t9, %call16(split_impl)($gp)\n"
+        "    addiu   $sp, $sp, -32\n"
+        "    sw      $ra, 28($sp)\n"
+        "    sw      $s0, 24($sp)\n"
+        "    move    $s0, $a0\n"
+        "    jalr    $t9\n",
+        "    lw      $t9, %call16(split_impl)($gp)\n"
+        "    move    $s0, $a0\n"
+        "    jalr    $t9\n",
+    )
+    work = tmp_path_factory.mktemp("mips-one-gap")
+    source = work / "one-gap.s"
+    source.write_text(source_text)
+    binary = work / "one-gap"
+    result = subprocess.run(
+        ["clang", "--target=mips-linux-gnu", "-march=mips32", "-mabi=32",
+         "-EB", "-fuse-ld=lld", "-nostdlib", "-no-pie", "-Wl,-e,entry",
+         str(source), "-o", str(binary)],
+        capture_output=True, text=True)
+    if result.returncode != 0:
+        pytest.skip(f"cross toolchain link failed: {result.stderr[:200]}")
+
+    with ElfAnalysis(binary) as analysis:
+        call = analysis.indirect_calls(SPLIT_CALLEE)[0]
+        assert call["sequence"] == "split_t9_jalr"
+        assert call["gap_instruction_count"] == 1
+        assert call["redirectable"] is True
+        assert call["redirect_vaddr"] == call["jalr_vaddr"]
+        assert call["redirect_span"] == 4
+        assert call["replayed_gap_hex"] == ""
+        assert call["preserved_delay_hex"] == "02002825"
+        registered = analysis.indirect_call_at(call["vaddr"])
+        target = analysis.symbol(SPLIT_CALLEE)
+        redirect = analysis.redirect_words(call["vaddr"], target)
+        assert len(redirect) == 4
+        word = struct.unpack(">I", redirect)[0]
+        assert word >> 26 == 3
+        assert word & 0x03FFFFFF == target >> 2
 
 
 def test_split_call_with_branch_into_redirect_window_is_rejected(
@@ -797,6 +1173,167 @@ def test_gap_zero_split_call_allows_branch_to_preserved_delay_slot(
         assert analysis.bytes_at(
             branch_target, 4) == bytes.fromhex(
             registered["preserved_delay_hex"])
+
+
+CALL_OUTPUT_BUFFER_ASM = r"""
+/* sprintf(buf, fmt, request_arg) then system(buf): mirrors CGI command
+   builders where the tainted fragment reaches the sink only through the
+   callee's output, and $a3 is stale after the intermediate call. */
+    .set noreorder
+    .set noat
+
+    .text
+    .globl entry
+    .type entry, @function
+entry:
+    lw      $a3, 0x48($fp)
+    lui     $a0, %hi(output)
+    ori     $a0, $a0, %lo(output)
+    lui     $a1, %hi(format)
+    ori     $a1, $a1, %lo(format)
+    lw      $t9, %call16(sprintf)($gp)
+    nop
+    jalr    $t9
+    nop
+    lui     $a0, %hi(output)
+    ori     $a0, $a0, %lo(output)
+    lw      $t9, %call16(system)($gp)
+    nop
+    jalr    $t9
+    nop
+    jr      $ra
+    nop
+
+    .globl sprintf
+    .type sprintf, @function
+sprintf:
+    jr      $ra
+    nop
+    .globl system
+    .type system, @function
+system:
+    jr      $ra
+    nop
+
+    .section .rodata
+format:
+    .asciz "sh %s_%d.sh"
+output:
+    .asciz ""
+"""
+
+
+CALL_OUTPUT_STACK_BUFFER_ASM = r"""
+/* Stack command buffer: addiu $s0,$sp,N; move $a0,$s0; sprintf; an unrelated
+   call in between; move $a0,$s0; popen.  Mirrors CGI command builders whose
+   buffer is a local, not a global. */
+    .set noreorder
+    .set noat
+
+    .text
+    .globl entry
+    .type entry, @function
+entry:
+    addiu   $sp, $sp, -64
+    addiu   $s0, $sp, 16
+    move    $a0, $s0
+    lui     $a1, %hi(format)
+    ori     $a1, $a1, %lo(format)
+    move    $a2, $a3
+    lw      $t9, %call16(sprintf)($gp)
+    nop
+    jalr    $t9
+    nop
+    move    $a0, $s0
+    lw      $t9, %call16(strlen)($gp)
+    nop
+    jalr    $t9
+    nop
+    move    $a0, $s0
+    lui     $a1, %hi(mode)
+    ori     $a1, $a1, %lo(mode)
+    lw      $t9, %call16(popen)($gp)
+    nop
+    jalr    $t9
+    nop
+    jr      $ra
+    addiu   $sp, $sp, 64
+
+    .globl sprintf
+    .type sprintf, @function
+sprintf:
+    jr      $ra
+    nop
+    .globl strlen
+    .type strlen, @function
+strlen:
+    jr      $ra
+    nop
+    .globl popen
+    .type popen, @function
+popen:
+    jr      $ra
+    nop
+
+    .section .rodata
+format:
+    .asciz "tool -v %s"
+mode:
+    .asciz "r"
+"""
+
+
+def _compile_synthetic(source_text: str, tmp_path):
+    source = tmp_path / "fixture.s"
+    source.write_text(source_text)
+    binary = source.with_suffix("")
+    result = subprocess.run(
+        ["clang", "--target=mips-linux-gnu", "-march=mips32", "-mabi=32",
+         "-EB", "-fuse-ld=lld", "-nostdlib", "-no-pie", "-Wl,-e,entry",
+         str(source), "-o", str(binary)],
+        capture_output=True, text=True)
+    if result.returncode != 0:
+        pytest.skip(f"cross toolchain link failed: {result.stderr[:200]}")
+    return binary
+
+
+def test_call_arguments_mark_stale_registers_and_output_buffer(tmp_path):
+    binary = _compile_synthetic(CALL_OUTPUT_BUFFER_ASM, tmp_path)
+    with ElfAnalysis(binary) as analysis:
+        site = next(item["vaddr"] for item in analysis.indirect_calls("system"))
+        by_name = {item["name"]: item
+                   for item in analysis.call_arguments(site)["arguments"]}
+    assert by_name["$a0"]["kind"] == "call_output_buffer"
+    assert by_name["$a0"]["produced_by"]["callee"] == "sprintf"
+    producer_args = by_name["$a0"]["produced_by"]["arguments"]
+    assert producer_args[1]["ascii"] == "sh %s_%d.sh"
+    assert producer_args[3]["kind"] == "memory_load"
+    assert by_name["$a3"]["kind"] == "clobbered_by_call"
+    assert by_name["$a3"]["clobbering_callee"] == "sprintf"
+    assert by_name["$a3"]["previous"]["kind"] == "memory_load"
+    assert by_name["$a1"]["kind"] == "clobbered_by_call"
+
+
+def test_call_arguments_mark_reloaded_stack_output_buffer(tmp_path):
+    binary = _compile_synthetic(CALL_OUTPUT_STACK_BUFFER_ASM, tmp_path)
+    with ElfAnalysis(binary) as analysis:
+        site = next(item["vaddr"] for item in analysis.indirect_calls("popen"))
+        by_name = {item["name"]: item
+                   for item in analysis.call_arguments(site)["arguments"]}
+    assert by_name["$a0"]["kind"] == "call_output_buffer"
+    assert by_name["$a0"]["base_register"] == 29
+    assert by_name["$a0"]["offset"] == 16
+    # The unrelated strlen call in between must not be mistaken for the
+    # producer.
+    assert by_name["$a0"]["produced_by"]["callee"] == "sprintf"
+    producer = by_name["$a0"]["produced_by"]["arguments"]
+    assert producer[1]["ascii"] == "tool -v %s"
+    assert producer[2]["kind"] == "caller_argument"
+    # The moved caller_argument that fed sprintf's $a2 was written in the
+    # call's own path and is stale once sprintf returns; the popen slice must
+    # not present it as a live argument.
+    assert by_name["$a2"]["kind"] == "clobbered_by_call"
+    assert by_name["$a2"]["previous"]["kind"] == "caller_argument"
 
 
 def test_call_arguments_resolve_literal_and_delay_slot_origin(tmp_path_factory):
@@ -902,6 +1439,178 @@ def test_request_source_dataflow_separates_direct_and_derived_storage(
         assert dataflow["decision"] == "direct_source_available"
         assert ("derived_source_arguments_do_not_prove_ownership_of_the_"
                 "original_input_buffer") in dataflow["warnings"]
+
+
+def test_request_source_dataflow_recovers_url_lookup_and_stack_capacity(
+        tmp_path_factory):
+    try:
+        subprocess.run(["clang", "--version"], capture_output=True, text=True)
+    except FileNotFoundError:
+        pytest.skip("cross toolchain not available")
+    source = tmp_path_factory.mktemp("mips-url-source") / "chain.s"
+    source.write_text(URL_FIELD_PROVENANCE_ASM)
+    binary = source.with_suffix("")
+    result = subprocess.run(
+        ["clang", "--target=mips-linux-gnu", "-march=mips32", "-mabi=32",
+         "-EB", "-fuse-ld=lld", "-nostdlib", "-no-pie", "-Wl,-e,entry",
+         str(source), "-o", str(binary)],
+        capture_output=True, text=True)
+    if result.returncode != 0:
+        pytest.skip(f"cross toolchain link failed: {result.stderr[:200]}")
+
+    with ElfAnalysis(binary) as analysis:
+        dataflow = analysis.request_source_dataflow("uid")
+        assert dataflow["literal"] == "?uid="
+        assert [item["callee"] for item in dataflow["input_lookups"]] == [
+            "strstr"]
+        assert dataflow["decision"] == "direct_source_available"
+
+        copy_site = analysis.call_sites(("strcpy",))[0]["vaddr"]
+        call_arguments = analysis.call_arguments(copy_site)
+        assert call_arguments["capacity"]["bytes"] == 16
+        assert call_arguments["capacity"]["next_stack_store_offset"] == 80
+        flow = analysis.argument_flow(copy_site, "uid")
+        assert flow["request_source_decision"] == "direct_source_available"
+        assert flow["capacity"]["decision"] == (
+            "destination_stack_frame_established")
+        assert flow["capacity"]["bytes"] == 16
+        assert flow["wrapper_guard_evidence"][
+            "destination_capacity"]["bytes"] == 16
+
+
+def test_request_source_lookup_is_recognized_by_field_literal(
+        tmp_path_factory):
+    """An XML field lookup keeps its name outside every helper allowlist.
+
+    The lookup is recognized because it receives the confirmed field literal;
+    its return value copied by the fatal sink is the direct source, so the
+    sink exposes wrapper guard evidence instead of ``not_proven``.
+    """
+    try:
+        subprocess.run(["clang", "--version"], capture_output=True,
+                       text=True)
+    except FileNotFoundError:
+        pytest.skip("cross toolchain not available")
+    source = tmp_path_factory.mktemp("mips-hnap-source") / "chain.s"
+    source.write_text(HNAP_FIELD_PROVENANCE_ASM)
+    binary = source.with_suffix("")
+    result = subprocess.run(
+        ["clang", "--target=mips-linux-gnu", "-march=mips32", "-mabi=32",
+         "-EB", "-fuse-ld=lld", "-nostdlib", "-no-pie", "-Wl,-e,entry",
+         str(source), "-o", str(binary)],
+        capture_output=True, text=True)
+    if result.returncode != 0:
+        pytest.skip(f"cross toolchain link failed: {result.stderr[:200]}")
+
+    with ElfAnalysis(binary) as analysis:
+        dataflow = analysis.request_source_dataflow("Action")
+        assert dataflow["literal"] == "Action"
+        assert [item["callee"] for item in dataflow["input_lookups"]] == [
+            "ixmlGetElementValueByTag"]
+        assert "confirmed_input_lookup_not_recovered" not in (
+            dataflow["warnings"])
+        assert dataflow["decision"] == "direct_source_available"
+
+        direct = dataflow["direct_source_consumers"]
+        assert [(item["callee"], item["argument_index"])
+                for item in direct] == [("strcpy", 1)]
+        assert dataflow["candidate_source_normalizers"][0]["callee"] == (
+            "strcpy")
+
+        copy_site = analysis.call_sites(("strcpy",))[0]["vaddr"]
+        flow = analysis.argument_flow(copy_site, "Action")
+        assert flow["request_source_decision"] == "direct_source_available"
+        by_name = {item["name"]: item for item in flow["arguments"]}
+        assert by_name["$a1"]["request_source_class"] == "direct"
+        assert by_name["$a1"]["request_source_argument"]["callee"] == (
+            "ixmlGetElementValueByTag")
+        assert by_name["$a0"]["kind"] == "register_offset"
+        assert by_name["$a0"]["base_register"] == 29
+        assert by_name["$a0"]["offset"] == 64
+        assert flow["capacity"]["decision"] == (
+            "destination_stack_frame_established")
+        assert flow["capacity"]["bytes"] == 16
+        guard = flow["wrapper_guard_evidence"]
+        assert guard["source_argument_index"] == 1
+        assert guard["destination_capacity"]["bytes"] == 16
+
+
+def test_firmware_buffer_copy_string_has_destination_capacity(
+        tmp_path_factory):
+    try:
+        subprocess.run(["clang", "--version"], capture_output=True, text=True)
+    except FileNotFoundError:
+        pytest.skip("cross toolchain not available")
+    source = tmp_path_factory.mktemp("mips-wrapper-copy") / "chain.s"
+    source.write_text(WRAPPER_COPY_PROVENANCE_ASM)
+    binary = source.with_suffix("")
+    result = subprocess.run(
+        ["clang", "--target=mips-linux-gnu", "-march=mips32", "-mabi=32",
+         "-EB", "-fuse-ld=lld", "-nostdlib", "-no-pie", "-Wl,-e,entry",
+         str(source), "-o", str(binary)],
+        capture_output=True, text=True)
+    if result.returncode != 0:
+        pytest.skip(f"cross toolchain link failed: {result.stderr[:200]}")
+
+    with ElfAnalysis(binary) as analysis:
+        dataflow = analysis.request_source_dataflow("uid")
+        assert dataflow["literal"] == "?uid="
+        assert [item["callee"] for item in dataflow["input_lookups"]] == [
+            "strstr"]
+        assert dataflow["decision"] == "direct_source_available"
+
+        copy_site = analysis.call_sites(("buffer_copy_string",))[0]["vaddr"]
+        flow = analysis.argument_flow(copy_site, "uid")
+        assert flow["request_source_decision"] == "direct_source_available"
+        assert flow["capacity"]["decision"] == (
+            "destination_stack_frame_established")
+        assert flow["capacity"]["bytes"] == 64
+        assert flow["wrapper_guard_evidence"][
+            "destination_capacity"]["bytes"] == 64
+
+
+def test_data_references_resolve_unaligned_request_field_literal(
+        tmp_path_factory):
+    source = tmp_path_factory.mktemp("mips-unaligned-literal") / "chain.s"
+    source.write_text(r"""
+        .set noreorder
+        .set noat
+        .section .rodata
+        .byte 0x41
+    field:
+        .ascii "?uid=\0"
+        .section .text
+        .globl entry
+        .type entry, @function
+    entry:
+        lui $a0, %hi(field)
+        ori $a0, $a0, %lo(field)
+        jr $ra
+        nop
+    """)
+    binary = source.with_suffix("")
+    result = subprocess.run(
+        ["clang", "--target=mips-linux-gnu", "-march=mips32", "-mabi=32",
+         "-EB", "-fuse-ld=lld", "-nostdlib", "-no-pie", "-Wl,-e,entry",
+         str(source), "-o", str(binary)],
+        capture_output=True, text=True)
+    if result.returncode != 0:
+        pytest.skip(f"cross toolchain link failed: {result.stderr[:200]}")
+
+    with ElfAnalysis(binary) as analysis:
+        address = analysis.symbol("field")
+        assert address % 4 != 0
+        references = analysis.data_references(address)
+        literal = next(item for item in references
+                       if item["kind"] == "literal_pair")
+        assert literal["vaddr"] == analysis.symbol("entry")
+        dataflow = analysis.request_source_dataflow("uid")
+        assert dataflow["literal"] == "?uid="
+        assert not any(item.get("reason")
+                       == "literal_address_is_not_word_aligned"
+                       for item in dataflow["unresolved"])
+        assert dataflow["functions"][0]["references"][0]["kind"] == (
+            "literal_pair")
 
 
 def test_call_arguments_preserve_branch_target_alternative(

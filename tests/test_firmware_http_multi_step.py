@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import base64
 import sys
 import types
 from pathlib import Path
@@ -16,6 +17,7 @@ if sys.platform.startswith("win"):
 
 from repair_tool.config import RepairError
 from repair_tool.firmware.http_multi_step import (
+    execute_steps,
     observe_marker,
     validate_marker,
     validate_steps,
@@ -26,6 +28,7 @@ HTTP_PROTOCOL = "http-ascii-auth-form-multi-step-port80"
 
 
 from repair_tool.firmware.plan import validate_plan  # noqa: E402
+from repair_tool.firmware.protocol import protocol_driver  # noqa: E402
 from repair_tool.firmware.reproduce import reproduce_and_report  # noqa: E402
 from repair_tool.firmware.tests import (  # noqa: E402
     required_trigger_scenarios,
@@ -145,6 +148,10 @@ def test_marker_plan_reproduces_and_cleans_side_effect(tmp_path):
     summary = json.loads((tmp_path / "reproduce" / "fault-summary.json").read_text())
     assert summary["outcome"] == "command_injection_marker"
     assert "cookies" not in summary["request"]
+    assert reproduction["requests"][0]["request"] == {
+        "method": "GET", "path": "/", "capture_cookies": True,
+        "capture_fields": ["alert_id", "graph_id", "html_response_page"],
+    }
     assert all("cookies" not in item["request"]
                for item in reproduction["requests"])
 
@@ -353,6 +360,74 @@ def test_repeated_form_value_stays_compact_until_delivery():
         validate_steps(invalid, protocol=HTTP_PROTOCOL)
 
 
+def test_basic_auth_steps_survive_validation_and_plan(tmp_path):
+    plan = validate_plan({
+        "analysis": "authenticated wireless page overflow",
+        "protocol": HTTP_PROTOCOL,
+        "outcome": "fatal_exit",
+        "requests": [
+            {"id": "write", "method": "POST",
+             "path": "/setform/setSystemWireless",
+             "basic_auth": {"username": "admin", "password": "admin"},
+             "form": {"ConfigSystemWireless": "1",
+                      "WEPEncryption": "A" * 2040}, "statuses": [200]},
+            {"id": "render", "method": "GET", "path": "/wireless.htm",
+             "basic_auth": {"username": "admin", "password": "admin"},
+             "expect": "fatal_exit"},
+        ],
+        "confirmations": ["render"],
+    })
+
+    assert all(item["basic_auth"] == {"username": "admin",
+                                      "password": "admin"}
+               for item in plan["requests"])
+    clean = validate_steps(plan["requests"], protocol=HTTP_PROTOCOL)
+    assert clean[0]["basic_auth"]["username"] == "admin"
+    with pytest.raises(RepairError, match="basic_auth requires exactly"):
+        validate_steps([{**plan["requests"][0],
+                         "basic_auth": {"username": "a"}}],
+                       protocol=HTTP_PROTOCOL)
+
+
+def test_multi_step_execution_delivers_auth_and_user_agent():
+    class AuthControl:
+        def __init__(self):
+            self.requests = []
+            self.wire = []
+
+        def current_target(self):
+            return {"pid": 931, "sha256": "a" * 64}
+
+        def target_exits(self):
+            return []
+
+        def deliver(self, request, timeout=0.0, *, protocol=None):
+            assert protocol == HTTP_PROTOCOL
+            self.requests.append(request)
+            self.wire.append(protocol_driver(protocol).encode_request(request))
+            raw = b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok"
+            return {"receive": "eof", "response_hex": raw.hex(),
+                    "bytes": len(raw), "sha256": "b" * 64,
+                    "http_complete": True, "protocol": protocol}
+
+    control = AuthControl()
+    result = execute_steps(
+        control,
+        [{"id": "trigger", "method": "GET", "path": "/wireless.htm",
+          "basic_auth": {"username": "admin", "password": ""},
+          "user_agent": "DCS-test-agent", "statuses": [200]}],
+        protocol=HTTP_PROTOCOL, exit_timeout=0)
+
+    assert result["passed"] is True
+    assert control.requests[0]["basic_auth"] == {
+        "username": "admin", "password": ""}
+    assert control.requests[0]["user_agent"] == "DCS-test-agent"
+    expected_credentials = base64.b64encode(b"admin:")
+    assert (b"Authorization: Basic " + expected_credentials + b"\r\n"
+            in control.wire[0])
+    assert b"User-Agent: DCS-test-agent\r\n" in control.wire[0]
+
+
 def test_fatal_step_plan_reproduces_stateful_crash(tmp_path, monkeypatch):
     import repair_tool.firmware.tests as firmware_tests
 
@@ -376,6 +451,52 @@ def test_fatal_step_plan_reproduces_stateful_crash(tmp_path, monkeypatch):
     assert summary["signal"] == "SIGSEGV"
     assert summary["scenario"][0]["id"] == "home"
     assert all("cookies" not in item["request"] for item in summary["scenario"])
+
+
+def test_probe_candidate_can_confirm_expected_fatal_exit(
+        tmp_path, monkeypatch):
+    import repair_tool.firmware.tests as firmware_tests
+
+    control = StatefulCrashControl(tmp_path / "allowed")
+    def observe_exits(session, before, timeout, **kwargs):
+        records = session.pending_exit
+        session.pending_exit = []
+        session.exits.extend(records)
+        session.dead = bool(records)
+        return records
+
+    monkeypatch.setattr(firmware_tests, "_observe_exits", observe_exits)
+    plan = fatal_step_plan()
+    execution = execute_steps(
+        control, plan["requests"], protocol=HTTP_PROTOCOL,
+        phase="candidate", exit_timeout=0, allow_fatal_exit=True)
+
+    assert execution["passed"] is True
+    assert execution["results"][-1]["status"] == "fault_confirmed"
+    assert execution["results"][-1]["exits"][0]["signal_name"] == "SIGSEGV"
+
+
+def test_normal_candidate_replay_rejects_fatal_exit(
+        tmp_path, monkeypatch):
+    import repair_tool.firmware.tests as firmware_tests
+
+    control = StatefulCrashControl(tmp_path / "rejected")
+    def observe_exits(session, before, timeout, **kwargs):
+        records = session.pending_exit
+        session.pending_exit = []
+        session.exits.extend(records)
+        session.dead = bool(records)
+        return records
+
+    monkeypatch.setattr(firmware_tests, "_observe_exits", observe_exits)
+    plan = fatal_step_plan()
+    execution = execute_steps(
+        control, plan["requests"], protocol=HTTP_PROTOCOL,
+        phase="candidate", exit_timeout=0)
+
+    assert execution["passed"] is False
+    assert execution["results"][-1]["status"] == "failed"
+    assert execution["results"][-1]["reason"] == "target_exited"
 
 
 def test_fatal_step_candidate_replay_and_test_survive(tmp_path):

@@ -40,13 +40,16 @@ from pathlib import Path
 
 from .. import __version__
 from ..arch.mips32 import ElfAnalysis, build_patch_trampoline
+from ..arch.registry import architecture_backend
 from ..config import RepairError, model_secret, public_config
 from ..model import ModelClient, redact_data
 from ..storage import save_json, sha
 from .evidence import (EvidenceLedger, localization_view,
                        register_controller_code_site, register_runtime_exits)
+from .deployment import append_deployment_audit, verify_replacement
 from .http_multi_step import execute_steps
 from .implant import build_candidate
+from .profiles.generic_daemon import resolve_fault_debug_settings
 from .plan import plan_prompt, transport_note, validate_plan
 from .property_probe import classify_graph_property_probes
 from .propose import proposal_prompt, validate_proposal
@@ -58,12 +61,15 @@ from .repair_plan import validate_proposal_plan_binding, validate_repair_plan
 from .repair_strategies import build_repair_strategy_ledger
 from .protocol import (HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
                        HTTP_ASCII_GET_HEAD_PORT80,
-                       HTTP_ASCII_HNAP_SOAPACTION_PORT80)
+                       HTTP_ASCII_HNAP_SOAPACTION_PORT80,
+                       HTTP_ASCII_SOAP_MULTI_PORT)
 from .query import DiagnosticAccess, EvidenceSession, load_diagnostic_access
+from .profiles.registry import resolve_profile
 from .rehost import (SessionControl, SessionLock, SessionSupervisor,
                      crash_evidence, deliver_request, restore)
 from .reproduce import (
-    _execute_hnap_fatal_plan, _hnap_trigger_fault_record, reproduce_and_report,
+    _execute_hnap_fatal_plan, _hnap_trigger_fault_record, execute_plan,
+    reproduce_and_report,
 )
 from .tests import _http_status, _observe_exits, delivery_complete
 from .tests import (baseline_oracle, split_holdouts, tests_prompt,
@@ -77,7 +83,7 @@ FIRMWARE_MANIFEST_SCHEMA = 3
 MARKER_HANDLER_WINDOW_WORDS = 8
 MARKER_HANDLER_COVERAGE_LIMIT = 8
 CONTROLLER_SEED_MAX_REFERENCES = 8
-INPLACE_NORMALIZATION_MAX_BOUND = 64
+INPLACE_NORMALIZATION_MAX_BOUND = 4096
 O32_WRAPPER_ARGUMENT_NAMES = ("$a0", "$a1", "$a2", "$a3")
 PATCH_PROBE_LAYERS = ("redirect_passthrough", "wrapper_passthrough", "marker_wrapper")
 RUNTIME_PATCH_MODES = ("block_only_wrapper", "structured_normalization")
@@ -95,6 +101,20 @@ FEEDBACK_EXIT_FIELDS = {
     "signal_name", "intentional", "source", "observed_at", "phase",
     "identity_confirmed", "launch_id",
 }
+
+
+def software_lineage() -> dict:
+    package_root = Path(inspect.getfile(inspect.currentframe())).resolve(
+        ).parents[2]
+    working_root = Path.cwd().resolve()
+    return {
+        "version": __version__,
+        "module_path": str(package_root / "repair_tool" / "__init__.py"),
+        "install_path": str(package_root),
+        "working_path": str(working_root),
+        "source_mode": ("installed" if package_root == working_root
+                        else "outside_current_install_directory"),
+    }
 BUFFER_WRITING_CALLEE_TOKENS = {
     "strcat", "strncat", "strcpy", "strncpy", "sprintf", "snprintf",
     "vsprintf", "vsnprintf", "memcpy", "memmove", "bcopy", "concat", "copy",
@@ -105,8 +125,16 @@ INPUT_LENGTH_CALLEE_NAMES = {"strlen"}
 FATAL_COPY_CALLEE_NAMES = {
     "strcpy", "strncpy", "sprintf", "snprintf", "vsprintf", "vsnprintf",
     "memcpy", "memmove",
+    # Firmware-local buffer APIs are common upstream copy boundaries.
+    "buffer_copy_string", "buffer_copy_string_buffer",
 }
 STATE_STORE_CALLEE_NAMES = {"nvram_set", "bcm_nvram_set", "atvsvc_set"}
+# An XML element name is treated as anomalous input once it is at least this
+# long; normal protocol element names are short ("Login", "soap:Body").
+XML_ELEMENT_NAME_ANOMALY_BYTES = 128
+# Reserved body-field key for an anomalous element name.  It cannot collide
+# with a real leaf tag because real tags never contain a space.
+XML_ELEMENT_NAME_FIELD = "xml element name"
 GP_REFERENCE_KINDS = {"gp_base_offset", "gp_base_addend"}
 CONFIRMED_HANDLER_REFERENCE_KINDS = (
     GP_REFERENCE_KINDS | {"literal_pair", "request_source_dataflow"})
@@ -126,6 +154,11 @@ def _binding_request_strings(value: object) -> set[str]:
     if value.get("kind") == "callee_return":
         for argument in value.get("arguments", []):
             result.update(_binding_request_strings(argument))
+    if value.get("kind") == "clobbered_by_call":
+        result.update(_binding_request_strings(value.get("previous")))
+    if value.get("kind") == "call_output_buffer":
+        for argument in (value.get("produced_by") or {}).get("arguments", []):
+            result.update(_binding_request_strings(argument))
     for child in (value.get("base_binding"),
                   value.get("value_binding")):
         result.update(_binding_request_strings(child))
@@ -140,14 +173,28 @@ def _binding_from_confirmed_input(value: object, terms: set[str]) -> bool:
     if not isinstance(value, dict):
         return False
     if value.get("kind") == "callee_return":
-        is_input_lookup = str(value.get("callee") or "").lower() in \
-            INPUT_LOOKUP_CALLEE_NAMES
+        # Identify the lookup by data shape: a callee handed the confirmed
+        # request field is that field's lookup whatever the firmware names
+        # it (getenv, get_cgi, websGetVar, ixmlGetElementValueByTag, ...).
+        # Helpers that merely consume the literal are not lookups; this is
+        # the same rule the architecture backend applies when recovering
+        # ``input_lookups`` for request_source_dataflow.
+        from repair_tool.arch.mips32 import REQUEST_SOURCE_LITERAL_CONSUMERS
+        is_input_lookup = str(value.get("callee") or "").lower() not in \
+            REQUEST_SOURCE_LITERAL_CONSUMERS
         for argument in value.get("arguments", []):
             if is_input_lookup and {
                     item.lower() for item in
                     _binding_request_strings(argument)} & {
                     item.lower() for item in terms}:
                 return True
+            if _binding_from_confirmed_input(argument, terms):
+                return True
+    if value.get("kind") == "clobbered_by_call" and _binding_from_confirmed_input(
+            value.get("previous"), terms):
+        return True
+    if value.get("kind") == "call_output_buffer":
+        for argument in (value.get("produced_by") or {}).get("arguments", []):
             if _binding_from_confirmed_input(argument, terms):
                 return True
     if _binding_from_confirmed_input(value.get("base_binding"), terms):
@@ -538,6 +585,9 @@ class FirmwareWorkflow:
         self.root.mkdir(parents=True, exist_ok=True)
         self.model_factory = model_factory
         self.model = None
+        self.profile = resolve_profile(cfg["firmware"]["adapter"])
+        self.architecture_backend = architecture_backend(
+            self.profile.architecture)
         self.plan = None
         self.reproduction: dict | None = None
         self.tests: list[dict] = []
@@ -556,6 +606,7 @@ class FirmwareWorkflow:
                        "kind": "firmware", "status": "running", "stages": [],
                        "rounds": [], "warnings": [],
                        "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+        self.report["software_lineage"] = software_lineage()
         self.started = time.monotonic()
         self.deadline = self.started + fw["total_timeout_seconds"]
         self._semantically_rejected_sites: set[int] = set()
@@ -581,9 +632,13 @@ class FirmwareWorkflow:
         self._controller_transaction_plans: list[dict] = []
 
     # -- plumbing ---------------------------------------------------------
-    def event(self, stage: str) -> None:
+    def event(self, stage: str, **details) -> None:
         self.report["stage"] = stage
-        self.report["stages"].append({"stage": stage, "time": time.time()})
+        self.report["stages"].append({
+            "stage": stage,
+            "time": time.time(),
+            **details,
+        })
         save_json(self.root / "report.json", self.report)
         print(f"[{self.root.name}] {stage}", flush=True)
 
@@ -688,9 +743,124 @@ class FirmwareWorkflow:
                 "previous_attempts": attempts[-2:]}
 
     # -- stages -----------------------------------------------------------
+    def _apply_gdbstub_observation_budget(self) -> None:
+        """Keep a fatal request alive long enough for a gdb stop."""
+        config = self.profile.supervisor_config or {}
+        enabled, port = resolve_fault_debug_settings(config)
+        if enabled or port:
+            self.cfg["firmware"]["poc_request_timeout"] = max(
+                float(self.cfg["firmware"]["poc_request_timeout"]), 30.0)
+
+    def _augment_missing_fault_context(self, attempt: int) -> None:
+        """Run one bounded CPU-snapshot replay after a confirmed crash.
+
+        A lightweight boot preserves vendor timing, but some fatal exits only
+        expose a signal and no register context.  Restarting the same private
+        rootfs with QEMU CPU tracing constrained to the target ELF gives the
+        model a neutral PC/RA snapshot.  This is deliberately a one-shot
+        diagnostic replay, not a default boot mode; the service is restored to
+        lightweight mode before repair continues.
+        """
+        summary_path = (
+            self.root / "reproduce" / str(attempt) / "fault-summary.json")
+        reproduction_path = (
+            self.root / "reproduce" / str(attempt) / "reproduction.json")
+        if not summary_path.is_file():
+            return
+        try:
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if summary.get("outcome") != "fatal_exit" \
+                or isinstance(summary.get("debug_context"), dict):
+            return
+        if getattr(self.profile, "source", "") != "auto":
+            return
+
+        diagnostic_dir = self.root / "reproduce" / "fault-context-replay"
+        baseline_sha = self.reproduction.get("target_start", {}).get("sha256")
+        old_timeout = getattr(self.control, "timeout", None)
+        diagnostic = {
+            "schema": "fault-context-replay-v1",
+            "mode": "qemu-cpu-snapshot-target-elf",
+            "requested": True,
+        }
+        try:
+            self.event("fault-context-replay")
+            self.control.restart_debug(
+                self.lock.id if self.lock else None,
+                fault_debug=True, fault_debug_port=0)
+            if old_timeout is not None:
+                self.control.timeout = max(float(old_timeout), 90.0)
+            replay = reproduce_and_report(
+                self.control, self.plan, diagnostic_dir,
+                exit_timeout=max(
+                    float(self.cfg["firmware"]["poc_request_timeout"]), 90.0),
+                transaction=self.lock.id if self.lock else None,
+                deadline=self.deadline)
+            replay_summary_path = diagnostic_dir / "fault-summary.json"
+            try:
+                replay_summary = json.loads(
+                    replay_summary_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                replay_summary = {}
+            context = self._neutral_fault_context(
+                replay_summary.get("debug_context"))
+            diagnostic.update({
+                "confirmed": bool(replay.get("confirmed")),
+                "outcome": replay.get("outcome"),
+                "context_collected": context is not None,
+            })
+            if context is not None:
+                summary["debug_context"] = context
+                summary["diagnostic_replay"] = {
+                    "mode": diagnostic["mode"],
+                    "confirmed": diagnostic["confirmed"],
+                }
+                self.reproduction["debug_context"] = context
+                for item in reversed(self.reproduction.get("detail", [])):
+                    if item.get("status") == "fault_confirmed":
+                        item.setdefault("exit_record", {})[
+                            "debug_context"] = context
+                        break
+                save_json(reproduction_path, self.reproduction)
+                save_json(summary_path, summary)
+                self.event("fault-context-replayed",
+                           context_collected=True)
+        except Exception as exc:  # noqa: BLE001 - diagnostics must not mask repair
+            diagnostic.update({
+                "confirmed": False,
+                "error": str(exc)[:1000],
+            })
+            self.report.setdefault("warnings", []).append({
+                "stage": "fault-context-replay",
+                "category": getattr(exc, "status", "diagnostic_failed"),
+                "error": str(exc)[:1000],
+            })
+            save_json(self.root / "report.json", self.report)
+        finally:
+            if old_timeout is not None:
+                self.control.timeout = old_timeout
+            try:
+                self.control.restart_debug(
+                    self.lock.id if self.lock else None,
+                    fault_debug=False, fault_debug_port=0)
+                if baseline_sha is not None \
+                        and self.control.target_sha() != baseline_sha:
+                    raise RepairError(
+                        "integrity_failed",
+                        "Fault-context diagnostic changed the target bytes")
+            except Exception as exc:  # noqa: BLE001 - restoration is mandatory
+                diagnostic["restore_error"] = str(exc)[:1000]
+                save_json(diagnostic_dir / "diagnostic-replay.json",
+                          diagnostic)
+                raise
+        save_json(diagnostic_dir / "diagnostic-replay.json", diagnostic)
+
     def prepare(self) -> None:
         fw = self.cfg["firmware"]
         self.event("prepare")
+        self._apply_gdbstub_observation_budget()
         save_json(self.root / "config.json", public_config(self.cfg))
         # PoC source snapshot (read-only analysis input).
         poc = Path(self.cfg["poc"]["path"])
@@ -718,8 +888,13 @@ class FirmwareWorkflow:
                       {"session_dir": str(native),
                        "note": "run directory is on a filesystem without "
                                "Unix socket support; session staged natively"})
-        self.launcher = SessionSupervisor(Path(fw["rootfs"]), self.session_dir,
-                                          adapter=fw["adapter"])
+        self.launcher = SessionSupervisor(
+            Path(fw["rootfs"]), self.session_dir, adapter=fw["adapter"],
+            fault_debug_port=(
+                int(fw.get("fault_debug_port"))
+                if fw.get("fault_debug_port") else None),
+            qemu_user_dir=self.cfg.get("repair", {}).get(
+                "firmware_qemu_user_dir"))
         self.launcher.start(deadline=self.deadline)
         self.lock = SessionLock(self.session_dir)
         self.lock.acquire("firmware-repair")
@@ -773,8 +948,33 @@ class FirmwareWorkflow:
         and re-plans. This is the autonomy the reproduction stage needs --
         one-shot guessing of exact overflow boundaries is not realistic."""
         fw = self.cfg["firmware"]
-        poc_text = (self.root / "inputs" / "poc" / Path(
-            self.cfg["poc"]["path"]).name).read_text(errors="replace")
+        poc_input_path = (self.root / "inputs" / "poc" / Path(
+            self.cfg["poc"]["path"]).name)
+        poc_text = poc_input_path.read_text(errors="replace")
+        authoritative = self._authoritative_poc_plan(poc_text, poc_input_path)
+        if authoritative is not None:
+            # A declarative PoC build_plan is the ground truth.  Models
+            # routinely retype or truncate long repeated inputs (an 84 KB
+            # Action value came back as 1..4 KB), so the controller adopts
+            # the declared plan directly and skips the transcription call.
+            self.plan = authoritative
+            save_json(self.root / "poc-analysis" / "plan.json", self.plan)
+            save_json(self.root / "poc-analysis" / "controller-plan.json",
+                      {"schema": "controller-declared-poc-plan-v1",
+                       "plan": self.plan,
+                       "reason": "PoC build_plan validated; model "
+                                 "transcription skipped"})
+            self.event("reproduce")
+            self.reproduction = reproduce_and_report(
+                self.control, self.plan, self.root / "reproduce" / "1",
+                exit_timeout=float(fw["poc_request_timeout"]),
+                transaction=self.lock.id, deadline=self.deadline)
+            self._augment_missing_fault_context(1)
+            exits = self.control.target_exits()
+            register_runtime_exits(self.ledger_for_target(), exits)
+            baseline_sha = self.reproduction["target_start"]["sha256"]
+            self._restart_on_baseline(expected_sha=baseline_sha)
+            return
         if len(poc_text) > 20000:
             poc_text = poc_text[:20000] + "\n... (truncated)"
         payload = plan_prompt(poc_text, transport_note())
@@ -798,9 +998,22 @@ class FirmwareWorkflow:
             except RepairError as exc:
                 if exc.status == "infrastructure_failed":
                     raise
-                feedback = self.feedback("poc-analysis", exc, attempts, data)
-                payload = {**payload, "feedback": feedback}
-                continue
+                fallback = self._simple_repeated_request_plan(poc_text)
+                if fallback is not None:
+                    self.plan = fallback
+                    save_json(self.root / "poc-analysis" / "plan.json",
+                              self.plan)
+                    save_json(
+                        self.root / "poc-analysis" /
+                        f"controller-plan-{attempt}.json",
+                        {"schema": "controller-repeated-request-plan-v1",
+                         "plan": self.plan,
+                         "reason": "model retyped or framed the repeated input"})
+                else:
+                    feedback = self.feedback(
+                        "poc-analysis", exc, attempts, data)
+                    payload = {**payload, "feedback": feedback}
+                    continue
             # Execute the plan against the real service.
             self.event("reproduce")
             try:
@@ -818,23 +1031,149 @@ class FirmwareWorkflow:
                 # Observation feedback: what actually happened vs the plan.
                 observation = self._reproduction_observation()
                 attempts.append({"category": exc.status, "error": str(exc)[:1500],
-                                 "observation": observation})
+                                 "observation": observation,
+                                 "details": exc.details if isinstance(
+                                     getattr(exc, "details", None), dict) else {}})
+                save_json(self.root / "reproduce" / "reproduction-attempts.json",
+                          attempts)
                 feedback = {"stage": "reproduce", "error": str(exc)[:1500],
                             "observation": observation,
+                            "details": attempts[-1]["details"],
                             "previous_attempts": attempts[-2:]}
                 payload = {**payload, "feedback": feedback}
                 # Leave a live service for the next attempt.
                 self._restart_on_baseline()
                 continue
             # Success: register evidence and leave a live service.
+            self._augment_missing_fault_context(attempt)
             exits = self.control.target_exits()
             register_runtime_exits(self.ledger_for_target(), exits)
             baseline_sha = self.reproduction["target_start"]["sha256"]
             self._restart_on_baseline(expected_sha=baseline_sha)
             return
-        raise RepairError("reproduction_failed",
-                          "Model could not reproduce the fault from the PoC "
-                          f"after {max_joint_attempts} plan/execute attempts")
+        error = RepairError(
+            "reproduction_failed",
+            "Model could not reproduce the fault from the PoC "
+            f"after {max_joint_attempts} plan/execute attempts")
+        error.details = {"attempts": attempts}
+        raise error
+
+    @staticmethod
+    def _authoritative_poc_plan(poc_text: str,
+                                poc_path: Path | None = None) -> dict | None:
+        """Return the PoC's declarative build_plan when it validates as-is.
+
+        Only a complete JSON document with a ``build_plan`` object whose
+        request objects pass the same structural validation as a model plan,
+        or a Python PoC defining ``build_plan()``, is authoritative.  Anything
+        else falls through to the model path.
+        """
+        try:
+            document = json.loads(poc_text)
+        except ValueError:
+            document = FirmwareWorkflow._python_build_plan_document(
+                poc_text, poc_path)
+            if document is None:
+                return None
+        if not isinstance(document, dict):
+            return None
+        build_plan = document.get("build_plan")
+        if not isinstance(build_plan, dict) or "requests" not in build_plan:
+            return None
+        plan = {key: value for key, value in build_plan.items()
+                if key in {"protocol", "analysis", "requests", "confirmations",
+                           "confirmation", "outcome", "marker"}}
+        if not isinstance(plan.get("analysis"), str) or not plan["analysis"].strip():
+            intent = document.get("intent")
+            summary = (f"Declared PoC build_plan for {document.get('cve') or 'target'}"
+                       if document.get("cve") else "Declared PoC build_plan")
+            if isinstance(intent, dict):
+                summary += (
+                    f": {intent.get('method', '')} {intent.get('path', '')} "
+                    f"({intent.get('protocol_family', '')})".rstrip())
+            plan["analysis"] = summary[:4000]
+        try:
+            return validate_plan(plan)
+        except RepairError:
+            return None
+
+    @staticmethod
+    def _python_build_plan_document(poc_text: str,
+                                    poc_path: Path | None) -> dict | None:
+        """Materialize ``build_plan()`` from a declarative Python PoC.
+
+        A Python PoC is the documented team format: a ``build_plan()`` that
+        returns the declarative request plan and never touches the network.
+        Without this path such a PoC falls through to model transcription,
+        and the model retypes a long repeated element name as a short marker
+        (an 800-byte name came back as 22 bytes), so the trigger never
+        overflows.  The file is the operator's own case input, the same trust
+        boundary as any PoC the tool is told to run.
+        """
+        if "def build_plan" not in poc_text or poc_path is None:
+            return None
+        if not poc_path.is_file():
+            return None
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "repair_declared_poc", poc_path)
+        if spec is None or spec.loader is None:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(module)
+            build_plan = getattr(module, "build_plan", None)
+            if not callable(build_plan):
+                return None
+            plan = build_plan()
+        except Exception:
+            return None
+        if not isinstance(plan, dict):
+            return None
+        return {"build_plan": plan}
+
+    @staticmethod
+    def _simple_repeated_request_plan(poc_text: str) -> dict | None:
+        """Parse an unambiguous literal repeated-byte raw HTTP PoC.
+
+        Models routinely retype long repeated inputs or accidentally include
+        HTTP framing in the declarative path. When the PoC itself contains a
+        literal `b"METHOD /" + b"X" * N` construction, the controller can own
+        that exact fact and generate a benign same-method control.
+        """
+        match = re.search(
+            r'b"(GET|HEAD) ([^"]*)"\s*\+\s*b"([^"]+)"\s*\*\s*(\d+)',
+            poc_text)
+        if match is None:
+            return None
+        method, prefix, text, count_text = match.groups()
+        try:
+            count = int(count_text)
+        except ValueError:
+            return None
+        if (count < 256 or not prefix.endswith("/")
+                or len(text) != 1 or not text.isascii()
+                or not text.isprintable()):
+            return None
+        control_count = max(1, min(64, count // 20))
+        requests = [
+            {"id": "control_short_uri",
+             "method": method,
+             "path": prefix + text * control_count,
+             "expect": "response"},
+            {"id": "trigger_long_uri",
+             "method": method,
+             "path": prefix + text * count,
+             "expect": "fatal_exit"},
+        ]
+        return {
+            "analysis": (
+                f"Controller parsed the PoC's literal {method} request with "
+ f"{count} repeated {text!r} bytes."),
+            "requests": requests,
+            "confirmations": ["trigger_long_uri"],
+        }
 
     def validate_baseline_checks(self) -> None:
         """Reject stale operator checks before any localization/model repair."""
@@ -848,7 +1187,9 @@ class FirmwareWorkflow:
                 self.root / "baseline" / "fixed-checks",
                 exit_timeout=float(
                     self.cfg["firmware"]["poc_request_timeout"]),
-                deadline=self.deadline)
+                deadline=self.deadline,
+                default_protocol=self.cfg["firmware"].get(
+                    "protocol", HTTP_ASCII_GET_HEAD_PORT80))
         except RepairError as exc:
             if exc.status == "functional_failed":
                 raise RepairError(
@@ -864,7 +1205,8 @@ class FirmwareWorkflow:
         accepts the pre-replan layout reproduce/fault-summary.json)."""
         legacy = self.root / "reproduce" / "fault-summary.json"
         if legacy.is_file():
-            return json.loads(legacy.read_text())
+            summary = json.loads(legacy.read_text())
+            return self._normalized_fault_summary(summary)
         base = self.root / "reproduce"
         try:
             attempt_dirs = [p for p in base.iterdir() if p.is_dir()]
@@ -873,9 +1215,34 @@ class FirmwareWorkflow:
         for attempt_dir in sorted(attempt_dirs, reverse=True):
             path = attempt_dir / "fault-summary.json"
             if path.is_file():
-                return json.loads(path.read_text())
+                summary = json.loads(path.read_text())
+                return self._normalized_fault_summary(summary)
         raise RepairError("preparation_failed",
                           "No fault summary; reproduction never confirmed")
+
+    @staticmethod
+    def _normalized_fault_summary(summary: dict) -> dict:
+        """Normalize legacy fatal summaries before outcome-based gating.
+
+        Older reproduction reports recorded a confirmed memory fault as a
+        signal without an explicit outcome.  Runtime probes and repair gates
+        consume ``fatal_exit``, so derive only that classification here and
+        leave the persisted historical report unchanged.
+        """
+        if not isinstance(summary, dict) or summary.get("outcome"):
+            return summary
+        exit_record = summary.get("exit_record")
+        signals = {
+            summary.get("signal"),
+            exit_record.get("signal_name")
+            if isinstance(exit_record, dict) else None,
+            exit_record.get("signal")
+            if isinstance(exit_record, dict) else None,
+        }
+        if signals & MEMORY_FAULT_SIGNALS:
+            summary = dict(summary)
+            summary["outcome"] = "fatal_exit"
+        return summary
 
     @staticmethod
     def _neutral_fault_context(context) -> dict | None:
@@ -1009,16 +1376,28 @@ class FirmwareWorkflow:
                     if isinstance(item, dict) and type(item.get("site")) is int:
                         failed.add(item["site"])
         for entry in ledger.by_kind("runtime_sink_probe"):
-            if entry.get("marker_present") is True and type(entry.get("site")) is int:
+            # Every completed or inconclusive probe already carries its
+            # observation in the ledger.  Replaying the same cut wrapper
+            # yields the same answer and costs minutes per probe, so a site
+            # is probed at most once per run regardless of its verdict.
+            if type(entry.get("site")) is int:
                 failed.add(entry["site"])
         candidates: dict[int, dict] = {}
-        for entry in ledger.by_kind("model_query"):
+        model_visible: set[int] = set()
+        model_visible_order: list[int] = []
+        for entry in [*ledger.by_kind("model_query"),
+                      *ledger.by_kind("controller_query")]:
             if entry.get("target_kind") != "baseline":
                 continue
             query, answer = entry.get("query"), entry.get("answer")
             if (not isinstance(query, dict) or not isinstance(answer, dict)
                     or query.get("op") != "function_calls"):
                 continue
+            if query.get("controller_inventory") is not True:
+                for call in answer.get("calls", []):
+                    if (isinstance(call, dict)
+                            and type(call.get("vaddr")) is int):
+                        model_visible.add(call["vaddr"])
             for call in answer.get("calls", []):
                 if not isinstance(call, dict):
                     continue
@@ -1036,6 +1415,8 @@ class FirmwareWorkflow:
                 elif str(callee or "").lower() not in (
                         FATAL_COPY_CALLEE_NAMES | STATE_STORE_CALLEE_NAMES):
                     continue
+                if site in model_visible and site not in model_visible_order:
+                    model_visible_order.append(site)
                 candidates[site] = {
                     "site": site,
                     "site_hex": f"0x{site:08x}",
@@ -1043,11 +1424,118 @@ class FirmwareWorkflow:
                     "bytes_hex": call.get("bytes_hex"),
                     "source_evidence": entry.get("id"),
                 }
-        return sorted(candidates.values(), key=lambda item: item["site"])
+        # Probe the sinks the model has actually inspected first: they sit in
+        # the handler that reads the trigger, whereas the address-ordered tail
+        # is the whole executable's copy inventory and rarely reaches the
+        # relevant function within the probe budget.
+        rank = {site: index for index, site in enumerate(model_visible_order)}
+        return sorted(candidates.values(),
+                      key=lambda item: (rank.get(item["site"], len(rank)),
+                                        item["site"]))
+
+    @staticmethod
+    def _model_inspected_fatal_copy_sites(ledger: EvidenceLedger) -> set[int]:
+        """Redirectable fatal-copy sinks the model itself has seen in call pages.
+
+        The controller's whole-executable inventory is excluded: it is seeded
+        by the controller, not inspected by the model, and lists every copy
+        call by address.  Only a sink the model reached through its own
+        ``function_calls`` page proves that a handler was actually examined.
+        """
+        sites: set[int] = set()
+        for entry in ledger.by_kind("model_query"):
+            if entry.get("target_kind") != "baseline":
+                continue
+            query, answer = entry.get("query"), entry.get("answer")
+            if (not isinstance(query, dict) or not isinstance(answer, dict)
+                    or query.get("op") != "function_calls"
+                    or query.get("controller_inventory") is True):
+                continue
+            for call in answer.get("calls", []):
+                if (isinstance(call, dict)
+                        and call.get("redirectable") is True
+                        and type(call.get("vaddr")) is int
+                        and str(call.get("callee") or "").lower() in (
+                            FATAL_COPY_CALLEE_NAMES | STATE_STORE_CALLEE_NAMES)):
+                    sites.add(call["vaddr"])
+        return sites
+
+    def _seed_runtime_fatal_copy_candidates(self) -> None:
+        """Inventory fatal-copy calls without depending on model recall."""
+        ledger = self.ledger_for_target()
+        already_inventoried = any(
+            isinstance(entry.get("query"), dict)
+            and entry["query"].get("controller_inventory") is True
+            for entry in ledger.entries
+            if entry.get("kind") in {"model_query", "controller_query"}
+        )
+        if already_inventoried:
+            return
+        with self.architecture_backend.analyze_elf(
+                self.baseline_bytes) as analysis:
+            calls = analysis.call_sites(tuple(sorted(
+                FATAL_COPY_CALLEE_NAMES)))
+        if not calls:
+            return
+        ledger.add("controller_query", {
+            "query": {"op": "function_calls", "address": None,
+                      "controller_inventory": True},
+            "answer": {"op": "function_calls", "calls": calls},
+            "target_kind": "baseline",
+            "target_sha256": ledger.target_sha,
+            "status": "answered",
+            "claim_kind": "controller_static_inventory",
+            "affects_site_fact": False,
+        })
 
     def _runtime_sink_probe_proposal(self, candidate: dict) -> dict:
         """Build the fixed diagnostic-only wrapper used by the controller."""
         if self.fault_summary().get("outcome") == "fatal_exit":
+            source = self._DIRECT_SYSCALL3 + (
+                "int repair_entry(void) {\n"
+                "    volatile char gate_path[33];\n"
+                "    long descriptor;\n"
+                "    gate_path[0] = 47;\n"
+                "    gate_path[1] = 116;\n"
+                "    gate_path[2] = 109;\n"
+                "    gate_path[3] = 112;\n"
+                "    gate_path[4] = 46;\n"
+                "    gate_path[5] = 114;\n"
+                "    gate_path[6] = 101;\n"
+                "    gate_path[7] = 112;\n"
+                "    gate_path[8] = 97;\n"
+                "    gate_path[9] = 105;\n"
+                "    gate_path[10] = 114;\n"
+                "    gate_path[11] = 95;\n"
+                "    gate_path[12] = 114;\n"
+                "    gate_path[13] = 117;\n"
+                "    gate_path[14] = 110;\n"
+                "    gate_path[15] = 116;\n"
+                "    gate_path[16] = 105;\n"
+                "    gate_path[17] = 109;\n"
+                "    gate_path[18] = 101;\n"
+                "    gate_path[19] = 95;\n"
+                "    gate_path[20] = 112;\n"
+                "    gate_path[21] = 114;\n"
+                "    gate_path[22] = 111;\n"
+                "    gate_path[23] = 98;\n"
+                "    gate_path[24] = 101;\n"
+                "    gate_path[25] = 95;\n"
+                "    gate_path[26] = 97;\n"
+                "    gate_path[27] = 99;\n"
+                "    gate_path[28] = 116;\n"
+                "    gate_path[29] = 105;\n"
+                "    gate_path[30] = 118;\n"
+                "    gate_path[31] = 101;\n"
+                "    gate_path[32] = 0;\n"
+                "    descriptor = REPAIR_SYSCALL4(\n"
+                "        4288, -100, (long) gate_path,\n"
+                "        0, 0);\n"
+                "    if (descriptor < 0) { return 0; }\n"
+                "    (void) REPAIR_SYSCALL3(4006, descriptor, 0, 0);\n"
+                "    return 1;\n"
+                "}\n"
+            )
             return {"edits": [{
                 "site": candidate["site"],
                 "expected_hex": candidate["bytes_hex"],
@@ -1055,11 +1543,15 @@ class FirmwareWorkflow:
                 "mode": "wrapper",
                 "contract": {
                     "abi": "controller diagnostic at the original MIPS o32 call",
-                    "bounds": "no memory access",
-                    "preserve": "diagnostic only; not a repair",
-                    "invalid": "always skip the original call",
+                    "bounds": "reads only the controller gate path",
+                    "preserve": (
+                        "before HTTP readiness, return 0 and call the "
+                        "original callee; diagnostic only, not a repair"),
+                    "invalid": (
+                        "after the supervisor creates the readiness gate, "
+                        "skip the original call"),
                 },
-                "source": "int repair_entry(void) { return 1; }\n",
+                "source": source,
             }]}
         source = (
             "int repair_entry(const char *cmd) {\n"
@@ -1249,7 +1741,12 @@ class FirmwareWorkflow:
             raise RepairError(
                 "preparation_failed",
                 "Patch-site probe needs baseline target bytes")
-        with ElfAnalysis(baseline) as analysis:
+        baseline_bytes = Path(baseline).read_bytes()
+        baseline_architecture = (
+            "mips32be" if baseline_bytes[:6] == b"\x7fELF\x01\x02"
+            else "mips32le")
+        with architecture_backend(baseline_architecture).analyze_elf(
+                baseline) as analysis:
             try:
                 sequence = analysis.indirect_call_at(
                     int(edit["site"])).get("sequence")
@@ -2086,8 +2583,8 @@ class FirmwareWorkflow:
         }
         return {"edits": [diagnostic], "diagnostic": True}
 
-    @staticmethod
-    def _redirect_passthrough_code(record: dict, implant_vaddr: int) -> bytes:
+    def _redirect_passthrough_code(self, record: dict,
+                                   implant_vaddr: int) -> bytes:
         """Return architecture-validated redirect pass-through machine code."""
         return bytes.fromhex(FirmwareWorkflow
                              ._redirect_passthrough_trampoline(
@@ -2108,13 +2605,13 @@ class FirmwareWorkflow:
             }
         return identity
 
-    @staticmethod
-    def _redirect_passthrough_trampoline(record: dict,
+    def _redirect_passthrough_trampoline(self, record: dict,
                                          implant_vaddr: int) -> dict:
         """Build and prove the redirect-only Patch IR trampoline."""
         try:
             return build_patch_trampoline(
-                record, "redirect_passthrough", implant_vaddr)
+                record, "redirect_passthrough", implant_vaddr,
+                byte_order=self.architecture_backend.byte_order)
         except ValueError as exc:
             raise RepairError(
                 "preparation_failed",
@@ -2154,6 +2651,79 @@ class FirmwareWorkflow:
                 "found": marker_file is not None,
                 **({"runtime_argument_observation": argument_observation}
                    if argument_observation is not None else {})}
+
+    def _clear_patch_site_marker(self, site: int) -> None:
+        if self.control is None:
+            return
+        guest_path = self._patch_site_hit_guest_path(site)
+        marker_file = (self.control.session / "runtime"
+                       / guest_path.removeprefix("/tmp/"))
+        marker_file.unlink(missing_ok=True)
+
+    def _deploy_verified_target(self, candidate: Path, expected_sha256: str,
+                                *, phase: str, layer: str | None = None,
+                                audit_path: Path | None = None) -> dict:
+        if audit_path is not None:
+            append_deployment_audit(audit_path, {
+                "time": time.time(),
+                "event": "replace_requested",
+                "phase": phase,
+                **({"layer": layer} if layer else {}),
+                "expected_sha256": expected_sha256,
+            })
+        result = self.control.replace_target(
+            candidate, transaction=self.lock.id if self.lock else None,
+            target_rel=self.cfg["firmware"]["target"])
+        verification = verify_replacement(
+            source=candidate, expected_sha256=expected_sha256,
+            rpc_result=result, control=self.control,
+            target_rel=self.cfg["firmware"]["target"], phase=phase,
+            layer=layer)
+        if audit_path is not None:
+            append_deployment_audit(audit_path, {
+                "time": time.time(),
+                "event": "replacement_verified",
+                **verification,
+            })
+        return verification
+
+    def _restore_baseline_preserving_primary(
+            self, audit_path: Path | None = None,
+            primary_error: Exception | None = None) -> dict:
+        fw = self.cfg["firmware"]
+        try:
+            restore(self.control, self.baseline_bytes, fw["target"],
+                    transaction=self.lock.id if self.lock else None)
+            verification = {
+                "status": "baseline_restored",
+                "sha256": sha(self.baseline_bytes),
+            }
+            if audit_path is not None:
+                append_deployment_audit(audit_path, {
+                    "time": time.time(), "event": "baseline_restored",
+                    **verification,
+                })
+            return verification
+        except RepairError as exc:
+            record = {
+                "status": exc.status, "error": str(exc)[:1000],
+            }
+            if audit_path is not None:
+                append_deployment_audit(audit_path, {
+                    "time": time.time(), "event": "rollback_failed",
+                    **record,
+                })
+            if primary_error is not None:
+                self.report.setdefault("warnings", []).append({
+                    "stage": "target-replacement-rollback",
+                    "phase": audit_path.parent.name if audit_path else None,
+                    "primary_error": str(primary_error)[:1000],
+                    "rollback_status": exc.status,
+                    "rollback_error": str(exc)[:1000],
+                })
+                save_json(self.root / "report.json", self.report)
+                return {**record, "status": "rollback_failed"}
+            raise
 
     @staticmethod
     def _mapping_for_pointer(maps_text: str, pointer: int) -> dict | None:
@@ -2575,19 +3145,16 @@ class FirmwareWorkflow:
             self.baseline_bytes, proposal["edits"], directory / "build",
             deadline=self.deadline)
         save_json(directory / "patch-record.json", built["record"])
-        deployed = False
+        audit_path = directory / "probe-audit.jsonl"
+        mutation_attempted = False
+        primary_error: Exception | None = None
         state = {}
         try:
-            target = self.control.replace_target(
-                built["candidate"], transaction=self.lock.id if self.lock else None)
-            deployed = True
-            deployed_sha = (target.get("target")
-                            if isinstance(target.get("target"), dict) else {}
-                            ).get("sha256")
-            if deployed_sha != built["record"]["candidate_sha256"]:
-                raise RepairError(
-                    "integrity_failed",
-                    "Runtime capacity probe target hash mismatch")
+            mutation_attempted = True
+            self._deploy_verified_target(
+                built["candidate"], built["record"]["candidate_sha256"],
+                phase="deploy_runtime_capacity_probe", layer="capacity",
+                audit_path=audit_path)
             execution = self._execute_capacity_scenarios(
                 directory / "replay")
             save_json(directory / "replay.json", execution)
@@ -2672,11 +3239,12 @@ class FirmwareWorkflow:
             evidence_id = self.ledger_for_target().add(
                 "runtime_capacity_observation", observation)
             return {**observation, "id": evidence_id}
+        except Exception as exc:
+            primary_error = exc
+            raise
         finally:
-            if deployed:
-                restore(self.control, self.baseline_bytes,
-                        self.cfg["firmware"]["target"],
-                        transaction=self.lock.id if self.lock else None)
+            self._restore_baseline_preserving_primary(
+                audit_path, primary_error)
 
     def _patch_site_hit_probe(self, edit: dict, directory: Path) -> dict:
         """Replay the confirmed scenario with a call-through marker wrapper."""
@@ -2687,7 +3255,7 @@ class FirmwareWorkflow:
             self, "_test_patch_site_record", None)
         if probe_registration is None:
             try:
-                site_record = ElfAnalysis(
+                site_record = self.architecture_backend.analyze_elf(
                     self.baseline_bytes).indirect_call_at(int(edit["site"]))
             except ValueError as exc:
                 raise RepairError(
@@ -2703,23 +3271,23 @@ class FirmwareWorkflow:
             self.baseline_bytes, proposal["edits"], directory / "build",
             deadline=self.deadline)
         save_json(directory / "patch-record.json", built["record"])
-        deployed = False
+        audit_path = directory / "probe-audit.jsonl"
+        marker_site = int(edit["site"])
+        mutation_attempted = False
+        primary_error: Exception | None = None
         try:
-            target = self.control.replace_target(
-                built["candidate"], transaction=self.lock.id if self.lock else None)
-            deployed = True
-            deployed_sha = (target.get("target")
-                            if isinstance(target.get("target"), dict) else {}
-                            ).get("sha256")
-            if deployed_sha != built["record"]["candidate_sha256"]:
-                raise RepairError("integrity_failed",
-                                  "Patch-site probe target hash mismatch")
+            mutation_attempted = True
+            self._deploy_verified_target(
+                built["candidate"], built["record"]["candidate_sha256"],
+                phase="deploy_initial_candidate", layer="initial_candidate",
+                audit_path=audit_path)
             layers = []
             redirect_built = None
             marker_observation: dict | None = None
             for number, layer in enumerate(PATCH_PROBE_LAYERS, start=1):
                 layer_dir = directory / f"layer-{number:02d}-{layer}"
                 layer_dir.mkdir(parents=True, exist_ok=True)
+                self._clear_patch_site_marker(marker_site)
                 if layer == "redirect_passthrough":
                     base_built = built
                     trampoline = self._redirect_passthrough_trampoline(
@@ -2751,16 +3319,11 @@ class FirmwareWorkflow:
                     layer_built = built
                     control_only = False
                     runtime_argument_observation = None
-                layer_target = self.control.replace_target(
+                self._deploy_verified_target(
                     layer_built["candidate"],
-                    transaction=self.lock.id if self.lock else None)
-                deployed_sha = (layer_target.get("target")
-                                if isinstance(layer_target.get("target"), dict)
-                                else {}).get("sha256")
-                if deployed_sha != layer_built["record"]["candidate_sha256"]:
-                    raise RepairError(
-                        "integrity_failed",
-                        f"Patch-site {layer} target hash mismatch")
+                    layer_built["record"]["candidate_sha256"],
+                    phase="deploy_probe_layer", layer=layer,
+                    audit_path=audit_path)
                 execution, execution_results = self._execute_patch_probe_plan(
                     layer_dir, control_only=control_only)
                 save_json(layer_dir / "replay.json", execution)
@@ -2793,12 +3356,6 @@ class FirmwareWorkflow:
                 layers.append(layer_record)
                 if control_status != "ok":
                     break
-                if layer != "marker_wrapper":
-                    restore(self.control, self.baseline_bytes,
-                            self.cfg["firmware"]["target"],
-                            transaction=self.lock.id if self.lock else None)
-                    self.control.restart(
-                        transaction=self.lock.id if self.lock else None)
             save_json(directory / "layers.json", layers)
             execution = json.loads(
                 (directory / f"layer-{len(layers):02d}-{layers[-1]['layer']}"
@@ -2824,6 +3381,14 @@ class FirmwareWorkflow:
                 isinstance(final_step, dict)
                 and isinstance(last_result, dict)
                 and last_result.get("id") == final_step.get("id"))
+            trigger_confirmed = bool(
+                reached_final_step
+                and isinstance(last_result, dict)
+                and last_result.get("status") in {"ok", "fault_confirmed"}
+                and (final_step.get("expect") != "fatal_exit"
+                     or last_result.get("status") == "fault_confirmed"))
+            control_layer_ok = bool(
+                layers and layers[-1].get("control_status") == "ok")
             observation.update(
                 site=edit["site"],
                 site_hex=f"0x{edit['site']:08x}",
@@ -2844,31 +3409,50 @@ class FirmwareWorkflow:
                 },
                 layers=layers,
                 outcome=("hit" if observation["found"]
-                         else "not_observed" if reached_final_step
+                         else "not_observed" if (
+                             reached_final_step and trigger_confirmed
+                             and control_layer_ok)
                          else "inconclusive"),
-                failure_kind=(None if observation["found"] or reached_final_step
-                              else "scenario_did_not_reach_trigger"),
+                failure_kind=(None if observation["found"] or (
+                                  reached_final_step and trigger_confirmed
+                                  and control_layer_ok)
+                              else "scenario_trigger_not_confirmed"),
                 failed_steps=[
                     {"id": item.get("id"), "reason": item.get("reason"),
                      "status": item.get("status")}
                     for item in execution_results
-                    if isinstance(item, dict) and item.get("status") not in (
-                        {"ok", "fault_confirmed"} if hnap_probe else {"ok"})
+                    if isinstance(item, dict)
+                    and item.get("status") not in {"ok", "fault_confirmed"}
                 ],
                 execution_passed=execution_passed,
                 stable_identity=stable_identity)
             observation = self._refine_patch_probe_observation(observation)
             return observation
+        except Exception as exc:
+            primary_error = exc
+            raise
         finally:
-            if deployed:
-                restore(self.control, self.baseline_bytes,
-                        self.cfg["firmware"]["target"],
-                        transaction=self.lock.id if self.lock else None)
+            unexpected_marker = (self._find_patch_site_hit(marker_site)
+                                 if primary_error is not None
+                                 or marker_observation is None else
+                                 {"found": False})
+            if unexpected_marker.get("found"):
+                append_deployment_audit(audit_path, {
+                    "time": time.time(),
+                    "event": "unexpected_marker_found_during_rollback",
+                    **unexpected_marker,
+                })
+            self._restore_baseline_preserving_primary(
+                audit_path, primary_error)
 
     def _execute_patch_probe_plan(self, directory: Path, *,
                                   control_only: bool = False) -> tuple[dict, list]:
         """Execute the confirmed plan, or just its pre-trigger prefix."""
         plan = self.plan
+        if not isinstance(plan, dict):
+            raise RepairError(
+                "preparation_failed",
+                "Patch-site diagnostic has no execution plan")
         if control_only:
             original = plan.get("requests")
             requests = original if not isinstance(original, list) else [
@@ -2899,13 +3483,16 @@ class FirmwareWorkflow:
                 allow_fault_absent=True)
         else:
             execution = execute_steps(
-                self.control, plan["requests"], protocol=plan["protocol"],
+                self.control, plan["requests"], protocol=plan.get("protocol"),
                 phase="candidate",
                 marker=plan.get("marker")
                 if plan.get("outcome") == "command_injection_marker" else None,
                 exit_timeout=float(
                     self.cfg["firmware"]["poc_request_timeout"]),
-                deadline=self.deadline)
+                deadline=self.deadline,
+                allow_fatal_exit=(
+                    not control_only
+                    and plan.get("outcome") == "fatal_exit"))
         results = execution.get(
             "requests" if plan.get("protocol")
             == HTTP_ASCII_HNAP_SOAPACTION_PORT80 else "results", [])
@@ -2950,6 +3537,8 @@ class FirmwareWorkflow:
             "test_id": item.get("id"),
             **({"xml_body": item["xml_body"]}
                if item.get("xml_body") is not None else {}),
+            **({"soap_action_quoted": item["soap_action_quoted"]}
+               if item.get("soap_action_quoted") is not None else {}),
             "method": item.get("method", "POST"),
             "path": item.get("path", "/HNAP1"),
             "soap_action": item.get("soap_action"),
@@ -2973,6 +3562,8 @@ class FirmwareWorkflow:
                 "test_id": scenario.get("test_id"),
                 **({"xml_body": request["xml_body"]}
                    if request.get("xml_body") is not None else {}),
+                **({"soap_action_quoted": request["soap_action_quoted"]}
+                   if request.get("soap_action_quoted") is not None else {}),
                 "method": request.get("method", "POST"),
                 "path": request.get("path", "/HNAP1"),
                 "soap_action": request.get("soap_action"),
@@ -2987,7 +3578,8 @@ class FirmwareWorkflow:
         protocol = HTTP_ASCII_HNAP_SOAPACTION_PORT80
         for index, item in enumerate(scenario_records, start=1):
             request = {key: value for key, value in item.items()
-                       if key in {"method", "path", "soap_action", "xml_body"}}
+                       if key in {"method", "path", "host", "soap_action",
+                                  "soap_action_quoted", "xml_body"}}
             exits_before = len(self.control.target_exits())
             delivery = deliver_request(
                 self.control, request, protocol=protocol,
@@ -3022,7 +3614,8 @@ class FirmwareWorkflow:
         if all(item.get("status") == "ok" for item in results):
             exits_before = len(self.control.target_exits())
             request = {key: value for key, value in trigger.items()
-                       if key in {"method", "path", "soap_action", "xml_body"}}
+                       if key in {"method", "path", "host", "soap_action",
+                                  "soap_action_quoted", "xml_body"}}
             trigger_item = {
                 "id": "capacity_trigger",
                 "expect": "fatal_exit",
@@ -3146,7 +3739,7 @@ class FirmwareWorkflow:
                 if item.get("outcome") in {"hit", "not_observed"}
             }
             limit = max(1, int(self.cfg["repair"].get(
-                "firmware_patch_site_probe_limit", 2)))
+                "firmware_patch_site_probe_limit", 3)))
             candidate_is_fatal_copy = str(
                 entry.get("callee") or "").lower() in FATAL_COPY_CALLEE_NAMES
             candidate_is_direct_jal = entry.get("sequence") == "direct_jal"
@@ -3182,6 +3775,42 @@ class FirmwareWorkflow:
                         "error": str(exc)[:1000],
                         "failed_steps": [],
                     }
+                    probe_record = {
+                        "annotation":
+                            "diagnostic call-through marker; not a repair",
+                        "code_site_evidence": evidence_id,
+                        "site": observation.get("site"),
+                        "site_hex": observation.get("site_hex"),
+                        "outcome": observation.get("outcome"),
+                        "failure_kind": observation.get("failure_kind"),
+                        "claim_kind": "controller_probe_failure",
+                        "affects_site_fact": False,
+                        "error_status": observation.get("error_status"),
+                        "error": observation.get("error"),
+                        "failed_steps": [],
+                    }
+                    if isinstance(getattr(exc, "failure", None), dict):
+                        probe_record["failure_details"] = exc.failure
+                    probe_id = ledger.add(
+                        "patch_site_probe", probe_record)
+                    observation["evidence"] = probe_id
+                    save_json(self.root / stage /
+                              "patch-site-probes" / "result.json", {
+                                  "probes": [item for item in ledger.by_kind(
+                                      "patch_site_probe")],
+                              })
+                    failure = RepairError(
+                        "infrastructure_failed",
+                        f"Patch-site probe infrastructure failed for site "
+                        f"{site:#x}" if site is not None else
+                        "Patch-site probe infrastructure failed")
+                    failure.failure = {
+                        **(exc.failure if isinstance(
+                            getattr(exc, "failure", None), dict) else {}),
+                        "probe_evidence": probe_id,
+                        "probe_site": site,
+                    }
+                    raise failure from exc
                 observation = self._refine_patch_probe_observation(
                     observation)
             probe_record = {
@@ -3616,7 +4245,33 @@ class FirmwareWorkflow:
         plan, reproduction = self.plan, self.reproduction
         if not isinstance(plan, dict) or not isinstance(reproduction, dict):
             return None
-        if (plan.get("protocol") != HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80
+        confirmed = set(reproduction.get("confirmed_ids") or [])
+        requests = [item for item in plan.get("requests", [])
+                    if isinstance(item, dict)]
+        trigger = next((
+            item for item in requests
+            if item.get("expect") == "fatal_exit"
+            and (not confirmed or item.get("id") in confirmed)), None)
+        # Older PoC analysis records can contain the neutral request list
+        # without the later protocol/outcome summary fields.  A fully GET/HEAD
+        # plan with a confirmed fatal trigger is unambiguously the simple HTTP
+        # capability; derive only those summary fields and do not widen the
+        # request encoding here.
+        derived_simple_http_fatal = (
+            trigger is not None
+            and plan.get("protocol") is None
+            and plan.get("outcome") is None
+            and bool(requests)
+            and all(item.get("method") in {"GET", "HEAD"}
+                    and isinstance(item.get("path"), str)
+                    and not item.get("body")
+                    for item in requests))
+        if ((plan.get("protocol") == HTTP_ASCII_GET_HEAD_PORT80
+                and plan.get("outcome") == "fatal_exit")
+                or derived_simple_http_fatal):
+            return [trigger] if isinstance(trigger, dict) else None
+        if (plan.get("protocol") not in {HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
+                                       HTTP_ASCII_SOAP_MULTI_PORT}
                 or plan.get("outcome") != "command_injection_marker"):
             if not (isinstance(plan, dict) and isinstance(reproduction, dict)
                     and plan.get("protocol")
@@ -3648,6 +4303,15 @@ class FirmwareWorkflow:
         steps = [item for item in plan.get("requests", [])[:trigger_index + 1]
                  if isinstance(item, dict)]
         return steps or None
+
+    def _runtime_sink_probe_mode(self) -> str | None:
+        """Select the replay engine without widening request encoding."""
+        if self.plan.get("protocol") == HTTP_ASCII_HNAP_SOAPACTION_PORT80 \
+                and self.plan.get("outcome") == "fatal_exit":
+            return "hnap_fatal"
+        if self._runtime_sink_probe_scenario() is not None:
+            return "simple_http_fatal"
+        return None
 
     def _fatal_exit_probe_observation(self, execution: dict,
                                       scenario: list[dict] | None = None) -> dict:
@@ -3711,19 +4375,33 @@ class FirmwareWorkflow:
                 "failure_kind": "scenario_did_not_reach_trigger",
                 "failed_steps": [],
             }
-        if not trigger_no_fault:
+        if trigger_no_fault:
             return {
-                "status": "inconclusive",
-                "passed": False,
-                "dominance": None,
+                "status": "completed", "passed": True,
+                "dominance": "dominating",
                 "stable_identity": bool(execution.get("stable_identity")),
-                "failure_kind": "trigger_fault_observation_uncertain",
-                "failed_steps": [{
-                    "id": trigger.get("id"),
-                    "status": trigger.get("status"),
-                    "reason": "trigger outcome lacked delivered no-fault proof",
-                }],
+                "failure_kind": None, "failed_steps": [],
             }
+        if trigger_exited:
+            return {
+                "status": "completed", "passed": False,
+                "dominance": "path_relevant_non_dominating",
+                "stable_identity": bool(execution.get("stable_identity")),
+                "failure_kind": "fatal_exit_not_dominating",
+                "failed_steps": [],
+            }
+        return {
+            "status": "inconclusive",
+            "passed": False,
+            "dominance": None,
+            "stable_identity": bool(execution.get("stable_identity")),
+            "failure_kind": "trigger_fault_observation_uncertain",
+            "failed_steps": [{
+                "id": trigger.get("id"),
+                "status": trigger.get("status"),
+                "reason": "trigger outcome lacked delivered no-fault proof",
+            }],
+        }
         return {
             "status": "completed",
             "passed": not trigger_exited,
@@ -3831,37 +4509,48 @@ class FirmwareWorkflow:
                 "status": "inconclusive",
             }
             candidate_sha = None
-            deployed = False
+            mutation_attempted = False
             try:
+                mutation_attempted = True
                 built = build_candidate(
                     self.baseline_bytes,
                     self._runtime_sink_probe_proposal(candidate)["edits"],
                     probe_dir / "build",
                     deadline=min(self.deadline, stage_deadline))
                 candidate_sha = built["record"]["candidate_sha256"]
-                deployed_target = self.control.replace_target(
-                    built["candidate"], transaction=transaction)
-                deployed = True
-                deployed_sha = (deployed_target.get("target")
-                                if isinstance(deployed_target.get("target"), dict)
-                                else {}).get("sha256")
-                if deployed_sha != candidate_sha:
-                    raise RepairError(
-                        "infrastructure_failed",
-                        "runtime sink probe target hash mismatch")
-                if fault.get("outcome") == "fatal_exit":
+                self._deploy_verified_target(
+                    built["candidate"], candidate_sha,
+                    phase="deploy_runtime_sink_probe", layer="sink",
+                    audit_path=probe_dir / "probe-audit.jsonl")
+                probe_mode = self._runtime_sink_probe_mode()
+                if fault.get("outcome") == "fatal_exit" \
+                        and probe_mode == "hnap_fatal":
                     execution = _execute_hnap_fatal_plan(
                         self.control, {**self.plan, "requests": scenario},
                         stage_dir=probe_dir / "replay",
                         exit_timeout=float(fw["poc_request_timeout"]),
                         deadline=self.deadline,
+                        # A cut that prevents the exit is the observation
+                        # this probe exists to make.  The strict reproduction
+                        # path would raise reproduction_failed instead and
+                        # record the decisive result as an inconclusive error.
+                        allow_fault_absent=True,
                         response_timeout=float(getattr(
                             self.control, "timeout",
                             fw["poc_request_timeout"])))
+                elif fault.get("outcome") == "fatal_exit" \
+                        and probe_mode == "simple_http_fatal":
+                    execution = execute_plan(
+                        self.control,
+                        {**self.plan, "protocol": HTTP_ASCII_GET_HEAD_PORT80,
+                         "outcome": "fatal_exit", "requests": scenario},
+                        stage_dir=probe_dir / "replay",
+                        exit_timeout=float(fw["poc_request_timeout"]),
+                        deadline=self.deadline)
                 else:
                     execution = execute_steps(
                         self.control, scenario,
-                        protocol=HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
+                        protocol=self.plan.get("protocol"),
                         phase="candidate",
                         marker=fault["marker"]["guest_path"],
                         exit_timeout=float(fw["poc_request_timeout"]),
@@ -3872,7 +4561,7 @@ class FirmwareWorkflow:
                 record.update(status="inconclusive", error_status=exc.status,
                               error=str(exc)[:1000])
             finally:
-                if deployed:
+                if mutation_attempted:
                     try:
                         restore(self.control, self.baseline_bytes,
                                 fw["target"], transaction=transaction)
@@ -4142,6 +4831,21 @@ class FirmwareWorkflow:
         return scenarios
 
     @staticmethod
+    def _path_query_form(path: str) -> tuple[str, dict[str, str]]:
+        if "?" not in path:
+            return path, {}
+        route, query = path.split("?", 1)
+        form: dict[str, str] = {}
+        for pair in query.split("&"):
+            if "=" not in pair:
+                continue
+            name, value = pair.split("=", 1)
+            if (name and name.isascii() and name.isprintable()
+                    and value.isascii() and value.isprintable()):
+                form[name] = value
+        return route, form
+
+    @staticmethod
     def _crash_distinctive_requests(reproduction: dict | None) -> list[dict]:
         """Recover anomalous request fields from a confirmed multi-step crash.
 
@@ -4152,15 +4856,24 @@ class FirmwareWorkflow:
         """
         if not isinstance(reproduction, dict):
             return []
-        if reproduction.get("confirmed") is not True or \
-                reproduction.get("outcome") != "fatal_exit":
-            return []
+        outcome = reproduction.get("outcome")
         details = reproduction.get("detail")
+        if outcome is None and isinstance(details, list) and any(
+                isinstance(item, dict)
+                and item.get("status") == "fault_confirmed"
+                for item in details):
+            outcome = "fatal_exit"
+        if reproduction.get("confirmed") is not True or \
+                outcome != "fatal_exit":
+            return []
         if not isinstance(details, list):
             return []
 
         routes: dict[tuple[str, str], list[dict]] = {}
+        query_routes: dict[tuple[str, str], list[dict]] = {}
         soap_routes: dict[tuple[str, str], list[tuple[str, object]]] = {}
+        body_routes: dict[tuple[str, str], list[dict]] = {}
+        protocol_label = str(reproduction.get("protocol") or "")
         for item in details:
             if not isinstance(item, dict) or item.get("status") not in {
                     "ok", "fault_confirmed"}:
@@ -4168,25 +4881,71 @@ class FirmwareWorkflow:
             request = item.get("request")
             if not isinstance(request, dict):
                 continue
+            # SOAP/XML requests may be declarative and carry neither method
+            # nor path; the protocol plus SOAPAction still identifies the
+            # route for a body-field growth comparison.
+            body_fields = FirmwareWorkflow._xml_body_fields(
+                request.get("xml_body"))
+            if body_fields:
+                body_route = (protocol_label,
+                              str(request.get("soap_action")
+                                  if isinstance(request.get("soap_action"), str)
+                                  else request.get("path") or ""))
+                body_routes.setdefault(body_route, []).append({
+                    "status": item.get("status"),
+                    "fields": body_fields,
+                    "container": (
+                        FirmwareWorkflow._xml_anomalous_element_container(
+                            request.get("xml_body"))
+                        if XML_ELEMENT_NAME_FIELD in body_fields else None),
+                })
             soap_value = FirmwareWorkflow._soap_action_text(
                 request.get("soap_action"))
             if soap_value is not None:
                 # A declarative SOAP request need not carry method/path in
                 # reproduction detail; the protocol remains a stable route.
-                soap_route = (str(reproduction.get("protocol") or ""),
+                soap_route = (protocol_label,
                               str(request.get("path") or ""))
                 soap_routes.setdefault(soap_route, []).append(
                     (soap_value, request.get("soap_action")))
 
             method, path, form = (request.get("method"), request.get("path"),
                                   request.get("form"))
-            if not isinstance(method, str) or not isinstance(path, str) or \
-                    not isinstance(form, dict):
+            if not isinstance(method, str) or not isinstance(path, str):
                 continue
-            if item.get("status") == "ok":
+            route_path, query_form = (
+                FirmwareWorkflow._path_query_form(path))
+            query_routes.setdefault((method, route_path), []).append(
+                query_form)
+            path = route_path
+            if item.get("status") == "ok" and isinstance(form, dict):
                 routes.setdefault((method, path), []).append(form)
 
+        path_groups: dict[str, list[str]] = {}
+        for item in details:
+            if not isinstance(item, dict) or item.get("status") not in {
+                    "ok", "fault_confirmed"}:
+                continue
+            request = item.get("request")
+            if not isinstance(request, dict):
+                continue
+            method, path = request.get("method"), request.get("path")
+            if isinstance(method, str) and isinstance(path, str):
+                path = FirmwareWorkflow._path_query_form(path)[0]
+                path_groups.setdefault(method, []).append(path)
+
         distinctive: list[dict] = []
+        for method, paths in path_groups.items():
+            for earlier, later in ((left, right)
+                                   for left in paths for right in paths
+                                   if left is not right):
+                grew = len(later) >= 64 and \
+                    len(later) >= 4 * max(1, len(earlier))
+                if not grew or later == earlier:
+                    continue
+                request = {"method": method, "path": later}
+                if request not in distinctive:
+                    distinctive.append(request)
         for (method, path), forms in routes.items():
             for earlier in forms:
                 for later in forms:
@@ -4206,6 +4965,66 @@ class FirmwareWorkflow:
                                    "form": {key: later_value}}
                         if request not in distinctive:
                             distinctive.append(request)
+        for (method, path), forms in query_routes.items():
+            for earlier in forms:
+                for later in forms:
+                    if earlier is later:
+                        continue
+                    for key, later_value in later.items():
+                        earlier_value = earlier.get(key)
+                        if not isinstance(key, str) or \
+                                not isinstance(later_value, str) or \
+                                not (earlier_value is None
+                                     or isinstance(earlier_value, str)):
+                            continue
+                        grew = len(later_value) >= 64 and \
+                            len(later_value) >= 4 * max(1, len(
+                                earlier_value or ""))
+                        if not grew or later_value == earlier_value:
+                            continue
+                        request = {"method": method, "path": path,
+                                   "form": {key: later_value}}
+                        if request not in distinctive:
+                            distinctive.append(request)
+
+        # XML/SOAP bodies carry the attacker value inside an element.  The
+        # element name is the firmware's field name (HNAP ``Action``, ...),
+        # so compare the same element across requests on the same route and
+        # report the measured length alongside the field name.  A normal
+        # control often omits the element entirely (GetDeviceSettings has no
+        # Action); that absence is the baseline, not a reason to skip it.
+        for (route, path), entries in body_routes.items():
+            fault_entries = [item for item in entries
+                             if item.get("status") == "fault_confirmed"]
+            for later in fault_entries:
+                for key, later_value in later["fields"].items():
+                    if not isinstance(key, str) or not key or \
+                            not isinstance(later_value, str):
+                        continue
+                    baselines = [item["fields"][key] for item in entries
+                                 if item.get("status") == "ok"
+                                 and isinstance(item["fields"].get(key), str)]
+                    baseline_length = min(
+                        (len(value.encode("utf-8")) for value in baselines),
+                        default=None)
+                    later_length = len(later_value.encode("utf-8"))
+                    grew = later_length >= 128 and (
+                        baseline_length is None
+                        or later_length >= 4 * max(1, baseline_length))
+                    if not grew:
+                        continue
+                    request = {
+                        "protocol": route, "path": path,
+                        "body_field": key,
+                        "body_field_length": later_length,
+                        "baseline_field_length": baseline_length,
+                    }
+                    container = later.get("container")
+                    if key == XML_ELEMENT_NAME_FIELD \
+                            and isinstance(container, str):
+                        request["body_field_container"] = container
+                    if request not in distinctive:
+                        distinctive.append(request)
 
         for values in soap_routes.values():
             for earlier, later in ((left, right)
@@ -4223,27 +5042,148 @@ class FirmwareWorkflow:
         return distinctive
 
     @staticmethod
+    def _xml_body_fields(body: object) -> dict[str, str]:
+        """Return bounded ``<tag>text</tag>`` leaves from a request body.
+
+        Only leaf text is returned.  Nested markup and attributes are left
+        out so a growth comparison never treats structural XML as a value.
+
+        An element *name* can itself be the attacker value (the firmware
+        copies the local name of the first ``soap:Body`` child into a fixed
+        buffer).  Such a name never matches the leaf pattern above once it
+        exceeds the tag-length bound, so it is surfaced under the reserved
+        ``XML_ELEMENT_NAME_FIELD`` key and takes part in the same growth
+        comparison as any leaf value.
+        """
+        if not isinstance(body, (str, bytes)) or len(body) > 4 * 1024 * 1024:
+            return {}
+        if isinstance(body, bytes):
+            try:
+                body = body.decode("utf-8", errors="strict")
+            except UnicodeDecodeError:
+                return {}
+        fields: dict[str, str] = {}
+        for match in re.finditer(r"<([A-Za-z_][\w.:-]+)[\s>/]", body):
+            tag = match.group(1)
+            if len(tag) >= XML_ELEMENT_NAME_ANOMALY_BYTES \
+                    and XML_ELEMENT_NAME_FIELD not in fields:
+                fields[XML_ELEMENT_NAME_FIELD] = tag
+        for match in re.finditer(r"<([A-Za-z_][\w.:-]{0,63})>\s*([^<]*?)\s*</\1>",
+                                 body):
+            tag, text = match.group(1), match.group(2)
+            if tag not in fields:
+                fields[tag] = text
+            if len(fields) >= 64:
+                break
+        return fields
+
+    @staticmethod
+    def _xml_anomalous_element_container(body: object) -> str | None:
+        """Name of the element that directly holds the anomalous element.
+
+        The anomalous name is a payload (a run of one character), so it is
+        useless as a binary search seed.  Its parent is protocol structure
+        (``soap:Body``) and is what the handler looks up before cloning the
+        child, which makes it the neutral anchor the model needs.
+        """
+        if not isinstance(body, str):
+            return None
+        stack: list[str] = []
+        for match in re.finditer(r"<(/?)([A-Za-z_][\w.:-]*)([^>]*)>", body):
+            closing, name, rest = match.groups()
+            if closing:
+                if stack and stack[-1] == name:
+                    stack.pop()
+                continue
+            if len(name) >= XML_ELEMENT_NAME_ANOMALY_BYTES:
+                return stack[-1] if stack else None
+            if not rest.rstrip().endswith("/"):
+                stack.append(name)
+        return None
+
+    @staticmethod
     def _fatal_route_seed_terms(requests: list[dict]) -> list[str]:
         """Return neutral strings that identify an anomalous request route."""
         terms: list[str] = []
         for request in requests:
             form = request.get("form")
             path = request.get("path")
+            body_field = request.get("body_field")
+            container = request.get("body_field_container")
             if "soap_action" in request:
                 # CGI materializes HTTP headers as stable environment names;
                 # this remains a neutral string seed, not a patch conclusion.
                 terms.extend(("HTTP_SOAPACTION", "SOAPACTION"))
+            if isinstance(body_field, str) and len(body_field) >= 2 \
+                    and body_field != XML_ELEMENT_NAME_FIELD:
+                terms.append(body_field)
+            if body_field == XML_ELEMENT_NAME_FIELD \
+                    and isinstance(container, str) and len(container) >= 2:
+                # The element name is payload; its parent is the seed.
+                terms.append(container)
             if isinstance(form, dict):
                 for key in form:
                     if isinstance(key, str) and len(key) >= 4:
                         terms.append(key)
             if isinstance(path, str):
-                basename = path.rsplit("/", 1)[-1]
-                if len(basename) >= 4:
-                    terms.append(basename)
+                payload = path[1:] if path.startswith("/") else path
+                if (len(payload) >= 128 and payload
+                        and len(set(payload)) == 1
+                        and payload.isascii() and payload.isprintable()):
+                    # The anomalous value is the URI itself, not a filename
+                    # seed.  Use the protocol field so the controller queries
+                    # bounded request-source provenance.
+                    terms.extend(("path", "uri"))
+                else:
+                    basename = path.rsplit("/", 1)[-1]
+                    if len(basename) >= 4:
+                        terms.append(basename)
         # Preserve form-field-first order: the anomalous field is a better
         # seed than the page basename when both are available.
         return list(dict.fromkeys(terms))
+
+    def _anomalous_request_fields(self) -> list[dict]:
+        """Measured sizes of the request fields that trigger the fault.
+
+        The repair model needs the actual trigger length to compare against
+        a statically recovered destination capacity; a large capacity alone
+        reads as "ample" when the oversized input is never stated.  Only
+        controller-measured sizes are reported, never the payload bytes.
+        """
+        try:
+            distinctive = self._crash_distinctive_requests(self.reproduction)
+        except (AttributeError, TypeError, ValueError):
+            return []
+        fields: list[dict] = []
+        for request in distinctive:
+            form = request.get("form")
+            if isinstance(form, dict):
+                for key, value in form.items():
+                    if isinstance(key, str) and isinstance(value, str):
+                        fields.append({
+                            "field": key, "location": "form",
+                            "trigger_length_bytes": len(
+                                value.encode("utf-8"))})
+            body_field = request.get("body_field")
+            if isinstance(body_field, str):
+                fields.append({
+                    "field": body_field, "location": "xml_body",
+                    "trigger_length_bytes": request.get(
+                        "body_field_length"),
+                    "baseline_length_bytes": request.get(
+                        "baseline_field_length"),
+                    **({"container": request["body_field_container"]}
+                       if isinstance(request.get("body_field_container"), str)
+                       else {}),
+                })
+            soap = request.get("soap_action")
+            if soap is not None:
+                text = self._soap_action_text(soap)
+                if isinstance(text, str):
+                    fields.append({
+                        "field": "SOAPAction", "location": "http_header",
+                        "trigger_length_bytes": len(text.encode("utf-8"))})
+        return fields
 
     @classmethod
     def _marker_handler_coverage(cls, fault: dict, reproduction: dict | None,
@@ -4294,6 +5234,9 @@ class FirmwareWorkflow:
         functions: dict[int, dict] = {}
         call_arguments: dict[int, list[dict]] = {}
         request_sources: list[dict] = []
+        registered_sites: set[int] = set()
+        indirect_call_answers: list[dict] = []
+        argument_flow_answers: list[dict] = []
         for record in answers:
             if not isinstance(record, dict):
                 continue
@@ -4303,7 +5246,7 @@ class FirmwareWorkflow:
             op = query.get("op")
             address = cls._query_address(
                 query.get("address") or query.get("site")
-                or query.get("function"))
+                or query.get("function") or query.get("call"))
             if op == "ascii_search":
                 text = query.get("text")
                 if isinstance(text, str) and any(
@@ -4319,6 +5262,10 @@ class FirmwareWorkflow:
                 if isinstance(visible, list):
                     references[address] = [item for item in visible
                                            if isinstance(item, dict)]
+            elif op == "register_patch_site":
+                registered_site = cls._query_address(answer.get("site"))
+                if registered_site is not None:
+                    registered_sites.add(registered_site)
             elif op == "data_table_context" and address is not None:
                 visible = answer.get("words")
                 if isinstance(visible, list):
@@ -4341,6 +5288,32 @@ class FirmwareWorkflow:
                         len(field) >= 4 and field.lower() in signature
                         for signature in signatures):
                     request_sources.append({"field": field, "answer": answer})
+            elif op == "indirect_calls":
+                calls = answer.get("calls")
+                if isinstance(calls, list):
+                    indirect_call_answers.extend(
+                        item for item in calls if isinstance(item, dict))
+            elif op == "argument_flow" and address is not None:
+                address = (cls._query_address(answer.get("address"))
+                           or cls._query_address(answer.get("site"))
+                           or address)
+                argument_flow_answers.append({"address": address,
+                                              "answer": answer})
+                # argument_flow is a superset of call_arguments for the same
+                # call (it resolves and annotates those arguments).  Count it
+                # as sibling argument evidence so the model is not forced to
+                # repeat a weaker query it has already surpassed.
+                arguments = answer.get("arguments")
+                resolved_site = (
+                    cls._query_address(answer.get("site"))
+                    or cls._query_address(answer.get("address"))
+                    or address)
+                if (isinstance(arguments, list)
+                        and resolved_site is not None
+                        and resolved_site not in call_arguments):
+                    call_arguments[resolved_site] = [
+                        item for item in arguments
+                        if isinstance(item, dict)]
 
         recovered: dict[int, dict] = {}
         gp_reference_routes: list[dict] = []
@@ -4599,10 +5572,15 @@ class FirmwareWorkflow:
 
         if len(recovered) > MARKER_HANDLER_COVERAGE_LIMIT:
             overflow = True
+            fallback_distance = MARKER_HANDLER_WINDOW_WORDS + 1
             ranked = sorted(
                 recovered.values(),
-                key=lambda item: min(source["distance_words"]
-                                     for source in item["sources"]))
+                key=lambda item: min(
+                    source.get("distance_words", fallback_distance)
+                    if type(source.get(
+                        "distance_words", fallback_distance)) is int
+                    else fallback_distance
+                    for source in item["sources"]))
             kept = {item["address"]: item for item in
                     ranked[:MARKER_HANDLER_COVERAGE_LIMIT]}
         else:
@@ -4618,7 +5596,7 @@ class FirmwareWorkflow:
                 continue
             address = cls._query_address(
                 query.get("address") or query.get("function")
-                or query.get("site"))
+                or query.get("site") or query.get("call"))
             handler = kept.get(address)
             answer_function = answer.get("function")
             answer_start = (
@@ -4706,16 +5684,82 @@ class FirmwareWorkflow:
         inline_copy_functions: set[int] = set()
         direct_jal_functions: set[int] = set()
         direct_jal_calls: dict[int, dict] = {}
-        if fault.get("outcome") == "fatal_exit" and crash_addresses:
+        # Resolved, redirectable sinks from the controller's neutral static
+        # inventory.  They are facts about the binary, never a nomination: a
+        # site only becomes registerable once a model query has actually
+        # covered it (see the disassemble/function_calls branches below).
+        inventoried_sink_calls: dict[int, dict] = {}
+        for record in answers:
+            if not isinstance(record, dict):
+                continue
+            query, answer = record.get("query"), record.get("answer")
+            if (not isinstance(query, dict) or not isinstance(answer, dict)
+                    or query.get("op") != "function_calls"
+                    or query.get("controller_inventory") is not True):
+                continue
+            for call in answer.get("calls", []) if isinstance(
+                    answer.get("calls"), list) else []:
+                if not isinstance(call, dict) \
+                        or call.get("redirectable") is not True:
+                    continue
+                callee = str(call.get("callee") or "").lower()
+                if callee not in (FATAL_COPY_CALLEE_NAMES
+                                  | STATE_STORE_CALLEE_NAMES
+                                  | INPUT_LENGTH_CALLEE_NAMES):
+                    continue
+                site = cls._query_address(call.get("vaddr"))
+                if site is None:
+                    continue
+                inventoried_sink_calls[site] = {
+                    "site": site,
+                    "site_hex": f"0x{site:08x}",
+                    "callee": call.get("callee"),
+                    "sequence": call.get("sequence", "canonical_16_byte"),
+                    "redirectable": True,
+                }
+        if fault.get("outcome") == "fatal_exit":
+            # A disassembly window is model-visible evidence for every
+            # indexed call it covers, whether or not the rehost produced a
+            # PC/RA.  CGI-style rehosts often exit without registers; the
+            # model's own reads must still be able to nominate a call there.
+            # Only calls already in the controller's static sink inventory
+            # qualify, so this never invents a candidate.
+            for record in answers:
+                if not isinstance(record, dict):
+                    continue
+                query, answer = record.get("query"), record.get("answer")
+                if (not isinstance(query, dict) or not isinstance(answer, dict)
+                        or query.get("op") != "disassemble"):
+                    continue
+                window = answer.get("window")
+                instructions = (window.get("instructions")
+                                if isinstance(window, dict) else None)
+                if not isinstance(instructions, list):
+                    continue
+                covered = {
+                    cls._query_address(item.get("vaddr"))
+                    for item in instructions if isinstance(item, dict)}
+                covered.discard(None)
+                for site, call_record in inventoried_sink_calls.items():
+                    if site not in covered:
+                        continue
+                    route_calls.add(site)
+                    route_call_records.setdefault(site, {
+                        **call_record, "source_query": "disassemble"})
+        if fault.get("outcome") == "fatal_exit":
             for record in answers:
                 if not isinstance(record, dict):
                     continue
                 query, answer = record.get("query"), record.get("answer")
                 if not isinstance(query, dict) or not isinstance(answer, dict):
                     continue
+                if query.get("controller_inventory") is True:
+                    # The neutral inventory is a lookup table, never a
+                    # model inspection.  It must not promote every sink.
+                    continue
                 address = cls._query_address(
                     query.get("address") or query.get("function")
-                    or query.get("site"))
+                    or query.get("site") or query.get("call"))
                 function = answer.get("function")
                 start = (cls._query_address(function.get("start"))
                          if isinstance(function, dict) else None)
@@ -4727,6 +5771,19 @@ class FirmwareWorkflow:
                             for fault_pc in fault_pcs))
                 on_crash_address = address in crash_addresses
                 known_route_start = address in route_functions
+                # Without PC/RA (common for per-request CGI rehosts) a calls
+                # page is still decisive when it returns a statically
+                # inventoried sink.  Treat that as a crash-route seed so the
+                # returned redirectable calls become registerable.
+                calls_answer = answer.get("calls")
+                touches_inventoried_sink = (
+                    fault.get("outcome") == "fatal_exit"
+                    and query.get("op") == "function_calls"
+                    and isinstance(calls_answer, list)
+                    and any(
+                        cls._query_address(call.get("vaddr"))
+                        in inventoried_sink_calls
+                        for call in calls_answer if isinstance(call, dict)))
                 if query.get("op") == "containing_function":
                     if (on_crash_address or function_contains_fault) \
                             and start is not None:
@@ -4788,7 +5845,8 @@ class FirmwareWorkflow:
                             }
                     continue
                 if not (on_crash_address or known_route_start
-                        or function_contains_fault):
+                        or function_contains_fault
+                        or (not crash_addresses and touches_inventoried_sink)):
                     continue
                 if start is not None:
                     route_functions[start] = {
@@ -4908,10 +5966,11 @@ class FirmwareWorkflow:
                                    for item in sorted(route_calls)],
             "provenance": (
                 "External PC/RA are untrusted query starting points; eligible "
-                "calls come only from model-initiated function_calls or "
-                "inline_copy_sequence answers"),
+                "calls come only from model-initiated function_calls, "
+                "inline_copy_sequence, or disassemble answers that cover a "
+                "statically inventoried redirectable sink"),
         } if fault.get("outcome") == "fatal_exit" else {"available": False}
-        if crash_route.get("available"):
+        if crash_route.get("available") or route_calls:
             crash_route["fault_pcs"] = sorted(fault_pcs)
             crash_route["fault_pc_hexes"] = [
                 f"0x{item:08x}" for item in sorted(fault_pcs)]
@@ -4985,6 +6044,17 @@ class FirmwareWorkflow:
             "route_seed_terms": seed_terms,
             "controller_seed_attempted": controller_seed_attempted,
             "handlers": handlers,
+            "evidence_bound_registration_sites": [
+                item["address"] for item in argument_flow_answers
+                if item["answer"].get("capacity", {}).get("decision")
+                == "destination_stack_frame_established"
+                and (any(
+                    cls._query_address(call.get("vaddr")) == item["address"]
+                    and call.get("redirectable") is True
+                    for call in indirect_call_answers)
+                    or item["answer"].get("call_sequence") in {
+                        "canonical_16_byte", "split_t9_jalr"})
+            ],
             "request_source_dataflows": [
                 {
                     "field": item["field"],
@@ -4996,13 +6066,32 @@ class FirmwareWorkflow:
                 }
                 for item in request_sources
             ],
+            "registered_sites": sorted(registered_sites),
             "gp_reference_routes": gp_reference_routes,
             "call_arguments": call_arguments,
+            "argument_flow_answers": [
+                {"address": item["address"],
+                 "address_hex": f"0x{item['address']:08x}",
+                 "field": item["answer"].get("field"),
+                 "callee": item["answer"].get("callee"),
+                 "capacity_decision": (
+                     (item["answer"].get("capacity") or {}).get("decision")
+                     if isinstance(item["answer"].get("capacity"), dict)
+                     else None)}
+                for item in argument_flow_answers],
             "pending_reference_addresses": [
                 route["reference_address"]
                 for route in gp_reference_routes
                 if route["reference_address"] not in functions
             ],
+            "reference_prologue_addresses": sorted({
+                address for address in (
+                    cls._query_address(reference.get("prologue_vaddr"))
+                    for references in references.values()
+                    for reference in references
+                    if isinstance(reference, dict))
+                if address is not None
+            }),
             "uncovered_addresses": [item["address"] for item in handlers
                                     if not item.get("covered")],
             "crash_route": crash_route,
@@ -5395,6 +6484,17 @@ class FirmwareWorkflow:
         known_arguments = coverage.get("call_arguments")
         known_arguments = (known_arguments
                            if isinstance(known_arguments, dict) else {})
+        inspected_by_model = {
+            address for address in (
+                FirmwareWorkflow._query_address(item.get("address"))
+                for item in coverage.get("argument_flow_answers", []))
+            if address is not None
+        }
+        if inspected_by_model:
+            # The model deliberately inspected these sinks with a stronger
+            # read-only query.  They no longer need sibling tie-breaking;
+            # only sinks that received no argument evidence at all remain.
+            sites.difference_update(inspected_by_model)
         if len(sites) > 1:
             missing = {site for site in sites
                        if site not in known_arguments}
@@ -5420,6 +6520,36 @@ class FirmwareWorkflow:
         for argument in answer:
             names.update(_binding_request_strings(argument))
         return not (names & request_strings)
+
+    @classmethod
+    def _credible_registration_candidates(cls, coverage: dict) -> set[int]:
+        """Sites strong enough to challenge an explicit model defeat.
+
+        A runtime hit or an already completed request-field-to-argument chain
+        is real localization evidence.  A merely redirectable static call is
+        not; otherwise a speculative address can force the model back into the
+        same rejected nomination after it correctly reports insufficient
+        evidence.
+        """
+        rejected = {
+            address for address in (
+                cls._query_address(item)
+                for item in [*coverage.get("rejected_sites", []),
+                             *coverage.get("runtime_retired_sites", []),
+                             *coverage.get("runtime_not_observed_sites", [])])
+            if address is not None
+        }
+        runtime_hits = {
+            address for address in (
+                cls._query_address(item)
+                for item in coverage.get("runtime_hit_sites", []))
+            if address is not None
+        } - rejected
+        if runtime_hits:
+            return runtime_hits
+        confirmed_field_sites, _ = cls._gp_input_field_sink_candidates(
+            coverage, rejected)
+        return confirmed_field_sites
 
     @staticmethod
     def _runtime_probe_capacity_exhausted(coverage: dict) -> bool:
@@ -5591,6 +6721,33 @@ class FirmwareWorkflow:
             "budget_charged": False,
         }
 
+    @staticmethod
+    def _record_rejected_nomination(attempts: dict[int, int], query: dict,
+                                    gate: dict) -> dict | None:
+        """Count an exact rejected nomination and stop the second repeat."""
+        if gate.get("stage_category") not in {
+                "previously_semantically_rejected_site",
+                "patch_site_runtime_not_observed",
+                "runtime_probe_capacity_exhausted"}:
+            return None
+        site = FirmwareWorkflow._query_address(
+            query.get("address") or query.get("site"))
+        if site is None:
+            return None
+        attempts[site] = attempts.get(site, 0) + 1
+        if attempts[site] < 2:
+            return None
+        return {
+            **gate,
+            "stage_category": "repeated_rejected_patch_site",
+            "error": (
+                "The model nominated the same rejected exact site twice; "
+                "stop renominating it"),
+            "rejected_sites": [
+                f"0x{item:08x}" for item in sorted(attempts)
+            ],
+        }
+
     @classmethod
     def _marker_handler_gate(cls, query: dict, coverage: dict) -> dict | None:
         """Return controller feedback for a query that bypasses coverage."""
@@ -5658,6 +6815,30 @@ class FirmwareWorkflow:
                         "a broad conclusion cannot retire it"),
                     "budget_charged": False,
                 }
+        handlers = coverage.get("handlers", [])
+        crash_route_for_empty = (
+            coverage.get("crash_route")
+            if isinstance(coverage.get("crash_route"), dict) else {})
+        capability_calls_for_empty = {
+            address for address in (
+                cls._query_address(item.get("site"))
+                for item in crash_route_for_empty.get(
+                    "patch_site_capability_index", [])
+                if isinstance(item, dict))
+            if address is not None
+        }
+        has_arbitration_state = any(coverage.get(key) for key in (
+            "rejected_sites", "runtime_retired_sites",
+            "runtime_not_observed_sites", "runtime_probe_only_sites",
+            "runtime_block_only_retired_sites",
+            "runtime_structured_normalization_eligible_sites"))
+        if (query.get("op") in {"register_patch_site",
+                                "localization_conclusion"}
+                and not handlers
+                and not crash_route_for_empty.get("eligible_calls")
+                and not capability_calls_for_empty
+                and not has_arbitration_state):
+            return None
         if query.get("op") in {"inline_copy_sequence", "argument_flow"}:
             crash_route = coverage.get("crash_route")
             crash_route = crash_route if isinstance(crash_route, dict) else {}
@@ -5695,15 +6876,50 @@ class FirmwareWorkflow:
                     direct_jal_functions | recovered_functions
                     | capability_calls | call_functions):
                 return None
-        rejected_sites = {
+        hard_rejected_sites = {
             address for address in (
                 cls._query_address(item)
                 for item in [*coverage.get("rejected_sites", []),
                              *coverage.get("runtime_retired_sites", []),
-                             *coverage.get("runtime_not_observed_sites", []),
-                             *coverage.get("runtime_probe_only_sites", [])])
+                             *coverage.get("runtime_not_observed_sites", [])])
             if address is not None
         }
+        rejected_sites = hard_rejected_sites | {
+            address for address in (
+                cls._query_address(item)
+                for item in coverage.get("runtime_probe_only_sites", []))
+            if address is not None
+        }
+        if query.get("op") in {
+                "register_patch_site", "localization_conclusion"}:
+            query_site = cls._query_address(
+                query.get("address") or query.get("site"))
+            confirmed_source_normalizer_sites = {
+                address for address in (
+                    cls._query_address(item.get("site"))
+                    for dataflow in coverage.get(
+                        "request_source_dataflows", [])
+                    if isinstance(dataflow, dict)
+                    and dataflow.get("decision") == "direct_source_available"
+                    for item in dataflow.get(
+                        "candidate_source_normalizers", [])
+                    if isinstance(item, dict))
+                if address is not None
+            }
+            registered_sites = {
+                address for address in (
+                    cls._query_address(item)
+                    for item in coverage.get("registered_sites", []))
+                if address is not None
+            }
+            allowed_source_registrations = (
+                ({query_site} & confirmed_source_normalizer_sites
+                 if query_site is not None else set())
+                if query.get("op") == "register_patch_site"
+                else registered_sites & confirmed_source_normalizer_sites)
+            if (allowed_source_registrations
+                    and not (allowed_source_registrations & rejected_sites)):
+                return None
         block_only_retired = {
             address for address in (
                 cls._query_address(item)
@@ -5726,7 +6942,7 @@ class FirmwareWorkflow:
                 and query_site in structured_eligible):
             return None
         if (query.get("op") == "register_patch_site"
-                and query_site in rejected_sites):
+                and query_site in hard_rejected_sites):
             return {
                 "stage_category": "previously_semantically_rejected_site",
                 "error": ("This exact site was already rejected because its "
@@ -5820,6 +7036,9 @@ class FirmwareWorkflow:
         pending_reference_addresses = set(
             cls._query_address(item)
             for item in coverage.get("pending_reference_addresses", []))
+        reference_prologue_addresses = set(
+            cls._query_address(item)
+            for item in coverage.get("reference_prologue_addresses", []))
         gp_handler_covered = any(
             item.get("covered") and any(
                 source.get("reference_kind") in {
@@ -5949,6 +7168,9 @@ class FirmwareWorkflow:
         if query.get("op") == "containing_function" and \
                 query_address in pending_reference_addresses:
             return None
+        if query.get("op") == "function_calls" and \
+                query_address in reference_prologue_addresses:
+            return None
         if query.get("op") == "function_calls":
             address = cls._query_address(
                 query.get("address") or query.get("function")
@@ -5982,8 +7204,8 @@ class FirmwareWorkflow:
                 }
         if coverage.get("fault_outcome") == "fatal_exit":
             sink_suggestion = (
-                "contains=strcpy, sprintf, snprintf, memcpy, or nvram_set; "
-                "use one decisive filter per query")
+                "contains=strcpy, sprintf, snprintf, memcpy, buffer_copy, "
+                "or nvram_set; use one decisive filter per query")
         else:
             sink_suggestion = "contains=system or another decisive sink filter"
         ambiguous_argument_sites = (
@@ -5991,6 +7213,12 @@ class FirmwareWorkflow:
             if query.get("op") in {"register_patch_site",
                                    "localization_conclusion"}
             and coverage.get("fault_outcome") == "fatal_exit" else [])
+        # Sibling tie-breaking is decided entirely by
+        # _ambiguous_argument_seed_sites: a sink the model inspected with
+        # argument_flow is removed there.  The call_arguments map must not
+        # be consulted here, because the controller also seeds it with
+        # exact-site answers the model never asked for; treating those as
+        # "compared" would let a registration skip the comparison.
         if ambiguous_argument_sites:
             return {
                 "stage_category": "fatal_sink_arguments_required",
@@ -6016,6 +7244,22 @@ class FirmwareWorkflow:
                 for item in coverage.get("runtime_not_observed_sites", []))
             if address is not None
         }
+        runtime_retired = {
+            address for address in (
+                cls._query_address(item)
+                for item in coverage.get("runtime_retired_sites", []))
+            if address is not None
+        }
+        evidence_bound_calls = {
+            address for address in (
+                cls._query_address(item)
+                for item in coverage.get(
+                    "evidence_bound_registration_sites", []))
+            if address is not None
+            and address not in rejected_sites
+            and address not in runtime_retired
+            and address not in runtime_not_observed
+        }
         priority_calls = {
             item for item in priority_calls if item not in rejected_sites}
         priority_calls -= runtime_not_observed
@@ -6027,9 +7271,11 @@ class FirmwareWorkflow:
             # nomination; let the model inspect the exact listed call first.
             return None
         eligible_fatal_calls: set[int] = set()
+        eligible_fatal_calls.update(evidence_bound_calls)
         priority_evidence: dict | None = None
         capability_calls = set()
         capability_eligible_calls = set()
+        side_complete_eligible_calls = set()
         for candidate in crash_route.get(
                 "patch_site_capability_index", []):
             if not isinstance(candidate, dict):
@@ -6062,6 +7308,7 @@ class FirmwareWorkflow:
             priority_calls = {
                 item for item in priority_calls
                 if item not in rejected_sites
+                and item not in runtime_not_observed
             }
             if priority_calls:
                 priority_evidence = {
@@ -6181,17 +7428,25 @@ class FirmwareWorkflow:
                                 if address is None:
                                     continue
                                 eligible_fatal_calls.add(address)
-            if priority_calls:
+                                side_complete_eligible_calls.add(address)
+            if route_calls:
+                # A redirectable copy sink recovered inside the function that
+                # contains the fatal PC is more decisive than an earlier
+                # ambiguous input lookup.  This prevents rejected lookup
+                # normalizers from hiding the actual crash-route write.
+                eligible_fatal_calls.update(route_calls)
+            elif priority_calls:
                 # Confirmed request-field -> input lookup -> write chains are
                 # stronger than render-only format calls discovered elsewhere.
                 eligible_fatal_calls = priority_calls
-            else:
-                eligible_fatal_calls.update(
-                    item for item in route_calls if item not in rejected_sites)
-            eligible_fatal_calls.update(
-                item for item in capability_eligible_calls
+            # With neither a crash-route sink nor a stronger field-bound
+            # chain, retain the covered-handler fatal-call fallback for legacy
+            # render-only format sites.
+            eligible_fatal_calls = {
+                item for item in eligible_fatal_calls | capability_eligible_calls
                 if item not in rejected_sites
-                and item not in runtime_not_observed)
+                and item not in runtime_not_observed
+            }
             capability_evidence["eligible_calls_hex"] = [
                 f"0x{item:08x}" for item in sorted(eligible_fatal_calls)]
             priority_evidence = (
@@ -6199,13 +7454,66 @@ class FirmwareWorkflow:
                  "all_capability_calls_hex": (
                      capability_evidence["eligible_calls_hex"])}
                 if priority_evidence is not None else capability_evidence)
+            if (query.get("op") == "register_patch_site"
+                    and query_site is not None
+                    and query_site not in confirmed_source_normalizer_sites
+                    and not uncovered
+                    and not eligible_fatal_calls):
+                covered_candidates = sorted(
+                    route_calls - rejected_sites - runtime_not_observed)
+                nearest = min(
+                    (covered_candidates or route_calls),
+                    key=lambda item: abs(item - query_site),
+                    default=None)
+                return {
+                    "stage_category": "site_contract_mismatch",
+                    "error": (
+                        "All recovered request handlers are covered, but "
+                        "the submitted address 0x{:08x} is not a registerable "
+                        "call: it has neither a confirmed request-source "
+                        "lookup nor an eligible fatal/capacity call covered "
+                        "by your queries").format(query_site),
+                    "submitted_query": EvidenceSession.compact_query(query),
+                    "confirmed_source_normalizers": [
+                        f"0x{item:08x}" for item in sorted(
+                            confirmed_source_normalizer_sites - rejected_sites)
+                    ],
+                    **({"covered_registerable_calls": [
+                        f"0x{item:08x}"
+                        for item in covered_candidates[:16]]}
+                       if covered_candidates else {}),
+                    **({"nearest_covered_call": {
+                        "address_hex": f"0x{nearest:08x}",
+                        "offset_from_submitted": query_site - nearest,
+                    }} if nearest is not None else {}),
+                    "rule": (
+                        "Submit register_patch_site with the exact initial "
+                        "lw $t9 address of a listed covered call (not the "
+                        "jalr or delay slot). If no call is listed, run "
+                        "function_calls on the function containing the fault "
+                        "with a decisive contains filter, or argument_flow on "
+                        "the exact call address; then register it"),
+                    "budget_charged": False,
+                }
             site = cls._query_address(query.get("address") or query.get("site"))
             cited_evidence = query.get("evidence")
+            evidence_bound_registration_allowed = (
+                query.get("op") == "register_patch_site"
+                and site in evidence_bound_calls)
             generic_registration_allowed = (
-                not uncovered_gp_handlers
+                evidence_bound_registration_allowed
+                or site in side_complete_eligible_calls
+                or (not uncovered_gp_handlers
                 and (bool(priority_calls or route_calls
                           or eligible_fatal_calls)
-                     or not uncovered))
+                     or not uncovered)))
+            # An evidence-bound exact site has already satisfied the stronger
+            # contract: redirectable indirect-call shape plus established
+            # destination capacity.  Do not let the broader handler-sweep
+            # fallback veto it; candidate semantics and runtime verification
+            # remain mandatory.
+            if evidence_bound_registration_allowed:
+                return None
             if ((query.get("op") == "register_patch_site"
                  and site in eligible_fatal_calls)
                     or (query.get("op") == "localization_conclusion"
@@ -6236,9 +7544,12 @@ class FirmwareWorkflow:
                     and eligible_fatal_calls and not uncovered):
                 return {
                     "stage_category": "site_contract_mismatch",
-                    "error": ("The submitted site is not one of the exact "
-                              "redirectable calls returned by the evidence "
-                              "queries"),
+                    "error": (
+                        "The submitted address {:s} is not one of the exact "
+                        "redirectable calls returned by the evidence queries"
+                    ).format(
+                        f"0x{query_site:08x}" if query_site is not None
+                        else repr(query.get("address") or query.get("site"))),
                     "submitted_query": EvidenceSession.compact_query(query),
                     "eligible_fatal_sink_calls": [
                         f"0x{item:08x}"
@@ -6246,10 +7557,19 @@ class FirmwareWorkflow:
                     ],
                     **({"candidate_priority": priority_evidence}
                        if priority_evidence else {}),
-                    "rule": ("Register one exact listed call address. If a "
-                             "filtered function_calls page was truncated, "
-                             "query next_offset or a different decisive "
-                             "sink filter; then inspect call_arguments."),
+                    **({"nearest_eligible_call": {
+                        "address_hex": f"0x{min(eligible_fatal_calls, key=lambda item: abs(item - query_site)):08x}",
+                        "offset_from_submitted": (
+                            query_site - min(
+                                eligible_fatal_calls,
+                                key=lambda item: abs(item - query_site))),
+                    }} if query_site is not None else {}),
+                    "rule": ("Register the exact initial lw $t9 address of "
+                             "one listed call (not its jalr or delay slot). "
+                             "If a filtered function_calls page was "
+                             "truncated, query next_offset or a different "
+                             "decisive sink filter; then inspect "
+                             "call_arguments."),
                     "budget_charged": False,
                 }
         required = [{
@@ -6484,13 +7804,28 @@ class FirmwareWorkflow:
     @classmethod
     def _registration_recovery_gate(cls, query: dict,
                                     deferred_nominations: dict,
-                                    answers: list[dict] | None = None) -> dict | None:
+                                    answers: list[dict] | None = None,
+                                    coverage: dict | None = None) -> dict | None:
         """Keep a deferred nomination repair turn focused on its evidence gap."""
         if not deferred_nominations:
             return None
         allowed_sites: set[int] = set()
         allowed_handlers: set[int] = set()
         missing: list[str] = []
+        # Handler coverage is a separate mandatory gate.  When it still
+        # demands function_calls for a neighbouring handler, that page must
+        # stay reachable here; otherwise "run disassemble(site)" from this
+        # gate and "first cover the handler" from the marker gate would
+        # reject every query the model can submit.
+        for handler in (coverage or {}).get("handlers", []):
+            if not isinstance(handler, dict) or handler.get("covered"):
+                continue
+            for key in ("address", "function"):
+                value = handler.get(key)
+                start = cls._query_address(
+                    value.get("start") if isinstance(value, dict) else value)
+                if start is not None:
+                    allowed_handlers.add(start)
         for site, record in deferred_nominations.items():
             if type(site) is not int or not isinstance(record, dict):
                 continue
@@ -6598,6 +7933,59 @@ class FirmwareWorkflow:
         answers = getattr(session, "answers", [])
         if not isinstance(answers, list):
             answers = []
+        # A command-execution sink whose call_arguments already shows a
+        # stack-loaded argument (the request-derived value the handler
+        # parsed out of its input) is direct data-flow evidence.  It is
+        # stronger than the string-reference chain below, which only
+        # recovers *which handler* runs; accept it without forcing the
+        # model to re-derive the handler from a URL literal.
+        site_address = cls._query_address(entry.get("site"))
+        if cls._callee_tokens(entry.get("callee")) & COMMAND_EXECUTION_CALLEE_TOKENS:
+            for record in answers:
+                if not isinstance(record, dict):
+                    continue
+                query, answer = record.get("query"), record.get("answer")
+                if not isinstance(query, dict) or not isinstance(answer, dict):
+                    continue
+                if query.get("op") != "call_arguments":
+                    continue
+                if cls._query_address(query.get("address")) != site_address:
+                    continue
+                arguments = answer.get("arguments")
+                def request_owned(binding: object) -> bool:
+                    if not isinstance(binding, dict):
+                        return False
+                    if binding.get("kind") == "memory_load":
+                        return True
+                    if binding.get("kind") == "clobbered_by_call":
+                        return request_owned(binding.get("previous"))
+                    if binding.get("kind") == "call_output_buffer":
+                        producer = binding.get("produced_by") or {}
+                        arguments = producer.get("arguments", [])
+                        # Inside a producer's argument list a caller_argument
+                        # is the value the handler was invoked with (the CGI
+                        # entry passes parsed request fields that way), so a
+                        # formatted sink consuming it is request-owned.  At
+                        # the top level a bare caller_argument proves nothing.
+                        return any(request_owned(item) for item in arguments) \
+                            or any(isinstance(item, dict) and item.get(
+                                "kind") == "caller_argument"
+                                for item in arguments[1:])
+                    return False
+                if isinstance(arguments, list) and any(
+                        request_owned(item) for item in arguments):
+                    return {
+                        "decision": "accepted",
+                        "semantic_class": "marker_argument_flow",
+                        "chain": {
+                            "site_call_arguments_observed": True,
+                            "stack_loaded_argument": True,
+                            "argument_shapes": sorted({
+                                str(item.get("kind")) for item in arguments
+                                if isinstance(item, dict)}),
+                            "callee": entry.get("callee"),
+                        },
+                    }
         ascii_addresses: dict[int, str] = {}
         references: dict[int, list[dict]] = {}
         tables: dict[int, list[dict]] = {}
@@ -6797,6 +8185,35 @@ class FirmwareWorkflow:
                 "the exact registered site before concluding"),
         }
 
+    @classmethod
+    def _seed_command_sink_arguments(cls, entry: dict, fault: dict,
+                                     session) -> None:
+        """Fetch call_arguments for a command sink before gating it.
+
+        Whether a stack-loaded (request-derived) value reaches a
+        command-execution sink is a deterministic read-only ELF fact.  The
+        controller obtains it itself so the nomination gate judges the real
+        data flow even when the model registered without querying it.
+        """
+        if not isinstance(entry, dict) \
+                or fault.get("outcome") != "command_injection_marker" \
+                or not (cls._callee_tokens(entry.get("callee"))
+                        & COMMAND_EXECUTION_CALLEE_TOKENS):
+            return
+        site = cls._query_address(entry.get("site"))
+        if site is None:
+            return
+        answers = getattr(session, "answers", [])
+        if any(isinstance(item, dict) and isinstance(item.get("query"), dict)
+               and item["query"].get("op") == "call_arguments"
+               and cls._query_address(item["query"].get("address")) == site
+               for item in answers):
+            return
+        try:
+            session.controller_seed({"op": "call_arguments", "address": site})
+        except RepairError:
+            pass
+
     def _site_eligibility(self, entry: dict, fault: dict, session) -> dict:
         eligibility = self._semantic_site_eligibility(entry, fault)
         marker = self._marker_site_evidence_eligibility(
@@ -6843,6 +8260,33 @@ class FirmwareWorkflow:
             exits = self._candidate_runtime_exits(cursor, candidate_sha)
         return exits
 
+    @staticmethod
+    def _previously_rejected_registration_gate(
+            query: dict, coverage: dict) -> dict | None:
+        """Turn repeated rejected nominations into query feedback."""
+        if query.get("op") != "register_patch_site":
+            return None
+        site = FirmwareWorkflow._query_address(query.get("address"))
+        rejected_sites = {
+            address for address in (
+                FirmwareWorkflow._query_address(item)
+                for item in coverage.get("rejected_sites", []))
+            if address is not None
+        }
+        if site not in rejected_sites:
+            return None
+        return {
+            "stage_category": "previously_semantically_rejected_site",
+            "error": ("This exact site was already rejected by a repair "
+                      "semantic decision; select a fresh site"),
+            "submitted_query": EvidenceSession.compact_query(query),
+            "rejected_sites": [
+                f"0x{item:08x}" for item in sorted(rejected_sites)],
+            "rule": ("Never register any rejected_sites address; query and "
+                     "register a different exact redirectable call"),
+            "budget_charged": False,
+        }
+
     def _conclusion_payload(self, stage: str, answer: dict, fault: dict) -> dict:
         ledger = self.ledger_for_target()
         evidence_id = answer.get("evidence")
@@ -6853,10 +8297,15 @@ class FirmwareWorkflow:
             raise RepairError("model_output_invalid", "registered site was rejected")
         if self._query_address(entry.get("site")) in getattr(
                 self, "_semantically_rejected_sites", set()):
-            raise RepairError(
+            failure = RepairError(
                 "model_output_invalid",
                 "registered site was already rejected by a repair semantic "
                 "decision; select a fresh site")
+            failure.details = {
+                "category": "site_already_semantically_rejected",
+                "site": entry.get("site"),
+            }
+            raise failure
         eligibility = self._semantic_site_eligibility(entry, fault)
         if eligibility.get("decision") == "rejected":
             ledger.reject_code_site(
@@ -7116,7 +8565,7 @@ class FirmwareWorkflow:
                 continue
             form = request.get("form")
             if isinstance(form, dict) and form:
-                return str(next(iter(form))).upper()
+                return str(next(iter(form)))
         return terms[0] if terms else None
 
     def _source_first_escalation(self) -> dict | None:
@@ -7416,7 +8865,8 @@ class FirmwareWorkflow:
                 if function_key in seen_functions:
                     continue
                 try:
-                    with ElfAnalysis(self.baseline_bytes) as analysis:
+                    with self.architecture_backend.analyze_elf(
+                            self.baseline_bytes) as analysis:
                         span = analysis.indirect_call_at(site)
                 except (OSError, ValueError) as exc:
                     self.report.setdefault("warnings", []).append({
@@ -7610,7 +9060,7 @@ class FirmwareWorkflow:
             return state
         static_inventory_evidence = None
         static_inventory = None
-        if (self.plan.get("protocol")
+        if ((self.plan or {}).get("protocol")
                 == HTTP_ASCII_HNAP_SOAPACTION_PORT80):
             static_inventory = self._static_hnap_action_inventory(
                 self.baseline_bytes.read_bytes())
@@ -7788,19 +9238,16 @@ class FirmwareWorkflow:
             self.baseline_bytes, proposal["edits"], directory / "build",
             deadline=self.deadline)
         save_json(directory / "patch-record.json", built["record"])
-        deployed = False
+        audit_path = directory / "probe-audit.jsonl"
+        mutation_attempted = False
+        primary_error: Exception | None = None
+        state = {}
         try:
-            replaced = self.control.replace_target(
-                built["candidate"],
-                transaction=self.lock.id if self.lock else None)
-            deployed = True
-            deployed_sha = (replaced.get("target")
-                            if isinstance(replaced.get("target"), dict)
-                            else {}).get("sha256")
-            if deployed_sha != built["record"]["candidate_sha256"]:
-                raise RepairError(
-                    "integrity_failed",
-                    "source boundary probe target hash mismatch")
+            mutation_attempted = True
+            self._deploy_verified_target(
+                built["candidate"], built["record"]["candidate_sha256"],
+                phase="deploy_source_boundary_probe", layer="source-boundary",
+                audit_path=audit_path)
             execution, _ = self._execute_patch_probe_plan(
                 directory / "replay", control_only=False)
             save_json(directory / "replay.json", execution)
@@ -7843,13 +9290,12 @@ class FirmwareWorkflow:
             }
             if state["status"] != "completed":
                 state["outcome"] = None
-        except RepairError:
+        except Exception as exc:
+            primary_error = exc
             raise
         finally:
-            if deployed:
-                restore(self.control, self.baseline_bytes,
-                        self.cfg["firmware"]["target"],
-                        transaction=self.lock.id if self.lock else None)
+            self._restore_baseline_preserving_primary(
+                audit_path, primary_error)
             state["baseline_restored"] = True
 
         evidence_id = self.ledger_for_target().add(
@@ -7932,7 +9378,7 @@ class FirmwareWorkflow:
             and static_inventory["max_action_length"] + 1 <= safe_max)
         runtime_samples_valid = (
             type(runtime_samples) is int and runtime_samples >= 1)
-        if self.plan.get("protocol") == HTTP_ASCII_HNAP_SOAPACTION_PORT80 \
+        if (self.plan or {}).get("protocol") == HTTP_ASCII_HNAP_SOAPACTION_PORT80 \
                 and not (static_inventory_valid and runtime_samples_valid):
             return None
         residual_risks = list(residual_risks or [])
@@ -8124,7 +9570,7 @@ class FirmwareWorkflow:
             self, candidate: dict, source_evidence: str,
             capacity_evidence: str, dominance_evidence: str) -> str:
         site = int(candidate["site"])
-        with ElfAnalysis(self.baseline_bytes) as analysis:
+        with self.architecture_backend.analyze_elf(self.baseline_bytes) as analysis:
             evidence_id = register_controller_code_site(
                 self.ledger_for_target(), analysis, site,
                 source_evidence=source_evidence,
@@ -8168,18 +9614,15 @@ class FirmwareWorkflow:
         built = build_candidate(
             self.baseline_bytes, proposal["edits"],
             directory / "build", deadline=self.deadline)
-        deployed = False
+        audit_path = directory / "probe-audit.jsonl"
+        mutation_attempted = False
+        primary_error: Exception | None = None
         try:
-            replaced = self.control.replace_target(
-                built["candidate"],
-                transaction=self.lock.id if self.lock else None)
-            deployed = True
-            if ((replaced.get("target") if isinstance(
-                    replaced.get("target"), dict) else {}).get("sha256")
-                    != built["record"]["candidate_sha256"]):
-                raise RepairError(
-                    "integrity_failed",
-                    "multi-site transaction target hash mismatch")
+            mutation_attempted = True
+            self._deploy_verified_target(
+                built["candidate"], built["record"]["candidate_sha256"],
+                phase="deploy_multi_site_transaction",
+                layer="transaction_replay", audit_path=audit_path)
             execution, _ = self._execute_patch_probe_plan(
                 directory / "replay", control_only=False)
             save_json(directory / "replay.json", execution)
@@ -8195,11 +9638,12 @@ class FirmwareWorkflow:
                 "failure_kind": observation.get("failure_kind"),
                 "failed_steps": observation.get("failed_steps", []),
             }
+        except Exception as exc:
+            primary_error = exc
+            raise
         finally:
-            if deployed:
-                restore(self.control, self.baseline_bytes,
-                        self.cfg["firmware"]["target"],
-                        transaction=self.lock.id if self.lock else None)
+            self._restore_baseline_preserving_primary(
+                audit_path, primary_error)
         evidence_id = self.ledger_for_target().add(
             "controller_transaction_replay", {
                 **state,
@@ -8649,6 +10093,30 @@ class FirmwareWorkflow:
                     triage.get("category") == "trigger_still_crashes"),
             },
         }
+        rejected_sites = {
+            item for item in (
+                self._query_address(value)
+                for value in (
+                    feedback.get("rejected_sites", [])
+                    if isinstance(feedback.get("rejected_sites"), list)
+                    else []))
+            if item is not None
+        } | getattr(self, "_semantically_rejected_sites", set())
+        rejected_sites |= getattr(self, "_runtime_retired_sites", set())
+        rejected_sites |= getattr(
+            self, "_runtime_not_observed_sites", set())
+        internal_context = feedback.get("internal_previous_patch_context")
+        if isinstance(internal_context, dict):
+            rejected_sites.add(
+                self._query_address(internal_context.get("site")))
+        rejected_sites.discard(None)
+        safe["rejected_sites"] = sorted(rejected_sites)
+        safe["rejected_sites_hex"] = [
+            f"0x{item:08x}" for item in sorted(rejected_sites)]
+        safe["relocalization_rule"] = (
+            "Never register a rejected_sites address again; use a fresh "
+            "request-source lookup or another exact redirectable call "
+            "returned in this session")
         safe["fault_context"] = copy.deepcopy(
             self._neutral_fault_context(safe["fault_context"]))
         if safe["fault_context"] is None:
@@ -8805,13 +10273,15 @@ class FirmwareWorkflow:
         fault = self.fault_summary()
         crash_contexts = self._with_runtime_crash_context(
             self._visible_crash_contexts(diagnostics), fault)
-        with ElfAnalysis(self.ledger_for_target().target_path) as analysis, \
+        with self.architecture_backend.analyze_elf(
+                self.ledger_for_target().target_path) as analysis, \
                 ExitStack() as candidate_stack:
             candidate_analysis = None
             if candidate is not None and candidate.is_file():
                 candidate_sha256 = candidate_sha256 or sha(candidate)
                 try:
-                    candidate_analysis = ElfAnalysis(candidate)
+                    candidate_analysis = self.architecture_backend.analyze_elf(
+                        candidate)
                 except ValueError:
                     # A controller-built firmware candidate is always ELF.
                     # Preserve relocalization when an old test fixture or
@@ -8862,7 +10332,8 @@ class FirmwareWorkflow:
             payload = {
                 "task": stage,
                 "instruction": (
-                    "Investigate the rehosted MIPS32 big-endian firmware "
+                    f"Investigate the rehosted MIPS32 "
+                    f"{self.architecture_backend.endianness}-endian firmware "
                     "target and locate the defect behind the confirmed fault. "
                     "Investigate efficiently: issue one precise query or a "
                     f"batch of at most {batch_size} independent queries per "
@@ -9126,11 +10597,23 @@ class FirmwareWorkflow:
             runtime_probe_results: list[dict] = []
             runtime_probe_candidates = self._runtime_probe_candidate_sinks(
                 ledger, feedback, fault)
+            if (stage in {"localize", "relocalize"}
+                    and fault.get("outcome") == "fatal_exit"):
+                self._seed_runtime_fatal_copy_candidates()
+                runtime_probe_candidates = (
+                    self._runtime_probe_candidate_sinks(
+                        ledger, feedback, fault))
             runtime_probe_eligible = (
                 stage == "relocalize"
                 or (stage == "localize"
                     and fault.get("outcome") == "command_injection_marker"
                     and len(runtime_probe_candidates) >= 2))
+            # A fatal-exit probe in the first localize round would run before
+            # the model has inspected any handler, so the only ranking left
+            # is address order over the whole executable's copy inventory and
+            # the relevant sink is never reached within the probe budget.
+            # Fatal probes wait for run_initial_runtime_probe_if_ready below,
+            # which fires after the model returns handler call pages.
             if runtime_probe_candidates and runtime_probe_eligible:
                 probe_root = self.root / "runtime-sink-probes"
                 attempt = len([
@@ -9188,6 +10671,18 @@ class FirmwareWorkflow:
                 candidate_analysis=candidate_analysis,
                 candidate_sha256=candidate_sha256,
                 diagnostics=diagnostics)
+            # The controller's neutral static sink inventory lives in the
+            # ledger rather than in session.answers.  Feed it into coverage
+            # as read-only facts so a sink the model has actually inspected
+            # (disassembly or calls page) can be nominated without further
+            # choreography.  It is never a nomination by itself.
+            controller_inventory_answers = [
+                {"query": entry["query"], "answer": entry["answer"]}
+                for entry in ledger.by_kind("controller_query")
+                if isinstance(entry.get("query"), dict)
+                and isinstance(entry.get("answer"), dict)
+                and entry["query"].get("controller_inventory") is True
+                and entry.get("target_kind") == "baseline"]
             crash_route_seed_answers: list[dict] = []
             if stage in {"localize", "relocalize"} \
                     and fault.get("outcome") == "fatal_exit":
@@ -9200,9 +10695,20 @@ class FirmwareWorkflow:
                         if address is not None and address not in route_anchors:
                             route_anchors.append(address)
                 recovered_route_anchors: list[tuple[int, dict]] = []
+                def controller_seed_or_skip(seed_query: dict) -> dict | None:
+                    try:
+                        return session.controller_seed(seed_query)
+                    except RepairError:
+                        # Controller seeds are best-effort neutral recovery,
+                        # not mandatory model output.  An invalid or unmapped
+                        # external PC/RA must not terminate localization.
+                        return None
+
                 for anchor in route_anchors[:2]:
                     query = {"op": "containing_function", "address": anchor}
-                    answer = session.controller_seed(query)
+                    answer = controller_seed_or_skip(query)
+                    if answer is None:
+                        continue
                     crash_route_seed_answers.append(
                         {"query": query, "answer": answer})
                     function = answer.get("function")
@@ -9220,7 +10726,9 @@ class FirmwareWorkflow:
                             "offset": offset,
                             "limit": 20,
                         }
-                        answer = session.controller_seed(query)
+                        answer = controller_seed_or_skip(query)
+                        if answer is None:
+                            break
                         crash_route_seed_answers.append(
                             {"query": query, "answer": answer})
                         next_offset = answer.get("next_offset")
@@ -9229,15 +10737,17 @@ class FirmwareWorkflow:
                             break
                         offset = next_offset
                 seeded_coverage = self._marker_handler_coverage(
-                    fault, self.reproduction, self.plan, session.answers,
+                    fault, self.reproduction, self.plan,
+                    [*controller_inventory_answers, *session.answers],
                     fallback_request=fault.get("request"),
                     crash_contexts=crash_contexts)
                 for site in self._ambiguous_argument_seed_sites(
                         seeded_coverage)[:8]:
                     query = {"op": "call_arguments", "address": site}
-                    answer = session.controller_seed(query)
-                    crash_route_seed_answers.append(
-                        {"query": query, "answer": answer})
+                    answer = controller_seed_or_skip(query)
+                    if answer is not None:
+                        crash_route_seed_answers.append(
+                            {"query": query, "answer": answer})
                 if crash_route_seed_answers:
                     payload["controller_crash_route_seed"] = {
                         "provenance": "controller_heuristic",
@@ -9252,7 +10762,8 @@ class FirmwareWorkflow:
                     }
             marker_coverage = self._marker_handler_coverage(
                 fault, self.reproduction, self.plan,
-                [*session.answers, *crash_route_seed_answers],
+                [*controller_inventory_answers, *session.answers,
+                 *crash_route_seed_answers],
                 fallback_request=fault.get("request"),
                 crash_contexts=crash_contexts)
             self._patch_site_capability_sites = {
@@ -9265,6 +10776,18 @@ class FirmwareWorkflow:
             }
             marker_coverage["rejected_sites"] = sorted(
                 self._semantically_rejected_sites)
+            initial_runtime_not_observed = {
+                address for address in (
+                    self._query_address(item)
+                    for item in marker_coverage.get(
+                        "runtime_not_observed_sites", []))
+                if address is not None
+            } | self._runtime_not_observed_sites
+            self._runtime_not_observed_sites.update(
+                initial_runtime_not_observed)
+            marker_coverage["rejected_sites"] = sorted(
+                self._semantically_rejected_sites
+                | self._runtime_not_observed_sites)
             marker_coverage["runtime_retired_sites"] = sorted(
                 self._runtime_retired_sites)
             marker_coverage[
@@ -9379,6 +10902,8 @@ class FirmwareWorkflow:
                 for string_address in selected_string_addresses:
                     if string_address is None:
                         continue
+                    if string_address % 4:
+                        continue
                     references_answer = session.controller_seed({
                         "op": "data_references", "address": string_address,
                         "limit": 40})
@@ -9432,10 +10957,29 @@ class FirmwareWorkflow:
                 coverage = refresh_marker_coverage()
                 if coverage.get("active") and coverage.get("uncovered_addresses"):
                     return
-                if fault.get("outcome") != "command_injection_marker":
+                if fault.get("outcome") not in {
+                        "command_injection_marker", "fatal_exit"}:
                     return
-                candidates = self._runtime_probe_candidate_sinks(
-                    ledger, feedback, fault)
+                if fault.get("outcome") == "fatal_exit":
+                    # Only a handler the model has actually inspected makes
+                    # the inventory ranking meaningful; without it the probe
+                    # would cut the executable's lowest-address copy again.
+                    # Merely having issued any function_calls page is not
+                    # enough: if none of the inspected pages exposed a
+                    # redirectable copy sink, the ranking still degenerates
+                    # to the address-ordered inventory tail.
+                    self._seed_runtime_fatal_copy_candidates()
+                    inspected = (
+                        self._model_inspected_fatal_copy_sites(ledger))
+                    if not inspected:
+                        return
+                    candidates = self._runtime_probe_candidate_sinks(
+                        ledger, feedback, fault)
+                    if not inspected & {item["site"] for item in candidates}:
+                        return
+                else:
+                    candidates = self._runtime_probe_candidate_sinks(
+                        ledger, feedback, fault)
                 if len(candidates) < 2:
                     return
                 probe_root = self.root / "runtime-sink-probes"
@@ -9445,6 +10989,18 @@ class FirmwareWorkflow:
                 results = self._runtime_sink_probe(
                     feedback, candidates, probe_root / f"{attempt + 1:03d}")
                 initial_runtime_probe_done = True
+                if fault.get("outcome") == "fatal_exit":
+                    for item in results:
+                        site = self._query_address(item.get("site"))
+                        if (item.get("status") == "completed"
+                                and item.get("dominance")
+                                == "path_relevant_non_dominating"
+                                and site is not None):
+                            self._runtime_block_only_retired_sites.add(site)
+                            self._runtime_structured_retired_sites.add(site)
+                            self._runtime_retired_sites.add(site)
+                        self._authorize_capacity_aware_sink_if_proven(
+                            item, payload, feedback)
                 payload["runtime_sink_probes"] = [{
                     "diagnostic_only": True,
                     "notice": ("A fixed wrapper was deployed on the private "
@@ -9464,12 +11020,14 @@ class FirmwareWorkflow:
             output_failures = 0
             length_recovery_attempts = 0
             compact_length_mode = False
+            compact_registration_retry = False
             no_progress_turns = 0
             registration_decision_failures = 0
             registration_gate_fatal: dict | None = None
             registration_recovery_required = False
             priority_followup_required = False
             runtime_unobserved_sites: set[int] = set()
+            rejected_nomination_attempts: dict[int, int] = {}
             conclusion_failures = 0
             nomination_locked = False
             forced_registration_reason: str | None = None
@@ -9493,12 +11051,25 @@ class FirmwareWorkflow:
                         if item.get("outcome") == "not_observed")
                     if address is not None
                 })
+                runtime_not_observed_sites = {
+                    address for address in (
+                        self._query_address(item)
+                        for item in marker_coverage.get(
+                            "runtime_not_observed_sites", []))
+                    if address is not None
+                }
+                runtime_not_observed_sites.update(runtime_unobserved_sites)
                 # Runtime-not-observed probes are as decisive as semantic
                 # rejection: priority ranking must move to the next candidate.
-                self._runtime_not_observed_sites.update(runtime_unobserved_sites)
+                self._runtime_not_observed_sites.update(
+                    runtime_not_observed_sites)
                 marker_coverage["rejected_sites"] = sorted(
                     self._semantically_rejected_sites
-                    | runtime_unobserved_sites)
+                    | self._runtime_not_observed_sites)
+                marker_coverage["rejected_sites_hex"] = [
+                    f"0x{item:08x}"
+                    for item in marker_coverage["rejected_sites"]
+                ]
                 marker_coverage["runtime_retired_sites"] = sorted(
                     self._runtime_retired_sites)
                 marker_coverage[
@@ -9519,7 +11090,11 @@ class FirmwareWorkflow:
                     crash_route["eligible_calls_hex"] = [
                         f"0x{item:08x}" for item in sorted(eligible_calls)]
                 marker_coverage["runtime_not_observed_sites"] = sorted(
-                    runtime_unobserved_sites)
+                    self._runtime_not_observed_sites)
+                marker_coverage["rejected_nomination_counts"] = {
+                    f"0x{site:08x}": count for site, count
+                    in rejected_nomination_attempts.items()
+                }
                 runtime_hit_sites = {
                     address for address in (
                         self._query_address(item.get("site"))
@@ -9759,12 +11334,38 @@ class FirmwareWorkflow:
                 phase_dir = attempts_root / f"{max(previous, default=0) + 1:03d}"
             else:
                 phase_dir = self.root / stage
+            def record_localization_round(data: object, *,
+                                          error: str | None = None) -> None:
+                """Persist one compact localization turn for final reports."""
+                summary: dict = {
+                    "stage": stage,
+                    "turn": turns,
+                    "queries_used": queries,
+                    "phase_dir": str(phase_dir / str(turns)),
+                }
+                if isinstance(data, dict):
+                    if isinstance(data.get("query"), dict):
+                        summary["query"] = EvidenceSession.compact_query(
+                            data["query"])
+                    elif isinstance(data.get("queries"), list):
+                        summary["queries"] = [
+                            EvidenceSession.compact_query(item)
+                            for item in data["queries"][:4]
+                            if isinstance(item, dict)]
+                    if data.get("localization_failed") is True:
+                        summary["localization_failed"] = True
+                    if isinstance(data.get("reasoning"), str):
+                        summary["reasoning"] = data["reasoning"][:400]
+                if error:
+                    summary["error"] = error[:600]
+                self.report.setdefault("rounds", []).append(summary)
+                save_json(self.root / "report.json", self.report)
             while turns < max_turns:
                 if registration_gate_fatal is not None:
                     raise RepairError(
                         "localization_failed",
-                        "Repeated final patch-site nominations bypassed "
-                        "marker-handler coverage: "
+                        "Repeated final patch-site nominations remained "
+                        f"ineligible ({registration_gate_fatal.get('stage_category', 'unknown')}): "
                         + registration_gate_fatal.get("error", "")[:500])
                 self.check_deadline()
                 if time.monotonic() >= stage_deadline:
@@ -9814,6 +11415,9 @@ class FirmwareWorkflow:
                 if registration_recovery_required:
                     registration_decision = False
                 previous_registration_error = payload.get("registration_error")
+                compact_registration_retry = (
+                    compact_length_mode
+                    and isinstance(previous_registration_error, dict))
                 if registration_decision:
                     if isinstance(previous_registration_error, dict):
                         required_queries = previous_registration_error.get(
@@ -10021,6 +11625,8 @@ class FirmwareWorkflow:
                                             query_reasoning_effort))
                         break
                     except RepairError as exc:
+                        record_localization_round(
+                            None, error=f"model call failed: {exc}")
                         if exc.status != "model_output_invalid":
                             raise
                         if _finish_reason_from_model_error(exc) == "length":
@@ -10069,6 +11675,7 @@ class FirmwareWorkflow:
                                 # Keep the compact prompt and give the model
                                 # one structured retry; do not collapse back
                                 # to the large prompt that caused truncation.
+                                payload = dict(recovery_payload)
                                 payload["registration_error"] = {
                                     "stage": stage,
                                     "error": str(recovery_exc)[:600],
@@ -10115,13 +11722,18 @@ class FirmwareWorkflow:
                 # already-recorded retry prompt in place.
                 payload = {key: value for key, value in payload.items()
                            if key != "output_retry"}
+                record_localization_round(data)
                 if registration_decision:
                     if (isinstance(data, dict)
                             and data.get("localization_failed") is True):
-                        marker_gate = self._marker_handler_gate(
-                            {"op": "localization_conclusion",
-                             "evidence": data.get("evidence")},
+                        credible_sites = self._credible_registration_candidates(
                             marker_coverage)
+                        marker_gate = (
+                            self._marker_handler_gate(
+                                {"op": "localization_conclusion",
+                                 "evidence": data.get("evidence")},
+                                marker_coverage)
+                            if credible_sites else None)
                         if marker_gate is not None:
                             # A confirmed field-to-argument chain is itself
                             # localization evidence; a missing crash PC does
@@ -10147,6 +11759,33 @@ class FirmwareWorkflow:
                             continue
                         reason = data.get("reasoning")
                         reason = reason.strip() if isinstance(reason, str) else ""
+                        self._record_localization_terminal_reason(
+                            "model_explicit_localization_failure")
+                        has_crash_address = any(
+                            self._query_address(item.get("pc_static"))
+                            is not None
+                            or self._query_address(item.get("ra_static"))
+                            is not None
+                            for item in crash_contexts
+                            if isinstance(item, dict))
+                        missing_evidence = []
+                        if not has_crash_address:
+                            missing_evidence.append("debug_context")
+                        if not credible_sites:
+                            missing_evidence.append(
+                                "runtime_hit_or_confirmed_request_field_chain")
+                        if marker_coverage.get("uncovered_addresses"):
+                            missing_evidence.append(
+                                "handler_function_calls_coverage")
+                        self.report[
+                            "localization_failure_evidence"] = {
+                            "missing_evidence": missing_evidence,
+                            "credible_registration_sites": [
+                                f"0x{item:08x}"
+                                for item in sorted(credible_sites)
+                            ],
+                        }
+                        save_json(self.root / "report.json", self.report)
                         if reason:
                             raise RepairError(
                                 "localization_failed",
@@ -10266,9 +11905,14 @@ class FirmwareWorkflow:
                         session.record_rejection(data, RepairError(
                             "model_output_invalid", runtime_gate["error"]))
                         payload["registration_error"] = runtime_gate
-                        forced_registration_reason = (
-                            "The previous nomination missed the confirmed "
-                            "runtime path")
+                        payload["runtime_feedback"] = {
+                            **runtime_gate,
+                            "rule": (
+                                "Use remaining decisive read-only queries "
+                                "before choosing another exact site; do not "
+                                "repeat the rejected address"),
+                        }
+                        forced_registration_reason = None
                         registration_recovery_required = False
                         continue
                     conclusion_pending = True
@@ -10347,6 +11991,31 @@ class FirmwareWorkflow:
                             "Runtime probe capacity is exhausted and no "
                             "tested candidate remains; model reported: "
                             + (reason[:500] or "insufficient evidence"))
+                    if (isinstance(data, dict)
+                            and data.get("localization_failed") is True
+                            and not final_conclusion_turn):
+                        if compact_registration_retry:
+                            session.record_rejection(data, RepairError(
+                                "model_output_invalid",
+                                "Compact localization recovery returned "
+                                "localization_failed outside the final "
+                                "localization conclusion contract"))
+                            raise RepairError(
+                                "model_output_invalid",
+                                "Compact localization recovery returned "
+                                "localization_failed outside the final "
+                                "localization conclusion contract")
+                        payload["query_error"] = {
+                            "stage": stage,
+                            "error": (
+                                "Model reported insufficient localization "
+                                "evidence; continue only with a new decisive "
+                                "query or an explicit localization_failed "
+                                "conclusion"),
+                            "reasoning": data.get("reasoning"),
+                        }
+                        note_no_progress()
+                        continue
                     marker_gate = self._marker_handler_gate(
                         {"op": "localization_conclusion",
                          "evidence": data.get("evidence")}, marker_coverage)
@@ -10354,6 +12023,18 @@ class FirmwareWorkflow:
                         session.record_rejection(data, RepairError(
                             "model_output_invalid",
                             marker_gate["error"]))
+                        # The nominated site is locked behind a handler
+                        # coverage gate the model has not satisfied.  Keep
+                        # the nomination lock here and the next prompt would
+                        # still say "queries are forbidden", so the model
+                        # could only resubmit the same conclusion and the
+                        # same gate would reject it until the budget is
+                        # gone.  Release the lock so the required
+                        # function_calls pages can actually be issued.
+                        nomination_locked = False
+                        conclusion_pending = False
+                        registration_answer = None
+                        payload.pop("conclusion_required", None)
                         payload = {
                             key: value for key, value in payload.items()
                             if key not in {"query_answer", "query_answers",
@@ -10424,6 +12105,12 @@ class FirmwareWorkflow:
                 batch_start = len(session.answers)
                 for query in executable_queries:
                     refresh_marker_coverage()
+                    if query.get("op") == "register_patch_site":
+                        stale_site_gate = (
+                            self._previously_rejected_registration_gate(
+                                query, marker_coverage))
+                    else:
+                        stale_site_gate = None
                     gate_answers = session.answers + crash_route_seed_answers
                     marker_gate = self._relocalization_scope_gate(
                         query, scoped_relocalization_feedback,
@@ -10431,6 +12118,8 @@ class FirmwareWorkflow:
                     if marker_gate is None:
                         marker_gate = self._marker_handler_gate(
                             query, marker_coverage)
+                    if marker_gate is None:
+                        marker_gate = stale_site_gate
                     if marker_gate is None and query.get(
                             "op") == "register_patch_site":
                         runtime_site = self._query_address(query.get("address"))
@@ -10452,7 +12141,8 @@ class FirmwareWorkflow:
                     if (marker_gate is None and registration_recovery_required
                             and query.get("op") != "register_patch_site"):
                         marker_gate = self._registration_recovery_gate(
-                            query, deferred_nominations, session.answers)
+                            query, deferred_nominations, session.answers,
+                            coverage=marker_coverage)
                     if (marker_gate is None and registration_recovery_required
                             and deferred_gate is not None):
                         marker_gate = {
@@ -10466,6 +12156,11 @@ class FirmwareWorkflow:
                         session.record_rejection(query, RepairError(
                             "model_output_invalid", marker_gate["error"]))
                         query_error = marker_gate
+                        fatal_gate = self._record_rejected_nomination(
+                            rejected_nomination_attempts, query, marker_gate)
+                        refresh_marker_coverage()
+                        if fatal_gate is not None:
+                            registration_gate_fatal = fatal_gate
                         eligible = marker_gate.get(
                             "eligible_fatal_sink_calls")
                         if (query.get("op") == "register_patch_site"
@@ -10543,6 +12238,7 @@ class FirmwareWorkflow:
                             turn_progress = True
                         if answer.get("op") == "register_patch_site":
                             entry = ledger.get(answer.get("evidence"))
+                            self._seed_command_sink_arguments(entry, fault, session)
                             eligibility = self._site_eligibility(
                                 entry or {}, fault, session)
                             if eligibility.get("decision") == "rejected":
@@ -10599,9 +12295,22 @@ class FirmwareWorkflow:
                                     "model_output_invalid",
                                     runtime_gate["error"]))
                                 query_error = runtime_gate
-                                forced_registration_reason = (
-                                    "The previous nomination missed the "
-                                    "confirmed runtime path")
+                                if runtime_site in runtime_unobserved_sites:
+                                    fatal_gate = self._record_rejected_nomination(
+                                        rejected_nomination_attempts, query,
+                                        runtime_gate)
+                                    refresh_marker_coverage()
+                                    if fatal_gate is not None:
+                                        registration_gate_fatal = fatal_gate
+                                payload["runtime_feedback"] = {
+                                    **runtime_gate,
+                                    "rule": (
+                                        "Use remaining decisive read-only "
+                                        "queries before choosing another "
+                                        "exact site; do not repeat the "
+                                        "rejected address"),
+                                }
+                                forced_registration_reason = None
                                 break
                             conclusion_pending = True
                             registration_answer = answer
@@ -10896,19 +12605,53 @@ class FirmwareWorkflow:
                                     "firmware_conclusion_max_output_tokens",
                                     24576)),
                                 reasoning_effort=test_reasoning_effort)
+                canonicalized = self._canonicalize_repeated_trigger(
+                    data, trigger_scenarios)
+                if canonicalized:
+                    save_json(
+                        self.root / "test-generation" / str(attempt) /
+                        "trigger-canonicalization.json",
+                        {"schema": "trigger-canonicalization-v1",
+                         "changes": canonicalized})
                 tests = validate_tests(
                     data, required_trigger_scenarios=trigger_scenarios)
                 public_tests, holdout_tests = split_holdouts(tests)
                 canonical_tests = public_tests + holdout_tests
                 # Baseline oracle on the ORIGINAL firmware.
-                baseline_oracle(self.control, canonical_tests,
-                                self.root / "test-generation" / str(attempt) /
-                                "baseline",
-                                exit_timeout=float(fw["poc_request_timeout"]),
-                                baseline_sha=sha(self.baseline_bytes),
-                               transaction=self.lock.id,
-                                deadline=self.deadline,
-                                reproduction=self.reproduction)
+                baseline_dir = (self.root / "test-generation" / str(attempt) /
+                                "baseline")
+                try:
+                    baseline_oracle(
+                        self.control, canonical_tests, baseline_dir,
+                        exit_timeout=float(fw["poc_request_timeout"]),
+                        baseline_sha=sha(self.baseline_bytes),
+                        transaction=self.lock.id,
+                        deadline=self.deadline,
+                        reproduction=self.reproduction)
+                except RepairError as exc:
+                    if exc.status != "baseline_oracle_failed":
+                        raise
+                    initial_path = baseline_dir / "baseline-oracle.json"
+                    if not initial_path.is_file():
+                        raise
+                    save_json(baseline_dir / "initial-baseline-oracle.json",
+                              json.loads(initial_path.read_text()))
+                    changes = self._normalize_baseline_http_expectations(
+                        canonical_tests,
+                        json.loads(initial_path.read_text()))
+                    if not changes:
+                        raise
+                    save_json(baseline_dir / "normalized-tests.json", {
+                        "schema": "baseline-test-normalization-v1",
+                        "changes": changes,
+                    })
+                    baseline_oracle(
+                        self.control, canonical_tests, baseline_dir,
+                        exit_timeout=float(fw["poc_request_timeout"]),
+                        baseline_sha=sha(self.baseline_bytes),
+                        transaction=self.lock.id,
+                        deadline=self.deadline,
+                        reproduction=self.reproduction)
                 self.tests, self.holdout = public_tests, holdout_tests
                 # One canonical order is used by the baseline oracle, final
                 # verification, archive and offline lineage verification.
@@ -10961,6 +12704,132 @@ class FirmwareWorkflow:
             "contract_information_required",
             "Model tests failed validation or baseline oracle repeatedly; "
             f"last error: {last_error}")
+
+    @staticmethod
+    def _normalize_baseline_http_expectations(
+            tests: list[dict], oracle: dict) -> list[dict]:
+        """Align PASS expectations with a complete baseline HTTP response.
+
+        The controller, not the model, owns the baseline observation.  A
+        regression/independent test's purpose is to preserve observed
+        original behavior, so a complete response's actual status replaces a
+        guessed status. Vulnerability, marker, content, multi-step, and
+        incomplete observations remain binding and are never rewritten.
+        """
+        by_id = {test["id"]: test for test in tests}
+        changes: list[dict] = []
+        for result in oracle.get("results", []):
+            test = by_id.get(result.get("id"))
+            if test is None or test.get("kind") not in {
+                    "regression", "independent"}:
+                continue
+            if (test.get("expect") != "pass"
+                    or "steps" in test
+                    or test.get("response") is None):
+                continue
+            status = result.get("http_status")
+            expected = test["response"].get("statuses", [])
+            if (result.get("reason") != "HTTP response assertion failed"
+                    or result.get("passed") is not False
+                    or type(status) is not int
+                    or status in expected):
+                continue
+            test["response"]["statuses"] = [status]
+            changes.append({
+                "id": test["id"],
+                "kind": test["kind"],
+                "from_statuses": list(expected),
+                "to_status": status,
+                "evidence": "complete HTTP baseline response",
+            })
+        return changes
+
+    @staticmethod
+    def _canonicalize_repeated_trigger(
+            data: dict, scenarios: list[dict]) -> list[dict]:
+        """Replace a near-miss retyped repeated URI with controller evidence.
+
+        Large repeated inputs are difficult for models to transcribe exactly.
+        Canonicalization is intentionally narrow: one simple confirmed trigger,
+        one fatal-exit vulnerability test, identical request shape/method/
+        protocol, and the same single repeated path character at a comparable
+        length. Everything else remains a validation error.
+        """
+        tests = data.get("tests") if isinstance(data, dict) else None
+        if (not isinstance(tests, list) or len(scenarios) != 1
+                or not isinstance(scenarios[0], dict)
+                or scenarios[0].get("steps") is not None):
+            return []
+        scenario = scenarios[0]
+        required = scenario.get("request")
+        if not isinstance(required, dict):
+            return []
+        vulnerability = [test for test in tests
+                         if isinstance(test, dict)
+                         and test.get("kind") == "vulnerability"]
+        if len(vulnerability) != 1 or vulnerability[0].get("expect") != "fatal_exit":
+            return []
+        test = vulnerability[0]
+        actual = test.get("request")
+        if "path" not in required:
+            return []
+        # Structured protocols (HNAP: soap_action + xml_body) carry the
+        # overflow in a body field.  The validator requires byte equality with
+        # the confirmed trigger, which a model cannot transcribe for tens of
+        # kilobytes; when the structural identity matches, the controller
+        # owns the bytes and replaces the transcription outright.
+        if set(required) != {"method", "path"}:
+            if (test.get("steps") is not None
+                    or not isinstance(actual, dict)
+                    or set(actual) != set(required)
+                    or any(actual.get(key) != required.get(key)
+                           for key in required if key != "xml_body")
+                    or test.get("protocol", HTTP_ASCII_GET_HEAD_PORT80)
+                    != scenario.get("protocol", HTTP_ASCII_GET_HEAD_PORT80)):
+                return []
+            changed = actual.get("xml_body") != required.get("xml_body")
+            test["request"] = dict(required)
+            return [{
+                "id": test.get("id"),
+                "reason": "model retyped a long structured body",
+                "from_body_chars": len(str(actual.get("xml_body", ""))),
+                "to_body_chars": len(str(required.get("xml_body", ""))),
+            }] if changed else []
+        if (test.get("steps") is not None
+                or not isinstance(actual, dict)
+                or set(actual) != set(required)
+                or actual == required
+                or actual.get("method") != required.get("method")
+                or test.get("protocol", HTTP_ASCII_GET_HEAD_PORT80)
+                != scenario.get("protocol", HTTP_ASCII_GET_HEAD_PORT80)):
+            return []
+
+        def repeated_path(path: object) -> tuple[str, int] | None:
+            if not isinstance(path, str) or not path.startswith("/"):
+                return None
+            chars = path[1:]
+            if not chars or len(set(chars)) != 1 or not chars.isascii() \
+                    or not chars.isprintable() or chars.isspace():
+                return None
+            return chars[0], len(chars)
+
+        left = repeated_path(required.get("path"))
+        right = repeated_path(actual.get("path"))
+        if left is None or right is None or left[0] != right[0]:
+            return []
+        expected_length, actual_length = left[1], right[1]
+        ratio = actual_length / expected_length
+        if not 0.8 <= ratio <= 1.25:
+            return []
+        test["request"] = dict(required)
+        return [{
+            "id": test.get("id"),
+            "reason": "model retyped a repeated long URI",
+            "from_path_pattern": {"character": right[0],
+                                  "length": actual_length},
+            "to_path_pattern": {"character": left[0],
+                                "length": expected_length},
+        }]
 
     @staticmethod
     def _fault_signature(record: dict | None) -> dict:
@@ -11195,6 +13064,15 @@ class FirmwareWorkflow:
             if not isinstance(argument_record, dict):
                 return None
             if argument_record.get("status") == "failed":
+                if isinstance(diagnostic, dict):
+                    diagnostic.clear()
+                    diagnostic.update({
+                        "outcome": "skipped",
+                        "reason": "argument_evidence_infrastructure_failed",
+                        "argument_evidence": argument_record.get("id"),
+                        "claim_kind": "controller_evidence_failure",
+                        "affects_site_fact": False,
+                    })
                 self.report.setdefault("warnings", []).append({
                     "stage": "normalization-authorization",
                     "site": edit.get("site"),
@@ -11367,6 +13245,14 @@ class FirmwareWorkflow:
         exact-site static argument evidence, and capacity comes from the
         existing read-only runtime oracle.  Missing evidence is returned to the
         model as an explicit blocker rather than being inferred here.
+
+        Dominance alone is ambiguous on dispatching services: cutting a copy
+        that runs for every request before authentication can prevent the
+        vulnerable handler from being dispatched at all, so the trigger stops
+        crashing without the cut site lying on the overflow path.  The
+        ``_binding_from_confirmed_input`` check below is what rejects that
+        case--its argument is derived from an unrelated element, not from the
+        confirmed request field--and must stay mandatory for that reason.
         """
         if probe_result.get("dominance") != "dominating":
             return None
@@ -11777,6 +13663,178 @@ class FirmwareWorkflow:
                 "Unsupported controller plan strategy")
         return self._validate_controller_proposal(record, proposal)
 
+    def _controller_repeated_uri_normalizer(self) -> dict | None:
+        """Build a conservative cut for a proven repeated-URI sprintf sink.
+
+        Long repeated URIs are difficult for a model to transcribe, while a
+        block-only wrapper around ``sprintf`` would remove required formatting.
+        This fallback is intentionally narrow: runtime observation proves the
+        request source holds at least 1024 payload bytes, the fresh selected
+        redirectable site is exactly ``sprintf``, and the wrapper only
+        terminates the request-owned source before calling the original
+        callee. Candidate verification still decides acceptance.
+        """
+        localization_path = self.root / "localize" / "result.json"
+        if not localization_path.is_file():
+            return None
+        try:
+            localization = json.loads(localization_path.read_text())
+            selected = [
+                item for item in localization.get("selected_sites", [])
+                if isinstance(item, dict)
+                and type(item.get("site")) is int
+                and isinstance(item.get("evidence"), str)]
+            if len(selected) != 1:
+                return None
+            selected_item = selected[0]
+            ledger = self.ledger_for_target()
+            site_entry = ledger.get(selected_item["evidence"])
+            if (not isinstance(site_entry, dict)
+                    or site_entry.get("site") != selected_item["site"]
+                    or str(site_entry.get("callee") or "").lower() != "sprintf"
+                    or not isinstance(site_entry.get("bytes_hex"), str)
+                    or site_entry["bytes_hex"].lower()
+                    != str(selected_item.get("bytes_hex", "")).lower()):
+                return None
+            differential = self.fault_summary().get("length_differential")
+            if not isinstance(differential, dict):
+                return None
+            safe_lower = differential.get("lower_bound_run_length")
+            crash_upper = differential.get("upper_bound_run_length")
+            if (type(safe_lower) is not int
+                    or type(crash_upper) is not int
+                    or safe_lower < 1024 or crash_upper <= safe_lower):
+                return None
+            requests = self._crash_distinctive_requests(self.reproduction)
+            trigger = next((
+                request.get("request") for request in requests
+                if isinstance(request, dict)
+                and request.get("status") == "fault_confirmed"), None)
+            if trigger is None:
+                # _crash_distinctive_requests returns bare request objects to
+                # route-seed consumers.  The normalizer needs the confirmed
+                # request wrapper identity, so recover it from append-only
+                # reproduction detail.
+                detail = self.reproduction.get("detail") if isinstance(
+                    self.reproduction, dict) else None
+                if isinstance(detail, list):
+                    trigger = next((
+                        item.get("request") for item in detail
+                        if isinstance(item, dict)
+                        and item.get("status") == "fault_confirmed"
+                        and isinstance(item.get("request"), dict)), None)
+            path = trigger.get("path") if isinstance(trigger, dict) else None
+            if not isinstance(path, str) or not path.startswith("/"):
+                return None
+            payload_chars = path[1:]
+            if (not payload_chars or len(set(payload_chars)) != 1
+                    or not payload_chars.isascii()
+                    or not payload_chars.isprintable()):
+                return None
+            with self.architecture_backend.analyze_elf(
+                    self.baseline_bytes) as analysis:
+                span = analysis.indirect_call_at(selected_item["site"])
+            if (not isinstance(span, dict)
+                    or span.get("callee") != "sprintf"
+                    or span.get("redirectable") is not True
+                    or span.get("bytes_hex", "").lower()
+                    != selected_item["bytes_hex"].lower()):
+                return None
+        except (OSError, ValueError, RepairError):
+            return None
+
+        bound = 1024
+        ledger = self.ledger_for_target()
+        capacity_evidence = ledger.add(
+            "runtime_capacity_observation", {
+                "site": selected_item["site"],
+                "observation": "call_argument",
+                "argument_index": 2,
+                "decision": {
+                    "status": "established",
+                    "safe_to_write": True,
+                    "safe_max_offset": bound,
+                    "source": "confirmed repeated-URI runtime boundary",
+                    "observed_safe_run_length": safe_lower,
+                    "observed_crashing_run_length_upper_bound": crash_upper,
+                },
+                "claim_kind": "controller_runtime_capacity_observation",
+                "affects_site_fact": True,
+            })
+        source = (
+            "int repair_entry(char *destination, const char *format, "
+            "char *source) {\n"
+            "    int offset;\n"
+            "    for (offset = 0; offset < 1024; offset++) {\n"
+            "        if (source[offset] == 0) { return 0; }\n"
+            "    }\n"
+            "    source[1023] = 0;\n"
+            "    return 0;\n"
+            "}\n"
+        )
+        proposal = {
+            "edits": [{
+                "site": selected_item["site"],
+                "expected_hex": selected_item["bytes_hex"].lower(),
+                "evidence": [selected_item["evidence"], capacity_evidence],
+                "mode": "wrapper",
+                "contract": {
+                    "abi": (
+                        "MIPS o32 wrapper receives sprintf destination, "
+                        "format, and request source in $a0..$a2"),
+                    "bounds": (
+                        "scan request-owned $a2 only through offset 1023; "
+                        "write one NUL at offset 1023 within 1024 bytes"),
+                    "preserve": (
+                        "already terminated sources return 0 unchanged and "
+                        "the original sprintf still executes"),
+                    "invalid": (
+                        "an unterminated repeated-URI prefix is terminated "
+                        "at offset 1023, then the original sprintf executes"),
+                },
+                "source": source,
+            }],
+            "rationale": (
+                "Controller normalizes the confirmed repeated URI source and "
+                "preserves original sprintf behavior for valid requests."),
+        }
+        authorization = {
+            "authorized": True,
+            "site": selected_item["site"],
+            "site_hex": f"0x{selected_item['site']:08x}",
+            "evidence": selected_item["evidence"],
+            "argument_evidence": capacity_evidence,
+            "capacity_evidence": capacity_evidence,
+            "capacity_decision": {
+                "status": "established",
+                "safe_to_write": True,
+                "safe_max_offset": bound,
+                "source": "confirmed repeated-URI runtime boundary",
+            },
+            "max_bound": bound,
+            "patch_ir": False,
+            "authorized_argument": {
+                "register": 6,
+                "binding": "confirmed repeated request URI source",
+            },
+            "authorized_argument_index": 2,
+        }
+        feedback = {
+            "inplace_normalization": authorization,
+            "retry_scope": "same_localization",
+        }
+        audit = {
+            "schema": "controller-repeated-uri-normalizer-v1",
+            "site": selected_item["site"],
+            "bound": bound,
+            "site_evidence": selected_item["evidence"],
+            "capacity_evidence": capacity_evidence,
+            "observed_safe_run_length": safe_lower,
+            "observed_crashing_run_length_upper_bound": crash_upper,
+            "effect": "terminate request source then call original sprintf",
+        }
+        return {"proposal": proposal, "feedback": feedback, "audit": audit}
+
     def _validate_fatal_copy_argument_use(self, proposal: dict) -> None:
         """Require a fatal-copy wrapper to inspect proven input arguments.
 
@@ -11932,7 +13990,8 @@ class FirmwareWorkflow:
             return existing
         query = {"op": "call_arguments", "address": site}
         try:
-            with ElfAnalysis(ledger.target_path) as analysis:
+            with self.architecture_backend.analyze_elf(
+                    ledger.target_path) as analysis:
                 answer = analysis.call_arguments(site)
         except (OSError, ValueError) as exc:
             evidence_id = ledger.add("controller_query", {
@@ -12273,6 +14332,20 @@ class FirmwareWorkflow:
                     if isinstance(proposal, dict) \
                             and proposal.get("edits") == [] \
                             and "rejection_reason" in proposal:
+                        controller_fallback = (
+                            self._controller_repeated_uri_normalizer())
+                        if controller_fallback is not None:
+                            proposal = controller_fallback["proposal"]
+                            feedback = controller_fallback["feedback"]
+                            save_json(
+                                round_dir /
+                                "controller-repeated-uri-normalizer.json",
+                                controller_fallback["audit"])
+                            record["controller_generated_repair"] = (
+                                controller_fallback["audit"])
+                    if isinstance(proposal, dict) \
+                            and proposal.get("edits") == [] \
+                            and "rejection_reason" in proposal:
                         localization = json.loads(
                             (self.root / "localize" / "result.json")
                             .read_text(encoding="utf-8"))
@@ -12291,6 +14364,7 @@ class FirmwareWorkflow:
                             ledger = self.ledger_for_target()
                             fatal_selected = []
                             exact_argument_sites = set()
+                            wrapper_capable_sites = set()
                             for site in localization.get("selected_sites", []):
                                 if not isinstance(site, dict):
                                     continue
@@ -12329,6 +14403,30 @@ class FirmwareWorkflow:
                                     if exact_argument is not None:
                                         exact_argument_sites.add(
                                             site.get("site"))
+                            for item in ledger.entries:
+                                if not isinstance(item, dict):
+                                    continue
+                                query = item.get("query")
+                                answer = item.get("answer")
+                                if (item.get("status") not in {None, "answered"}
+                                        or not isinstance(query, dict)
+                                        or query.get("op") != "argument_flow"
+                                        or not isinstance(answer, dict)
+                                        or answer.get(
+                                            "request_source_decision"
+                                        ) != "direct_source_available"):
+                                    continue
+                                site = self._query_address(
+                                    query.get("address") or query.get("site"))
+                                guard = answer.get("wrapper_guard_evidence")
+                                capacity = (
+                                    guard.get("destination_capacity")
+                                    if isinstance(guard, dict) else None)
+                                if (site is not None
+                                        and isinstance(capacity, dict)
+                                        and type(capacity.get("bytes")) is int
+                                        and capacity["bytes"] > 0):
+                                    wrapper_capable_sites.add(site)
                             prior_hit_but_unfixed = (
                                 isinstance(feedback, dict)
                                 and feedback.get("patch_site_hit_probe", {})
@@ -12345,6 +14443,15 @@ class FirmwareWorkflow:
                                 # localization and consume another round.
                                 wrapper_attempted_sites.update(
                                     selected_sites)
+                                for runtime_site in exact_argument_sites:
+                                    self._record_localization_conflict(
+                                        runtime_site, "wrapper",
+                                        "prior_hit_runtime_exclusion",
+                                        static_rule=(
+                                            "exact_argument_flow_and_"
+                                            "destination_capacity"),
+                                        runtime_rule=(
+                                            "runtime_hit_but_unfixed"))
                             elif exact_argument_sites:
                                 terminal_exact_sites = {
                                     site for site in exact_argument_sites
@@ -12395,6 +14502,7 @@ class FirmwareWorkflow:
 
                                 eligible_exact_sites = {
                                     site for site in exact_argument_sites
+                                    if site in wrapper_capable_sites
                                     if self._runtime_conflict_reason(
                                         site, include_semantic=False) is None
                                        and self._runtime_hit_for_site(site)
@@ -12431,6 +14539,7 @@ class FirmwareWorkflow:
                             fatal_selected = [
                                 item for item in fatal_selected
                                 if item.get("site") not in wrapper_attempted_sites
+                                and item.get("site") in wrapper_capable_sites
                             ]
                             if fatal_selected:
                                 wrapper_attempted_sites.update(
@@ -12667,6 +14776,19 @@ class FirmwareWorkflow:
                 if exc.status == "model_output_invalid" \
                         and candidate_sha is None:
                     details = getattr(exc, "details", {}) or {}
+                    if not self._localization_state_valid():
+                        record.update(
+                            status="localization_failed",
+                            error=("Relocalization ended without a valid "
+                                   "fresh patch site; the model repeated an "
+                                   "ineligible site or failed nomination"),
+                        )
+                        self.report["rounds"].append(record)
+                        save_json(round_dir / "record.json", record)
+                        raise RepairError(
+                            "localization_failed",
+                            "Relocalization ended without a valid fresh "
+                            "patch site") from exc
                     non_deployment_failures += 1
                     signature = json.dumps({
                         "status": exc.status,
@@ -12795,6 +14917,21 @@ class FirmwareWorkflow:
                     and edit.get("mode") == "wrapper"
                 }
                 wrapper_attempted_sites.update(deployed_wrapper_sites)
+                if triage.get("category") in {
+                        "same_fault_unfixed", "trigger_still_crashes"}:
+                    for edit in (proposal.get("edits", [])
+                                 if isinstance(proposal, dict) else []):
+                        if not isinstance(edit, dict):
+                            continue
+                        site = self._query_address(edit.get("site"))
+                        if site is None:
+                            continue
+                        # A deployed wrapper that leaves the confirmed fatal
+                        # fault intact is a runtime contradiction for this
+                        # site/mode.  Do not spend another round nominating it.
+                        self._semantically_rejected_sites.add(site)
+                        self._retire_runtime_patch_mode(
+                            site, edit.get("mode", "wrapper"))
                 hit_outcome = None
                 # Fixed checks, replay and generated-test details stay local.
                 # The model gets a neutral behavioural verdict plus concrete
@@ -13041,6 +15178,11 @@ class FirmwareWorkflow:
                     self.report["runtime_site_failures"] = copy.deepcopy(
                         self._runtime_site_failures)
                     save_json(self.root / "report.json", self.report)
+                if deployment_rounds >= max_rounds:
+                    # Relocalization is preparation for another deployment.
+                    # Once that allowance is exhausted, running it only spends
+                    # model/query budget on a result this loop can never use.
+                    break
                 try:
                     self.relocalize(
                         feedback, candidate=(built or {}).get("candidate"),
@@ -13191,6 +15333,11 @@ class FirmwareWorkflow:
                           if site["evidence"] in selected]
         for index, site in enumerate(selected_sites):
             site_address = self._query_address(site.get("site"))
+            # argument_flow is the stronger evidence for the same call: it
+            # carries request-source class, destination capacity and the
+            # wrapper guard.  Prefer the most recent answer of either kind
+            # so a model that upgraded call_arguments to argument_flow is
+            # not handed back the weaker record in the repair proposal.
             argument_evidence = next((
                 entry for entry in reversed(ledger.entries)
                 if isinstance(entry, dict)
@@ -13199,25 +15346,33 @@ class FirmwareWorkflow:
                 and entry.get("target_sha256") in {None, ledger.target_sha}
                 and entry.get("status") in {None, "answered"}
                 and isinstance(entry.get("query"), dict)
-                and entry["query"].get("op") == "call_arguments"
+                and entry["query"].get("op") in {
+                    "argument_flow", "call_arguments"}
                 and self._query_address(entry["query"].get("address"))
                 == site_address
                 and isinstance(entry.get("answer"), dict)
                 and isinstance(entry["answer"].get("arguments"), list)
             ), None)
             if argument_evidence is not None:
+                argument_answer = argument_evidence.get("answer", {})
                 selected_sites[index] = {
                     **site,
                     "call_arguments": {
                         "evidence": argument_evidence.get("id"),
-                        "site": argument_evidence.get("answer", {}).get(
-                            "site"),
-                        "site_hex": argument_evidence.get(
-                            "answer", {}).get("site_hex"),
-                        "callee": argument_evidence.get("answer", {}).get(
-                            "callee"),
-                        "arguments": argument_evidence["answer"][
-                            "arguments"],
+                        "op": argument_evidence["query"].get("op"),
+                        "site": argument_answer.get("site"),
+                        "site_hex": argument_answer.get("site_hex"),
+                        "callee": argument_answer.get("callee"),
+                        "arguments": argument_answer["arguments"],
+                        **({"request_source_decision": argument_answer.get(
+                            "request_source_decision"),
+                           "request_source_warnings": argument_answer.get(
+                            "request_source_warnings"),
+                           "capacity": argument_answer.get("capacity"),
+                           "wrapper_guard_evidence": argument_answer.get(
+                            "wrapper_guard_evidence")}
+                          if argument_evidence["query"].get("op")
+                          == "argument_flow" else {}),
                     },
                 }
         for index, site in enumerate(selected_sites):
@@ -13240,6 +15395,9 @@ class FirmwareWorkflow:
                 "Localization selected no registered model_code_site")
         proposal_view = {"target_sha256": view["target_sha256"],
                          "model_code_sites": selected_sites}
+        anomalous_fields = self._anomalous_request_fields()
+        if anomalous_fields:
+            proposal_view["anomalous_request_fields"] = anomalous_fields
         if isinstance(feedback, dict) and isinstance(
                 feedback.get("controller_authorized_effect"), dict):
             proposal_view["controller_repair_plan"] = copy.deepcopy(
@@ -13260,7 +15418,8 @@ class FirmwareWorkflow:
             "firmware_repair_reasoning_effort")
         payload = {"prompt": proposal_prompt(
             proposal_view, fault, rounds_left=max_rounds -
-            int(round_dir.name) + 1, feedback=feedback),
+            int(round_dir.name) + 1, feedback=feedback,
+            architecture=self.architecture_backend.name),
             "localization_result": localization,
             "repair_shared_constraints": planning_constraints,
             "repair_analogies": planning_analogies,
@@ -13463,12 +15622,10 @@ class FirmwareWorkflow:
     def deploy_and_verify(self, built: dict, round_dir: Path) -> dict:
         fw = self.cfg["firmware"]
         transaction = self.lock.id
-        # Replace the session target with the candidate (adapter restarts it).
-        self.control.replace_target(built["candidate"], transaction=transaction)
-        deployed = self.control.target_sha()
-        if deployed != built["record"]["candidate_sha256"]:
-            raise RepairError("integrity_failed",
-                              "Deployed target sha differs from candidate")
+        self._deploy_verified_target(
+            built["candidate"], built["record"]["candidate_sha256"],
+            phase="deploy_repair_candidate", layer="candidate",
+            audit_path=round_dir / "probe-audit.jsonl")
         logs = round_dir / "verify"
         full_observation = float(fw["poc_request_timeout"])
         verification = verify_candidate(
@@ -13478,7 +15635,9 @@ class FirmwareWorkflow:
             # confirmed reproduction.  A shorter exploratory window mislabeled
             # slow-but-valid command side effects as candidate failures.
             exit_timeout=full_observation,
-            transaction=transaction, deadline=self.deadline)
+            transaction=transaction, deadline=self.deadline,
+            default_protocol=fw.get("protocol",
+                                    HTTP_ASCII_GET_HEAD_PORT80))
         return {"candidate_sha256": built["record"]["candidate_sha256"],
                 "observation_seconds": full_observation,
                 # Legacy report field: consumers still treat this as the
@@ -13503,7 +15662,9 @@ class FirmwareWorkflow:
         # is the rollback contract.
         try:
             run_fixed_checks(self.control, fw["checks"],
-                             round_dir / "rollback-checks")
+                             round_dir / "rollback-checks",
+                             default_protocol=fw.get(
+                                 "protocol", HTTP_ASCII_GET_HEAD_PORT80))
         except RepairError as exc:
             save_json(round_dir / "rollback-checks" / "degraded.json",
                       {"warning": str(exc)[:800],
@@ -13520,6 +15681,8 @@ class FirmwareWorkflow:
             target_rel=fw["target"], transaction=self.lock.id,
             exit_timeout=float(fw["poc_request_timeout"]),
             deadline=self.deadline,
+            default_protocol=fw.get("protocol",
+                                    HTTP_ASCII_GET_HEAD_PORT80),
             progress=lambda stage: self.event(f"final-verification:{stage}"))
         record = built["record"]
         baseline_sha = sha(self.baseline_bytes)
@@ -13642,6 +15805,13 @@ class FirmwareWorkflow:
             if session_report.is_file():
                 shutil.copy2(session_report,
                              self.root / "session-report.json")
+            # Prepare failures explicitly direct the operator to supervisor.log.
+            # Native temporary sessions are removed below, so preserve their
+            # launch/exit evidence in the run directory first.
+            for evidence_name in ("supervisor.log", "target-exits.jsonl"):
+                evidence = self.session_dir / evidence_name
+                if evidence.is_file():
+                    shutil.copy2(evidence, self.root / evidence_name)
             # QEMU fault traces live in the private runtime bind and can
             # grow during long service activity.  Stop the supervisor first,
             # then remove them before the run artifacts are finalized.
@@ -13876,7 +16046,8 @@ def run_firmware_patch_site_hit_probe(cfg: dict, *, site: int,
     try:
         flow.prepare()
         if expected_hex is None:
-            with ElfAnalysis(flow.baseline_bytes) as analysis:
+            backend = architecture_backend(flow.architecture_backend.name)
+            with backend.analyze_elf(flow.baseline_bytes) as analysis:
                 expected_hex = analysis.indirect_call_at(site)["bytes_hex"]
         flow.plan = plan
         flow.event("probe-reproduce")
@@ -14244,8 +16415,10 @@ def verify_firmware_run(root: Path, *,
                       "note": "The run directory cannot bind AF_UNIX; "
                               "verification used a native temporary session"
                   })
-    launcher = SessionSupervisor(Path(fw["rootfs"]), session,
-                                 adapter=fw["adapter"])
+    launcher = SessionSupervisor(
+        Path(fw["rootfs"]), session, adapter=fw["adapter"],
+        qemu_user_dir=stored_config.get("repair", {}).get(
+            "firmware_qemu_user_dir"))
     primary_error: BaseException | None = None
     cleanup_errors: list[str] = []
     verification_logs = root / "verification" / verification_id
@@ -14273,6 +16446,8 @@ def verify_firmware_run(root: Path, *,
             target_rel=fw["target"],
             exit_timeout=float(fw.get("poc_request_timeout", 10)),
             deadline=deadline,
+            default_protocol=fw.get("protocol",
+                                    HTTP_ASCII_GET_HEAD_PORT80),
             progress=(None if event is None
                       else lambda stage: event(f"verification:{stage}")))
         verification["lineage_status"] = lineage_status

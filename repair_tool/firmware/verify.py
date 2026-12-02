@@ -24,11 +24,13 @@ from pathlib import Path
 
 from ..config import RepairError
 from ..storage import save_json, sha
+from .deployment import append_deployment_audit
 from .http import parse_response
 from .http_multi_step import execute_steps, marker_scenario_passed
 from .protocol import (HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
                        HTTP_ASCII_GET_HEAD_PORT80,
-                       HTTP_ASCII_HNAP_SOAPACTION_PORT80)
+                       HTTP_ASCII_HNAP_SOAPACTION_PORT80,
+                       HTTP_ASCII_SOAP_MULTI_PORT)
 from .rehost import (SessionControl, deliver_request, firmware_deadline_exceeded,
                      restore)
 from .reproduce import reproduce_and_report
@@ -110,11 +112,16 @@ def _retryable_transport_failure(execution: dict) -> bool:
 
 def run_fixed_checks(control: SessionControl, checks: list[dict], logs: Path, *,
                      exit_timeout: float = 1.0,
-                     deadline: float | None = None) -> dict:
+                     deadline: float | None = None,
+                     default_protocol: str = HTTP_ASCII_GET_HEAD_PORT80) -> dict:
     """Operator checks: request -> expected statuses (+optional contains)."""
     results = []
     for index, check in enumerate(checks):
-        protocol = check.get("protocol", HTTP_ASCII_GET_HEAD_PORT80)
+        # Case validation treats a missing per-check protocol as the
+        # firmware-level protocol.  Execution must use the same default or a
+        # valid HNAP check is sent through the GET driver and rejected before
+        # reaching the target.
+        protocol = check.get("protocol", default_protocol)
         if "steps" in check:
             steps = [dict(item) for item in check["steps"]]
             if steps:
@@ -201,14 +208,16 @@ def replay_plan(control: SessionControl, plan: dict, logs: Path, *,
     the replay. This is the mirror of the reproduction gate: what crashed
     before must now survive."""
     target0 = control.current_target()
-    if plan.get("protocol") == HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80:
+    plan_protocol = plan.get("protocol")
+    if plan_protocol in {HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
+                         HTTP_ASCII_SOAP_MULTI_PORT}:
         if plan.get("outcome") not in {
                 "command_injection_marker", "fatal_exit"}:
             raise RepairError("preparation_failed", "Unsupported multi-step replay")
         marker = plan.get("marker") if plan.get("outcome") == "command_injection_marker" else None
         execution = execute_steps(
             control, plan["requests"],
-            protocol=HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
+            protocol=plan_protocol,
             phase="candidate", marker=marker,
             exit_timeout=exit_timeout, deadline=deadline)
         transport_retry = None
@@ -230,7 +239,7 @@ def replay_plan(control: SessionControl, plan: dict, logs: Path, *,
             else:
                 second = execute_steps(
                     control, plan["requests"],
-                    protocol=HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
+                    protocol=plan_protocol,
                     phase="candidate", marker=marker,
                     exit_timeout=exit_timeout, deadline=deadline)
                 transport_retry = {
@@ -431,14 +440,17 @@ def verify_candidate(control: SessionControl, *, checks: list[dict],
                      plan: dict, tests: list[dict], logs: Path,
                      exit_timeout: float = 10.0,
                      transaction: str | None = None,
-                     deadline: float | None = None) -> dict:
+                     deadline: float | None = None,
+                     default_protocol: str =
+                     HTTP_ASCII_GET_HEAD_PORT80) -> dict:
     """Full verification of a DEPLOYED candidate (already replaced+restarted):
     fixed checks, plan replay and the model-generated test set. Tests run in
     candidate phase: every one must survive (crash tests must no longer kill
     the service)."""
     candidate_sha = control.target_sha()
     fixed = run_fixed_checks(control, checks, logs,
-                             exit_timeout=exit_timeout, deadline=deadline)
+                             exit_timeout=exit_timeout, deadline=deadline,
+                             default_protocol=default_protocol)
     fixed_restart = _same_candidate_restart(
         control, candidate_sha, "fixed-to-replay", logs,
         transaction=transaction)
@@ -476,7 +488,9 @@ def redeploy_and_verify(control: SessionControl, *, baseline: Path,
                         transaction: str | None = None,
                         exit_timeout: float = 10.0,
                         deadline: float | None = None,
-                        progress: Callable[[str], None] | None = None) -> dict:
+                        progress: Callable[[str], None] | None = None,
+                        default_protocol: str =
+                        HTTP_ASCII_GET_HEAD_PORT80) -> dict:
     """Acceptance-grade re-verification: roll back to the baseline bytes,
     re-verify the baseline still works (and the fault is still gone only
     after redeploying the candidate), then redeploy the candidate and run
@@ -491,7 +505,7 @@ def redeploy_and_verify(control: SessionControl, *, baseline: Path,
             progress("rollback-fixed-checks")
         rollback_checks = run_fixed_checks(
             control, checks, logs / "rollback", exit_timeout=exit_timeout,
-            deadline=deadline)
+            deadline=deadline, default_protocol=default_protocol)
     except RepairError as exc:
         # The candidate already passed this gate. A degraded restored
         # baseline is session/environment failure, not repair feedback.
@@ -533,17 +547,21 @@ def redeploy_and_verify(control: SessionControl, *, baseline: Path,
     time.sleep(redeploy_wait)
     if progress is not None:
         progress("candidate-redeploy")
-    control.replace_target(candidate, transaction=transaction)
-    deployed_sha = control.target_sha()
-    if deployed_sha != sha(candidate):
-        raise RepairError("integrity_failed",
-                          "Redeployed target sha does not match the candidate")
+    candidate_sha = sha(candidate)
+    replacement = control.replace_target(
+        candidate, transaction=transaction, target_rel=target_rel)
+    append_deployment_audit(logs / "deployment-audit.jsonl", {
+        "time": time.time(), "event": "final_candidate_replacement",
+        "expected_sha256": candidate_sha,
+        **replacement,
+    })
     if progress is not None:
         progress("candidate-verification")
     verification = verify_candidate(control, checks=checks, plan=plan,
                                     tests=tests, logs=logs / "redeploy",
                                     exit_timeout=exit_timeout,
-                                    transaction=transaction, deadline=deadline)
+                                    transaction=transaction, deadline=deadline,
+                                    default_protocol=default_protocol)
     save_json(logs / "redeploy.json",
               {"candidate_sha256": sha(candidate), "baseline_sha256": sha(baseline),
                **verification})

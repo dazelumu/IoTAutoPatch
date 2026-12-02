@@ -1,8 +1,8 @@
 """Architecture backend registry and capability contracts.
 
-The registry is intentionally closed in phase one: only the existing
-MIPS32 big-endian repair backend is registered.  Unknown names fail before
-they can reach architecture-specific analysis, compilation, or implant code.
+The registry is intentionally closed: only the verified MIPS32 big-endian and
+little-endian repair backends are registered.  Unknown names fail before they
+can reach architecture-specific analysis, compilation, or implant code.
 """
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ from types import MappingProxyType
 from typing import Protocol
 
 from ..config import RepairError
-from .mips32 import MIPS32BE_BACKEND, Mips32BigEndianBackend
-from .names import MIPS32BE, architecture_names
+from .mips32 import (MIPS32BE_BACKEND, MIPS32LE_BACKEND, Mips32Backend)
+from .names import MIPS32BE, MIPS32LE, architecture_names
 
 
 ARCHITECTURE_CAPABILITY_SCHEMA = "architecture-capability-v1"
@@ -39,12 +39,13 @@ class ArchitectureBackend(Protocol):
     def find_implant_region(self, analysis, size: int) -> dict: ...
 
 
-ARCHITECTURE_BACKENDS: MappingProxyType[str, Mips32BigEndianBackend] = MappingProxyType({
+ARCHITECTURE_BACKENDS: MappingProxyType[str, Mips32Backend] = MappingProxyType({
     MIPS32BE: MIPS32BE_BACKEND,
+    MIPS32LE: MIPS32LE_BACKEND,
 })
 
 
-def architecture_backend(architecture: str) -> Mips32BigEndianBackend:
+def architecture_backend(architecture: str) -> Mips32Backend:
     try:
         return ARCHITECTURE_BACKENDS[architecture]
     except (KeyError, TypeError) as exc:

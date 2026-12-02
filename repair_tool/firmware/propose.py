@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import re
 
+from ..arch.registry import architecture_backend
 from ..config import RepairError
 from .evidence import EvidenceLedger
 
@@ -212,10 +213,10 @@ def validate_proposal(proposal, ledger: EvidenceLedger, *,
                         "outcome": probe.get("outcome") if probe else None,
                         "failure_kind": probe.get("failure_kind")
                                         if probe else None,
-                        "claim_kind": probe.get("claim_kind",
-                                                "site_observation"),
-                        "affects_site_fact": probe.get(
-                            "affects_site_fact", True),
+                        "claim_kind": (probe.get("claim_kind")
+                                       if probe else "site_observation"),
+                        "affects_site_fact": (probe.get("affects_site_fact", True)
+                                              if probe else True),
                     },
                     "retry_scope": "relocalize",
                 }
@@ -329,16 +330,27 @@ def candidate_payload(entry: dict) -> dict:
         payload["call_arguments_evidence"] = {
             key: call_arguments[key]
             for key in ("evidence", "site", "site_hex", "callee",
-                        "arguments")
+                        "op", "arguments", "request_source_decision",
+                        "request_source_warnings", "capacity",
+                        "wrapper_guard_evidence")
             if key in call_arguments
         }
     return payload
 
 
 def proposal_prompt(localization: dict, fault: dict, *, rounds_left: int,
-                    feedback: dict | None = None) -> str:
+                    feedback: dict | None = None,
+                    architecture: str = "mips32be") -> str:
     """Prompt for one repair round using only model-selected code sites."""
     candidates = localization.get("model_code_sites", [])
+    backend = architecture_backend(architecture)
+    compiler = " ".join((
+        "clang", f"--target={backend.compiler_target}",
+        *backend.compiler_flags,
+    ))
+    target_description = (
+        f"Target: MIPS32 {backend.endianness}-endian ELF "
+        f"(sha256 {localization['target_sha256'][:16]}...).")
     listing = "\n".join(
         "  - " + json.dumps(candidate_payload(c), separators=(",", ":"),
                             ensure_ascii=False)
@@ -367,6 +379,22 @@ def proposal_prompt(localization: dict, fault: dict, *, rounds_left: int,
         f" in target process (pid {exit_record.get('pid')})"
         if exit_record.get("pid") is not None else
         " with stable target identity and no fatal exit")
+    anomalous = localization.get("anomalous_request_fields")
+    if isinstance(anomalous, list) and anomalous:
+        sizes = "; ".join(
+            f"{item.get('location')} field {item.get('field')!r} measured "
+            f"{item.get('trigger_length_bytes')} bytes on the confirmed "
+            f"trigger"
+            + (f" (normal request: {item.get('baseline_length_bytes')} bytes)"
+               if item.get("baseline_length_bytes") is not None else
+               " (absent on the normal control request)")
+            for item in anomalous if isinstance(item, dict))
+        trigger_sizes_description = (
+            "\nController-measured trigger sizes (compare each with the "
+            "statically recovered destination capacity before judging "
+            "whether a copy can overflow): " + sizes + ".")
+    else:
+        trigger_sizes_description = ""
     candidates_block = f"""Code sites selected during model localization:
 Each item is one evidence record. Use its evidence id and copy its site and
 bytes_hex exactly.
@@ -499,8 +527,9 @@ bytes_hex exactly.
                         "avoid": item.get("avoid"),
                     }, separators=(",", ":"), ensure_ascii=False)
                     for item in records[:4]))
-    return f"""Target: MIPS32 big-endian ELF (sha256 {localization['target_sha256'][:16]}...).
+    return f"""{target_description}
 Confirmed fault: {fault_description}{pid_description}.
+{trigger_sizes_description}
 
 {candidates_block}
 
@@ -596,8 +625,8 @@ Rules:
   invalid=behavior for invalid inputs.
 - contract.preserve must reference observed valid/control behavior, and
   contract.invalid must explain how the confirmed malicious trigger is blocked.
-- The compiler is clang --target=mips-linux-gnu -march=mips32 -EB -G0; the
-  generated object must satisfy the leaf-function restrictions above.
+- The compiler is {compiler}; the generated object must satisfy the
+  leaf-function restrictions above.
 - rounds_left: {rounds_left}. If the supplied evidence and failure feedback
   are insufficient, investigate in the localization/relocalization phase
   instead of guessing; only return the proposal JSON when you can justify

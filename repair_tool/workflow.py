@@ -346,8 +346,16 @@ class Workflow:
         if not commands and "No project/external test suite; generated tests are the main functional evidence" not in self.report["warnings"]:
             self.report["warnings"].append("No project/external test suite; generated tests are the main functional evidence")
         results = []
+        build_artifacts = build.get("artifacts", {})
+        build_prefix = [
+            "env",
+            f"CFLAGS={FLAGS}",
+            f"CXXFLAGS={FLAGS}",
+            "LDFLAGS=-fsanitize=address",
+        ]
         for index, test in enumerate(commands):
-            result = self.execute(test["command"], project, logs / f"existing-{index}.log",
+            result = self.execute([*build_prefix, *test["command"]], project,
+                                  logs / f"existing-{index}.log",
                                   self.cfg["validation"]["test_timeout_seconds"])
             result["id"] = test["id"]
             result["case_count"] = test["count"]
@@ -367,6 +375,19 @@ class Workflow:
                         self.report["warnings"].append(warning)
             results.append(result)
             save_json(Path(result["log"]).with_suffix(".json"), result)
+            current_artifacts = artifact_inventory(project)
+            replaced = [path for path, info in build_artifacts.items()
+                        if current_artifacts.get(path) != info]
+            if replaced:
+                result.update(
+                    passed=False,
+                    reason="Project test replaced controller-built artifacts: "
+                           + ", ".join(sorted(replaced)),
+                )
+                save_json(Path(result["log"]).with_suffix(".json"), result)
+                raise RepairError(
+                    "integrity_failed",
+                    json.dumps({"result": result, "replaced_artifacts": sorted(replaced)}))
             if not result["passed"]:
                 raise RepairError("functional_failed", json.dumps({"result": result, "log_excerpt": tail(result["log"])}))
         return results
@@ -642,7 +663,8 @@ class Workflow:
                     self.report["warnings"].append(hint)
         return new
 
-    def generated_test(self, test: dict, project: Path, logs: Path, baseline: bool) -> dict:
+    def generated_test(self, test: dict, project: Path, logs: Path, baseline: bool,
+                       *, build_artifacts: dict | None = None) -> dict:
         work = logs / ("work-" + test["id"])
         work.mkdir(parents=True)
         suite = work / "suite"
@@ -652,7 +674,7 @@ class Workflow:
                          error_status="model_output_invalid")
         check_helper_references(test["command"], "{suite}", suite)
         before = inventory(project)
-        artifacts = artifact_inventory(project)
+        artifacts = build_artifacts if build_artifacts is not None else artifact_inventory(project)
         result = self.execute(command, project, logs / (test["id"] + ".log"),
                               self.cfg["validation"]["test_timeout_seconds"],
                               runtime_env("test", project, self.poc, suite, work=work, result=result_path,
@@ -753,8 +775,15 @@ class Workflow:
         fresh_project(self.baseline, baseline)
         logs = round_dir / "append-baseline" / "logs"
         try:
-            self.build(baseline, logs)
-            results = [self.generated_test(t, baseline, logs, True) for t in new]
+            build = self.build(baseline, logs)
+            append_artifacts = build.get("artifacts") if isinstance(build, dict) else None
+            if append_artifacts is None:
+                results = [self.generated_test(t, baseline, logs, True)
+                           for t in new]
+            else:
+                results = [self.generated_test(t, baseline, logs, True,
+                                               build_artifacts=append_artifacts)
+                           for t in new]
         except Exception:
             # Failed proposals are auditable, but must not become fixed holdouts/tests.
             Path(new[0]["directory"]).parent.rename(round_dir / "rejected-tests")
@@ -769,11 +798,14 @@ class Workflow:
         existing = self.run_existing(project, build, logs)
         generated = []
         selected = [t for t in self.tests if (t["kind"] == "independent") == independent]
+        build_artifacts = build["artifacts"]
         for test in [t for t in selected if t["baseline"] == "pass"]:
-            generated.append(self.generated_test(test, project, logs, False))
+            generated.append(self.generated_test(test, project, logs, False,
+                                                 build_artifacts=build_artifacts))
         poc = self.run_poc(project, build, logs, False)
         for test in [t for t in selected if t["baseline"] == "asan"]:
-            generated.append(self.generated_test(test, project, logs, False))
+            generated.append(self.generated_test(test, project, logs, False,
+                                                 build_artifacts=build_artifacts))
         after_sources = {p.relative_to(project).as_posix(): sha(p) for p in source_files(project)}
         if before_sources != after_sources:
             raise RepairError("integrity_failed", "Validation modified source/header files")

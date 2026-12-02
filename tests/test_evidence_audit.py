@@ -94,6 +94,16 @@ def test_conclusion_does_not_expose_callee_and_refuses_rejected(inert_ledger):
     payload = flow._conclusion_payload(
         "localize", {"evidence": evidence_id}, {"signal": "SIGSEGV"})
     assert "callee" not in payload["registered_patch_sites"][0]
+    flow._semantically_rejected_sites = {4096}
+    with pytest.raises(RepairError, match="already rejected by a repair semantic") \
+            as repeated:
+        flow._conclusion_payload(
+            "localize", {"evidence": evidence_id}, {"signal": "SIGSEGV"})
+    assert repeated.value.details == {
+        "category": "site_already_semantically_rejected",
+        "site": 4096,
+    }
+    flow._semantically_rejected_sites = set()
     inert_ledger.reject_code_site(
         evidence_id, session_id="fixture", semantic_class="fixture")
     with pytest.raises(RepairError, match="registered site was rejected"):

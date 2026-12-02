@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from repair_tool.config import RepairError
+from repair_tool.firmware.profiles.boot_plan import infer_boot_plan
 from repair_tool.firmware.rehost import (SessionControl, SessionLock,
                                          SessionSupervisor)
 
@@ -76,6 +77,76 @@ def _start_fake_adapter(session: Path):
             raise RuntimeError("fake adapter died")
         time.sleep(0.05)
     raise RuntimeError("fake adapter never ready")
+
+
+def test_generic_restart_rebuilds_http_tunnel_with_target(tmp_path, monkeypatch):
+    """A target restart must not retain the previous guest socket endpoint."""
+    from repair_tool.firmware.profiles import generic_daemon
+
+    class Tunnel:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    class Process:
+        pid = 4242
+
+        @staticmethod
+        def poll():
+            return None
+
+    supervisor = object.__new__(generic_daemon.GenericDaemonSupervisor)
+    supervisor.out = tmp_path
+    supervisor.root = tmp_path / "rootfs"
+    supervisor.runtime = tmp_path / "runtime"
+    (supervisor.root / "bin").mkdir(parents=True)
+    (supervisor.runtime / "log").mkdir(parents=True)
+    (supervisor.root / "bin/alphapd").write_bytes(b"ELF")
+    supervisor.process_rel = "bin/alphapd"
+    supervisor.target_rel = "bin/alphapd"
+    supervisor.process = None
+    supervisor.target = None
+    supervisor.launch_sequence = 0
+    supervisor.fault_debug_port = 0
+    supervisor.port = 80
+    supervisor.argv = []
+    supervisor.prefix = ["proot", "-q", "old-qemu"]
+    supervisor.env = {}
+    supervisor.report = {"events": []}
+    old_tunnel = Tunnel()
+    supervisor.tunnel = old_tunnel
+    (tmp_path / "http.sock").write_text("stale endpoint", encoding="utf-8")
+
+    removed = []
+    tunnels = []
+    monkeypatch.setattr(supervisor, "stop_target", lambda: None)
+    monkeypatch.setattr(supervisor, "_clear_runtime_probe_gate", lambda: None)
+    monkeypatch.setattr(supervisor, "_mount_read_only_paths", lambda: None)
+    monkeypatch.setattr(supervisor, "_start_prestart_daemons", lambda: None)
+    monkeypatch.setattr(supervisor, "_target_qemu_wrapper", lambda _log: "new-qemu")
+    monkeypatch.setattr(supervisor, "_listener_exists", lambda: True)
+    monkeypatch.setattr(supervisor, "_readiness_ok", lambda: True)
+    monkeypatch.setattr(supervisor, "_enable_runtime_probe_gate", lambda: None)
+    monkeypatch.setattr(supervisor, "_monitor_process", lambda: None)
+    monkeypatch.setattr(generic_daemon, "remove_socket_path",
+                        lambda path: removed.append(path))
+    monkeypatch.setattr(generic_daemon, "isolated_http_tunnel",
+                        lambda path, **_kwargs: tunnels.append(Tunnel())
+                        or tunnels[-1])
+    monkeypatch.setattr(generic_daemon, "process_start_id",
+                        lambda _pid: "process-start")
+    monkeypatch.setattr(generic_daemon.subprocess, "Popen",
+                        lambda *_args, **_kwargs: Process())
+
+    supervisor.start_target()
+
+    assert old_tunnel.closed is True
+    assert removed == [tmp_path / "http.sock"]
+    assert len(tunnels) == 1
+    assert supervisor.tunnel is tunnels[0]
+    assert supervisor.prefix[supervisor.prefix.index("-q") + 1] == "new-qemu"
 
 
 @pytest.fixture
@@ -167,6 +238,114 @@ def test_supervisor_launcher_requires_unshare(tmp_path):
             launcher.start()
     else:
         pytest.skip("unshare available; covered by slow real-rootfs test")
+
+
+def test_session_supervisor_loads_auto_profile_and_generic_module(
+        tmp_path, monkeypatch):
+    from repair_tool.firmware.profiles.auto_profile import (
+        build_auto_profile, save_auto_profile,
+    )
+    from repair_tool.firmware.profiles.boot_plan import infer_boot_plan
+
+    rootfs = tmp_path / "rootfs"
+    (rootfs / "sbin").mkdir(parents=True)
+    (rootfs / "sbin/lighttpd").write_bytes(b"\x7fELF")
+    plan = infer_boot_plan(rootfs)
+    # Keep the test independent of registry imports on minimal hosts.
+    profile = {
+        "schema": "auto-device-profile-v1", "profile_name": "auto/test",
+        "status": "draft", "brand": "dlink",
+        "runtime": "native-proot-mips32be", "architecture": "mips32be",
+        "protocol": "http-ascii-get-head-port80", "protocols": (),
+        "target": "sbin/lighttpd", "target_sha256": "0" * 64,
+        "firmware_sha256": "a" * 64, "rehost_run_id": "triage-test",
+        "supervisor_template": "generic-resident-http-daemon",
+        "supervisor_config": {
+            "argv": ["/sbin/lighttpd"], "port": 80,
+            "readiness_path": "/", "readiness_statuses": [200],
+        },
+        "boot_plan": plan,
+        "verification": {"boot_trial": None, "ready_observed": False},
+    }
+    artifact = tmp_path / "auto-profile.json"
+    save_auto_profile(profile, artifact)
+
+    launcher = SessionSupervisor(rootfs, tmp_path / "session",
+                                adapter="auto:" + str(artifact))
+
+    assert launcher.profile.source == "auto"
+    assert launcher.module == "repair_tool.firmware.profiles.generic_daemon"
+
+
+def test_supervisor_launcher_network_namespace_is_explicit(
+        tmp_path, monkeypatch):
+    captured = {}
+
+    class FakePopen:
+        pid = 4321
+
+        def __init__(self, argv, **kwargs):
+            captured["argv"] = argv
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            return None
+
+        def kill(self):
+            return None
+
+    class NeverReadyControl:
+        def __init__(self, session, timeout=1.0, deadline=None):
+            pass
+
+        def current_target(self):
+            raise RepairError("infrastructure_failed", "not ready")
+
+        def stop(self, transaction=None):
+            return None
+
+    import repair_tool.firmware.rehost as rehost_module
+    from repair_tool.firmware.profiles.auto_profile import save_auto_profile
+
+    rootfs = tmp_path / "rootfs"
+    (rootfs / "sbin").mkdir(parents=True)
+    (rootfs / "sbin/lighttpd").write_bytes(b"\x7fELF")
+    plan = infer_boot_plan(rootfs)
+    profile = {
+        "schema": "auto-device-profile-v1", "profile_name": "auto/test",
+        "status": "draft", "brand": "dlink",
+        "runtime": "native-proot-mips32be", "architecture": "mips32be",
+        "protocol": "http-ascii-get-head-port80", "protocols": (),
+        "target": "sbin/lighttpd", "target_sha256": "0" * 64,
+        "firmware_sha256": "a" * 64, "rehost_run_id": "triage-test",
+        "supervisor_template": "generic-resident-http-daemon",
+        "supervisor_config": {
+            "argv": ["/sbin/lighttpd"], "port": 80,
+            "readiness_path": "/", "readiness_statuses": [200],
+        },
+        "boot_plan": plan,
+        "verification": {"boot_trial": None, "ready_observed": False},
+    }
+    artifact = tmp_path / "auto-profile.json"
+    save_auto_profile(profile, artifact)
+    monkeypatch.setattr(rehost_module.subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(rehost_module, "SessionControl", NeverReadyControl)
+    monkeypatch.setattr(rehost_module.os, "killpg", lambda *args, **kwargs: None,
+                       raising=False)
+    monkeypatch.setattr(rehost_module.signal, "SIGKILL", 9, raising=False)
+    launcher = SessionSupervisor(
+        rootfs, tmp_path / "session", adapter="auto:" + str(artifact))
+
+    with pytest.raises(RepairError, match="exceeded"):
+        launcher.start(deadline=time.monotonic() + 0.05)
+
+    argv = captured["argv"]
+    assert argv[:7] == [
+        "unshare", "--user", "--map-root-user", "--net", "--pid",
+        "--fork", "--mount-proc",
+    ]
 
 
 @pytest.mark.skipif(not hasattr(socket, "AF_UNIX"),

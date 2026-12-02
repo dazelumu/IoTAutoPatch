@@ -20,19 +20,23 @@ from ..config import RepairError
 from .http_multi_step import validate_marker, validate_steps
 from .protocol import (HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
                        HTTP_ASCII_GET_HEAD_PORT80,
-                       HTTP_ASCII_HNAP_SOAPACTION_PORT80, protocol_driver)
+                       HTTP_ASCII_HNAP_SESSION_PORT80,
+                       HTTP_ASCII_HNAP_SOAPACTION_PORT80,
+                       HTTP_ASCII_SOAP_MULTI_PORT, protocol_driver)
 
 PLAN_KEYS = {"analysis", "requests", "confirmations", "confirmation",
              "protocol", "outcome", "marker"}
 NEW_STEP_KEYS = {
     "id", "method", "path", "host", "port", "referer", "form",
     "content_type", "capture_cookies", "capture_fields", "expect",
-    "statuses", "contains", "accept_timeout",
+    "statuses", "contains", "accept_timeout", "basic_auth",
+    "user_agent", "soap_action", "soap_action_quoted", "xml_body",
 }
 MAX_REQUESTS = 30
 MAX_ANALYSIS_CHARS = 4000
 HNAP_REQUEST_KEYS = {
-    "id", "method", "path", "host", "port", "soap_action", "xml_body", "expect",
+    "id", "method", "path", "host", "port", "soap_action",
+    "soap_action_quoted", "xml_body", "expect",
 }
 
 
@@ -85,9 +89,13 @@ def plan_prompt(poc_source: str, transport_note: str) -> dict:
             "pre-trigger control, the exact trigger, and a post-trigger "
             "control; confirmations must reference marker_created trigger ids. "
             "For a stateful or authenticated crash, use the same multi-step "
-            "protocol with outcome \"fatal_exit\"; include the complete safe "
-            "prefix, the state-writing request, and the final crashing request "
-            "with expect=fatal_exit. "
+            "protocol with outcome \"fatal_exit\". When the PoC script shows "
+            "HTTP Basic credentials, every request may carry basic_auth as "
+            "{\"username\": string, \"password\": string} (ASCII, at most 64 "
+            "characters each); the tunnel encodes it as an Authorization "
+            "header, so copy the credentials verbatim from the PoC. Include "
+            "the complete safe prefix, the state-writing request, and the "
+            "final crashing request with expect=fatal_exit. "
             "For GO-RT HNAP, use protocol "
             "\"http-ascii-hnap-soapaction-port80\" and outcome "
             "\"fatal_exit\". Requests may contain soap_action and xml_body. "
@@ -122,7 +130,9 @@ def validate_plan(plan) -> dict:
             raise RepairError("model_output_invalid",
                               "HNAP plans require outcome fatal_exit")
         return _validate_hnap_fatal_plan(plan)
-    if protocol != HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80:
+    if protocol not in {HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
+                        HTTP_ASCII_SOAP_MULTI_PORT,
+                        HTTP_ASCII_HNAP_SESSION_PORT80}:
         raise RepairError("model_output_invalid", "Unsupported reproduction protocol")
     if outcome != "command_injection_marker":
         if outcome == "fatal_exit":

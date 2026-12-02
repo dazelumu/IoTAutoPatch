@@ -49,7 +49,9 @@ def validate_firmware(value: str) -> Path:
     path = raw.resolve(strict=True)
     if not path.is_relative_to(FIRMWARE_ROOT):
         raise ValueError("firmware copy is outside firmware-lab")
-    if "triage-work" not in path.parts or "firmwell" not in path.parts:
+    if ("triage-work" not in path.parts
+            and "rehost-global-work" not in path.parts
+            or "firmwell" not in path.parts):
         raise ValueError("firmware copy is outside a Firmwell triage work tree")
     if "," in str(path):
         raise ValueError("firmware path may not contain a comma")

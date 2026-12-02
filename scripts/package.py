@@ -23,8 +23,11 @@ def collect_files(root: Path) -> list[Path]:
                 or path.name.endswith(".example.yaml"):
             files.append(path)
     for directory in ("repair_tool", "tests", "scripts"):
-        for pattern in ("*.py", "*.sh"):
+        for pattern in ("*.py", "*.sh", "*.patch"):
             files.extend(sorted((root / directory).rglob(pattern)))
+    # The qemu-user build recipe is source, not a binary: ship the patch and
+    # the build script; the emulator is built on the target machine.
+    files.extend(sorted((root / "scripts" / "qemu-user-unaligned").glob("README*")))
     # Formal tests read external diagnostic fixtures from tests/fixtures.
     # Python-only collection used to omit those files and make the deployed
     # test suite fail before it could exercise diagnostics normalization.

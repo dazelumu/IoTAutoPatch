@@ -268,7 +268,9 @@ def validate_firmware_copy(value: str,
     allowed_root = firmware_root if firmware_root is not None else invoking_user()[1]
     if not path.is_relative_to(allowed_root):
         raise ValueError("firmware copy is outside firmware-lab")
-    if "triage-work" not in parts or "firmae" not in parts:
+    if ("triage-work" not in parts
+            and "rehost-global-work" not in parts
+            or "firmae" not in parts):
         raise ValueError("firmware copy is outside a Firmae triage work tree")
     if path.stat().st_size <= 0 or path.stat().st_size > MAX_FIRMWARE_BYTES:
         raise ValueError("firmware copy has an invalid size")

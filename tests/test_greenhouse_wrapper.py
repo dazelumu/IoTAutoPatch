@@ -42,6 +42,16 @@ def test_wrapper_rejects_non_greenhouse_work_tree(tmp_path, monkeypatch):
         raise AssertionError("unsafe work tree accepted")
 
 
+def test_wrapper_accepts_global_rehost_work_copy(tmp_path, monkeypatch):
+    module = load_wrapper(monkeypatch, tmp_path)
+    accepted = (tmp_path / "firmware-lab" / "rehost-global-work" /
+                "greenhouse" / "run" / "firmware.bin")
+    accepted.parent.mkdir(parents=True)
+    accepted.write_bytes(b"firmware")
+
+    assert module.validate_firmware(str(accepted)) == accepted.resolve()
+
+
 def test_wrapper_report_requires_export_for_success(tmp_path, monkeypatch, capsys):
     module = load_wrapper(monkeypatch, tmp_path)
     firmware = (tmp_path / "firmware-lab" / "triage-work" / "greenhouse" /

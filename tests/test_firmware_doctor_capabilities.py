@@ -102,12 +102,16 @@ def test_doctor_lists_registries_and_supports_current_dir825_case(
 
     assert [item["runtime"] for item in
             capabilities["registered_runtimes"]] == [
-        "native-proot-mips32be", "firmae", "greenhouse", "firmwell"]
-    assert capabilities["registered_architectures"] == ["mips32be"]
+        "native-proot-mips32be", "native-proot-mips32le",
+        "firmae", "greenhouse", "firmwell"]
+    assert capabilities["registered_architectures"] == [
+        "mips32be", "mips32le"]
     assert capabilities["registered_protocols"] == [
         "http-ascii-get-head-port80",
         "http-ascii-auth-form-multi-step-port80",
-        "http-ascii-hnap-soapaction-port80"]
+        "http-ascii-hnap-soapaction-port80",
+        "http-ascii-hnap-session-port80",
+        "http-ascii-soap-multi-port"]
     assert capabilities["case"]["status"] == "supported"
     assert capabilities["case"]["runtime"] == {
         "selected": "native-proot-mips32be", "registered": True,
@@ -117,6 +121,44 @@ def test_doctor_lists_registries_and_supports_current_dir825_case(
     assert capabilities["case"]["architecture"]["selected"] == "mips32be"
     assert capabilities["case"]["protocol"]["supported"] is True
     assert result["firmware"]["supervisor_import"] is True
+
+
+def test_doctor_accepts_mips32le_built_in_target_identity(
+        tmp_path, monkeypatch) -> None:
+    from repair_tool.firmware.case import _architecture_facts
+
+    target = tmp_path / "lighttpd"
+    target.write_bytes(minimal_elf32(big_endian=False))
+    result = _architecture_facts(target)
+    assert result["candidate"] == "mips32le"
+    assert result["elf"]["endianness"] == "little"
+
+
+def test_doctor_dispatches_fixed_checks_on_their_own_protocol(
+        tmp_path, monkeypatch) -> None:
+    """An HNAP case may keep a plain-GET liveness check (DCS-960L shape)."""
+    from repair_tool.firmware.case import firmware_doctor
+
+    patch_doctor_environment(monkeypatch)
+    cfg = doctor_case(tmp_path, minimal_elf32())
+    cfg["firmware"]["checks"] = [
+        {"protocol": "http-ascii-auth-form-multi-step-port80",
+         "steps": [
+             {"id": "home", "method": "GET", "path": "/",
+              "capture_cookies": True, "statuses": [200]},
+             {"id": "login", "method": "POST", "path": "/login.cgi",
+              "form": {"login_name": "YWRtaW4="}, "statuses": [200]},
+         ],
+         "statuses": [200]},
+        {"request": {"path": "/"}, "statuses": [200]},
+    ]
+
+    result = firmware_doctor(cfg)
+    protocol = result["capabilities"]["case"]["protocol"]
+
+    assert protocol["supported"] is True
+    assert protocol["validated_checks"] == 2
+    assert "invalid_checks" not in protocol
 
 
 def test_doctor_explicitly_rejects_unregistered_architecture(

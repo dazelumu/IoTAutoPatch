@@ -175,6 +175,67 @@ def test_firmware_accepts_new_protocol_with_declared_steps(tmp_path):
     assert "protocol" not in cfg["firmware"]["checks"][0]
 
 
+def test_hnap_case_allows_plain_get_fixed_check(tmp_path):
+    """A service that speaks two protocols may check either one.
+
+    The previous rule that every fixed check must use ``firmware.protocol``
+    made a mixed-protocol target impossible to express.  A check may now
+    name another *registered* protocol that the selected profile supports;
+    the DCS-960L case needs the mirror image (HNAP main, plain GET check).
+    """
+    path, _ = base_case(tmp_path)
+    data = yaml.safe_load(path.read_text())
+    data["firmware"]["checks"] = [{
+        "protocol": "http-ascii-auth-form-multi-step-port80",
+        "steps": [
+            {"id": "home", "method": "GET", "path": "/",
+             "capture_cookies": True, "statuses": [200]},
+            {"id": "login", "method": "POST", "path": "/login.cgi",
+             "form": {"login_name": "YWRtaW4="}, "statuses": [200]},
+        ],
+        "statuses": [200],
+    }]
+    path.write_text(yaml.safe_dump(data))
+
+    cfg = load_config(path)
+
+    assert cfg["firmware"]["checks"][0]["protocol"] == \
+        "http-ascii-auth-form-multi-step-port80"
+    assert cfg["firmware"]["protocol"] == "http-ascii-get-head-port80"
+
+
+def test_fixed_check_rejects_protocol_the_profile_lacks(tmp_path,
+                                                        monkeypatch):
+    from repair_tool.firmware import case as case_module
+
+    path, _ = base_case(tmp_path)
+    data = yaml.safe_load(path.read_text())
+    data["firmware"]["checks"] = [{
+        "protocol": "http-ascii-auth-form-multi-step-port80",
+        "steps": [
+            {"id": "home", "method": "GET", "path": "/",
+             "capture_cookies": True, "statuses": [200]},
+            {"id": "login", "method": "POST", "path": "/login.cgi",
+             "form": {"login_name": "YWRtaW4="}, "statuses": [200]},
+        ],
+        "statuses": [200],
+    }]
+    path.write_text(yaml.safe_dump(data))
+    original = case_module.resolve_profile
+
+    def narrow_profile(name):
+        profile = original(name)
+        if hasattr(profile, "__dataclass_fields__"):
+            import dataclasses
+            profile = dataclasses.replace(
+                profile, protocols=())
+        return profile
+
+    monkeypatch.setattr(case_module, "resolve_profile", narrow_profile)
+    with pytest.raises(RepairError, match="not supported by the selected profile"):
+        load_config(path)
+
+
 def test_request_bytes_rejects_ambiguity():
     for mutation in ({"method": "POST"}, {"path": "no-slash"}, {"path": "/x\r\nX: y"},
                      {"path": "/has space"}, {"host": "router\r\nX: y"},

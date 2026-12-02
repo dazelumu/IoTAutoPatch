@@ -27,6 +27,19 @@ from repair_tool.firmware.verify import (
 HTTP_OK = b"HTTP/1.0 200 OK\r\nContent-Length: 4\r\n\r\nhome"
 
 
+def test_content_length_response_accepts_only_crlf_padding_tail():
+    raw = (b"HTTP/1.1 200 OK\r\nContent-length: 4\r\n\r\n"
+           b"home\r\n\r\n")
+    parsed = parse_response(raw)
+
+    assert parsed is not None
+    assert parsed.body == b"home"
+    assert parse_response(
+        b"HTTP/1.1 200 OK\r\nContent-length: 4\r\n\r\nhom") is None
+    assert parse_response(
+        b"HTTP/1.1 200 OK\r\nContent-length: 4\r\n\r\nhomex") is None
+
+
 class ObservationControl:
     def __init__(self, *, receive: str = "eof", delayed_exit: float | None = None):
         self.receive = receive
