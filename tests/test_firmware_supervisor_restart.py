@@ -588,3 +588,144 @@ def test_unlocked_stale_lock_record_does_not_block_stop(tmp_path: Path,
         assert calls
     finally:
         supervisor_module.os.close(descriptor)
+
+
+def test_restart_debug_uses_rc_and_toggles_fault_debug(tmp_path: Path):
+    instance = Dir825Supervisor.__new__(Dir825Supervisor)
+    instance.out = tmp_path
+    instance.runtime = tmp_path / "runtime"
+    instance.runtime.mkdir()
+    instance._fault_debug_enabled = False
+    calls = []
+    instance.stop_target = lambda: calls.append("stop")
+    instance._restore_runtime_state = lambda: calls.append("restore")
+    instance.start_target = lambda: calls.append("direct_start")
+    instance._restart_target = lambda: calls.append(("rc_restart", instance._fault_debug_enabled))
+    instance.guest_pid = lambda _name: 4242
+    instance.event = lambda *args, **kwargs: calls.append(("event", kwargs))
+
+    instance.restart_debug(fault_debug=True)
+    instance.restart_debug(fault_debug=False)
+
+    assert "direct_start" not in calls
+    assert ("rc_restart", True) in calls
+    assert ("rc_restart", False) in calls
+    assert instance._fault_debug_enabled is False
+
+
+def test_restart_target_fails_fast_when_rc_httpd_unready(tmp_path: Path):
+    import pytest
+
+    instance = Dir825Supervisor.__new__(Dir825Supervisor)
+    instance.out = tmp_path
+    instance.runtime = tmp_path / "runtime"
+    instance.runtime.mkdir()
+    instance._fault_debug_enabled = False
+    instance._ready_timeout_override = None
+    instance._last_rc_httpd_seen = False
+    calls = []
+    instance.stop_target = lambda: calls.append("stop")
+    instance._restore_runtime_state = lambda: calls.append("restore")
+    instance._cleanup_httpd_processes = lambda: calls.append("cleanup")
+    instance.start_target = lambda: calls.append("start_target")
+
+    def fake_rc_unready():
+        calls.append(("rc", instance._ready_timeout_override))
+        instance._last_rc_httpd_seen = True
+        return False
+
+    instance._start_target_via_rc = fake_rc_unready
+
+    with pytest.raises(TargetStartError, match="not ready after rc launch"):
+        instance._restart_target()
+
+    assert calls == [
+        "stop", "restore",
+        ("rc", supervisor_module.RESTART_READY_TIMEOUT_SECONDS), "cleanup",
+    ]
+    assert instance._ready_timeout_override is None
+
+
+def test_restart_target_retries_rc_under_fault_debug_when_first_rc_unready(tmp_path: Path):
+    instance = Dir825Supervisor.__new__(Dir825Supervisor)
+    instance.out = tmp_path
+    instance.runtime = tmp_path / "runtime"
+    instance.runtime.mkdir()
+    instance._fault_debug_enabled = True
+    instance._ready_timeout_override = None
+    instance._last_rc_httpd_seen = False
+    instance.backend = None
+    calls = []
+    instance.stop_target = lambda: calls.append("stop")
+    instance._restore_runtime_state = lambda: calls.append("restore")
+    instance._cleanup_httpd_processes = lambda: calls.append("cleanup")
+    instance.guest_pid = lambda _name: 4321
+    instance.listener_pids = lambda: []
+    instance.start_target = lambda: calls.append("start_target")
+
+    attempts = 0
+
+    def fake_rc():
+        nonlocal attempts
+        attempts += 1
+        calls.append(("rc", attempts, instance._ready_timeout_override))
+        if attempts == 1:
+            instance._last_rc_httpd_seen = True
+            return False
+        return True
+
+    instance._start_target_via_rc = fake_rc
+
+    instance._restart_target()
+
+    assert calls == [
+        "stop",
+        "restore",
+        ("rc", 1, supervisor_module.FAULT_DEBUG_READY_TIMEOUT_SECONDS),
+        "cleanup",
+        ("rc", 2, supervisor_module.FAULT_DEBUG_READY_TIMEOUT_SECONDS),
+    ]
+    assert instance._ready_timeout_override is None
+
+
+def test_ready_uses_extended_http_timeout_under_fault_debug(tmp_path: Path, monkeypatch):
+    class Response:
+        code = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b"WIRELESS ROUTER | LOGIN"
+
+    instance = Dir825Supervisor.__new__(Dir825Supervisor)
+    instance.runtime = tmp_path / "runtime"
+    (instance.runtime / "run").mkdir(parents=True)
+    instance.processes = [{"label": "httpd-1", "process": FakeProcess(), "fault_log": None}]
+    instance.pending_target = None
+    instance.observe_exits = lambda: None
+    instance.listener_pids = lambda: {101}
+    instance.guest_pid = lambda name: 101
+    monkeypatch.setattr(supervisor_module, "_is_httpd_process", lambda pid: True)
+
+    seen_timeouts = []
+
+    def fake_urlopen(url, timeout=None):
+        seen_timeouts.append(timeout)
+        return Response()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    instance._fault_debug_enabled = False
+    assert instance.ready(timeout=30.0) == 101
+
+    instance._fault_debug_enabled = True
+    assert instance.ready(timeout=30.0) == 101
+
+    assert seen_timeouts == [
+        supervisor_module.READY_HTTP_TIMEOUT_SECONDS,
+        supervisor_module.FAULT_DEBUG_READY_HTTP_TIMEOUT_SECONDS,
+    ]

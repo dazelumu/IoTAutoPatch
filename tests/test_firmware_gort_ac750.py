@@ -614,7 +614,7 @@ def test_hnap_patch_site_probe_replays_standalone_requests(
         calls.append(("restore", source, target, transaction))
 
     monkeypatch.setattr(
-        loop_mod, "_execute_hnap_fatal_plan", fake_hnap_executor)
+        loop_mod, "execute_hnap_fatal_plan", fake_hnap_executor)
     monkeypatch.setattr(loop_mod, "execute_steps", fail_execute_steps)
     monkeypatch.setattr(
         loop_mod, "build_candidate",

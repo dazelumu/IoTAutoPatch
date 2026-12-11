@@ -12,6 +12,7 @@ from .config import load_config, load_intake_config, model_secret, RepairError
 
 
 def doctor(cfg: dict) -> dict:
+    """Describe platform, tool and credential availability for a source case."""
     commands = ("python3", "cmake", "make", "gcc", "g++", "strace", "llvm-symbolizer")
     tools = {name: shutil.which(name) for name in commands}
     linux = sys.platform.startswith("linux")
@@ -29,6 +30,7 @@ def doctor(cfg: dict) -> dict:
 
 
 def resolve_run(value: str, output: str) -> Path:
+    """Locate a run by directory or output-relative name and require its report."""
     path = Path(value)
     if not path.is_dir():
         path = Path(output) / value
@@ -37,27 +39,25 @@ def resolve_run(value: str, output: str) -> Path:
     return path.resolve()
 
 
+_EXIT_CODES = {
+    "validated_candidate": 0, "patched_and_survived": 0,
+    "backend_disabled": 2, "needs_build_change": 2,
+    "adaptation_failed": 3, "adapter_execution_failed": 3, "reproduction_failed": 3,
+    "localization_failed": 3, "functional_failed": 3, "contract_information_required": 3,
+    "verification_failed": 3, "baseline_oracle_failed": 3, "adaptation_required": 3,
+    "rounds_exhausted": 4, "independent_rejected": 5,
+    "infrastructure_failed": 6, "integrity_failed": 6, "rollback_failed": 6,
+    "interrupted": 130,
+}
+
+
 def exit_code(status: str) -> int:
-    if status in {"validated_candidate", "patched_and_survived"}:
-        return 0
-    if status == "interrupted":
-        return 130
-    if status == "rounds_exhausted":
-        return 4
-    if status == "independent_rejected":
-        return 5
-    if status in {"infrastructure_failed", "integrity_failed", "rollback_failed"}:
-        return 6
-    if status in {"adaptation_failed", "adapter_execution_failed", "reproduction_failed",
-                  "localization_failed",
-                  "functional_failed", "contract_information_required",
-                  "verification_failed", "baseline_oracle_failed",
-                  "adaptation_required"}:
-        return 3
-    return 2
+    """Map a final repair status to its process exit code, defaulting to 2."""
+    return _EXIT_CODES.get(status, 2)
 
 
 def main(argv=None) -> int:
+    """Dispatch a repair subcommand and return its process exit code."""
     parser = argparse.ArgumentParser(description="Automatic repair: C/C++ source projects or rehosted IoT firmware (Ubuntu 24)")
     sub = parser.add_subparsers(dest="action", required=True)
     for action in ("doctor", "run"):
@@ -238,7 +238,7 @@ def main(argv=None) -> int:
                     profile = resolve_profile(cfg["firmware"]["adapter"])
                     brand = args.brand or profile.brand
                     service = args.service or profile.target
-            except Exception as exc:
+            except (RepairError, OSError, ValueError, KeyError) as exc:
                 status = (exc.status if isinstance(exc, RepairError)
                           else "infrastructure_failed")
                 report = {
@@ -263,7 +263,7 @@ def main(argv=None) -> int:
                 try:
                     generated_cfg = _load_generated_config(report["generated_case"])
                     doctor = firmware_doctor(generated_cfg)
-                except Exception as exc:
+                except (RepairError, OSError, ValueError, KeyError) as exc:
                     doctor = {
                         "status": "doctor_failed",
                         "error": f"{type(exc).__name__}: {exc}",

@@ -79,6 +79,106 @@ def _start_fake_adapter(session: Path):
     raise RuntimeError("fake adapter never ready")
 
 
+def _cgi_supervisor(tmp_path, monkeypatch, *, fastcgi: bool):
+    from repair_tool.firmware.profiles import generic_daemon
+    supervisor = object.__new__(generic_daemon.GenericDaemonSupervisor)
+    supervisor.out = tmp_path
+    supervisor.root = tmp_path / "rootfs"
+    supervisor.runtime = tmp_path / "runtime"
+    supervisor.report = {"events": []}
+    supervisor.launch_sequence = 0
+    supervisor.cgi_lifecycle = True
+    supervisor.cgi_fastcgi_resident = fastcgi
+    supervisor.target = {"pid": 31}
+    supervisor.process = None
+    calls = []
+    monkeypatch.setattr(supervisor, "_collect_cgi_exits",
+                        lambda: calls.append("collect_exits"))
+    monkeypatch.setattr(supervisor, "_collect_cgi_log_signals",
+                        lambda: calls.append("collect_signals"))
+    monkeypatch.setattr(supervisor, "stop_target",
+                        lambda: calls.append("stop"))
+    monkeypatch.setattr(supervisor, "start_target",
+                        lambda: calls.append("start"))
+    return supervisor, calls
+
+
+def test_fastcgi_resident_cgi_restart_respawns_daemon(tmp_path, monkeypatch):
+    """DIR-1960: lighttpd keeps FastCGI workers across requests, so an
+    on-disk replacement is invisible until the daemon is restarted."""
+    supervisor, calls = _cgi_supervisor(tmp_path, monkeypatch, fastcgi=True)
+    supervisor.restart()
+    assert calls == ["collect_exits", "collect_signals", "stop", "start"]
+    assert supervisor.report["events"][-1]["fastcgi_respawn"] is True
+    assert supervisor.report["events"][-1]["lifecycle"] == "per-request-cgi"
+
+
+def test_plain_cgi_restart_keeps_resident_daemon(tmp_path, monkeypatch):
+    supervisor, calls = _cgi_supervisor(tmp_path, monkeypatch, fastcgi=False)
+    supervisor.restart()
+    assert calls == ["collect_exits", "collect_signals"]
+    assert supervisor.report["events"][-1]["lifecycle"] == "per-request-cgi"
+    assert "fastcgi_respawn" not in supervisor.report["events"][-1]
+
+
+def test_fastcgi_resident_replace_respawns_daemon(tmp_path, monkeypatch):
+    """Every byte replacement must reach the resident FastCGI worker.
+    ``redeploy_and_verify`` restores the baseline through ``replace`` only;
+    with a stale worker the restored baseline could not reproduce the fault
+    and an accepted candidate was reported as infrastructure failure."""
+    from repair_tool.firmware.profiles import generic_daemon
+    supervisor = object.__new__(generic_daemon.GenericDaemonSupervisor)
+    supervisor.root = tmp_path
+    supervisor.runtime = tmp_path / "runtime"
+    supervisor.out = tmp_path
+    supervisor.evidence = tmp_path / "evidence"
+    supervisor.report = {"events": []}
+    supervisor.target_rel = "bin/prog.cgi"
+    supervisor.process_rel = "bin/lighttpd"
+    supervisor.profile = {"architecture": "mips32le"}
+    supervisor.cgi_lifecycle = True
+    supervisor.cgi_fastcgi_resident = True
+    supervisor.target = {"pid": 31, "sha256": "old", "launch_id": "on-disk-target"}
+    supervisor.process = None
+    (supervisor.root / "bin").mkdir(parents=True)
+    (supervisor.root / "bin/lighttpd").write_bytes(b"daemon")
+    calls = []
+    monkeypatch.setattr(generic_daemon, "executable_mappings_from_bytes",
+                        lambda data: ([{"vaddr": 0x400000, "size": len(data)}], {}))
+    monkeypatch.setattr(generic_daemon, "sha", lambda path: "new")
+    monkeypatch.setattr(supervisor, "_collect_cgi_exits",
+                        lambda: calls.append("collect_exits"))
+    monkeypatch.setattr(supervisor, "_collect_cgi_log_signals",
+                        lambda: calls.append("collect_signals"))
+    monkeypatch.setattr(supervisor, "stop_target",
+                        lambda: calls.append("stop"))
+    monkeypatch.setattr(supervisor, "start_target",
+                        lambda: calls.append("start"))
+    source = tmp_path / "candidate"
+    source.write_bytes(b"ELF-candidate")
+
+    supervisor.replace(source)
+
+    assert calls == ["collect_exits", "collect_signals", "stop", "start"]
+    assert (supervisor.root / "bin/prog.cgi").read_bytes() == b"ELF-candidate"
+    assert supervisor.report["events"][-1]["fastcgi_respawn"] is True
+
+
+def test_fastcgi_resident_flag_detected_from_bin_path(tmp_path):
+    from repair_tool.firmware.profiles.generic_daemon import (
+        GenericDaemonSupervisor,
+    )
+    conf = tmp_path / "lighttpd.conf"
+    conf.write_text(
+        'fastcgi.server = ( "/HNAP1/" => (( "bin-path" => "/bin/prog.fcgi",'
+        ' "socket" => "/var/prog.socket", "check-local" => "disable" )) )\n',
+        encoding="utf-8")
+    assert GenericDaemonSupervisor._lighttpd_uses_fastcgi_binpath(conf)
+    conf.write_text('cgi.assign = ( ".cgi" => "/bin/prog.cgi" )\n',
+                    encoding="utf-8")
+    assert not GenericDaemonSupervisor._lighttpd_uses_fastcgi_binpath(conf)
+
+
 def test_generic_restart_rebuilds_http_tunnel_with_target(tmp_path, monkeypatch):
     """A target restart must not retain the previous guest socket endpoint."""
     from repair_tool.firmware.profiles import generic_daemon
@@ -454,3 +554,42 @@ def test_real_dir825_fault_exit_evidence(tmp_path):
         control.rpc("restart", transaction=None) if False else None
         control.restart()
         assert control.target_sha() == baseline
+
+
+def test_generic_daemon_record_exit_reads_fault_log_signal_on_proot_exit(tmp_path):
+    """Under PRoot (host_returncode=255), empty stdout log falls back to fault_log signal."""
+    from repair_tool.firmware.profiles import generic_daemon
+
+    supervisor = object.__new__(generic_daemon.GenericDaemonSupervisor)
+    supervisor.out = tmp_path
+    supervisor.report = {"events": []}
+    supervisor.launch_sequence = 3
+    supervisor.cgi_lifecycle = False
+    supervisor.target_rel = "lib/mod_graph_auth.so"
+    supervisor.process_rel = "sbin/lighttpd"
+    (tmp_path / "target-3.log").write_bytes(b"")
+    fault_log = tmp_path / "target-3-abc.qemu.log"
+    fault_log.write_text(
+        "qemu: uncaught target signal 11 (Segmentation fault) - core dumped\n",
+        encoding="utf-8",
+    )
+    supervisor.target = {
+        "pid": 123,
+        "label": "lighttpd-3",
+        "sha256": "aa" * 32,
+        "launch_id": "launch-3",
+        "fault_log": str(fault_log),
+        "intentional_stop": False,
+    }
+    supervisor.fault_debug_context = None
+    supervisor.fault_socket = None
+    supervisor.exit_lock = threading.Lock()
+    supervisor.parse_fault_context = lambda _p: None
+    supervisor.event = lambda *_a, **_kw: None
+
+    supervisor._record_exit(255)
+    exits = [json.loads(line) for line in (tmp_path / "target-exits.jsonl").read_text().splitlines()]
+    assert len(exits) == 1
+    assert exits[0]["signal"] == 11
+    assert exits[0]["signal_name"] == "SIGSEGV"
+    assert exits[0]["qemu_target_signal"] == 11

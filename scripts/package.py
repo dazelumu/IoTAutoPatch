@@ -14,6 +14,10 @@ def collect_files(root: Path) -> list[Path]:
                                       ".gitignore", ".gitattributes")]
     files.extend(sorted((root / "docs").glob("*.md")))
     files.extend(sorted((root / "docs" / "releases").glob("*.md")))
+    for name in ("iteration-debt.md", "package-audit.json", "undocumented-public.txt"):
+        audit = root / "docs" / "audit" / name
+        if audit.is_file():
+            files.append(audit)
     # Curated case narratives, PoCs, templates, patch sources, and sanitized results.
     # Local archive/ payloads remain intentionally excluded.
     for path in sorted((root / "cases").rglob("*")):

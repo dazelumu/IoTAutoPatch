@@ -5,49 +5,50 @@ import json
 import os
 import shutil
 import stat
+import uuid
 from pathlib import Path
 
-from .config import RepairError
+from .paths import resolve_under as safe_file
+from .errors import RepairError
 
 SOURCE_SUFFIXES = {".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx"}
 ARTIFACT_SUFFIXES = {".o", ".obj", ".a", ".so", ".dll", ".exe", ".pyc"}
 SKIP_DIRS = {".git", ".hg", ".svn", "__pycache__", ".venv", "node_modules", "CMakeFiles"}
 
 
-def sha(path: Path) -> str:
+def sha(path: str | Path) -> str:
+    """Return the SHA-256 hex digest of the file, reading it in blocks."""
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
+    with Path(path).open("rb") as handle:
         for block in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
 
 
-def save_json(path: Path, data) -> None:
+def save_json(path: Path, data: object) -> None:
+    """Serialize UTF-8 JSON and atomically replace the destination after a successful write.
+
+    Args:
+        path: Destination file. Missing parent directories are created.
+        data: JSON-serializable value.
+
+    Raises:
+        OSError: The destination cannot be written.
+        TypeError: A value cannot be serialized.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(path.name + ".tmp")
-    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(temp, path)
-
-
-def safe_file(root: Path, relative: str) -> Path:
-    if not isinstance(relative, str) or "\\" in relative:
-        raise RepairError("invalid_path", f"Invalid relative path: {relative}")
-    part = Path(relative)
-    if part.is_absolute() or ".." in part.parts or not part.parts:
-        raise RepairError("invalid_path", f"Path escapes project: {relative}")
-    path = root / part
-    resolved = path.resolve()
-    if root.resolve() not in resolved.parents:
-        raise RepairError("invalid_path", f"Path escapes project: {relative}")
-    for parent in [path, *path.parents]:
-        if parent == root:
-            break
-        if parent.is_symlink():
-            raise RepairError("invalid_path", f"Symlink editing/reading is not allowed: {relative}")
-    return path
+    temp = path.parent / f".repair-{uuid.uuid4().hex}.tmp"
+    stream = temp.open("x", encoding="utf-8")
+    try:
+        with stream:
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def inventory(root: Path) -> dict:
+    """Collect the file digests used to detect changes below root."""
     result = {}
     for path in sorted(root.rglob("*")):
         rel = path.relative_to(root).as_posix()
@@ -59,6 +60,7 @@ def inventory(root: Path) -> dict:
 
 
 def check_links(root: Path) -> None:
+    """Raise RepairError if a snapshot would include an unsafe link."""
     for path in root.rglob("*"):
         if path.is_symlink():
             target = path.resolve()
@@ -67,6 +69,7 @@ def check_links(root: Path) -> None:
 
 
 def snapshot(source: Path, destination: Path) -> None:
+    """Validate source links and copy the source into a new snapshot directory."""
     check_links(source)
     git_pointer = source / ".git"
     if git_pointer.is_file():
@@ -86,6 +89,7 @@ def snapshot(source: Path, destination: Path) -> None:
 
 
 def is_binary(path: Path) -> bool:
+    """Recognize supported binary artifacts from their file signatures."""
     try:
         with path.open("rb") as handle:
             head = handle.read(4096)
@@ -95,6 +99,7 @@ def is_binary(path: Path) -> bool:
 
 
 def clean_artifacts(project: Path) -> list[str]:
+    """Remove stale build outputs from the project copy and return their paths."""
     removed = []
     for path in sorted(project.rglob("*"), reverse=True):
         if path.is_symlink() or not path.is_file():
@@ -110,17 +115,20 @@ def clean_artifacts(project: Path) -> list[str]:
 
 
 def fresh_project(baseline: Path, destination: Path) -> list[str]:
+    """Copy the baseline and return the stale build artifacts removed from that copy."""
     shutil.copytree(baseline, destination, symlinks=True)
     return clean_artifacts(destination)
 
 
 def source_files(project: Path) -> list[Path]:
+    """List eligible source files in deterministic order."""
     return [p for p in sorted(project.rglob("*")) if p.is_file() and not p.is_symlink()
             and p.suffix.lower() in SOURCE_SUFFIXES
             and not any(part in SKIP_DIRS for part in p.relative_to(project).parts)]
 
 
 def protected_source(relative: str) -> bool:
+    """Identify project paths reserved for tests, examples and other protected inputs."""
     parts = Path(relative).parts
     return any(p.lower() in {"test", "tests", "testing", "examples", "fuzz", "fuzzing"} for p in parts) or \
         Path(relative).stem.lower().startswith(("test_", "fuzz_")) or \

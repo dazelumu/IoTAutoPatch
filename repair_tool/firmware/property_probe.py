@@ -250,6 +250,11 @@ def classify_graph_property_probes(
     runtime_failures: Iterable[dict[str, Any]] = (),
     *, limit: int = 64,
 ) -> list[dict[str, Any]]:
+    """Classify up to limit graph candidates using the recorded evidence.
+
+    Raises:
+        RepairError: The requested limit is outside the supported range.
+    """
     if not 1 <= limit <= 256:
         raise _fail("limit must be 1..256")
     failures = [item for item in runtime_failures if isinstance(item, dict)]

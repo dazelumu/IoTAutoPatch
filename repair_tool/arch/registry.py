@@ -9,12 +9,10 @@ from __future__ import annotations
 from types import MappingProxyType
 from typing import Protocol
 
-from ..config import RepairError
+from ..errors import RepairError
+from ..firmware.capabilities import validate_capability_declaration
 from .mips32 import (MIPS32BE_BACKEND, MIPS32LE_BACKEND, Mips32Backend)
-from .names import MIPS32BE, MIPS32LE, architecture_names
-
-
-ARCHITECTURE_CAPABILITY_SCHEMA = "architecture-capability-v1"
+from .names import ARCHITECTURE_CAPABILITY_SCHEMA, MIPS32BE, MIPS32LE, architecture_names
 
 
 class ArchitectureBackend(Protocol):
@@ -26,17 +24,29 @@ class ArchitectureBackend(Protocol):
     endianness: str
     abi: str
 
-    def capability_report(self) -> dict: ...
+    def capability_report(self) -> dict:
+        """Describe the architecture and supported build operations."""
+        ...
 
-    def analyze_elf(self, path) -> object: ...
+    def analyze_elf(self, path) -> object:
+        """Open the supplied ELF file using this backend’s byte order."""
+        ...
 
-    def register_patch_site(self, analysis, address: int) -> dict: ...
+    def register_patch_site(self, analysis, address: int) -> dict:
+        """Return the backend’s assessment of the proposed edit location."""
+        ...
 
-    def encode_redirect(self, site: dict, implant_address: int) -> bytes: ...
+    def encode_redirect(self, site: dict, implant_address: int) -> bytes:
+        """Return the backend-specific instruction bytes for an approved redirect."""
+        ...
 
-    def compile_repair(self, source: str, workdir, deadline: float | None = None): ...
+    def compile_repair(self, source: str, workdir, deadline: float | None = None):
+        """Build the supplied repair source in the specified working directory."""
+        ...
 
-    def find_implant_region(self, analysis, size: int) -> dict: ...
+    def find_implant_region(self, analysis, size: int) -> dict:
+        """Request a candidate region of the given size from the file analysis."""
+        ...
 
 
 ARCHITECTURE_BACKENDS: MappingProxyType[str, Mips32Backend] = MappingProxyType({
@@ -46,6 +56,7 @@ ARCHITECTURE_BACKENDS: MappingProxyType[str, Mips32Backend] = MappingProxyType({
 
 
 def architecture_backend(architecture: str) -> Mips32Backend:
+    """Return the registered backend or raise RepairError for an unknown architecture."""
     try:
         return ARCHITECTURE_BACKENDS[architecture]
     except (KeyError, TypeError) as exc:
@@ -61,10 +72,12 @@ get_architecture_backend = architecture_backend
 
 
 def capability_report(architecture: str) -> dict:
+    """Return the public declaration for the named architecture."""
     return architecture_backend(architecture).capability_report()
 
 
 def supports_architecture(architecture: str) -> bool:
+    """Return whether the supplied identifier is present in the architecture registry."""
     try:
         return architecture in ARCHITECTURE_BACKENDS
     except TypeError:
@@ -72,12 +85,11 @@ def supports_architecture(architecture: str) -> bool:
 
 
 def validate_capability_report(report: dict) -> dict:
+    """Check the schema and reject changes to the registered architecture declaration."""
     if not isinstance(report, dict) or report.get("schema") != ARCHITECTURE_CAPABILITY_SCHEMA:
-        raise RepairError("preparation_failed",
-                          f"Expected {ARCHITECTURE_CAPABILITY_SCHEMA}")
-    architecture = report.get("architecture")
-    expected = capability_report(architecture)
-    if report != expected:
-        raise RepairError("preparation_failed",
-                          f"Architecture capability mismatch: {architecture}")
-    return report
+        raise RepairError("preparation_failed", f"Expected {ARCHITECTURE_CAPABILITY_SCHEMA}")
+    name = report.get("architecture")
+    expected = capability_report(name)
+    return validate_capability_declaration(
+        report, expected,
+        schema=ARCHITECTURE_CAPABILITY_SCHEMA, kind="Architecture", name=name)

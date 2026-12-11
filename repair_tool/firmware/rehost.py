@@ -21,7 +21,7 @@ import sys
 import time
 from pathlib import Path
 
-from ..config import RepairError
+from ..errors import RepairError
 from ..storage import sha
 from .deployment import replacement_failure, verify_replacement
 from .protocol import protocol_driver
@@ -51,6 +51,44 @@ def firmware_deadline_exceeded(exc: Exception) -> bool:
     """Whether an exception is the controller-wide firmware deadline."""
     return (getattr(exc, "status", None) == "infrastructure_failed"
             and str(exc) == FIRMWARE_DEADLINE_MESSAGE)
+
+
+def timeout_within_deadline(timeout: float,
+                            deadline: float | None) -> float:
+    """Bound a local wait duration by an optional absolute firmware deadline."""
+    timeout = max(0.0, float(timeout))
+    if deadline is None:
+        return timeout
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise RepairError("infrastructure_failed", FIRMWARE_DEADLINE_MESSAGE)
+    return min(timeout, remaining)
+
+
+def observe_exits(control: SessionControl, before: int,
+                  timeout: float, *,
+                  deadline: float | None = None) -> list[dict]:
+    """Observe the requested window and return target exits recorded after *before*."""
+    # An abbreviated survival window cannot establish the requested verdict.
+    if deadline is not None and deadline - time.monotonic() < timeout:
+        raise RepairError("infrastructure_failed", FIRMWARE_DEADLINE_MESSAGE)
+    timeout = timeout_within_deadline(timeout, deadline)
+    observation_deadline = time.monotonic() + timeout
+    while True:
+        new = control.target_exits()[before:]
+        if new:
+            return new
+        now = time.monotonic()
+        if deadline is not None and now >= deadline:
+            raise RepairError("infrastructure_failed", FIRMWARE_DEADLINE_MESSAGE)
+        if now >= observation_deadline:
+            return []
+        sleep_for = min(0.1, observation_deadline - now)
+        if deadline is not None:
+            sleep_for = min(sleep_for, max(0.0, deadline - now))
+        if sleep_for <= 0:
+            return new
+        time.sleep(sleep_for)
 
 
 def request_bytes(request: dict, protocol: str | None = None) -> bytes:
@@ -102,6 +140,7 @@ class SessionLock:
         self._fd: int | None = None
 
     def acquire(self, task: str) -> None:
+        """Acquire the session lock for the named task or report a conflicting owner."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
@@ -117,6 +156,7 @@ class SessionLock:
         self._fd = fd
 
     def release(self) -> None:
+        """Close the owned descriptor to release the kernel lock."""
         if self._fd is not None:
             os.close(self._fd)            # kernel drops the flock; file stays
             self._fd = None
@@ -143,6 +183,7 @@ class SessionControl:
     SLOW_COMMANDS = {"replace", "restart", "restart_debug", "stop"}
 
     def rpc(self, command: str, **fields) -> dict:
+        """Send a control request and return the validated response record."""
         timeout = max(self.timeout, MUTATION_RPC_TIMEOUT_SECONDS) \
             if command in self.SLOW_COMMANDS \
             else self.timeout
@@ -185,6 +226,7 @@ class SessionControl:
         return result
 
     def status(self) -> dict:
+        """Return the current supervisor status record."""
         return self.rpc("status")
 
     def current_target(self) -> dict:
@@ -203,10 +245,12 @@ class SessionControl:
         return instance
 
     def target_sha(self) -> str:
+        """Return the digest of the current target instance."""
         return self.current_target()["sha256"]
 
     def replace_target(self, source: Path, transaction: str | None = None,
                        *, target_rel: str | None = None) -> dict:
+        """Request a transactional replacement and return the supervisor result."""
         source = Path(source)
         result = self.rpc("replace", source=str(source.resolve()),
                           **({"transaction": transaction} if transaction else {}))
@@ -219,6 +263,7 @@ class SessionControl:
         return result
 
     def restart(self, transaction: str | None = None) -> dict:
+        """Request a target restart under the supplied transaction when present."""
         return self.rpc("restart",
                         **({"transaction": transaction} if transaction else {}))
 
@@ -231,9 +276,11 @@ class SessionControl:
                "fault_debug_port": fault_debug_port})
 
     def check(self) -> dict:
+        """Request the configured session health check."""
         return self.rpc("check")
 
     def stop(self, transaction: str | None = None) -> dict:
+        """Request a target stop, associating it with the optional transaction."""
         return self.rpc("stop",
                         **({"transaction": transaction} if transaction else {}))
 
@@ -324,6 +371,7 @@ class SessionControl:
 
     # -- exit evidence -----------------------------------------------------
     def target_exits(self) -> list[dict]:
+        """Read recorded target exits, returning an empty list when the log is absent."""
         path = self.session / "target-exits.jsonl"
         if not path.is_file():
             return []
@@ -397,6 +445,7 @@ class SessionSupervisor:
             probe.close()
 
     def start(self, deadline: float | None = None) -> "SessionSupervisor":
+        """Start the configured supervisor and return the ready supervisor instance."""
         self.session.mkdir(parents=True, exist_ok=True)
         # A killed adapter can leave pathname sockets behind. Refuse live
         # endpoints and remove only disconnected socket nodes before launch.
@@ -499,9 +548,11 @@ class SessionSupervisor:
                           "see supervisor.log")
 
     def keepalive(self):
+        """Refresh the activity timestamp for the session."""
         self.last_active = time.time()
 
     def alive(self) -> bool:
+        """Check process liveness and the session inactivity deadline."""
         if self.process is None:
             return False
         # Two independent facts: outer process alive AND activity within bounds.
@@ -520,6 +571,7 @@ class SessionSupervisor:
         return None
 
     def stop(self, timeout: float = 45.0) -> None:
+        """Wait for supervisor shutdown within the supplied timeout."""
         if self.process is None:
             return
         try:

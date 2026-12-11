@@ -1,6 +1,6 @@
-# Project Vuln Repair 操作指南
+# Project Vuln Repair 操作手册 (0.3.4)
 
-本指南面向在 Ubuntu Linux 上安装、配置和运行控制器的操作者。它按一次任务的生命周期组织：安装、配置、诊断/物化、运行、解释结果、更新和排障。所有命令都使用可替换的 `/path/to/...`、`<case.yaml>` 占位符；不要把个人机器路径写入团队配置或案例归档。
+本手册面向 Ubuntu Linux 操作者，按生命周期覆盖依赖安装、配置、固件接入、运行、多维验证结果判读、原路径升级、打包及排障。文档示例均使用 `/path/to/...`、`<case.yaml>` 占位符，严禁将本机真实路径、用户名或凭据写入版本库。
 
 ## 1. 安装
 
@@ -11,18 +11,18 @@ sudo apt update
 sudo apt install -y python3 python3-venv python3-pip build-essential cmake clang llvm strace unzip qemu-user proot util-linux iproute2
 ```
 
-固件路线还需要 clang 的 MIPS 交叉目标（`--target=mips-linux-gnu`）和 `qemu-mips`。FirmAE 路线 A 通过受控 wrapper 调用既有安装，本指南不要求把 FirmAE 作为权威 runtime。
+固件链路依赖 `clang` 支持 `--target=mips-linux-gnu` / `mipsel-linux-gnu` 以及系统 `qemu-mips` / `qemu-mipsel`。对于需要内核未对齐访存模拟的固件，可按 §1.3 构建专用 `qemu-user-unaligned`。
 
 ### 1.2 安装发布包
 
-发布包必须与 `.sha256` 一起分发。安装前先校验：
+固定安装路径为 `~/tools/project-vuln-repair/`，禁止将版本号写入安装目录名。
 
 ```bash
 cd /path/to/release-download
-sha256sum -c project-vuln-repair-0.3.3.zip.sha256
+sha256sum -c project-vuln-repair-0.3.4.zip.sha256
 
 mkdir -p ~/tools
-unzip project-vuln-repair-0.3.3.zip -d ~/tools
+unzip project-vuln-repair-0.3.4.zip -d ~/tools
 cd ~/tools/project-vuln-repair
 
 python3 -m venv .venv
@@ -33,24 +33,35 @@ python -m pip check
 python -c 'import repair_tool; print(repair_tool.__version__)'
 ```
 
-版本必须输出 `0.3.3`。安装路径固定为 `~/tools/project-vuln-repair/`；后续升级继续使用这个目录，不要为每个版本新建带版本号的目录。
+版本检查输出必须为 `0.3.4`。
+
+### 1.3 可选：构建未对齐访存版 `qemu-user`
+
+部分固件二进制依赖 Linux 内核模拟未对齐 MIPS load/store。可使用源码配方构建私有静态用户态模拟器（产物装于 `~/tools/qemu-user-unaligned`，不入库）：
+
+```bash
+cd ~/tools/project-vuln-repair
+bash scripts/qemu-user-unaligned/build.sh
+```
+
+构建后默认由 supervisor 自动探测，也可在全局 `config.yaml` 中配置 `repair.firmware_qemu_user_dir` 或设置环境变量 `REPAIR_QEMU_USER_DIR`。
 
 ## 2. 配置
 
-### 2.1 配置层级
+### 2.1 配置层级与路径约定
 
-| 文件 | 是否进入 Git | 用途 |
-|---|---:|---|
-| 安装目录 `config.yaml` | 否 | 软件级模型和 rehost 级联配置，可包含共享默认值或凭据引用 |
-| 案例目录 `case.yaml` | 视内容 | 单个源码/固件任务的输入、输出和验收配置 |
-| 路线 A `intake.yaml` | 模板可进入 | 原始固件、诊断工具和生成案例位置 |
-| 环境变量 | 否 | 推荐的 API key 装载方式 |
+| 来源 | 是否入库 | 用途 |
+|---|---|---|
+| 安装目录 `config.yaml` | 否 | 全局默认模型端点、`triage` 后端与固件控制上限 |
+| 案例目录 `case.yaml` | 视情况（不含密钥） | 单个固件案例的 rootfs、target、PoC、checks 与输出目录 |
+| 接入模板 `intake.yaml` | 模板可入库 | 原始固件接入配置，将 `firmware.rootfs` 置为 `null` |
+| 环境变量 | 否 | 提供 `model.api_key_env` 所命名变量的密钥取值 |
 
-YAML 中的相对路径以该 YAML 文件所在目录为基准。API key 不应写入案例文件或任何会提交的配置。
+相对路径一律以**声明该字段的 YAML 所在目录**为基准。密钥不得写入任何会被提交或打包的文件。
 
-### 2.2 软件级模型与 rehost 配置
+### 2.2 全局模型与 `triage` 配置示例
 
-在安装目录创建被 Git 忽略的 `config.yaml`：
+在安装目录下创建 `config.yaml`：
 
 ```yaml
 model:
@@ -65,10 +76,7 @@ model:
   retries: 2
 triage:
   output_root: null
-  # 内置的本地提取器，不需要安装任何工具，默认启用。
-  # 它处理 D-Link SHRS 加密镜像（AES-128-CBC -> uImage -> LZMA 内核 -> LZMA initramfs），
-  # 在级联中排在 FirmAE 之前；三个 SHA512 完整性检查全部通过才接受结果。
-  # work_root 省略时自动放在 triage 输出目录的同级。
+  # 内置本地解密提取器，按需配置 enabled 与 required
   shrs:
     enabled: true
   firmae:
@@ -88,33 +96,19 @@ triage:
     timeout_seconds: 7200
 ```
 
-推荐省略 `api_key`，导出 `api_key_env` 指定的变量：
+导入模型密钥（控制器通过 `repair_tool.credentials.model_secret()` 优先读取非空 `model.api_key`，否则按 `model.api_key_env` 指定的变量名读取环境变量）：
 
 ```bash
-read -s REPAIR_API_KEY
+read -r -s REPAIR_API_KEY
 export REPAIR_API_KEY
 ```
 
-控制器不内置模型端点、模型名或密钥。智谱 GLM 使用账号提供的 OpenAI 兼容端点和模型名。
-
-`triage` 是“全局默认 + 案例覆盖”的合并配置。软件级 `config.yaml` 提供安装默认值；案例或 intake 模板可以只覆盖需要的字段，未写字段继续继承全局配置，后端固定尝试顺序不变。案例中的相对路径按案例文件位置解析，全局相对路径按全局配置位置解析。
-
-例如，案例只把 Greenhouse 超时改为 5400 秒，其他可执行文件、work root 和 FirmAE/Firmwell 设置仍来自全局配置：
-
-```yaml
-triage:
-  greenhouse:
-    timeout_seconds: 5400
-```
-
-`repair rehost` 生成 `case.generated.yaml` 时只回写案例显式覆盖的 triage 字段，不把全局配置快照进案例；因此未覆盖字段仍跟随安装级配置，后续更新全局 wrapper 路径或超时也能生效。
-
-### 2.3 已准备 rootfs 的固件案例
+### 2.3 已物化 rootfs 案例配置
 
 ```yaml
 firmware:
   mode: true
-  adapter: dir825
+  adapter: dir825   # 兼容别名；新固件可设为 auto 由 rehost 生成 verified profile
   rootfs: /absolute/path/to/rootfs
   target: sbin/httpd
   poc_request_timeout: 10
@@ -131,34 +125,23 @@ output:
   directory: /absolute/path/to/repair-results
 ```
 
-`firmware.adapter: dir825` 是当前版本的兼容输入名。doctor 会显示解析后的正式 profile：`dlink/dir825b-2.03`。
+### 2.4 接入模板与正确性验证微调
 
-### 2.4 路线 A intake 模板
-
-路线 A 模板故意不设置 `firmware.rootfs`，由 `repair intake` 物化后生成：
+制作原始固件接入模板时，将 `firmware.rootfs` 置为 `null` 并交由 `repair rehost` 生成 `case.generated.yaml`。`equivalence_validation` 默认全部启用，一般无需手填；如需调整变异预算或容差，可在 `firmware` 下声明：
 
 ```yaml
-firmware:
-  mode: true
-  adapter: dir825
-  rootfs: null
-  target: sbin/httpd
-  checks:
-    - request: {method: GET, path: /}
-      statuses: [200]
-      contains: "WIRELESS ROUTER | LOGIN"
-  diagnostics:
-    expose_to_model: true
-    imports: []
-poc:
-  path: /absolute/path/to/poc.py
-output:
-  directory: /absolute/path/to/generated-case/repair-results
+equivalence_validation:
+  enabled: true
+  length_tolerance: 0.10
+  baseline_repeats: 3
+  mutation_budget_seconds: 300
+  mutation_max_requests: 200
+  mutation_batch_size: 20
 ```
 
-### 2.5 受限表单 POST 与多步 HTTP
+### 2.5 受限多步表单 / 命令注入配置示例
 
-CVE-2025-6291 这类 GET 崩溃案例保持默认 `http-ascii-get-head-port80`，原 `request/statuses/contains` 写法不变。CVE-2024-57595 这类登录后表单命令注入案例显式选择：
+多步登录、字段捕获与命令注入案例需声明支持多步执行的协议及预定义 `marker` 路径：
 
 ```yaml
 firmware:
@@ -182,255 +165,130 @@ firmware:
       statuses: [200]
 ```
 
-该驱动只允许 80 端口、固定表单 Content-Type、有限字段/Cookie 和显式捕获值。POST body、Cookie 和 `Content-Length` 由控制器编码；模型和操作者不能提供原始 body、任意 header 或网络脚本。命令注入触发步骤必须声明 marker 和 `expect: marker_created`。marker 只能是预声明的 guest 绝对路径空文件；HTTP 状态码不是命令注入证据。
+协议驱动确定性生成表单编码与 `Content-Length`；命令注入触发步骤必须声明预定义的 guest 绝对路径空文件 `marker` 与 `expect: marker_created`。
 
-## 3. 固件 rehost 与路线 A
+## 3. 固件接入与运行
 
-### 3.1 交互式向导
+### 3.1 一键自动接入（`repair rehost`）
 
-推荐新实验使用向导：
+控制器按 `shrs` → `firmae` → `greenhouse` → `firmwell` 固定顺序尝试接入，自动完成安全物化、BootPlan 推断、Boot Trial 验证以及 `doctor` 检查（全程不触发模型修复）：
+
+```bash
+repair rehost \
+  --config /path/to/intake.yaml \
+  --firmware /path/to/firmware.bin \
+  --brand <firmware-brand> \
+  --output-root /path/to/new-generated-case
+```
+
+总控报告写入 `<output-root>/auto-rehost-workflow.json`。确认输出 `ready_for_repair_run` 后执行：
+
+```bash
+repair doctor --config /path/to/new-generated-case/case.generated.yaml
+repair run --config /path/to/new-generated-case/case.generated.yaml
+```
+
+### 3.2 分步显式接入
+
+```bash
+repair boot-plan --rootfs /absolute/path/to/rootfs --target sbin/httpd
+repair triage --config /path/to/intake.yaml --backend auto --firmware /path/to/firmware.bin --brand dlink --service sbin/httpd
+repair intake \
+  --config /path/to/intake.yaml \
+  --triage-run /absolute/path/to/triage-results/<run-id> \
+  --output-root /absolute/path/to/new-generated-case
+```
+
+### 3.3 交互式路线 A 向导
 
 ```bash
 cd ~/tools/project-vuln-repair
 source .venv/bin/activate
 python scripts/firmae_route_a_wizard.py \
   --config /path/to/intake.yaml \
-  --firmware /path/to/dir825.bin \
+  --firmware /path/to/firmware.bin \
   --brand dlink \
   --output-root /path/to/new-generated-case
 ```
 
-向导菜单：
+常用快捷键：`1`–`7` 单步执行、`d` 诊断 run、`s` 查看状态、`n`/回车执行下一步、`q` 退出。第 5 步涉及真实模型调用，需手动输入大写 `YES` 授权。
 
-| 键 | 动作 |
-|---|---|
-| `1`–`7` | 输入检查、FirmAE analysis、intake、doctor、repair run、inspect、verify |
-| `d` | 诊断当前或指定 run |
-| `s` | 显示进度 |
-| `n` | 执行推荐下一步 |
-| 回车 | 执行当前推荐项 |
-| `q` | 退出 |
+## 4. 受控外部 Wrapper 安装
 
-第 5 步会列出将外发的数据、模型名和成本影响，只接受大写 `YES`。`Y`、`y`、`yes` 和其他输入都会取消。失败后向导推荐先诊断，不会自动重跑真实模型。
+外部后端均通过显式 argv 参数与双向 SHA256 校验执行，工作区严格隔离：
 
-### 3.2 显式命令
+- **FirmAE**（root wrapper，禁用 `run/-r`）：`sudo bash scripts/install_firmae_root_wrapper.sh`
+- **Firmwell**（固定 `firmwell:local` 镜像）：`sudo bash scripts/install_firmwell_wrapper.sh`
+- **Greenhouse**（固定 `greenhouse:usenix-eval-jul2023` 镜像）：`sudo bash scripts/install_greenhouse_wrapper.sh`
 
-如果已有物化 rootfs，先做只读启动计划探测：
+执行 `sudo` 安装脚本前须先审阅脚本内容，核实本地路径配置一致。
 
-```bash
-repair boot-plan \
-  --rootfs /absolute/path/to/rootfs \
-  --target sbin/httpd
-```
+## 5. 结果判读与多维验证工件
 
-`targets` 是按静态证据排序的候选目标，`init_candidates` 是 init 线索，`launch_modes` 是待验证策略。输出始终是 `candidate-only`；发现未注册架构不能直接启动 `repair run`。当前已注册架构为 `mips32be` / `mips32le`，但静态发现仍必须经过 auto profile Boot Trial 或既有 profile 校验。
-
-从原始固件执行 rehost 选择。默认顺序固定为 FirmAE → Greenhouse → Firmwell。FirmAE 只在 analysis 报告确认可启动后停止；Greenhouse 只在报告显式给出 `results.rehost: success` 后停止；Firmwell 只在官方输出确认 `export rehosting result success` 且导出结果目录后停止。Firmwell 官方工具在导出成功后的清理阶段可能返回非零码并抛出 `/tmp/fixlog` 目录异常；控制器会保留退出码并记录 `success_despite_nonzero_exit`，但不会把它当作失败重跑。后端未配置、超时、启动失败、报告无效或未确认 rehost 成功时继续尝试下一项。三项都失败时返回 `adaptation_required`，这时再评估是否需要新的 profile/适配：
-
-```bash
-repair triage \
-  --config /path/to/intake.yaml \
-  --backend auto \
-  --firmware /path/to/firmware.bin \
-  --brand dlink \
-  --service sbin/httpd
-```
-
-全部失败时 `rehost-selection-v1` 返回 `adaptation_required`，`failures` 按固定顺序记录每个后端的 `status`、`run_id`、输出目录和 `failure_reason`。未配置会记录 `disabled` / `executable_missing` 等原因；执行失败会记录官方退出码或受控捕获错误；报告问题会记录身份不匹配、无效报告或归一化错误。
-
-### 3.3 自动 rehost 链路
-
-一条命令完成“固定级联 → 选中后端 intake → 私有 rootfs → 权威 case → doctor”。它不会自动调用模型；`repair run` 仍必须显式执行：
-
-```bash
-repair rehost \
-  --config /path/to/intake.yaml \
-  --firmware /path/to/firmware.bin \
-  --output-root /path/to/new-generated-case
-```
-
-`--brand` 对内置 profile 可省略并默认取 profile 的 brand；`adapter: auto` 必须显式提供 `--brand`，它只是传给 rehost 后端的品牌提示，不是设备 profile。`--service` 可省略，服务提示默认 `sbin/httpd`，但最终目标仍由物化 rootfs 的 BootPlan 和 Boot Trial 决定。成功状态为 `ready_for_repair_run`，`generated_case` 指向可复制的 case；接着执行：
-
-```bash
-repair run --config /path/to/new-generated-case/case.generated.yaml
-```
-
-无论成功、后端失败、intake/Boot Trial 失败、准备失败还是 doctor 异常，输出根目录都会保留最终 `auto-rehost-workflow.json`。报告中的 `attempts` 按固定后端顺序记录每次 triage/intake 结果；普通 launcher 异常会记为 `infrastructure_failed` 并继续级联，不会只留下子目录而没有总报告。
-
-### 后端信息接入差异
-
-三个后端已经共享受控执行、固件副本 SHA 绑定、有界输出捕获、诊断账本和 `diagnostics_generated` 判定。差异在“能交给修复器的文件系统事实”：
-
-| 后端 | 当前可利用信息 | 接入权威修复 case 的差距 |
+| 终态 / 状态 | 含义 | 处理建议 |
 |---|---|---|
-| FirmAE | transformed `image.raw`、`fileList`、架构/品牌、boot/network 事实 | `repair intake` 物化 rootfs、校验目标 ELF、生成权威 case |
-| Greenhouse | `export/firmware/minimal/fs`、`export/firmware/debug/fs`、`config.json`、HTTP 200/well-formed 事实 | `repair intake` 识别 minimal `fs`、复制/规范化到私有 rootfs、校验 target、登记注入文件 |
-| Firmwell | `export/<firmware-hash>/minimal/fs`、`debug/fs`、`target_urls`、`target_ports`、执行 trace | 同上；并接受官方清理非零退出但导出成功的情况 |
+| `validated_candidate` | 在隔离环境中通过固定检查、PoC 重放、生成测试、不变量、等价类、连续稳定性、回滚与重部署复验 | 使用 `repair inspect` 与 `repair verify` 归档复验 |
+| `verified_with_cleanup_warnings` | 独立重部署验证全通过，但会话清理时残留权限警告 | 检查 `cleanup.json`，按需清理 `host-rootfs` 残余 |
+| `infrastructure_failed` | runtime、容器、HTTP 隧道、超时或基础环境失败 | 排查 `session-report.json` 与传输日志 |
+| `reproduction_failed` | 基线未能稳定复现声明的致命信号或 `marker` 差分 | 核对 PoC 计划、协议、目标进程与状态前置步骤 |
+| `localization_failed` | 当前会话未完成有效新鲜 `register_patch_site` | 检查查询预算、数据流事实或探针报告 |
+| `contract_information_required` | 模型定位或测试 JSON 未满足输出契约 | 查看契约拒收原因并检查输入模板 |
+| `rounds_exhausted` | 修复轮次耗尽仍无候选通过多维验证 | 查阅每轮 `equivalence-report.json` 与回归/失败详情 |
+| `rollback_failed` | 无法将目标二进制安全恢复为基线字节 | 立即停止后续操作并核对目标与磁盘校验和 |
 
-Greenhouse/Firmwell 的 `fs` 已经证明目标可以启动，但其中包含 rehost 注入的 QEMU、greenhouse 辅助脚本、`gh_*` 目录和运行日志。不能直接把导出目录当作原始 rootfs；intake 必须生成私有副本、保留注入文件清单、验证目标 SHA 未被替换，并让权威 runtime 从私有副本启动。诊断信息继续进入模型可见的 ledger；是否采用某后端的 rootfs 由 doctor/profile/架构/协议门禁裁决。
+### 多维验证工件字段速查
 
-Greenhouse 受控执行同样需要品牌参数：
+- **`verification/<id>/redeploy/equivalence/equivalence-report.json`**：
+  - `status`：`passed`（全部可用维通过）、`skipped_incomplete_evidence`（部分静态证据缺失但已运行其余维度）、`validation_failed_equivalence`（命中补丁过窄）、`validation_failed_regression`（引入功能回归或新崩溃）。
+  - `coverage_tier`：`full`（全维度执行并通过）、`partial`（已执行攻击与变异，仅缺如 `argument_flow_empty` 等静态跨字段迁移线索）、`skipped`（缺少核心提取条件未运行）。
+  - `normal_oracle_quality`：`strong`（非空状态/内容差异可比对）、`weak_empty_body`（基线正常响应体为空）、`unanswerable`（基线在正常控制变体上自身异常或无应答）。
+  - `co_occurring_probes`：对同一请求其余未补全参数的旁路探测结果，与候选独有回归明确区分。
+- **`verification/<id>/redeploy/candidate-verification.json`**：
+  - `invariants`：包含 `passed`、`elf_checked`、`baseline_sha256`、`candidate_sha256` 与 `implant_count`。
+  - `stability`：包含 `passed`、`executed`（默认 `3` 轮无重启）、`latencies_ms` 与 `median_ms`。
 
-```bash
-repair triage \
-  --config /path/to/intake.yaml \
-  --backend greenhouse \
-  --firmware /path/to/firmware.bin \
-  --brand dlink \
-  --service sbin/httpd
-```
-
-显式执行 FirmAE analysis 并进入路线 A：
-
-```bash
-repair triage \
-  --config /path/to/intake.yaml \
-  --backend firmae \
-  --mode analysis \
-  --firmware /path/to/firmware.bin \
-  --brand dlink
-
-repair intake \
-  --config /path/to/intake.yaml \
-  --triage-run /absolute/path/to/triage-results/run-id \
-  --output-root /absolute/path/to/new-generated-case
-
-repair doctor --config /absolute/path/to/generated-case/case.generated.yaml
-repair run --config /absolute/path/to/generated-case/case.generated.yaml
-```
-
-`repair intake` 现在按 `report.json` 的 `backend` 自动分派 FirmAE、Greenhouse 或 Firmwell。只有 doctor 返回 `ready` 后才执行 `repair run`。
-
-## 4. 受控 FirmAE wrapper
-
-路线 A wrapper 由 root 持有，只暴露 compatibility/analysis。它会复制输入、调用配置的 FirmAE 安装、有界捕获输出、在执行前后校验原始固件 SHA、导出只读映像和 SHA 清单，并拒绝 `run/-r`。控制器始终用显式 argv 调用 wrapper，不经过 shell。
-
-安装或更新 wrapper：
+离线查看与复验（不消耗模型 token）：
 
 ```bash
-sudo bash scripts/install_firmae_root_wrapper.sh
+repair inspect --run /path/to/repair-results/<run-id>
+repair verify --run /path/to/repair-results/<run-id>
 ```
 
-执行 sudo 前请先阅读脚本内容，并确认它配置的 FirmAE 路径符合团队约定。
+## 6. 原路径升级与打包
 
-## 5. 受限 Firmwell wrapper
+### 升级 `~/tools/project-vuln-repair/`
 
-Firmwell 官方容器需要 `--privileged`，只能在专用 WSL/VM 实验环境中使用。项目的 wrapper 固定调用 `firmwell:local`，不接受调用方传入镜像名、Docker 参数或任意命令；输入必须是 `firmware-lab` 下 Firmwell work tree 中的控制器副本，执行前后校验 SHA-256，输出按 16 MiB 截断并保留为非权威诊断。
+更新已部署环境时保留 `.venv/`、`config.yaml` 与外部案例目录，禁止直接整体删除安装目录或搬移虚拟环境：
 
-当前 `ghcr.io/qc9c/firmwell:latest` 匿名拉取返回 unauthorized。安装脚本会克隆官方源码，可用官方 README 的本地构建方式生成镜像：
+1. 确认无运行中的 `repair` 或向导任务；
+2. 校验发布包：`sha256sum -c project-vuln-repair-<ver>.zip.sha256`，并解压至 `/tmp` 临时目录；
+3. 将原有受管目录（`repair_tool/`、`tests/`、`scripts/`、`docs/`、`cases/`）移至外部临时备份后，以新版本完整替换上述目录及顶层项目文件，消除历史删改遗留；
+4. 在 `~/tools/project-vuln-repair/` 激活 `.venv` 后执行：
+   ```bash
+   python -m pip install -e '.[dev]'
+   python -m pip check
+   python -c 'import repair_tool; print(repair_tool.__version__, repair_tool.__file__)'
+   python scripts/audit_package.py --check-docs --check-arch
+   python -m pytest -q
+   ```
+   每个版本在部署后执行一次全量回归即可；日常小修仅运行受影响模块的定向测试。
 
-```bash
-cd ~/tools/Firmwell
-sudo docker build -f ./Dockerfile -t firmwell:local .
-```
-
-安装到默认路径：
-
-```bash
-sudo bash scripts/install_firmwell_wrapper.sh
-```
-
-## 6. 受限 Greenhouse wrapper
-
-Greenhouse 官方评估镜像需要 privileged 容器并挂载 `/dev`。项目 wrapper 固定调用 `greenhouse:usenix-eval-jul2023`，不接受镜像名、Docker 参数或任意命令；输入必须是 `firmware-lab` 下 Greenhouse work tree 中的控制器副本。执行采用 `bash -o pipefail /gh/run.sh <brand> /tmp/firmware.bin`，避免官方脚本中 `python | tee` 掩盖失败退出码；执行前后校验控制器副本 SHA-256，官方结果导出到 work 目录，输出按 16 MiB 截断。
-
-安装前确保官方镜像已加载，然后执行：
-
-```bash
-sudo bash scripts/install_greenhouse_wrapper.sh
-```
-
-安装前请确认 Docker daemon 可用，并理解 privileged 容器只能接触实验固件副本，不能接触源代码、模型密钥或生产网络。
-
-## 7. 结果解释
-
-| 状态 | 含义 | 下一步 |
-|---|---|---|
-| `validated_candidate` | 控制器在已支持模式上接受全部必要运行时证据 | 执行 `repair inspect`，必要时 `repair verify` |
-| `verified_with_cleanup_warnings` | 独立验证通过，但临时清理有警告 | 阅读 cleanup 记录并手动处理残留 |
-| `infrastructure_failed` | 本地运行时、传输、超时或清理失败 | 查看失败分类和 session 诊断，不是候选 verdict |
-| `reproduction_failed` | PoC 未取得必需证据的复现 | 检查 PoC、协议和 baseline 身份 |
-| `localization_failed` | 模型未注册有效的新鲜补丁位点 | 查看查询预算、证据和模型结论 |
-| `contract_information_required` | 模型输出或测试不满足契约 | 按报告补契约信息，不直接改程序 |
-| `rounds_exhausted` | 修复预算耗尽且没有接受候选 | 审查失败轮次和候选反馈 |
-| `rollback_failed` | 无法确认安全回滚 | 停止继续实验，优先恢复基线 |
-
-查看和独立验证：
-
-```bash
-repair inspect --run /path/to/repair-results/run-id
-repair verify --run /path/to/repair-results/run-id
-```
-
-`repair verify` 不调用模型，会重新执行离线完整性检查、回滚、复现、候选重部署和最终验证。
-
-## 8. 更新已安装版本
-
-1. 停止正在运行的 `repair`/向导任务；
-2. 把新 ZIP 和 `.sha256` 复制到本机下载目录；
-3. 校验压缩包；
-4. 解压到暂存目录；
-5. 备份当前 `repair_tool/`、`tests/`、`scripts/` 和顶层项目文件；
-6. 替换程序管理的源码目录和项目文件；
-7. 保留 `.venv`、案例、诊断和 `repair-results/`；
-8. 在原安装目录激活 `.venv`；
-9. 执行 `python -m pip install -e '.[dev]'` 和 `python -m pip check`；
-10. 核对版本与模块加载路径；
-11. 该部署版本只执行一次全量回归。
-
-不要删除安装目录来更新，也不要把 `.venv` 移动到其他路径。部署测试必须运行在 Ubuntu 安装目录，不能从 Windows 源码挂载路径借用安装环境并称为部署测试。
-
-## 9. 打包
+### 构建与校验发布包
 
 ```bash
 python scripts/package.py
 python scripts/package.py --check
 ```
 
-输出：
+## 7. 隐私与共享检查
 
-```text
-dist/project-vuln-repair-0.3.3.zip
-dist/project-vuln-repair-0.3.3.zip.sha256
-```
+- 确认分享或提交内容中不含本地 `config.yaml`、API key、Cookie 或完整模型原文响应；
+- 禁止入库原始固件、rootfs、`.patched` 二进制、`.o` 目标文件、`*.html` 报告或 `repair-results/`；
+- 文档及归档 JSON 中禁止出现个人电脑路径与用户名。
 
-发布包只有 `project-vuln-repair/` 一个内层根目录，包含源码、测试、脚本、正式夹具、文档和团队案例说明，不包含本地配置、固件、rootfs、模型响应或历史运行结果。
+## 8. 常见问题排查
 
-## 10. 共享前隐私检查
-
-- 确认模型密钥没有出现在配置、报告、日志或案例文件；
-- 不附带私有软件配置；
-- 确认固件、PoC、诊断和厂商数据的共享授权；
-- 不提交固件、rootfs、生成配置、模型原始响应和完整 `repair-results/`；
-- 检查案例 README、PoC、模板、修复源码和脱敏结果中是否泄漏个人路径、用户名、Cookie 或会话数据；
-- 优先共享脱敏摘要和 SHA 引用；
-- 检查 `/tmp` 会话目录是否残留敏感内容；
-- 记住真实 run 已把目标证据和 PoC 材料发送给模型服务商。
-
-案例归档契约见 [案例规范](../cases/README.md)。
-
-## 11. 故障处理
-
-### doctor 报告能力不支持
-
-对未支持 runtime、架构、协议、profile 或目标，这是预期行为。不要绕过 doctor；应先实现并测试缺失后端，再注册能力。
-
-### FirmAE 未配置
-
-检查 `triage.firmae.enabled`、`executable` 和 `work_root`，确认受控 wrapper 存在且可执行。控制器不会静默回退到其他命令。
-
-### baseline 重启或目标退出
-
-查看 run 的 `failure`、`session-report.json` 和 `target_cleanup_failed` 事件。baseline `target_start_failed` 最多受控重试一次；候选 pre-ready 崩溃不会被重试掩盖，会保留为候选失败证据。
-
-### `infrastructure_failed`
-
-先确认这是本地执行环境失败，不是漏洞行为或候选失败。查看请求进度、namespace、QEMU/PRoot、模型调用和清理记录。未完成的生成 POST 不会自动重放；固件流式 SSE chunk JSON 损坏时会在保存 `transport-failure-*/` 证据后同参数重试一次。
-
-### `verified_with_cleanup_warnings`
-
-候选验证通过，但会话清理留下警告。阅读 `verification/<id>/cleanup.json`。0.3.2 会先修复私有 session 内 PRoot `host-rootfs` 胶水目录的属主权限再删除；如果仍出现该状态，检查是否有不可恢复的文件属性、外部挂载或残留进程。
-
-## 12. 获取帮助
-
-先阅读 [架构说明](ARCHITECTURE.md) 判断问题属于控制器、runtime、协议、模型契约还是环境；再查看 [验证账本](../VALIDATION.md) 中同类问题的历史证据。提交问题时请提供控制器版本、操作系统、doctor 输出、run 目录名、失败状态和是否发生模型外发；不要直接粘贴密钥、完整固件或原始模型响应。
+- **`repair doctor` 拒绝启动**：未注册 runtime、架构、协议或 profile 不可绕过，需检查配置字段或扩展对应后端与测试。
+- **FastCGI 目标修复看似无效**：确认 `firmware` 配置或 `boot-plan` 已正确识别 `fastcgi.server` + `bin-path`，触发 `cgi_fastcgi_resident` 在替换/回滚时自动重建 daemon。
+- **流式 SSE 传输报 `infrastructure_failed`**：控制器仅在 chunk JSON 损坏且落盘 `transport-failure-*/` 现场后允许同参数重试一次；未完成生成请求不会盲目重放。
+- **`verified_with_cleanup_warnings`**：多为 PRoot 内部 `host-rootfs` 文件权限导致普通用户清理提示，验证结论本身不受影响。

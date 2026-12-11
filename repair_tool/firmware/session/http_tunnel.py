@@ -69,6 +69,7 @@ def framed_delivery(client, connect_upstream, prefix, ports=None):
 
 
 def relay(left, right, stopped):
+    """Copy bytes between connected sockets until shutdown or end of stream."""
     selector = selectors.DefaultSelector()
     selector.register(left, selectors.EVENT_READ, right)
     selector.register(right, selectors.EVENT_READ, left)
@@ -91,6 +92,7 @@ def relay(left, right, stopped):
 
 
 class RelayServer:
+    """Own the listener and worker threads for a local session relay."""
     def __init__(self, listener, connect_upstream, ports=None):
         self.listener = listener
         self.connect_upstream = connect_upstream
@@ -100,12 +102,14 @@ class RelayServer:
         self.lock = threading.Lock()
 
     def start(self):
+        """Start listening and launch the accept loop."""
         self.listener.listen(32)
         self.listener.settimeout(0.5)
         self.thread = threading.Thread(target=self.serve, daemon=True)
         self.thread.start()
 
     def serve(self):
+        """Accept client sockets while the relay is running."""
         while not self.stopped.is_set():
             try:
                 client, _ = self.listener.accept()
@@ -116,6 +120,7 @@ class RelayServer:
             threading.Thread(target=self.handle, args=(client,), daemon=True).start()
 
     def handle(self, client):
+        """Process a client connection and release its sockets on exit."""
         upstream = None
         try:
             client.settimeout(30)
@@ -148,6 +153,7 @@ class RelayServer:
                 upstream.close()
 
     def close(self):
+        """Signal shutdown, close the listener and join relay threads."""
         self.stopped.set()
         self.listener.close()
         self.thread.join(timeout=2)

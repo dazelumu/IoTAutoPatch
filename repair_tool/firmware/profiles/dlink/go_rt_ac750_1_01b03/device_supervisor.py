@@ -223,6 +223,7 @@ class GoRtAc750Supervisor:
                         PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
 
     def event(self, name: str, **details) -> None:
+        """Append a timestamped event to the session report."""
         record = {"event": name, "time": time.time(), **details}
         with self.report_lock:
             self.report["events"].append(record)
@@ -231,6 +232,7 @@ class GoRtAc750Supervisor:
         print(name + ": " + json.dumps(details), flush=True)
 
     def public_target(self) -> dict | None:
+        """Return the externally visible target identity when it is available."""
         program = self.root / TARGET_REL
         try:
             digest = sha(program)
@@ -392,6 +394,7 @@ class GoRtAc750Supervisor:
             return response_from_cgi(output), process.returncode
 
     def replace(self, source: Path) -> None:
+        """Replace the managed target from the supplied source file."""
         source = Path(source)
         data = source.read_bytes()
         try:
@@ -420,6 +423,7 @@ class GoRtAc750Supervisor:
                        launch_sequence=self.launch_sequence)
 
     def authorize_mutation(self, transaction: str | None):
+        """Check transaction ownership before changing session state."""
         import fcntl
 
         lock = self.out / "repair.lock"
@@ -486,6 +490,7 @@ class GoRtAc750Supervisor:
         self.event("runtime_services_ready", xmldb_pid=process.pid)
 
     def start(self) -> None:
+        """Initialize the session and publish its readiness state."""
         subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
         self._start_runtime_services()
         supervisor = self
@@ -535,6 +540,7 @@ class GoRtAc750Supervisor:
                    transport_protocol="framed-v1")
 
     def serve(self) -> None:
+        """Handle control requests until the session shuts down."""
         self.start()
         path = self.out / "admin.sock"
         remove_socket_path(path)
@@ -597,6 +603,7 @@ class GoRtAc750Supervisor:
                 pass
 
     def close(self) -> None:
+        """Release the supervisor’s session resources."""
         if getattr(self, "_closed", False):
             return
         self._closed = True
@@ -631,6 +638,7 @@ class GoRtAc750Supervisor:
 
 
 def main() -> None:
+    """Run the supervisor from its command-line configuration."""
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)

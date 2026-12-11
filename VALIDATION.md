@@ -1,4 +1,47 @@
-# 0.3.3 验证状态
+# 验证状态账本
+
+## 2026-12-11 0.3.4 全包重构、补丁正确性验证强化与 11/11 实测验收
+
+日期：2026-12-11（Asia/Shanghai）
+
+### 本阶段完成项
+
+1. **全包系统性架构重构与自动化门禁**：
+   - 完成 `repair_tool` 99 文件（56,595 行）解耦治理：`firmware/loop.py` 由 16,173 行降为 1,849 行（`-88.6%`），全包零文件超 2,000 行；Tarjan SCC 运行时循环依赖 `0` 处；跨模块私有导入 `0` 处；下层反向依赖 `0` 处；未文档化公开定义 `0` 项；
+   - 清理 `profiles/registry.py` 死类 `_AutoProfileView`，将 `authorization`、`equivalence_cases`、`localization_helpers` 纳入反向依赖检查白名单，同步 `requirements.txt` 与构建配方注释，清理临时工作区文件与非规范残余，并完成文档全套重写对齐。
+2. **多维补丁正确性验证体系强化（`equivalence_cases.py`、`equivalence.py`、`verify.py`）**：
+   - 自动提取并开启纯 URI `path_segment`（`PATH`）及超长 XML 元素名（`xml_tag_name`，豁免必然崩溃基线的 `normal:omitted`）等价性测试，零攻击用例跳过率由 `2/11` 降至 `0/11`；
+   - 基于 `command_injection_marker` 与 shell 元字符密度的 `_shell_injection_score()` 修复 `wps_pin`、`UID` 字段错选，新增 4 类命令注入绕过变体、反过杀良性对照（`normal:benign_symbols` / `normal:control_value`）、`effect.max_offset`/经验长度容量回填、共现未补全参数旁路探测（`_probe_co_occurring_fields`）、多步 `step_statuses` 与 `normal_oracle_quality`/`coverage_tier` 分级；
+   - `verify_candidate` 新增 `verify_patch_invariants`（ELF 头、字节变更、植入边界）与 3 轮无重启 `run_stability_check`。
+3. **关键 ABI 缺陷修复**：
+   - 强化 `PATH` 等价验证在 Case `#6`（DAP-1620 `mod_graph_auth.so` `ET_DYN`）暴露 `_wrapper_source()` 遗漏对 12 字节 PIC `split_t9_jalr`（`return_skip > 0`）延迟槽指令进行重放的真实缺陷；修复 `repair_tool/firmware/implant.py` 后完整重跑 `repair run` 与 `repair verify`，全项通过。
+
+### 11/11 案例实测强化验证结果（WSL 固定安装目录）
+
+全部 11 个固件/CVE 闭环在 0.3.4 强化验证逻辑下通过独立 `repair verify`（`11/11 verified`，`6/11 full`，`5/11 partial` 仅欠静态 `argument_flow_empty` 兄弟迁移线索，**0 例零攻击跳过**，11/11 结构不变量与连续稳定性全绿）：
+
+| # | CVE | 固件与目标 | run ID / verify ID | 候选 SHA256 (前12位) | 等价状态 (`tier` / 载体:`field`) | 攻击 / 覆盖 / 变异 | 共现探测 / 不变量 / 连续稳定性 (`n=3`) |
+|---|---|---|---|---|---|---|---|
+| 1 | CVE-2025-6291 | DIR-825 B 2.03 (`sbin/httpd`) | `20261211-035645-aa661690` / `20261211-130326-826008bf` | `4e675fa4841c` | `passed` (`full` / `path_segment:PATH`) | 11 / 16 / 4 (`True`) | `0` / `True` / `True` (`15.16s`) |
+| 2 | CVE-2024-57595 | DIR-825 B 2.03 (`sbin/httpd`) | `20261210-223209-74323ce5` / `20261211-130326-f8c14918` | `20d615c0df7f` | `skipped_incomplete_evidence` (`partial` / `form_dict:wps_pin`) | 23 / 28 / 5 (`True`) | `2` / `True` / `True` (`45.69s`) |
+| 3 | CVE-2025-10666 | DIR-825 B1 2.09EU (`sbin/httpd`) | `20261211-023731-32df8362` / `20261211-130326-d51fbc19` | `46ff9404156c` | `skipped_incomplete_evidence` (`partial` / `form_dict:countdown_time`) | 12 / 17 / 1 (`True`) | `2` / `True` / `True` (`45.96s`) |
+| 4 | CVE-2024-27683 | GO-RT-AC750 (`htdocs/cgibin`) | `20261211-015209-98503bfb` / `20261211-130326-d1ca42ac` | `084ed813e8e3` | `passed` (`full` / `soap_action:SOAPAction`) | 13 / 18 / 1 (`True`) | `0` / `True` / `True` (`36.12s`) |
+| 5 | CVE-2025-2621 | DAP-1620 (`sbin/lighttpd`) | `20261211-001914-d78f18f8` / `20261211-131509-a3db40ee` | `74e29a79b03c` | `passed` (`full` / `query:uid`) | 15 / 21 / 3 (`True`) | `0` / `True` / `True` (`10.01s`) |
+| 6 | CVE-2025-2620 | DAP-1620 (`lib/mod_graph_auth.so`) | `20261211-142457-59175b21` / `20261211-144913-4e4e19ce` | `5d80f0927cd3` | `passed` (`full` / `path_segment:PATH`) | 11 / 16 / 3 (`True`) | `0` / `True` / `True` (`10.17s`) |
+| 7 | CVE-2019-10999 | DCS-5020L (`bin/alphapd`) | `20261211-025135-b9f17ea8` / `20261211-132345-21e2ea48` | `68235e061e5f` | `skipped_incomplete_evidence` (`partial` / `query:WEPEncryption`) | 14 / 19 / 3 (`True`) | `0` / `True` / `True` (`10.10s`) |
+| 8 | CVE-2024-44589 | DCS-960L (`hnap_service` Action) | `20261211-015209-2fa2422f` / `20261211-132359-2ee4877b` | `70e69e7704ec` | `skipped_incomplete_evidence` (`partial` / `xml:Action`) | 14 / 19 / 3 (`True`) | `2` / `True` / `True` (`35.19s`) |
+| 9 | CVE-2024-48168 | DCS-960L (`hnap_service` soap:Body) | `20261211-015209-33378917` / `20261211-145636-fef91874` | `4ac2beb4bad4` | `passed` (`full` / `xml_tag_name:A*1600`) | 6 / 10 / 1 (`True`) | `0` / `True` / `True` (`35.09s`) |
+| 10 | CVE-2018-6530 | DIR-865L (`htdocs/cgibin`) | `20261211-030420-9457f1ea` / `20261211-133017-9730a23e` | `48c11c00bd63` | `passed` (`full` / `query:service`) | 24 / 29 / 10 (`True`) | `0` / `True` / `True` (`35.07s`) |
+| 11 | CVE-2026-13545 | DCS-935L (`setconf.cgi` UID) | `20261210-230052-4a681d15` / `20261211-133017-f9f17b74` | `8864cd24001e` | `skipped_incomplete_evidence` (`partial` / `form_dict:UID`) | 23 / 28 / 10 (`True`) | `2` / `True` / `True` (`10.02s`) |
+
+### WSL 部署环境全量回归与收口验证
+
+- **WSL 全量回归**（Ubuntu-24.04 固定安装目录 `.venv/bin/python -m pytest -q`，代码修改定型后执行）：`1532 passed, 3 skipped in 481.09s (0:08:01)`（0 失败；3 项条件跳过：`tests/test_firmware_arch.py:1940` 合成 ELF 汇编码语法、`tests/test_firmware_rehost.py:340` `unshare` 可用时的慢速替代分支、`tests/test_firmware_implant.py:1452` 合成链接环境）。
+- **静态审计与依赖校验**：`python -m pip check` 无依赖冲突；`python scripts/audit_package.py --write --check-docs --check-arch` 全部 0 违例通过。
+
+---
+
+# 0.3.3 验证状态（历史记录）
 
 日期：2026-11-28（Asia/Shanghai）
 

@@ -5,7 +5,7 @@ import json
 import re
 from pathlib import Path
 
-from .config import RepairError
+from .errors import RepairError
 
 PLACEHOLDERS = {
     "project": "current mutable project directory",
@@ -102,12 +102,14 @@ def analysis_contract_decision(data: dict) -> tuple[str | None, str | None]:
 
 
 def allowed_placeholders(kind: str) -> tuple[str, ...]:
+    """List the placeholder names available for the current command contract."""
     return tuple(k for k in PLACEHOLDERS if k not in {"suite", "adapter"} or
                  k == {"adapter": "adapter", "test": "suite"}.get(kind))
 
 
 def runtime_env(kind: str, project: Path, poc: Path, helper: Path, *, args=(),
                 work: Path | None = None, result: Path | None = None, artifacts=()) -> dict:
+    """Describe the runtime environment exposed by the contract."""
     values = {"REPAIR_PROJECT": str(project), "REPAIR_POC": str(poc),
               "REPAIR_POC_DIR": str(poc.parent), "REPAIR_POC_ARGS": json.dumps(list(args)),
               "REPAIR_BUILD_DIR": str(project / ".repair-build" if (project / "CMakeLists.txt").is_file() else project),
@@ -124,6 +126,7 @@ def runtime_env(kind: str, project: Path, poc: Path, helper: Path, *, args=(),
 
 
 def contract_text(kind: str) -> str:
+    """Format the shared execution contract for a model request."""
     names = allowed_placeholders(kind)
     env = {**RUNTIME, **STAGE_RUNTIME[kind]}
     return ("\nRuntime contract: cwd is REPAIR_PROJECT. Placeholders are expanded ONLY in command argv; "
@@ -139,6 +142,7 @@ def contract_text(kind: str) -> str:
 
 
 def test_contract(allow_independent: bool = True) -> str:
+    """Return the generated-test contract for the active case."""
     return ("Test IDs must fully match " + TEST_ID.pattern + "; positive integer expected_cases, nonempty basis. " +
             "; ".join(kind + " requires baseline=" + baseline for kind, baseline in TEST_KINDS.items() if baseline) +
             (". Independent entries have one baseline each; the base set needs separate pass and asan entries."
@@ -146,6 +150,7 @@ def test_contract(allow_independent: bool = True) -> str:
 
 
 def patch_contract(max_lines: int) -> str:
+    """Return the edit constraints supplied to the model."""
     return (f"Exact unified diff against original baseline; at most {max_lines} added+deleted lines. "
             "Headers must be --- a/path and +++ b/path. Old start lines and all old/context text must "
             "match the baseline exactly; no fuzzy search. The controller derives old/new counts and "
@@ -158,6 +163,7 @@ def patch_contract(max_lines: int) -> str:
 
 
 def validate_placeholder_names(command: list[str], error_status: str) -> None:
+    """Raise RepairError for command placeholders outside the supported set."""
     for index, arg in enumerate(command):
         # Inline code has native braces. It is not a sequence of path operands.
         if index and command[index - 1] in {"-c", "-e"}:

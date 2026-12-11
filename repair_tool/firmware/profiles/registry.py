@@ -10,12 +10,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from ...config import RepairError
-from .auto_profile import load_auto_profile
+from ...errors import RepairError
+from .auto_profile_schema import load_auto_profile
 
 
 @dataclass(frozen=True)
 class DeviceProfile:
+    """Describe a registered device profile, target and supported request protocols."""
     name: str
     aliases: tuple[str, ...]
     runtime: str
@@ -34,12 +35,8 @@ class DeviceProfile:
     supervisor_config: dict | None = None
 
     def supported_protocols(self) -> tuple[str, ...]:
+        """Return the primary and additional protocols once each in declaration order."""
         return tuple(dict.fromkeys((self.protocol, *self.protocols)))
-
-
-@dataclass(frozen=True)
-class _AutoProfileView(DeviceProfile):
-    pass
 
 
 DIR825_B_2_03 = DeviceProfile(
@@ -79,6 +76,7 @@ _BY_ALIAS = {
 
 
 def profile_names() -> tuple[str, ...]:
+    """Return canonical names of the installed profiles."""
     return tuple(profile.name for profile in _PROFILES)
 
 

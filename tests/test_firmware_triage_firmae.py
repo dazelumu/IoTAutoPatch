@@ -472,3 +472,18 @@ def test_output_limit_preserves_partial_output_without_import(
     assert (output / "raw" / "stdout.bin").read_bytes().endswith(b"x" * 32)
     assert not (output / "raw" / "firmae-report-v1.json").exists()
     assert not (output / "diagnostics-ledger.json").exists()
+
+
+def test_output_limit_keeps_short_stream_length(tmp_path, monkeypatch):
+    import sys
+    from repair_tool.firmware.triage_adapters import _process
+
+    monkeypatch.setattr(_process, "MAX_CAPTURE_BYTES", 32)
+    adapter = firmae_adapter.FirmAEAdapter(None, tmp_path, 10)
+    result = adapter._execute_process(
+        [sys.executable, "-c", "import sys; print('x'*64); sys.stderr.write('short')"],
+        cwd=tmp_path, raw_dir=tmp_path)
+    assert result["output_limited"]
+    assert result["stderr"] == b"short"
+    assert (tmp_path / "stderr.bin").read_bytes() == b"short"
+    assert len(result["stdout"]) == 32

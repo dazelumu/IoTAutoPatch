@@ -1,5 +1,6 @@
 """Stable architecture identifiers shared without pulling ELF dependencies."""
 
+ARCHITECTURE_CAPABILITY_SCHEMA = "architecture-capability-v1"
 MIPS32BE = "mips32be"
 MIPS32LE = "mips32le"
 MIPS32BE_E_FLAGS_ABI_MASK = 0x0000F000

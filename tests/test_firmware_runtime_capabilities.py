@@ -187,3 +187,26 @@ def test_validate_rejects_changed_capability_report() -> None:
     changed = {**report, "runtime": "greenhouse-copy"}
     with pytest.raises(RepairError, match="Unsupported firmware runtime"):
         validate_capability_report(changed)
+
+
+def test_capability_validation_preserves_domains_and_json_types() -> None:
+    from repair_tool.arch import registry
+    from repair_tool.firmware import protocol, runtime
+
+    domains = (
+        (registry, registry.capability_report("mips32le")),
+        (protocol, protocol.capability_report(HTTP_ASCII_GET_HEAD_PORT80)),
+        (runtime, runtime.capability_report("firmae")),
+    )
+    for domain, report in domains:
+        assert domain.validate_capability_report(report) is report
+        for other, _ in domains:
+            if other is not domain:
+                with pytest.raises(RepairError, match="Expected"):
+                    other.validate_capability_report(report)
+    domains[0][1]["repair"]["redirect_encoder"] = 1
+    domains[1][1]["body"] = 0
+    domains[2][1]["capabilities"]["authoritative_verification"] = 0
+    for domain, report in domains:
+        with pytest.raises(RepairError, match="capability mismatch"):
+            domain.validate_capability_report(report)

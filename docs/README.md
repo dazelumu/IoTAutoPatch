@@ -1,45 +1,42 @@
 # 文档索引
 
-本项目的文档分为四类：入门与操作、架构与证据、能力与路线、社区流程。读文档时以当前版本的能力边界为准，不要用历史成功 run 推断新固件支持。
+阅读文档时，系统能力请以当前版本实际注册的后端及 [已验证固件清单](SUPPORTED_FIRMWARE.md) 为准，不将历史单样本结果推广为通用设备支持。
 
 ## 推荐阅读顺序
 
-1. [项目 README](../README.md)：定位、安装、最小工作流和当前能力；
-2. [操作手册](OPERATIONS.md)：配置、路线 A、结果解释、更新和故障处理；
-3. [架构说明](ARCHITECTURE.md)：控制器如何约束执行、证据、模型和验证；
-4. [自动设备接入设计](AUTO_PROFILE_ONBOARDING.md)：新固件如何自动推断、验证和生成设备 profile；
-5. [已验证固件清单](SUPPORTED_FIRMWARE.md)：真实闭环证据的唯一入口；
-6. [路线图](ROADMAP.md)：通用化计划、阶段边界和完成标准；
-7. [修复规划设计](REPAIR_PLANNING.md)：多阶段字符串传播漏洞的策略搜索、Repair IR 和性质探测；
-8. [数据集测试清单](DATASET_TEST_PLAN.md)：60 固件参考数据集的 confirmed CVE 与我们的测试状态；
-9. [案例规范](../cases/README.md)：实验结束后如何归档可分享证据。
+1. [项目 README](../README.md)：项目定位、Ubuntu 快速开始、能力边界与常用命令
+2. [操作手册](OPERATIONS.md)：环境依赖、配置模板、固件接入、结果判读、原路径升级与排障
+3. [技术设计](DESIGN.md)：端到端机制、只读调查与数据流、编译植入与多维补丁正确性验证设计
+4. [架构说明](ARCHITECTURE.md)：控制器分层模型、能力注册表、安全边界与扩展门禁
+5. [模块说明与接口](MODULES.md)：包内分层地图、公共接口、静态架构门禁与 CLI 退出码表
+6. [自动设备接入设计](AUTO_PROFILE_ONBOARDING.md)：BootPlan、Boot Trial 与 `auto-device-profile-v1` 状态机
+7. [修复规划设计](REPAIR_PLANNING.md)：Source–Copy–Sink–Capacity 图、Repair IR、性质探针与事务授权
+8. [已验证固件清单](SUPPORTED_FIRMWARE.md)：真实闭环组合、0.3.4 强化验证矩阵与未验证边界
+9. [案例规范](../cases/README.md)：案例卡、PoC 与脱敏摘要归档规范
 
-## 文档职责
+## 文档职责划分
 
-| 文件 | 读者 | 维护规则 |
+| 文档 | 面向读者 | 维护约定 |
 |---|---|---|
-| `../README.md` | 新用户和维护者 | 只保留入口、快速开始、能力摘要和文档导航 |
-| `OPERATIONS.md` | 操作者 | 必须给出可复制命令、配置语义和安全提示 |
-| `ARCHITECTURE.md` | 开发者 | 说明模块边界、信任模型、数据流和扩展点 |
-| `AUTO_PROFILE_ONBOARDING.md` | 运行时和 profile 开发者 | 定义新固件自动接入的状态机、验证门禁和数据化 profile 契约 |
-| `SUPPORTED_FIRMWARE.md` | 所有读者 | 只登记真实闭环组合；新增行必须满足入库标准 |
-| `ROADMAP.md` | 维护者和合作方 | 区分已实现、已验证、规划和未验证 |
-| `REPAIR_PLANNING.md` | 修复算法开发者 | 定义修复规划图、Repair IR、property probe 和策略树边界 |
-| `DATASET_TEST_PLAN.md` | 维护者和实验执行者 | 只收录参考数据集 confirmed CVE，跟踪我们真实修复状态并给出下一目标推荐 |
-| `workpackages/REPAIR_PLANNING_PHASES.md` | 实施者 | 分阶段任务、交付物、验收和真实模型入口条件 |
-| `../cases/README.md` | 实验执行者 | 定义案例卡、PoC、补丁和脱敏结果的归档契约 |
-| `CONTRIBUTING.md` | 贡献者 | 开发环境、测试策略、证据语言和 PR 检查单 |
-| `SECURITY.md` | 所有用户和漏洞报告者 | 说明隔离边界、数据外发和报告流程 |
-| `CHANGELOG.md` | 发布维护者 | 只保留面向使用者的版本变化 |
-| `releases/<version>.md` | 发布复核者 | 记录版本范围、变更、检查和明确非目标 |
-| `../VALIDATION.md` | 审计者 | 历史验证账本；保留旧证据和执行环境，不重写结论 |
+| `../README.md` | 新用户与操作者 | 保留项目入口、快速安装、真实能力摘要与导航 |
+| `OPERATIONS.md` | 操作者 | 维护可复制命令、已校验 YAML 示例、升级流程与故障排查 |
+| `DESIGN.md` | 核心开发者 | 阐述重托管、数据流恢复、二进制植入与等价类验证设计机制 |
+| `ARCHITECTURE.md` | 核心开发者 | 维护控制流阶段、分层边界、证据身份与新能力准入规范 |
+| `MODULES.md` | 维护者 | 维护模块职责索引、架构门禁规则与受测 CLI 退出码表 |
+| `AUTO_PROFILE_ONBOARDING.md` | 运行时/profile 开发者 | 定义 BootPlan 推断、Boot Trial 与纯数据 auto profile 契约 |
+| `REPAIR_PLANNING.md` | 修复规划开发者 | 定义 Repair Graph、Repair IR、性质探针与源边界/多点事务规划 |
+| `SUPPORTED_FIRMWARE.md` | 所有读者 | 仅记录通过完整闭环与独立 `repair verify` 的固件/CVE 组合 |
+| `DATASET_TEST_PLAN.md` | 研究与评测人员 | 跟踪 60 固件参考数据集测试进度与阻塞分类 |
+| `ROADMAP.md` | 维护者与合作方 | 严格区分已验证能力、已实现基础与远期规划目标 |
+| `../cases/README.md` | 实验归档者 | 规范可分享案例卡目录结构与二进制/隐私排除边界 |
+| `audit/iteration-debt.md` | 架构审查者 | 基于 `audit_package.py` 记录重构验收指标与剩余架构权衡 |
+| `CONTRIBUTING.md` | 贡献者 | 明确 Linux 开发环境、定向测试与提交前门禁检查 |
+| `SECURITY.md` | 用户与安全审计 | 说明沙箱边界、模型外发风险控制与安全不变量 |
+| `CHANGELOG.md` / `releases/*.md` | 发布复核者 | 记录版本变更与发布验收结论；历史发布文件保持只读 |
+| `../VALIDATION.md` | 审计者 | 实测验收账本；新结论只前置或追加，不篡改历史记录 |
 
-## 写作规则
+## 编写规则
 
-- 面向团队仓库写作，不写个人电脑路径、用户名、密钥或私有会话数据；
-- 区分“已实现”“定向测试通过”“真实模型闭环”“独立 verify”和“未验证”；
-- 命令使用 `<case.yaml>`、`/path/to/...`、`$CASE_WORK` 等可替换占位符；
-- 配置示例必须可被当前 schema 接受；
-- 成功声明必须绑定固件 SHA、目标 SHA、run ID、候选 SHA 和验证结果；
-- 新固件没有进入支持矩阵前，不能在 README 中写成已支持；
-- 版本发布后不改写历史结论；发现文档错误时新增勘误或新版本记录。
+- 不写入本机绝对路径、用户名、API key、Cookie 或未脱敏模型原始响应；命令示例统一使用 `/path/to/...`、`<case.yaml>` 占位符。
+- 严格区分"单元测试"、"定向集成测试"、"真实模型闭环"与"独立 `repair verify`"。
+- 所有成功声明必须绑定固件/目标/候选 SHA256 与 run ID，避免使用模糊的完成断言替代具体证据。

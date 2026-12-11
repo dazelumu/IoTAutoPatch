@@ -335,8 +335,9 @@ def test_rehost_cli_reports_adaptation_required(
     assert report["failures"] == failures
 
 
-def test_rehost_cli_persists_doctor_exception(
-        tmp_path, monkeypatch, capsys) -> None:
+@pytest.mark.parametrize("error_type", [OSError, RuntimeError])
+def test_rehost_cli_doctor_exception_boundary(
+        tmp_path, monkeypatch, capsys, error_type) -> None:
     from repair_tool.firmware import triage
 
     monkeypatch.setenv("REPAIR_GLOBAL_CONFIG", "")
@@ -356,16 +357,21 @@ def test_rehost_cli_persists_doctor_exception(
         })
     monkeypatch.setattr(
         "repair_tool.firmware.case.firmware_doctor",
-        lambda cfg: (_ for _ in ()).throw(RuntimeError("doctor crashed")))
+        lambda cfg: (_ for _ in ()).throw(error_type("doctor crashed")))
 
-    assert main([
+    args = [
         "rehost", "--config", str(tmp_path / "intake.yaml"),
         "--firmware", str(firmware),
         "--output-root", str(tmp_path / "generated-case"),
-    ]) == 2
+    ]
+    if error_type is RuntimeError:
+        with pytest.raises(RuntimeError, match="doctor crashed"):
+            main(args)
+        return
+    assert main(args) == 2
     report = json.loads(capsys.readouterr().out)
     assert report["status"] == "doctor_not_ready"
-    assert report["doctor"]["error"] == "RuntimeError: doctor crashed"
+    assert report["doctor"]["error"] == "OSError: doctor crashed"
     artifact = tmp_path / "generated-case" / "auto-rehost-workflow.json"
     assert json.loads(artifact.read_text(encoding="utf-8")) == report
 

@@ -7,22 +7,24 @@ generated firmware case; it never executes content from the firmware image.
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 import os
 import re
 import shutil
 import stat
 import subprocess
+from contextlib import ExitStack
+from tempfile import mkdtemp
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 import yaml
 
+from ..paths import contains_or_equals
 from ..arch.registry import architecture_names
 from ..config import RepairError, case_triage_overrides, load_config
-from ..storage import save_json
-from .case import _architecture_facts
+from ..storage import save_json, sha as _sha256
+from .case import architecture_facts
 from .diagnostics_intake import FIRMAE_REPORT_SCHEMA, GREENHOUSE_REPORT_SCHEMA, \
     FIRMWELL_REPORT_SCHEMA, SHRS_REPORT_SCHEMA
 from .profiles.registry import resolve_profile
@@ -67,10 +69,6 @@ _REHOST_RUNTIME_FILE_NAMES = {
 }
 
 
-def _contains_or_equals(left: Path, right: Path) -> bool:
-    return left == right or left in right.parents or right in left.parents
-
-
 def _read_json(path: Path, label: str) -> dict:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
@@ -80,14 +78,6 @@ def _read_json(path: Path, label: str) -> dict:
     if not isinstance(value, dict):
         raise RepairError("preparation_failed", f"{label} must be a JSON object")
     return value
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def _safe_archive_path(value: Any, *, allow_empty: bool = False) -> str:
@@ -359,7 +349,7 @@ def _validate_target(root: Path, target: str) -> tuple[str, dict]:
     if path.is_symlink() or not path.is_file():
         raise RepairError("preparation_failed",
                           "Materialized target must be a regular file")
-    facts = _architecture_facts(path)
+    facts = architecture_facts(path)
     candidate = facts.get("candidate")
     if candidate not in architecture_names():
         reason = facts.get("reason") or "target is not registered MIPS32 o32"
@@ -370,11 +360,18 @@ def _validate_target(root: Path, target: str) -> tuple[str, dict]:
 
 def materialize_rootfs(image: Path, file_list: Path, target: str | None,
                        output_root: Path) -> tuple[Path, dict]:
-    output_root.mkdir(parents=True, exist_ok=False)
-    stage = output_root.parent / f".{output_root.name}.stage-{os.getpid()}"
-    if stage.exists():
-        raise RepairError("preparation_failed", "Rootfs staging directory already exists")
-    try:
+    """Validate the archive and extract it into a newly owned directory.
+
+    Returns:
+        The materialized path and its inventory.
+
+    Raises:
+        RepairError: Archive entries or the requested target fail validation."""
+    with ExitStack() as cleanup:
+        output_root.mkdir(parents=True, exist_ok=False)
+        cleanup.callback(shutil.rmtree, output_root, ignore_errors=True)
+        stage = Path(mkdtemp(prefix=f".{output_root.name}.stage-", dir=output_root.parent))
+        cleanup.callback(shutil.rmtree, stage, ignore_errors=True)
         listing_text = _run_seven_zip(
             ["l", "-ba", "-slt", str(image)], timeout=120)
         records = parse_seven_zip_listing(listing_text)
@@ -390,7 +387,6 @@ def materialize_rootfs(image: Path, file_list: Path, target: str | None,
             if target_path not in file_paths:
                 raise RepairError("preparation_failed",
                                   "FirmAE fileList does not contain the configured target")
-        stage.mkdir(mode=0o700)
         symlink_count = sum(1 for item in records.values()
                             if "symbolic_link" in item)
         _run_seven_zip_extract(image, stage, symlink_count)
@@ -403,18 +399,14 @@ def materialize_rootfs(image: Path, file_list: Path, target: str | None,
         target_sha256, _ = (_validate_target(stage, target_path)
                             if target_path is not None else ("", {}))
         os.replace(stage, output_root)
-        return output_root, {
+        result = {
             **facts,
             "archive_logical_bytes": archive_bytes,
             "target_sha256": target_sha256,
             "normalized_absolute_symlinks": normalized_symlinks,
         }
-    except Exception:
-        if stage.exists():
-            shutil.rmtree(stage, ignore_errors=True)
-        if output_root.exists() and output_root.is_dir():
-            shutil.rmtree(output_root, ignore_errors=True)
-        raise
+        cleanup.pop_all()
+        return output_root, result
 
 
 def _validate_triage_run(cfg: dict, triage_run: Path) -> tuple[dict, dict, Path, Path]:
@@ -570,6 +562,10 @@ def _write_generated_case(cfg: dict, output_root: Path, rootfs: Path,
 
 def _prepare_output_root(value: Path | str, protected: tuple[Path, ...]) -> Path:
     output_root = Path(value).resolve()
+    for path in protected:
+        if contains_or_equals(output_root, path):
+            raise RepairError("preparation_failed",
+                              "Intake output root must not contain triage/work inputs")
     if output_root.exists():
         if not output_root.is_dir():
             raise RepairError("preparation_failed",
@@ -579,10 +575,6 @@ def _prepare_output_root(value: Path | str, protected: tuple[Path, ...]) -> Path
                               f"Intake output root must be empty: {output_root}")
     else:
         output_root.mkdir(parents=True)
-    for path in protected:
-        if _contains_or_equals(output_root, path):
-            raise RepairError("preparation_failed",
-                              "Intake output root must not contain triage/work inputs")
     return output_root
 
 
@@ -778,7 +770,7 @@ def run_firmae_intake(cfg: dict, triage_run: Path | str,
     work_root = Path(cfg["triage"]["firmae"]["work_root"]).resolve()
     output_root = _prepare_output_root(
         output_root, (triage_run, work_root, artifact_root))
-    try:
+    with ExitStack() as cleanup:
         work = output_root / "work"
         work.mkdir()
         auto_onboarding = cfg["firmware"]["adapter"] == "auto"
@@ -786,6 +778,7 @@ def run_firmae_intake(cfg: dict, triage_run: Path | str,
         rootfs, materialized = materialize_rootfs(
             image, artifact_root / "fileList", configured_target,
             work / "rootfs-firmae")
+        cleanup.callback(shutil.rmtree, rootfs, ignore_errors=True)
         if auto_onboarding:
             boot_plan = infer_boot_plan(
                 rootfs, _boot_target_hints(cfg), _boot_declared_protocols(cfg))
@@ -876,14 +869,8 @@ def run_firmae_intake(cfg: dict, triage_run: Path | str,
             "execution_policy": "no image scripts executed",
         }
         save_json(work / "intake-manifest.json", result)
+        cleanup.pop_all()
         return result
-    except Exception:
-        # Keep the new output root inspectable, but remove incomplete managed
-        # subtrees so reruns cannot mistake them for a complete case.
-        rootfs_candidate = output_root / "work" / "rootfs-firmae"
-        if rootfs_candidate.exists():
-            shutil.rmtree(rootfs_candidate, ignore_errors=True)
-        raise
 
 
 def _validate_rehost_run(cfg: dict, triage_run: Path) -> tuple[dict, dict, Path, Path]:
@@ -1011,18 +998,16 @@ def _normalize_export_symlinks(root: Path) -> list[dict]:
 
 def _materialize_rehost_rootfs(source_root: Path, export_root: Path,
                                target: str | None, output_root: Path) -> tuple[Path, dict]:
-    source_root = source_root.resolve()
-    export_root = export_root.resolve()
     if not source_root.is_dir() or source_root.is_symlink() or \
-            export_root not in source_root.parents:
+            export_root.resolve() not in source_root.resolve().parents:
         raise RepairError("preparation_failed",
                           "Rehost rootfs must be a real directory below its export")
-    stage = output_root.parent / f".{output_root.name}.stage-{os.getpid()}"
-    if stage.exists():
-        raise RepairError("preparation_failed",
-                          "Rehost rootfs staging directory already exists")
-    try:
-        shutil.copytree(source_root, stage, symlinks=True)
+    with ExitStack() as cleanup:
+        output_root.mkdir(parents=True, exist_ok=False)
+        cleanup.callback(shutil.rmtree, output_root, ignore_errors=True)
+        stage = Path(mkdtemp(prefix=f".{output_root.name}.stage-", dir=output_root.parent))
+        cleanup.callback(shutil.rmtree, stage, ignore_errors=True)
+        shutil.copytree(source_root, stage, symlinks=True, dirs_exist_ok=True)
         normalized_symlinks = _normalize_export_symlinks(stage)
         facts = _scan_materialized(stage, enforce_hardlink_limit=False)
         target_sha256, elf = (
@@ -1030,18 +1015,14 @@ def _materialize_rehost_rootfs(source_root: Path, export_root: Path,
             if target is not None else ("", {})
         )
         os.replace(stage, output_root)
-        return output_root, {
+        result = {
             **facts,
             "target_sha256": target_sha256,
             "normalized_absolute_symlinks": normalized_symlinks,
             "rehost_runtime_paths": _rehost_runtime_paths(output_root),
         }
-    except Exception:
-        if stage.exists():
-            shutil.rmtree(stage, ignore_errors=True)
-        if output_root.exists() and output_root.is_dir():
-            shutil.rmtree(output_root, ignore_errors=True)
-        raise
+        cleanup.pop_all()
+        return output_root, result
 
 
 def run_rehost_intake(cfg: dict, triage_run: Path | str,
@@ -1067,7 +1048,7 @@ def run_rehost_intake(cfg: dict, triage_run: Path | str,
         work_root = Path(cfg["triage"][backend]["work_root"]).resolve()
     output_root = _prepare_output_root(
         output_root, (triage_run, work_root, export_root))
-    try:
+    with ExitStack() as cleanup:
         work = output_root / "work"
         work.mkdir()
         source_root = export_root / "firmware" / "minimal" / "fs"
@@ -1081,6 +1062,7 @@ def run_rehost_intake(cfg: dict, triage_run: Path | str,
         rootfs, materialized = _materialize_rehost_rootfs(
             source_root, export_root, target,
             work / f"rootfs-{backend}")
+        cleanup.callback(shutil.rmtree, rootfs, ignore_errors=True)
         if auto_onboarding:
             boot_plan = infer_boot_plan(
                 rootfs, _boot_target_hints(cfg), _boot_declared_protocols(cfg))
@@ -1172,12 +1154,8 @@ def run_rehost_intake(cfg: dict, triage_run: Path | str,
             "execution_policy": "rehost runtime files inventoried; no export scripts executed",
         }
         save_json(work / "intake-manifest.json", result)
+        cleanup.pop_all()
         return result
-    except Exception:
-        rootfs_candidate = output_root / "work" / f"rootfs-{backend}"
-        if rootfs_candidate.exists():
-            shutil.rmtree(rootfs_candidate, ignore_errors=True)
-        raise
 
 
 def run_intake(cfg: dict, triage_run: Path | str,

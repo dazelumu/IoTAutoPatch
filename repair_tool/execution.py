@@ -9,7 +9,8 @@ import subprocess
 import time
 from pathlib import Path
 
-from .config import model_secret, RepairError
+from .credentials import model_secret
+from .errors import RepairError
 from .contracts import PLACEHOLDERS, validate_placeholder_names
 from .elf import elf_evidence
 from .storage import is_binary, save_json, sha
@@ -20,6 +21,7 @@ FLAGS = "-fsanitize=address -g -fno-omit-frame-pointer"
 
 
 def content_excerpt(path: str, limit: int = 12000) -> str:
+    """Read a bounded prompt excerpt that preserves error lines and the tail of the log."""
     text = Path(path).read_text(encoding="utf-8", errors="replace")
     if len(text) <= limit:
         return text
@@ -32,6 +34,7 @@ def content_excerpt(path: str, limit: int = 12000) -> str:
 def expand(command: list[str], project: Path, poc: Path, tests: Path | None = None,
            suite: Path | None = None, *, adapter: Path | None = None,
            error_status: str = "preparation_failed") -> list[str]:
+    """Expand allowed placeholders in an argument vector against its case paths."""
     if (not isinstance(command, list) or not command or
             not all(isinstance(arg, str) for arg in command) or not command[0]):
         raise RepairError(error_status, "Expected a nonempty command argv array")
@@ -57,21 +60,24 @@ def expand(command: list[str], project: Path, poc: Path, tests: Path | None = No
     return [placeholders.sub(lambda match: mapping[match[0]], arg) for arg in command]
 
 
-def child_env(secret_name: str, extra: dict | None = None) -> dict:
+def child_env(secret_name: str, extra: dict | None = None, *, sanitizer: bool = True) -> dict:
+    """Build an allowlisted environment for a child process, omitting the credential variable."""
     allowed = {"PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR"}
     env = {key: value for key, value in os.environ.items() if key in allowed}
-    env.pop(secret_name, None)
-    env.update({"ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1:abort_on_error=0:symbolize=1",
-                "LC_ALL": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"})
-    symbolizer = shutil.which("llvm-symbolizer")
-    if symbolizer:
-        env["ASAN_SYMBOLIZER_PATH"] = symbolizer
+    env.update({"LC_ALL": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"})
+    if sanitizer:
+        env["ASAN_OPTIONS"] = "detect_leaks=0:halt_on_error=1:abort_on_error=0:symbolize=1"
+        symbolizer = shutil.which("llvm-symbolizer")
+        if symbolizer:
+            env["ASAN_SYMBOLIZER_PATH"] = symbolizer
     if extra:
         env.update(extra)
+    env.pop(secret_name, None)
     return env
 
 
 def group_rss_kb(pgid: int) -> int:
+    """Sum resident memory in KiB for the process group using Linux procfs."""
     total = 0
     for path in Path("/proc").iterdir():
         if not path.name.isdigit():
@@ -88,12 +94,38 @@ def group_rss_kb(pgid: int) -> int:
     return total
 
 
+def _redact_capture(path: Path, secret: bytes, limit: int) -> bytes:
+    """Bound a capture after masking every complete occurrence of the credential."""
+    result = bytearray()
+    pending = b""
+    with path.open("rb") as source:
+        while len(result) < limit:
+            chunk = source.read(64 * 1024)
+            data = pending + chunk
+            # Keep any suffix that could start a match in the next chunk.
+            end = max(0, len(data) - len(secret) + 1) if chunk and secret else len(data)
+            offset = 0
+            while secret and (match := data.find(secret, offset)) >= 0:
+                result.extend(data[offset:match])
+                result.extend(b"<redacted>")
+                offset = match + len(secret)
+            result.extend(data[offset:end])
+            pending = data[max(end, offset):]
+            if not chunk:
+                break
+    content = bytes(result[:limit])
+    path.write_bytes(content)
+    return content
+
+
 class Runner:
+    """Execute commands with resource limits and persist their audit records."""
     def __init__(self, cfg: dict):
         self.cfg = cfg
 
     def run(self, command: list[str], cwd: Path, log: Path, timeout: int,
             extra_env: dict | None = None, trace: bool = False) -> dict:
+        """Return the child result and publish its bounded log and optional trace."""
         if os.name != "posix" or not Path("/proc").exists():
             raise RepairError("preparation_failed", "Execution requires Ubuntu/Linux; Windows only supports offline tests")
         log.parent.mkdir(parents=True, exist_ok=True)
@@ -130,6 +162,8 @@ class Runner:
                     code = process.returncode
             except OSError as exc:
                 reason = f"launch_failed: {exc}"
+                if secret:
+                    reason = reason.replace(secret, "<redacted>")
                 output.write((reason + "\n").encode("utf-8", errors="replace"))
             finally:
                 if process is not None:
@@ -141,17 +175,14 @@ class Runner:
                     code = process.wait()
         if log.stat().st_size > limit:
             reason = reason or "output_limit"
-        with log.open("r+b") as handle:
-            handle.truncate(min(log.stat().st_size, limit))
-        content = log.read_text(encoding="utf-8", errors="replace")
-        if secret:
-            content = content.replace(secret, "<redacted>")
-            log.write_text(content, encoding="utf-8")
-        if trace and trace_path.exists() and trace_path.stat().st_size > limit:
-            with trace_path.open("r+b") as handle:
-                handle.truncate(limit)
-            reason = reason or "output_limit"
-        result = {"command": command, "cwd": str(cwd), "returncode": code,
+        key = secret.encode("utf-8")
+        content = _redact_capture(log, key, limit).decode("utf-8", errors="replace")
+        if trace and trace_path.exists():
+            if trace_path.stat().st_size > limit:
+                reason = reason or "output_limit"
+            _redact_capture(trace_path, key, limit)
+        recorded_command = [arg.replace(secret, "<redacted>") for arg in command] if secret else command
+        result = {"command": recorded_command, "cwd": str(cwd), "returncode": code,
                   "reason": reason, "seconds": round(time.monotonic() - started, 3),
                   "log": str(log), "sanitizer_error": bool(ASAN.search(content)),
                   "passed": code == 0 and reason is None and not ASAN.search(content),
@@ -161,6 +192,7 @@ class Runner:
 
 
 def build_plan(cfg: dict, project: Path, poc: Path) -> tuple[str, list[list[str]]]:
+    """Choose a supported build system and return its ordered argument vectors."""
     if cfg["build"]["command"]:
         return "custom", [expand(cfg["build"]["command"], project, poc)]
     jobs = str(cfg["build"]["jobs"])
@@ -182,6 +214,7 @@ def instrumented(path: Path) -> bool:
 
 
 def artifact_inventory(project: Path) -> dict:
+    """Record SHA-256 and structural metadata for recognized project binaries."""
     return {path.relative_to(project).as_posix(): {"sha256": sha(path), **elf_evidence(path)}
             for path in sorted(project.rglob("*"))
             if path.is_file() and not path.is_symlink() and is_binary(path)}
@@ -358,6 +391,7 @@ def artifact_summary(artifacts: dict, limit: int = 80) -> dict:
 
 
 def binding_summary(binding: dict) -> dict:
+    """Summarize target matches and failures while bounding the lists included in a report."""
     rejected = binding["foreign_asan_targets"] + binding["hash_mismatches"] + binding["unavailable_runtime_files"]
     return {"failure_categories": binding["failure_categories"],
             "matched_targets": binding["fresh_asan_targets"][:16],
@@ -367,6 +401,7 @@ def binding_summary(binding: dict) -> dict:
 
 def discover_project_tests(project: Path, kind: str, runner: Runner, cfg: dict, poc: Path,
                            logs: Path) -> list[dict]:
+    """Return runnable project test definitions or raise when discovery is ambiguous."""
     explicit = cfg["tests"]["project_command"]
     if explicit:
         return [{"id": "project", "command": expand(explicit, project, poc), "count": None}]

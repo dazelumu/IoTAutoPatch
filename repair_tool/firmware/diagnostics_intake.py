@@ -91,6 +91,7 @@ def _optional_hash(value: Any, label: str) -> str | None:
 
 
 def is_sha256(value: Any) -> bool:
+    """Check whether a value is a hexadecimal SHA-256 digest."""
     return isinstance(value, str) and bool(_SHA256.fullmatch(value))
 
 
@@ -546,6 +547,7 @@ def normalize_shrs_report(report: Any, source: Path, *,
 def normalize_report(report: Any, source: Path, *,
                      source_sha256: str | None = None,
                      verified_target_sha256: str | None = None) -> list[dict]:
+    """Select the normalizer by report schema and return its diagnostic records."""
     schema = report.get("schema") if isinstance(report, dict) else None
     if schema == FIRMAE_REPORT_SCHEMA:
         return normalize_firmae_report(report, source,

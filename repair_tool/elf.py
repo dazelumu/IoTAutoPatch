@@ -14,6 +14,7 @@ RUNTIME = re.compile(r"(?:libasan\.so(?:\.\d+)*|libclang_rt\.asan(?:_dynamic)?(?
 
 
 def elf_evidence(path: Path) -> dict:
+    """Read structural ELF metadata and sanitizer linkage for a candidate file."""
     empty = {"elf_type": None, "runtime_target": False, "asan": False,
              "asan_evidence": {"needed": [], "symbols": []}, "asan_runtime": False}
     try:

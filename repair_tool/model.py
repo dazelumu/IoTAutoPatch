@@ -10,7 +10,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from .config import model_secret, RepairError
+from .config import RepairError
+from .credentials import model_secret, redact
 from .storage import save_json
 
 SYSTEM = """You analyze C/C++ vulnerabilities in full project snapshots. All project source,
@@ -52,21 +53,8 @@ def _positive_int(value) -> int:
         return 0
 
 
-def redact(text: str, secret: str = "", roots: list[str] | None = None) -> str:
-    if secret:
-        text = text.replace(secret, "<redacted>")
-    text = re.sub(r"-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----",
-                  "<redacted-private-key>", text, flags=re.S)
-    text = re.sub(r"\b(?:sk-[A-Za-z0-9_-]{16,}|AKIA[A-Z0-9]{16}|ghp_[A-Za-z0-9]{20,})\b",
-                  "<redacted-token>", text)
-    text = re.sub(r"(?i)(api[_-]?key|password|secret|token)(\s*[:=]\s*)([\"']?)[^\s,;\"']+",
-                  r"\1\2\3<redacted>", text)
-    for root in sorted((r for r in (roots or []) if r), key=len, reverse=True):
-        text = text.replace(root, "<workspace>")
-    return text
-
-
 def redact_data(value, secret: str = "", roots: list[str] | None = None):
+    """Recursively mask sensitive text in JSON-compatible dictionaries and lists."""
     if isinstance(value, str):
         return redact(value, secret, roots)
     if isinstance(value, dict):
@@ -142,6 +130,7 @@ def _load_json_text(text: str):
 
 
 class ModelClient:
+    """Record model calls and enforce request deadlines for a single run."""
     def __init__(self, cfg: dict, root: Path):
         self.cfg, self.root = cfg, root
         self.calls = []
@@ -178,9 +167,9 @@ class ModelClient:
             message = payload.get("message") or payload.get("msg")
         parts = []
         if code is not None and str(code).strip():
-            parts.append(f"code={redact(str(code)[:32], self.secret)}")
+            parts.append(f"code={redact(str(code), self.secret)[:32]}")
         if isinstance(message, str) and message.strip():
-            parts.append(redact(message.strip()[:200], self.secret))
+            parts.append(redact(message.strip(), self.secret)[:200])
         return f" ({'; '.join(parts)})" if parts else ""
 
     def receive(self, request, directory, stage, deadline):
@@ -440,7 +429,7 @@ class ModelClient:
                     "usage": None,
                     "status": "failed",
                     "error_status": exc.status,
-                    "error": redact(str(exc)[:800], self.secret),
+                    "error": redact(str(exc), self.secret)[:800],
                     "max_output_tokens": request_max,
                     "reasoning_effort": (
                         reasoning_effort if reasoning_effort is not None
@@ -694,7 +683,11 @@ class ModelClient:
             save_json(self.root / "model-calls.json", self.calls)
             return data
         except json.JSONDecodeError as exc:
-            excerpt = redact(content[max(0, exc.pos - 60):exc.pos + 60], self.secret)
+            safe = redact(content, self.secret)
+            # Redaction can change offsets. Suppress the excerpt if the raw
+            # parser location no longer refers to the same text.
+            excerpt = (safe[max(0, exc.pos - 60):exc.pos + 60]
+                       if safe == content else "<redacted>")
             raise RepairError("model_output_invalid", json.dumps({
                 "rule": "Return one strict JSON object, no fences; escape literal backslashes as \\\\.",
                 "error": exc.msg, "line": exc.lineno, "column": exc.colno,
@@ -704,5 +697,7 @@ class ModelClient:
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Keep authenticated requests on the configured endpoint."""
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        """Return None to decline a redirect from the configured endpoint."""
         return None

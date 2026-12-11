@@ -42,6 +42,24 @@ def test_nested_unknown_keys_are_rejected(tmp_path) -> None:
         load_config(path)
 
 
+def test_import_only_resolves_relative_repair_output_at_case(tmp_path, monkeypatch):
+    monkeypatch.setenv("REPAIR_GLOBAL_CONFIG", "")
+    path = write_case(tmp_path)
+    data = yaml.safe_load(path.read_text())
+    data["output"] = {"directory": "rootfs/results"}
+    path.write_text(yaml.safe_dump(data))
+    with pytest.raises(RepairError, match="firmware.rootfs"):
+        load_triage_config(path)
+
+
+def test_invalid_utf8_config_uses_configuration_error(tmp_path):
+    path = tmp_path / "invalid.yaml"
+    path.write_bytes(b"\xff")
+    with pytest.raises(RepairError, match="Cannot read configuration") as exc:
+        load_triage_config(path)
+    assert exc.value.status == "preparation_failed"
+
+
 def test_relocalize_default_budget_and_case_override(tmp_path) -> None:
     path = write_case(tmp_path, complete=True)
     cfg = load_config(path)
@@ -193,3 +211,24 @@ def test_partial_case_triage_keeps_unrelated_global_backends(
     assert cfg["triage"]["greenhouse"]["enabled"] is True
     assert cfg["triage"]["greenhouse"]["executable"] == str(
         greenhouse_executable)
+
+
+def test_public_config_masks_nested_values_without_modifying_input(monkeypatch):
+    from repair_tool.config import public_config
+
+    secret = "synthetic-credential-for-test"
+    monkeypatch.setenv("CUSTOM_MODEL_KEY", secret)
+    cfg = {
+        "model": {"api_key_env": "CUSTOM_MODEL_KEY"},
+        "firmware": {"diagnostics": {"imports": [{"path": "/private/report"}]}},
+        "triage": {"output_root": "/private/output"},
+        "notes": [{"message": f"nested {secret}"}],
+    }
+    clear = public_config(cfg)
+    masked = public_config(cfg, mode="placeholder")
+    assert clear["notes"] == masked["notes"] == [{"message": "nested <redacted>"}]
+    assert clear["model"]["api_key_env"] == "CUSTOM_MODEL_KEY"
+    assert masked["model"]["api_key_env"] == "<redacted-env-name>"
+    assert masked["firmware"]["diagnostics"]["imports"][0]["path"] == "<case-relative-or-absolute-path>"
+    assert masked["triage"]["output_root"] == "<configured-or-null>"
+    assert cfg["notes"][0]["message"] == f"nested {secret}"

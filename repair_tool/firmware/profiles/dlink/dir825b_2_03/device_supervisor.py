@@ -27,6 +27,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from typing import BinaryIO
 
 from .wireless import WirelessControlBackend
 from repair_tool.firmware.session.http_tunnel import isolated_http_tunnel
@@ -60,7 +61,10 @@ QEMU_REGISTER_PATTERN = re.compile(
 LAN_BRIDGE_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
 DEFAULT_LAN_BRIDGE = "br0"
 READY_TIMEOUT_SECONDS = 120.0
+RESTART_READY_TIMEOUT_SECONDS = 15.0
+FAULT_DEBUG_READY_TIMEOUT_SECONDS = 60.0
 READY_HTTP_TIMEOUT_SECONDS = 0.75
+FAULT_DEBUG_READY_HTTP_TIMEOUT_SECONDS = 10.0
 READY_POLL_SECONDS = 0.2
 RC_HTTPD_WAIT_SECONDS = 15.0
 CLEANUP_TERM_SECONDS = 2.0
@@ -84,10 +88,12 @@ class TargetCleanupError(RuntimeError):
 
 
 def sha(path) -> str:
+    """Return the SHA-256 digest of the supplied file."""
     return session_sha(path)
 
 
-def alive(pid) -> bool:
+def alive(pid: int) -> bool:
+    """Return whether the session still has a live process with this PID."""
     return session_alive(pid)
 
 
@@ -116,6 +122,7 @@ def _executable_mappings_from_bytes(data: bytes) -> tuple[list[dict], dict]:
 
 
 def executable_mappings(target: Path) -> tuple[list[dict], dict]:
+    """Read segment mappings and header metadata from the target file."""
     return runtime_executable_mappings(target)
 
 
@@ -147,6 +154,7 @@ def ensure_lan_bridge(bridge: str) -> None:
 
 
 def copy_firmware(source: Path, target: Path) -> None:
+    """Copy the firmware directory and its symbolic links into the session tree."""
     copy_tree(source, target)
 
 class Dir825Supervisor:
@@ -180,6 +188,9 @@ class Dir825Supervisor:
         self.pending_target = None              # launch attempt before readiness
         self.initial_nvram = None
         self._launch_sequence = 0
+        self._fault_debug_enabled = False
+        self._ready_timeout_override = None
+        self._last_rc_httpd_seen = False
         self.backend = None
         self.tunnel = None
         proot = shutil.which("proot") or "proot"
@@ -201,11 +212,13 @@ class Dir825Supervisor:
 
     # -- lifecycle ---------------------------------------------------------
     def event(self, name, **details):
+        """Append a timestamped event to the session report."""
         self.report["events"].append({"event": name, "time": time.time(), **details})
         (self.out / "report.json").write_text(json.dumps(self.report, indent=2))
         print(name + ": " + json.dumps(details), flush=True)
 
-    def launch(self, args, label):
+    def launch(self, args: list[str], label: str) -> subprocess.Popen:
+        """Start a session process, capture its output in the named log and return its handle."""
         log_path = self.out / (label + ".log")
         handle = log_path.open("wb")
         prefix = list(self.prefix)
@@ -216,13 +229,18 @@ class Dir825Supervisor:
             # records through -D so the child trace survives.
             qemu_options += " -d strace"
         fault_log = None
-        if args == ["/" + TARGET_REL]:
+        if args == ["/" + TARGET_REL] or getattr(
+                self, "_fault_debug_enabled", False):
             descriptor, name = tempfile.mkstemp(
                 prefix=label + "-", suffix=".qemu.log", dir=self.runtime / "log")
             os.close(descriptor)
             fault_log = Path(name)
             # This is a guest POSIX path even when offline tests run on Windows.
-            guest_fault_log = f"{GUEST_RUN.rstrip('/')}/log/{fault_log.name}"
+            if args == ["/" + TARGET_REL]:
+                guest_fault_log = f"{GUEST_RUN.rstrip('/')}/log/{fault_log.name}"
+            else:
+                stem = fault_log.name[:-len(".qemu.log")]
+                guest_fault_log = f"{GUEST_RUN.rstrip('/')}/log/{stem}.%d.qemu.log"
             ranges = ",".join(
                 f"0x{mapping['guest_vaddr']:x}.."
                 f"0x{mapping['guest_vaddr'] + mapping['filesz'] - 1:x}"
@@ -249,7 +267,8 @@ class Dir825Supervisor:
                       if attempt is not None else {}))
         return process
 
-    def guest_pid(self, name):
+    def guest_pid(self, name: str) -> int | None:
+        """Read a service PID file and return the live PID, or None if unavailable."""
         try:
             pid = int((self.runtime / "run" / (name + ".pid")).read_text().strip())
             return pid if alive(pid) else None
@@ -257,9 +276,15 @@ class Dir825Supervisor:
             return None
 
     def listener_pids(self) -> set[int]:
+        """Return the process IDs that own the session's HTTP listener."""
         return _listener_pids(80)
 
-    def register_target(self, pid, label, attempt=None):
+    def register_target(self, pid: int, label: str, attempt: dict | None = None) -> None:
+        """Record the verified target identity and update the optional launch attempt.
+
+        Raises:
+            RuntimeError: The live process cannot be bound to this service launch.
+        """
         if not pid or not alive(pid):
             raise RuntimeError("Cannot register a live target")
         try:
@@ -338,9 +363,15 @@ class Dir825Supervisor:
                             and attempt.get("launch_id") == self.target.get("launch_id"):
                         attempt["exit_recorded"] = True
                     fault_log = item.get("fault_log")
+                    resolved_fault_log = fault_log
+                    if fault_log is not None and fault_log.name.endswith(".qemu.log"):
+                        per_pid = fault_log.with_name(
+                            f"{fault_log.name[:-len('.qemu.log')]}.{pid}.qemu.log")
+                        if per_pid.is_file():
+                            resolved_fault_log = per_pid
                     debug_context = (
-                        self.parse_fault_context(fault_log)
-                        if signal_name in FATAL and fault_log is not None else None)
+                        self.parse_fault_context(resolved_fault_log)
+                        if signal_name in FATAL and resolved_fault_log is not None else None)
                     record = {"pid": pid, "label": subject["label"],
                               "program": "/" + TARGET_REL,
                               "sha256": subject.get("sha256",
@@ -354,7 +385,7 @@ class Dir825Supervisor:
                               "launch_id": subject.get("launch_id"),
                               "source": "PRoot tracee kernel waitpid status",
                               "log_path": str(item["log"]), "raw_log_line": line,
-                              "fault_log_path": str(fault_log) if fault_log else None,
+                              "fault_log_path": str(resolved_fault_log) if resolved_fault_log else None,
                               "debug_context": debug_context,
                               "observed_at": time.time()}
                     evidence_path = (self.out / "target-exits.jsonl" if registered
@@ -419,7 +450,8 @@ class Dir825Supervisor:
             context["static_code_words"] = code_words
         return context
 
-    def read_guest_word(self, stream, address: int) -> str | None:
+    def read_guest_word(self, stream: BinaryIO, address: int) -> str | None:
+        """Read four mapped file bytes as hex, returning None for an unavailable word."""
         for segment in self._mappings:
             start = segment["guest_vaddr"]
             end = start + segment["filesz"]
@@ -430,7 +462,8 @@ class Dir825Supervisor:
                     return data.hex()
         return None
 
-    def wait_exit(self, pid, timeout=5):
+    def wait_exit(self, pid: int, timeout: float = 5) -> dict | None:
+        """Return the recorded exit for pid, or None after timeout seconds."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             self.observe_exits()
@@ -457,10 +490,16 @@ class Dir825Supervisor:
             failure["exit"] = attempt["failure"]
         return failure
 
-    def ready(self, attempt=None, timeout=READY_TIMEOUT_SECONDS):
+    def ready(self, attempt=None, timeout=None):
         """Wait for one pid-bound HTTP listener; stale pages never satisfy it."""
         import urllib.error
         import urllib.request
+
+        if timeout is None:
+            timeout = (
+                getattr(self, "_ready_timeout_override", None)
+                or READY_TIMEOUT_SECONDS
+            )
 
         attempt = attempt or self.pending_target
         current = next((item for item in reversed(self.processes)
@@ -490,11 +529,23 @@ class Dir825Supervisor:
                         attempt["pid"] = pid
                         attempt["process_start_id"] = start_id
 
+            fault_debug_active = bool(
+                getattr(self, "_fault_debug_enabled", False)
+                or (current is not None and current.get("fault_log") is not None)
+            )
+            http_timeout = (
+                FAULT_DEBUG_READY_HTTP_TIMEOUT_SECONDS
+                if fault_debug_active
+                else READY_HTTP_TIMEOUT_SECONDS
+            )
             page_ready = False
             try:
                 with urllib.request.urlopen(
                         "http://127.0.0.1/",
-                        timeout=READY_HTTP_TIMEOUT_SECONDS) as response:
+                        timeout=min(
+                            http_timeout,
+                            max(0.05, deadline - time.monotonic()),
+                        )) as response:
                     page_ready = (response.code == 200
                                   and READY_MARK in response.read().decode(
                                       errors="replace"))
@@ -525,7 +576,8 @@ class Dir825Supervisor:
              "reason": "target service did not establish a bound listener"})
         raise TargetStartError("Target service not ready", failure)
 
-    def start_target(self):
+    def start_target(self) -> subprocess.Popen:
+        """Return the launched process after identity checks, or raise TargetStartError."""
         self._cleanup_httpd_processes()
         self.target = None                    # fresh instance; old exit state cleared
         failures = []
@@ -717,6 +769,7 @@ class Dir825Supervisor:
 
     def _start_target_via_rc(self) -> bool:
         """Restart through firmware rc so httpd keeps its device context."""
+        self._last_rc_httpd_seen = False
         if getattr(self, "processes", None) is None:
             return False
         label = "rc-restart-" + str(len(self.processes))
@@ -732,6 +785,7 @@ class Dir825Supervisor:
         if not rc_pid:
             self.event("rc_restart_httpd_not_found", label=label)
             return False
+        self._last_rc_httpd_seen = True
         try:
             pid = self.ready()
             if pid != rc_pid:
@@ -746,17 +800,36 @@ class Dir825Supervisor:
     def _restart_target(self):
         self.stop_target()
         self._restore_runtime_state()
-        if not self._start_target_via_rc():
-            if (getattr(self, "backend", None) is not None
+        self._last_rc_httpd_seen = False
+        self._ready_timeout_override = (
+            FAULT_DEBUG_READY_TIMEOUT_SECONDS
+            if getattr(self, "_fault_debug_enabled", False)
+            else RESTART_READY_TIMEOUT_SECONDS
+        )
+        try:
+            if self._start_target_via_rc():
+                return
+            if (not getattr(self, "_fault_debug_enabled", False)
+                    and getattr(self, "_last_rc_httpd_seen", False)):
+                self._cleanup_httpd_processes()
+                raise TargetStartError(
+                    "Target service not ready after rc launch",
+                    {"kind": "target_start_failed",
+                     "reason": "rc-launched httpd did not serve ready page"})
+            if ((getattr(self, "backend", None) is not None
+                 or getattr(self, "_fault_debug_enabled", False))
                     and (self.guest_pid("httpd") or self.listener_pids())):
                 self._cleanup_httpd_processes()
             # rc can narrowly miss a slow launch; retry the device-context path
             # before falling back to a direct, context-poor /sbin/httpd start.
             if not self._start_target_via_rc():
                 self.start_target()
+        finally:
+            self._ready_timeout_override = None
         return
 
     def stop_target(self):
+        """Stop the target process and release its associated resources."""
         self.observe_exits()
         pid = self.guest_pid("httpd")
         escaped = bool(pid and (not self.target or pid != self.target["pid"]))
@@ -768,10 +841,24 @@ class Dir825Supervisor:
         self.event("target_stopped", pid=pid)
 
     def restart(self):
+        """Refresh the managed target process and its recorded identity."""
+        self._fault_debug_enabled = False
         self._restart_target()
         self.event("restart", httpd_pid=self.guest_pid("httpd"))
 
+    def restart_debug(self, *, fault_debug: bool = True,
+                      fault_debug_port: int = 0) -> None:
+        """Restart httpd with direct QEMU fault-context logging toggled."""
+        del fault_debug_port
+        self.stop_target()
+        self._restore_runtime_state()
+        self._fault_debug_enabled = bool(fault_debug)
+        self._restart_target()
+        self.event("restart_debug", fault_debug=bool(fault_debug),
+                   httpd_pid=self.guest_pid("httpd"))
+
     def replace(self, source):
+        """Replace the managed target from the supplied source file."""
         source = Path(source)
         data = source.read_bytes()
         try:
@@ -791,6 +878,7 @@ class Dir825Supervisor:
 
     # -- entry -------------------------------------------------------------
     def start(self):
+        """Initialize the session and publish its readiness state."""
         subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
         bridge = default_lan_bridge(self.root)
         ensure_lan_bridge(bridge)
@@ -843,6 +931,7 @@ class Dir825Supervisor:
         return None
 
     def serve(self):
+        """Handle control requests until the session shuts down."""
         self.start()
         path = self.out / "admin.sock"
         remove_socket_path(path)
@@ -872,7 +961,7 @@ class Dir825Supervisor:
                             raise ValueError("oversized request")
                         request = json.loads(raw.split(b"\n", 1)[0])
                         command = request.get("command")
-                        if command in {"replace", "restart", "stop"}:
+                        if command in {"replace", "restart", "restart_debug", "stop"}:
                             mutation_guard = self.authorize_mutation(
                                 request.get("transaction"))
                         if command == "status":
@@ -881,6 +970,12 @@ class Dir825Supervisor:
                                      "target": self.public_target()}
                         elif command == "restart":
                             self.restart()
+                            reply = {"ok": True, "target": self.public_target()}
+                        elif command == "restart_debug":
+                            self.restart_debug(
+                                fault_debug=bool(request.get("fault_debug", True)),
+                                fault_debug_port=int(
+                                    request.get("fault_debug_port", 0) or 0))
                             reply = {"ok": True, "target": self.public_target()}
                         elif command == "replace":
                             self.replace(request["source"])
@@ -907,6 +1002,7 @@ class Dir825Supervisor:
         self.close()
 
     def public_target(self):
+        """Return the externally visible target identity when it is available."""
         if self.target is None:
             return None
         pid = self.target["pid"]
@@ -926,6 +1022,7 @@ class Dir825Supervisor:
                 "process_start_id": self.target.get("process_start_id")}
 
     def close(self):
+        """Release the supervisor’s session resources."""
         if getattr(self, "_closed", False):
             return
         self._closed = True
@@ -957,6 +1054,7 @@ class Dir825Supervisor:
 
 
 def main():
+    """Run the supervisor from its command-line configuration."""
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rootfs", required=True)

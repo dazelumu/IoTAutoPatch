@@ -5,22 +5,17 @@ brand. Device profiles compose them with their own target identity policy.
 """
 from __future__ import annotations
 
-import hashlib
 import os
 import shutil
 import stat
 from pathlib import Path
 
 
-def sha(path: str | Path) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        for block in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
+from ...storage import sha
 
 
 def alive(pid: int) -> bool:
+    """Check whether the PID still identifies a running, non-zombie process."""
     if not pid or pid <= 1:
         return False
     try:
@@ -31,6 +26,7 @@ def alive(pid: int) -> bool:
 
 
 def process_cmdline(pid: int) -> bytes | None:
+    """Read the raw procfs argument bytes, or return None if unavailable."""
     try:
         return Path(f"/proc/{pid}/cmdline").read_bytes()
     except OSError:
@@ -38,6 +34,7 @@ def process_cmdline(pid: int) -> bytes | None:
 
 
 def process_matches(pid: int, marker: bytes) -> bool:
+    """Check a live process for the requested command-line marker."""
     if not pid or not alive(pid):
         return False
     cmdline = process_cmdline(pid)
@@ -119,6 +116,7 @@ def listener_pids(port: int) -> set[int]:
 
 
 def matching_pids(marker: bytes) -> set[int]:
+    """List processes whose recorded arguments match the supplied marker."""
     pids: set[int] = set()
     try:
         process_dirs = list(Path("/proc").iterdir())

@@ -15,6 +15,7 @@ test whose baseline behaved exactly as declared can later judge a candidate.
 """
 from __future__ import annotations
 
+import copy
 import json
 import re
 import time
@@ -22,12 +23,13 @@ from pathlib import Path
 
 from ..config import RepairError
 from ..storage import save_json
-from .http import parse_response
+from .http import http_status, parse_response
 from .protocol import (HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
                        HTTP_ASCII_GET_HEAD_PORT80,
                        HTTP_ASCII_HNAP_SOAPACTION_PORT80,
-                       HTTP_ASCII_SOAP_MULTI_PORT, protocol_driver)
-from .rehost import FATAL_SIGNALS, SessionControl, deliver_request
+                       HTTP_ASCII_SOAP_MULTI_PORT, HNAP_PATH, protocol_driver)
+from .rehost import (FATAL_SIGNALS, SessionControl, deliver_request,
+                     observe_exits, timeout_within_deadline)
 
 TEST_KINDS = ("regression", "vulnerability", "independent")
 MAX_TESTS = 50
@@ -49,45 +51,24 @@ def delivery_complete(delivery: dict) -> bool:
             and delivery.get("http_complete", True) is True)
 
 
-def _timeout_within_deadline(timeout: float,
-                             deadline: float | None) -> float:
-    """Bound a local wait by an optional absolute firmware deadline."""
-    timeout = max(0.0, float(timeout))
-    if deadline is None:
-        return timeout
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise RepairError("infrastructure_failed",
-                          "firmware.total_timeout_seconds exceeded")
-    return min(timeout, remaining)
+_timeout_within_deadline = timeout_within_deadline
+_observe_exits = observe_exits
 
 
-def _observe_exits(control: SessionControl, before: int,
-                   timeout: float, *,
-                   deadline: float | None = None) -> list[dict]:
-    """Observe the whole requested window and return exits after *before*."""
-    # An abbreviated survival window cannot establish the requested verdict.
-    if deadline is not None and deadline - time.monotonic() < timeout:
-        raise RepairError("infrastructure_failed",
-                          "firmware.total_timeout_seconds exceeded")
-    timeout = _timeout_within_deadline(timeout, deadline)
-    observation_deadline = time.monotonic() + timeout
-    while True:
-        new = control.target_exits()[before:]
-        if new:
-            return new
-        now = time.monotonic()
-        if deadline is not None and now >= deadline:
-            raise RepairError("infrastructure_failed",
-                              "firmware.total_timeout_seconds exceeded")
-        if now >= observation_deadline:
-            return []
-        sleep_for = min(0.1, observation_deadline - now)
-        if deadline is not None:
-            sleep_for = min(sleep_for, max(0.0, deadline - now))
-        if sleep_for <= 0:
-            return new
-        time.sleep(sleep_for)
+def _is_marker_absent_pass_control(steps: list[dict]) -> bool:
+    """True when steps contain only setup responses followed by marker_absent checks."""
+    if not steps:
+        return False
+    seen_absent = False
+    for step in steps:
+        expect = step.get("expect", "response")
+        if expect == "marker_absent":
+            seen_absent = True
+        elif expect == "response" and not seen_absent:
+            continue
+        else:
+            return False
+    return seen_absent
 
 
 def _step_identity(step: dict) -> dict:
@@ -157,7 +138,7 @@ def required_trigger_scenarios(reproduction: dict, plan: dict | None) -> list[di
                 # both controller and model copies so semantically identical
                 # requests compare equal without retyping context-sensitive
                 # payload fields.
-                request = {"method": "POST", "path": "/HNAP1", **request}
+                request = {"method": "POST", "path": HNAP_PATH, **request}
                 scenario = {"protocol": plan_protocol, "request": request}
             else:
                 scenario = {
@@ -195,7 +176,7 @@ def _validate_hnap_request(request: object) -> dict:
             request)
     except RepairError as exc:
         raise RepairError("model_output_invalid", str(exc)) from exc
-    return {"method": "POST", "path": "/HNAP1", **request}
+    return {"method": "POST", "path": HNAP_PATH, **request}
 
 
 def _inherit_confirmed_step_timing(steps: object,
@@ -361,12 +342,22 @@ def validate_tests(data, *, stage: str = "generate-tests",
                           f"Between 1 and {MAX_TESTS} tests required")
     seen: set[str] = set()
     clean = []
-    for entry in entries:
-        if not isinstance(entry, dict) or set(entry) - {
-                "id", "kind", "expect", "basis", "request", "response",
-                "protocol", "steps", "marker"}:
+    for raw_entry in entries:
+        if not isinstance(raw_entry, dict):
             raise RepairError("model_output_invalid",
-                              "Test fields: id, kind, expect, basis, request/steps, response")
+                              "Each test entry must be a JSON object")
+        entry = dict(raw_entry)
+        for harmless_key in ("rationale", "note", "notes", "explanation"):
+            entry.pop(harmless_key, None)
+        extra_fields = set(entry) - {
+            "id", "kind", "expect", "basis", "request", "response",
+            "protocol", "steps", "marker"}
+        if extra_fields:
+            raise RepairError(
+                "model_output_invalid",
+                f"Unexpected test fields: {', '.join(sorted(extra_fields))}. "
+                "Allowed fields: id, kind, expect, basis, request, steps, "
+                "response, protocol, marker")
         ident = entry.get("id")
         if not isinstance(ident, str) or not TEST_ID.fullmatch(ident):
             raise RepairError("model_output_invalid",
@@ -451,8 +442,7 @@ def validate_tests(data, *, stage: str = "generate-tests",
                 validate_marker(entry.get("marker"))
             elif expect == "pass" and kind in {"regression", "independent"} \
                     and isinstance(entry.get("marker"), str) \
-                    and steps and all(step.get("expect") == "marker_absent"
-                                      for step in steps):
+                    and _is_marker_absent_pass_control(steps):
                 # A benign control may additionally prove the marker stays
                 # absent; it is a pass test, not a trigger.
                 validate_marker(entry.get("marker"))
@@ -462,10 +452,14 @@ def validate_tests(data, *, stage: str = "generate-tests",
                                   "marker expectation or an all-marker_absent "
                                   "pass control")
         response = entry.get("response")
-        if expect != "pass" and isinstance(response, dict) and not response:
-            # Vulnerability tests legitimately need no HTTP response
-            # assertion. Models often add `{}` as an explicit placeholder;
-            # dropping it is semantics-preserving.
+        if expect == "fatal_exit" and isinstance(response, dict) \
+                and not response.get("contains"):
+            # Baseline crashes on fatal_exit tests and cannot validate guessed
+            # HTTP status lists (e.g. [200, 400, 404, 500] omitting 401); any
+            # complete HTTP response without fatal exit proves survival.
+            entry["response"] = None
+            response = None
+        elif expect != "pass" and isinstance(response, dict) and not response:
             entry["response"] = None
             response = None
         if expect == "pass" and response is None:
@@ -521,8 +515,7 @@ def validate_tests(data, *, stage: str = "generate-tests",
                      **({"marker": entry["marker"]}
                         if expect == "marker"
                             or (expect == "pass" and "marker" in entry
-                            and all(s.get("expect") == "marker_absent"
-                                    for s in steps)) else {})})
+                            and _is_marker_absent_pass_control(steps)) else {})})
         clean.append({"id": ident, "kind": kind, "expect": expect,
                       "basis": basis,
                       **({"response": response} if response is not None else {}),
@@ -571,29 +564,84 @@ def validate_tests(data, *, stage: str = "generate-tests",
     return clean
 
 
+def _compact_long_prompt_request(request: object) -> object:
+    """Replace oversized simple-HTTP paths in prompt examples with a placeholder."""
+    copied = copy.deepcopy(request)
+    if (isinstance(copied, dict) and isinstance(copied.get("path"), str)
+            and len(copied["path"]) > 512):
+        path = copied["path"]
+        copied["path"] = "<confirmed>"
+        copied["path_summary"] = {
+            "length": len(path),
+            "prefix": path[:24],
+            "suffix": path[-16:],
+        }
+    return copied
+
+
 def tests_prompt(reproduction: dict, checks_note: str,
                  plan: dict | None = None) -> dict:
     """Prompt for the generate-tests stage; reproduction facts only."""
     request_source = (reproduction.get("detail")
                       if isinstance(reproduction.get("detail"), list)
                       else reproduction.get("requests", []))
-    requests = [{k: r.get(k) for k in (
-                    "id", "expect", "status", "request", "http_status")}
-                for r in request_source if isinstance(r, dict)]
-    # The CONFIRMED trigger request(s): the model must reuse them verbatim
-    # for vulnerability tests instead of guessing overflow lengths.
-    confirmed = [r["request"] for r in requests
-                 if r.get("status") == "fault_confirmed"]
-    marker_mode = reproduction.get("outcome") == "command_injection_marker"
-    if marker_mode:
-        confirmed = [r["request"] for r in requests
-                     if r.get("expect") == "marker_created"
-                     and r.get("status") == "ok"]
-    confirmed_scenarios = required_trigger_scenarios(reproduction, plan)
     hnap_mode = isinstance(plan, dict) and plan.get(
         "protocol") == HTTP_ASCII_HNAP_SOAPACTION_PORT80
     soap_mode = isinstance(plan, dict) and plan.get(
         "protocol") == HTTP_ASCII_SOAP_MULTI_PORT
+    simple_http_mode = (
+        not hnap_mode and not soap_mode
+        and isinstance(plan, dict)
+        and plan.get("protocol") in (None, HTTP_ASCII_GET_HEAD_PORT80)
+    )
+    requests = []
+    for r in request_source:
+        if not isinstance(r, dict):
+            continue
+        item = {k: copy.deepcopy(r.get(k)) for k in (
+            "id", "expect", "status", "request", "http_status")}
+        if simple_http_mode:
+            item["request"] = _compact_long_prompt_request(item.get("request"))
+        # The baseline response body is the only source the model has for a
+        # correct ``contains`` assertion.  Without it the model guesses tag
+        # names (e.g. GetDeviceSettingsResponse vs. GetDeviceSettingsResult)
+        # and the regression test fails the baseline oracle.
+        delivery = r.get("delivery")
+        response_hex = (delivery.get("response_hex")
+                        if isinstance(delivery, dict) else None)
+        if isinstance(response_hex, str) and response_hex:
+            try:
+                text = bytes.fromhex(response_hex).decode(
+                    "utf-8", errors="replace")
+            except ValueError:
+                text = ""
+            body_start = text.find("\r\n\r\n")
+            body = text[body_start + 4:] if body_start >= 0 else text
+            body = body.strip()
+            if body:
+                item["baseline_response_excerpt"] = body[:600]
+        requests.append(item)
+    # The CONFIRMED trigger request(s): the model must reuse them verbatim
+    # for vulnerability tests instead of guessing overflow lengths.
+    confirmed = [
+        (_compact_long_prompt_request(r["request"])
+         if simple_http_mode else copy.deepcopy(r["request"]))
+        for r in request_source
+        if isinstance(r, dict) and r.get("status") == "fault_confirmed"
+    ]
+    marker_mode = reproduction.get("outcome") == "command_injection_marker"
+    if marker_mode:
+        confirmed = [
+            copy.deepcopy(r["request"]) for r in request_source
+            if isinstance(r, dict) and r.get("expect") == "marker_created"
+            and r.get("status") == "ok"
+        ]
+    confirmed_scenarios = required_trigger_scenarios(reproduction, plan)
+    if simple_http_mode:
+        for scenario in confirmed_scenarios:
+            if isinstance(scenario, dict) and "request" in scenario:
+                scenario["request"] = _compact_long_prompt_request(
+                    scenario["request"])
     transport_example = (
         '"steps": [{"id": "trigger", "method": "POST", '
         '"path": "/soap.cgi?service=...;", "port": 49152, '
@@ -604,11 +652,15 @@ def tests_prompt(reproduction: dict, checks_note: str,
         '"soap_action": "http://purenetworks.com/HNAP1/GetDeviceSettings", '
         '"xml_body": "<GetDeviceSettings/>"}'
         if hnap_mode else
+        '"request": {"method": "GET", "path": "/..."}'
+        if simple_http_mode else
         '"steps": [{"id": "control", "method": "GET", "path": "/...", '
         '"expect": "response", "statuses": [200]}]'
     )
     if soap_mode:
         protocol_example = HTTP_ASCII_SOAP_MULTI_PORT
+    elif simple_http_mode:
+        protocol_example = HTTP_ASCII_GET_HEAD_PORT80
     else:
         protocol_example = (HTTP_ASCII_HNAP_SOAPACTION_PORT80 if hnap_mode
                             else HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80)
@@ -647,7 +699,11 @@ def tests_prompt(reproduction: dict, checks_note: str,
             "benign prerequisite prefix and make the final control input "
             "valid. "
             "For every pass expectation, response.statuses is REQUIRED and "
-            "response.contains should assert meaningful expected content when known. "
+            "response.contains should assert meaningful expected content when "
+            "known. Use reproduction[].baseline_response_excerpt as the "
+            "authoritative baseline body: copy a literal substring from it "
+            "into contains (for example an XML tag or attribute value that "
+            "actually appears), never a guessed tag name. "
             "For a steps test, response applies ONLY to the final step's HTTP "
             "response; never copy a prerequisite page's contains assertion "
             "(for example an authenticated page) to the whole scenario. Put "
@@ -661,7 +717,13 @@ def tests_prompt(reproduction: dict, checks_note: str,
                '{"prefix":"...","text":"A","count":4000} object; never expand '
                "it into a long string, headers/body fields, or a path. The "
                "vulnerability test must copy the confirmed HNAP request object "
-               "field-for-field. "
+               "field-for-field EXCEPT xml_body: when the confirmed "
+               "xml_body is longer than 2000 characters, output "
+               '"xml_body": "<confirmed>" instead of transcribing it; the '
+               "controller substitutes the exact confirmed body after "
+               "validating method, path and soap_action. Never expand a long "
+               "repeated body yourself: doing so exhausts the output limit "
+               "and the whole test batch is discarded. "
                if hnap_mode else "")
             + ("The protocol field is selected per test. Use the HNAP "
                "protocol only for POST /HNAP1 requests; a standalone "
@@ -669,19 +731,33 @@ def tests_prompt(reproduction: dict, checks_note: str,
                "default GET/HEAD driver. "
                if hnap_mode else "")
             + ("" if hnap_mode else
-               "For the form/auth multi-step protocol, every test MUST use "
-               '"steps"; the standalone "request" field is forbidden. Copy '
-               "authentication, referer, host and ordered prerequisites into "
-               "each declared step. ")
+               ('For http-ascii-get-head-port80, every test MUST use '
+                'standalone "request": {"method": "GET"|"HEAD", "path": "/..."}, '
+                'never "steps". When a confirmed trigger path is longer than '
+                '512 characters, output "path": "<confirmed>" in the '
+                'vulnerability test instead of transcribing hundreds of '
+                'repeated bytes; the controller substitutes the exact confirmed '
+                'path. Keep regression and independent test paths short '
+                '(under 128 characters). '
+                if simple_http_mode else
+                "For the form/auth multi-step protocol, every test MUST use "
+                '"steps"; the standalone "request" field is forbidden. Copy '
+                "authentication, referer, host and ordered prerequisites into "
+                "each declared step. "))
             +
             "These assertions must hold on the baseline AND candidate. For fatal_exit "
-            "tests response is optional and applies only to the candidate; otherwise "
-            "a valid HTTP response is required after repair. A pass-kind test's "
+            "tests, OMIT response (or set it to null): any complete HTTP response "
+            "without fatal exit proves survival after repair; never guess "
+            "response.statuses on a fatal_exit test because the baseline crashes "
+            "and cannot validate them. Otherwise a valid HTTP response is required "
+            "after repair. A pass-kind test's "
             "response.statuses MUST include the http_status observed for that "
-            "request on the baseline (see reproduction[].http_status): the "
+            "request on the baseline (see reproduction[].http_status; for example "
+            "[401] when the baseline returned 401): the "
             "regression test proves the candidate preserves the baseline "
-            "behaviour, whatever code the baseline returned. Do not invent a "
-            "different expected code and do not widen statuses beyond what the "
+            "behaviour, whatever code the baseline returned. Never guess [200] "
+            "when the baseline returned another status, do not invent a "
+            "different expected code, and do not widen statuses beyond what the "
             "baseline showed. A pass-kind steps test MAY declare the top-level "
             "marker when its steps assert marker_absent. Paths must be ASCII "
             "printable, absolute, no whitespace or control bytes. Only output "
@@ -769,7 +845,7 @@ def run_one_test(control: SessionControl, test: dict, *,
     # A repair is accepted only after the complete observation window.  This
     # catches the common failure mode where httpd sends a 200 response and
     # faults while unwinding a moment later.
-    new = _observe_exits(control, before, exit_timeout, deadline=deadline)
+    new = observe_exits(control, before, exit_timeout, deadline=deadline)
     if need_crash:
         if not new:
             record.update(passed=False,
@@ -788,7 +864,7 @@ def run_one_test(control: SessionControl, test: dict, *,
         response = bytes.fromhex(delivery["response_hex"])
         parsed = parse_response(response,
                                 test["request"].get("method", "GET"))
-        status = parsed.status if parsed is not None else _http_status(response)
+        status = parsed.status if parsed is not None else http_status(response)
         record["http_status"] = status
         if new:
             record.update(passed=False,
@@ -813,10 +889,7 @@ def run_one_test(control: SessionControl, test: dict, *,
     return record
 
 
-def _http_status(response: bytes) -> int | None:
-    head = response.split(b"\r\n", 1)[0]
-    match = re.match(rb"HTTP/\d\.\d (\d{3})", head)
-    return int(match.group(1)) if match else None
+_http_status = http_status
 
 
 def _probe_alive(control: SessionControl, timeout: float,
@@ -825,14 +898,14 @@ def _probe_alive(control: SessionControl, timeout: float,
     means the service is still serving. No response with no exit record
     means hung/unresponsive -- treat as dead for restart purposes."""
     try:
-        probe_timeout = _timeout_within_deadline(
+        probe_timeout = timeout_within_deadline(
             max(2.0, min(timeout, 6.0)), deadline)
         delivery = control.deliver({"method": "GET", "path": "/"},
                                    timeout=probe_timeout)
     except RepairError:
         return False
     return (delivery_complete(delivery)
-            and _http_status(bytes.fromhex(
+            and http_status(bytes.fromhex(
                 delivery.get("response_hex") or "")) is not None)
 
 
@@ -865,7 +938,7 @@ def _reproduction_baseline_fact(test: dict,
         expected_request = item.get("request")
         if not isinstance(expected_request, dict):
             continue
-        comparable_expected = {"method": "POST", "path": "/HNAP1",
+        comparable_expected = {"method": "POST", "path": HNAP_PATH,
                                **expected_request}
         comparable_actual = dict(request) if isinstance(request, dict) else {}
         if (reproduction.get("protocol") != protocol
@@ -1034,6 +1107,7 @@ def split_holdouts(tests: list[dict]) -> tuple[list[dict], list[dict]]:
 
 
 def verdict(results: list[dict]) -> dict:
+    """Summarize test identifiers, failures and the aggregate pass result."""
     failed = [{"id": r["id"], "reason": r.get("reason")}
               for r in results if not r["passed"]]
     return {"passed": not failed, "failed": failed, "total": len(results),

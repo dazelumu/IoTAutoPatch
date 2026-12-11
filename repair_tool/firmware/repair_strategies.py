@@ -76,7 +76,7 @@ def _normalize_event(value: Any, index: int) -> dict[str, Any]:
     if outcome not in (
         "evidence_added", "property_blocked", "controller_probe_failed",
         "runtime_miss", "runtime_contradicted", "candidate_rejected",
-        "accepted", "strategy_superseded",
+        "accepted", "strategy_superseded", "source_observation_conflict",
     ):
         raise _fail(f"events[{index}].outcome is unsupported", outcome=outcome)
     site = value.get("site")

@@ -394,6 +394,48 @@ def test_pass_control_marker_reaches_the_step_runner(monkeypatch) -> None:
                     "final_statuses": [500]}
 
 
+def test_pass_step_control_allows_response_login_before_marker_absent() -> None:
+    from repair_tool.firmware.tests import validate_tests
+
+    def step(sid, expect, path="/formLogin.htm"):
+        s = {"id": sid, "method": "GET", "path": path, "expect": expect}
+        if expect == "response":
+            s["statuses"] = [200]
+        return s
+
+    auth_control = {
+        "id": "reg-auth-pin",
+        "kind": "regression",
+        "expect": "pass",
+        "basis": "baseline login + short valid pin leaves /Q absent",
+        "protocol": HTTP_ASCII_AUTH_FORM_MULTI_PORT80
+        if "HTTP_ASCII_AUTH_FORM_MULTI_PORT80" in globals()
+        else "http-ascii-auth-form-multi-step-port80",
+        "marker": "/Q",
+        "steps": [step("home", "response", "/"), step("login", "response"), step("ctrl", "marker_absent", "/pin.cgi")],
+        "response": {"statuses": [200]},
+    }
+    trigger = {
+        "id": "vuln-pin",
+        "kind": "vulnerability",
+        "expect": "marker",
+        "basis": "confirmed trigger creates /Q",
+        "protocol": auth_control["protocol"],
+        "marker": "/Q",
+        "steps": [step("home", "response", "/"), step("login", "response"), step("trig", "marker_created", "/pin.cgi")],
+    }
+    ind = {
+        **auth_control,
+        "id": "ind-home",
+        "kind": "independent",
+        "marker": None,
+        "steps": [step("home", "response", "/")],
+    }
+    ind.pop("marker", None)
+    clean = validate_tests({"tests": [auth_control, trigger, ind]})
+    assert clean[0]["marker"] == "/Q"
+
+
 def test_tests_prompt_carries_baseline_http_status() -> None:
     from repair_tool.firmware.tests import tests_prompt
     plan = {"protocol": HTTP_ASCII_SOAP_MULTI_PORT}

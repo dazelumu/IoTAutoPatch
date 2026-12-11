@@ -571,3 +571,32 @@ def test_integrity_guard_detects_fixed_test_change(case):
     (fixed / "test.py").write_text("weakened")
     with pytest.raises(RepairError, match="Protected"):
         flow.guard(before)
+
+
+@pytest.mark.parametrize("offset", [65520, 65536, 131068])
+def test_capture_redacts_before_byte_limit(tmp_path, offset):
+    from repair_tool.execution import _redact_capture
+
+    path = tmp_path / "capture.log"
+    secret = b"private-" * 5
+    raw = b"." * offset + secret + b":end"
+    path.write_bytes(raw)
+    expected = raw.replace(secret, b"<redacted>")[:offset + 12]
+    assert _redact_capture(path, secret, offset + 12) == expected
+    assert path.read_bytes() == expected
+
+
+@pytest.mark.skipif(os.name != "posix" or not Path("/proc").is_dir(), reason="requires Linux procfs")
+def test_runner_masks_secret_across_log_limit_and_in_saved_argv(tmp_path):
+    import sys
+
+    cfg = copy.deepcopy(DEFAULTS)
+    secret = "private-" * 5
+    cfg["model"]["api_key"] = secret
+    cfg["execution"]["max_log_mb"] = 1
+    log = tmp_path / "capture.log"
+    script = "import sys; sys.stdout.write('.' * (1024 ** 2 - 12) + sys.argv[1] + ':tail')"
+    result = Runner(cfg).run([sys.executable, "-c", script, secret], tmp_path, log, 10)
+    assert result["reason"] == "output_limit"
+    assert log.read_bytes().endswith(b"<redacted>:t")
+    assert json.loads(log.with_suffix(".json").read_text())["command"][-1] == "<redacted>"

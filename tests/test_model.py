@@ -725,3 +725,26 @@ def test_parameter_error_not_silently_retried(tmp_path, monkeypatch):
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+@pytest.mark.parametrize("value", ['"one two"', "'one two'", r'"one \"two\" three"'])
+def test_quoted_field_is_fully_redacted(value):
+    from repair_tool.model import redact
+
+    assert redact(f"token: {value}, next") == f"token: {value[0]}<redacted>{value[0]}, next"
+
+
+def test_model_failure_redacts_before_truncating(tmp_path, monkeypatch):
+    secret = "private-" * 5
+    cfg = copy.deepcopy(DEFAULTS)
+    cfg["model"]["api_key"] = secret
+    client = ModelClient(cfg, tmp_path)
+
+    def fail(*args, **kwargs):
+        raise RepairError("infrastructure_failed", "." * 790 + secret)
+
+    monkeypatch.setattr(client, "_ask_impl", fail)
+    with pytest.raises(RepairError):
+        client.ask("test", {}, tmp_path)
+    record = json.loads((tmp_path / "model-calls.json").read_text())[0]
+    assert record["error"] == "." * 790 + "<redacted>"

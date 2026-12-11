@@ -1,10 +1,10 @@
 # 贡献指南
 
-感谢你参与 Project Vuln Repair。这个项目的核心价值在于证据边界清晰，所以贡献不只是“代码能跑”，还必须说明验证环境、证据来源和未验证范围。
+欢迎为 Project Vuln Repair 提交源码改进、测试、文档或案例卡片。所有变更均须遵守仓库架构边界，并在提交说明中写明实际执行过的验证范围、平台环境与未验证限制。
 
 ## 开发环境
 
-已验证的开发系统是 Ubuntu 24.04：
+推荐且完整支持的验证环境为 **Ubuntu 24.04**（WSL 2 或独立 Linux 虚拟机）：
 
 ```bash
 sudo apt update
@@ -13,107 +13,46 @@ git clone <repository-url>
 cd project-vuln-repair
 python3 -m venv .venv
 source .venv/bin/activate
+python -m pip install --upgrade pip
 python -m pip install -e '.[dev]'
 ```
 
-Windows 可以运行一部分纯单元测试，但 POSIX 锁、Unix socket、PRoot/QEMU 和交叉编译集成测试必须在 Linux 环境执行。
+Windows 环境仅能运行纯 Python 单元测试；涉及 POSIX 文件锁、Unix socket、PRoot/QEMU、交叉编译和实时固件仿真的测试必须在 Linux 中运行。
 
-## 测试策略
+## 代码组织与规范
 
-项目采用“变更相关的定向测试优先”的策略：
+- **公共基础层**置于 `repair_tool/` 顶层模块（`config.py`、`credentials.py`、`errors.py`、`paths.py`、`storage.py`、`model.py`、`contracts.py`）。
+- **关注点分层**：设备启动与服务管理归于 `firmware/profiles/`；架构解析、指令编码与编译归于 `arch/`；线级请求校验与编码归于 `firmware/protocol.py`；验证维度与案例生成分离于 `equivalence_cases.py`、`equivalence.py` 与 `verify.py`。
+- **禁止反向耦合**：编排阶段按职责分布于 `firmware/loop.py` 及其 9 个无环 Mixin 中，禁止向 `loop.py` 回流具体实现，禁止任何下层模块反向导入 `loop.py`，禁止跨模块 `_xxx` 私有导入或引入新的运行时循环依赖。
+- **文档与函数规模**：所有公开类、函数与方法必须配备类型注解及 docstring；严禁新增超过 2,000 行的 Python 模块，`firmware/loop.py` 受 `<= 1850` 行棘轮约束。
+- **避免重复逻辑**：修改前先核对既有辅助接口，遵循单一事实源，避免在多处复制配置示例或分支特判。
+
+## 测试与审计
+
+日常开发按影响面执行定向测试与静态门禁检查，不必在每次小改后触发全量回归或高成本真实模型调用：
 
 ```bash
-python -m pytest tests/test_config_validation.py -q
-python -m pytest tests/test_firmware_loop.py -q -k "runtime_sink_probe or marker"
-python -m py_compile repair_tool/firmware/loop.py
+python scripts/audit_package.py --check-docs --check-arch
+python -m pytest tests/test_architecture_guards.py tests/test_docs.py -q
+python -m pytest tests/test_firmware_equivalence.py tests/test_firmware_implant.py -q
 ```
 
-规则如下：
+涉及发布清单、配置文档或模块索引变动时，额外执行：
 
-1. 小改动运行受影响模块的定向测试和 `python -m py_compile`；
-2. 打包或文档清单改动运行 `tests/test_packaging.py` 与 `tests/test_package_contents.py`；
-3. 每个部署版本只执行一次 Ubuntu 全量回归，除非维护者明确要求重复；
-4. 真实模型、真实固件和 WSL 部署测试成本高，贡献者不必自行执行，但不得虚构结果；
-5. 测试跳过必须写明环境原因，例如缺少 POSIX `fcntl` 或交叉编译器。
-
-## 代码组织
-
-```text
-repair_tool/config.py             配置装载、合并和 schema 校验
-repair_tool/cli.py                命令入口
-repair_tool/firmware/loop.py      固件修复状态机
-repair_tool/firmware/session/     进程身份、清理和私有 HTTP 隧道
-repair_tool/firmware/runtimes/    权威运行时装载事实
-repair_tool/firmware/profiles/    设备 profile 和 BootPlan 候选
-repair_tool/firmware/protocol.py  封闭协议注册表
-repair_tool/arch/                 架构后端注册表
-repair_tool/firmware/implant.py   候选编译、植入和身份记录
+```bash
+python -m pytest tests/test_packaging.py tests/test_package_contents.py tests/test_config_validation.py -q
 ```
 
-新增能力时优先扩展现有注册表和契约测试，不要在 `loop.py` 中加入设备专属分支。设备知识应进入 profile，架构事实进入 arch backend，协议编码进入 protocol driver。
+仅在版本打包并原路径部署至固定安装目录后，于 `.venv` 中执行一次全量回归 `python -m pytest -q`。
 
-## 提交前检查
+## 提交前检查清单
 
-- [ ] `python -m py_compile` 覆盖修改的 Python 文件；
-- [ ] 定向测试通过，失败如果是环境限制要写清楚；
-- [ ] `git diff --check` 无空白错误；
-- [ ] 没有提交 `config.yaml`、API key、固件、rootfs、模型原始响应或完整 run；
-- [ ] 文档没有个人路径、用户名、凭据或私有日志；
-- [ ] 能力声明没有超出真实验证范围；
-- [ ] 新配置项有校验和测试；
-- [ ] 新协议或架构有明确 unsupported 行为；
-- [ ] 打包清单变化已同步 `tests/test_package_contents.py`。
+- [ ] 修改文件通过 `python -m py_compile` 且 `git diff --check` 无空白或冲突标记；
+- [ ] `python scripts/audit_package.py --write --check-docs --check-arch`（修改代码结构后同步刷新 `package-audit.json`）与 `tests/test_architecture_guards.py` 全绿；
+- [ ] `tests/test_docs.py`、`tests/test_packaging.py`、`tests/test_package_contents.py` 与受影响模块定向测试全部通过；
+- [ ] 未提交本机绝对路径、用户名、`config.yaml`、API key、原始固件、rootfs、`.patched`/`.o` 构建产物或完整模型原始响应；
+- [ ] 所有能力描述与案例数据严格匹配 [已验证固件清单](SUPPORTED_FIRMWARE.md)，不擅自修改 [验证账本](../VALIDATION.md) 已有历史条目。
 
-## Pull Request 说明格式
+## 案例卡与 PR 规范
 
-PR 描述建议包含：
-
-```markdown
-## 问题
-说明触发场景和修改前的错误行为。
-
-## 变更
-列出核心行为、接口和文档变化。
-
-## 验证
-列出命令、环境、结果和跳过原因。
-
-## 边界
-说明未验证的架构、协议、真实硬件或外部工具。
-```
-
-维护者会优先审查证据链、失败分类和回滚行为。只给出“测试通过”但缺少环境信息的 PR 可能被要求补充。
-
-## 案例贡献
-
-案例必须放在：
-
-```text
-cases/<brand>/<model-version>/<cve>/
-```
-
-可提交内容：
-
-- 案例卡 `README.md`；
-- 声明式 PoC；
-- `config/*.example.yaml`；
-- `patches/*.c` 与 JSON 提案/补丁记录；
-- `results/**/*.json` 脱敏摘要。
-
-不要提交原始固件、解包 BIN、rootfs、patched 二进制、对象文件、HTML 报告、完整模型响应或 `repair-results/`。
-
-详细要求见 [案例规范](../cases/README.md)。
-
-## 文档贡献
-
-文档是产品的一部分。修改文档时：
-
-1. 保持读者明确：用户、开发者、审计者或发布维护者；
-2. 命令可复制，路径用占位符；
-3. 不用“支持某架构/协议”这类泛化说法，除非支持矩阵已有证据；
-4. 不改写 `VALIDATION.md` 的历史记录；
-5. 新版本只修改当前文档和对应 release 记录。
-
-## 行为准则
-
-请保持技术讨论聚焦、尊重事实、不夸大能力。涉及漏洞数据和第三方固件时，优先保护用户环境与供应商权益，不发布不可复现的利用细节。
+新增已验证案例应按 [案例规范](../cases/README.md) 归档于 `cases/<brand>/<model-version>/<cve>/`，仅保留可分享声明式 PoC、`config/*.example.yaml`、修复 C 源码及脱敏 JSON 摘要。PR 说明应明确列出：修改动机、关键实现、实测命令与环境、跳过原因以及已知未验证边界。

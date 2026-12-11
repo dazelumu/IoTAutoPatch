@@ -228,6 +228,10 @@ def make_workflow(tmp_path: Path, rootfs: Path, poc: Path,
                      "target": "sbin/httpd", "poc_request_timeout": 3,
                      "analysis_target": analysis_target,
                      "total_timeout_seconds": 300,
+                     # The loop-level fakes use a path-length trigger with no
+                     # extractable field; equivalence validation has its own
+                     # dedicated suite in tests/test_firmware_equivalence.py.
+                     "equivalence_validation": {"enabled": False},
                      "checks": [{"request": {"path": "/"},
                                  "statuses": [200], "contains": "home"}]},
         "poc": {"path": str(poc), "args": [], "command": None},
@@ -353,6 +357,24 @@ def test_validate_tests_accepts_and_rejects():
                    "basis": "b", "request": {"path": "/x"}}]}
     with pytest.raises(RepairError, match="independent"):
         validate_tests(missing_independent)
+
+    with_per_item_rationale = {
+        "tests": [
+            {**dict(item), "rationale": "explains this case"}
+            for item in TESTS_REPLY["tests"]
+        ]
+    }
+    stripped = validate_tests(with_per_item_rationale)
+    assert all("rationale" not in item for item in stripped)
+
+    unknown_field = {
+        "tests": [
+            {**dict(TESTS_REPLY["tests"][0]), "unexpected_xyz": 1},
+            *TESTS_REPLY["tests"][1:],
+        ]
+    }
+    with pytest.raises(RepairError, match="unexpected_xyz"):
+        validate_tests(unknown_field)
 
 
 def test_pass_tests_cannot_reuse_confirmed_trigger():
@@ -1256,6 +1278,30 @@ def test_marker_handler_coverage_requires_nearby_data_table_handlers():
         {"op": "disassemble", "address": 0x4131EC}, covered) is None
 
 
+def test_fatal_conclusion_passes_when_handlers_covered_and_site_registered():
+    """DCS-960L 44589 regression: for a fatal_exit fault every handler was
+    already covered and the model had an accepted registration, yet the
+    coverage gate still rejected ``localization_conclusion`` with an empty
+    ``required_queries`` list, leaving the model nothing to query."""
+    coverage = {
+        "active": True,
+        "fault_outcome": "fatal_exit",
+        "handlers": [{"address": 0x40413C, "covered": True, "sources": []}],
+        "registered_sites": [0x404154],
+        "rejected_sites": [],
+        "runtime_retired_sites": [],
+        "runtime_not_observed_sites": [],
+        "runtime_probe_only_sites": [],
+        "crash_route": {"available": False, "addresses": [],
+                        "recovered_functions": [], "eligible_calls": []},
+    }
+    conclusion = {"op": "localization_conclusion", "evidence": ["e8"]}
+    assert FirmwareWorkflow._marker_handler_gate(conclusion, coverage) is None
+    # A conclusion that would retire the only registered site is still gated.
+    rejected = {**coverage, "rejected_sites": [0x404154]}
+    assert FirmwareWorkflow._marker_handler_gate(conclusion, rejected) is not None
+
+
 def test_truncated_function_calls_page_requires_exact_continuation():
     string_address = 0x421C34
     reference_address = 0x40E304
@@ -1915,6 +1961,45 @@ def test_function_call_interval_can_seed_crash_route():
         0x412050, 0x4121C4]
 
 
+def test_precedes_fault_pc_requires_sink_in_crash_function():
+    """DIR-1960: only a fatal copy inside the function that holds the fault
+    PC, ahead of it, is an unprobed crash-function sink.  A compacted
+    function_calls answer carries no function block, so the route function
+    must be recovered from an earlier containing_function answer."""
+    answers = [
+        {"query": {"op": "containing_function", "address": 0x46F5F0},
+         "answer": {"op": "containing_function", "address": 0x46F5F0,
+                    "function": {"start": 0x46F504, "end": 0x46F850}}},
+        {"query": {"op": "function_calls", "address": 0x46F5F0},
+         "answer": {"op": "function_calls", "address": 0x46F5F0,
+                    "total": 2, "returned": 2, "calls": [
+                        {"vaddr": 0x46F5DC, "callee": "sprintf",
+                         "sequence": "split_t9_jalr", "redirectable": True},
+                        {"vaddr": 0x46F728, "callee": None,
+                         "sequence": "direct_jal", "redirectable": True},
+                    ]}},
+        # A model-queried strncpy in an unrelated, lower-addressed function
+        # (websFormHandler) must not be labelled a crash-function sink.
+        {"query": {"op": "disassemble", "address": 0x408C68, "around": 4},
+         "answer": {"op": "disassemble", "address": 0x408C68, "window": {
+             "start": 0x408C60,
+             "instructions": [
+                 {"vaddr": 0x408C60, "mnemonic": "nop"},
+                 {"vaddr": 0x408C64, "mnemonic": "move"},
+                 {"vaddr": 0x408C68, "mnemonic": "lw"},
+             ]}}},
+    ]
+    coverage = FirmwareWorkflow._marker_handler_coverage(
+        {"outcome": "fatal_exit"}, None, None, answers,
+        crash_contexts=[{"pc_static": 0x46F5F0, "ra_static": 0x46F5F0}])
+    route = coverage["crash_route"]
+    flags = {item["site"]: item.get("precedes_fault_pc")
+             for item in route["patch_site_capability_index"]}
+    assert flags[0x46F5DC] is True
+    assert flags.get(0x46F728) is None
+    assert flags.get(0x408C68) is None
+
+
 def _dcs_style_inventory_and_disassembly():
     """Reproduce the DCS-960L shape: sink is inventoried and disassembled.
 
@@ -2269,6 +2354,37 @@ def test_reference_prologue_allows_function_calls_before_handler_recovery():
     assert FirmwareWorkflow._marker_handler_gate({
         "op": "function_calls", "address": 0x44431C,
     }, coverage) is None
+
+
+def test_marker_handler_gate_never_emits_empty_required_queries():
+    pending_cov = {
+        "active": True,
+        "fault_outcome": "command_injection_marker",
+        "handlers": [],
+        "pending_reference_addresses": [0x412620],
+        "reference_prologue_addresses": [],
+    }
+    gated = FirmwareWorkflow._marker_handler_gate({
+        "op": "request_source_dataflow", "field": "wps_pin",
+    }, pending_cov)
+    assert gated is not None
+    assert gated["stage_category"] == "marker_handler_coverage_required"
+    assert gated["required_queries"] == [{
+        "op": "containing_function",
+        "address": 0x412620,
+        "address_hex": "0x00412620",
+    }]
+
+    empty_cov = {
+        "active": True,
+        "fault_outcome": "fatal_exit",
+        "handlers": [],
+        "pending_reference_addresses": [],
+        "reference_prologue_addresses": [],
+    }
+    assert FirmwareWorkflow._marker_handler_gate({
+        "op": "request_source_dataflow", "field": "path",
+    }, empty_cov) is None
 
 
 def test_confirmed_source_normalizer_registration_bypasses_unrelated_handler_gate():
@@ -3739,6 +3855,68 @@ def test_runtime_capacity_uses_request_scoped_normal_trigger_records():
     assert decision["request_provenance"] == "request_scoped_records"
 
 
+def test_request_scoped_capacity_binds_by_marker_window_not_order():
+    """A normal request that never reaches the lookup must not shift the
+    trigger record into the normal bucket (DCS-960L CVE-2024-44589)."""
+    marker = FirmwareWorkflow._patch_site_hit_marker(0x40413C)
+    trigger_payload = b"".join([
+        marker,
+        (0x1000).to_bytes(4, "big"), (64).to_bytes(4, "big"),
+        b"A" * 64,
+        b"001000-002000 rw-p 00000000 00:00 0 [heap]\n",
+    ])
+    normal_payload = b"".join([
+        marker,
+        (0x1000).to_bytes(4, "big"), (64).to_bytes(4, "big"),
+        b"N" * 12 + b"\x00" + b"M" * 51,
+        b"001000-002000 rw-p 00000000 00:00 0 [heap]\n",
+    ])
+    # Only the trigger reached the lookup; the normal control produced no
+    # marker at all, so sequential alignment would mislabel the record.
+    records = FirmwareWorkflow._parse_runtime_capacity_records(
+        trigger_payload, 0x40413C, 64)
+    assert len(records) == 1
+    records = FirmwareWorkflow._annotate_runtime_capacity_request_provenance(
+        records, {
+            "requests": [
+                {"id": "capacity_normal_1", "expect": "response",
+                 "status": "ok",
+                 "request": {"soap_action": "http://x/GetDeviceSettings"},
+                 "marker_bytes_before": 0, "marker_bytes_after": 0},
+                {"id": "capacity_trigger", "expect": "fatal_exit",
+                 "status": "fault_confirmed",
+                 "request": {"soap_action": "http://x/Login"},
+                 "marker_bytes_before": 0,
+                 "marker_bytes_after": len(trigger_payload)},
+            ]
+        })
+    assert records[0]["request_id"] == "capacity_trigger"
+    assert records[0]["request_expect"] == "fatal_exit"
+
+    # A normal sample that does reach the lookup is bound to the normal
+    # request by its own window and the capacity decision is established.
+    records = FirmwareWorkflow._parse_runtime_capacity_records(
+        normal_payload + trigger_payload, 0x40413C, 64)
+    records = FirmwareWorkflow._annotate_runtime_capacity_request_provenance(
+        records, {
+            "requests": [
+                {"id": "capacity_normal_1", "expect": "response",
+                 "status": "ok",
+                 "request": {"soap_action": "http://x/GetDeviceSettings"},
+                 "marker_bytes_before": 0,
+                 "marker_bytes_after": len(normal_payload)},
+                {"id": "capacity_trigger", "expect": "fatal_exit",
+                 "status": "fault_confirmed",
+                 "request": {"soap_action": "http://x/Login"},
+                 "marker_bytes_before": len(normal_payload),
+                 "marker_bytes_after": len(normal_payload) + len(trigger_payload)},
+            ]
+        })
+    assert [r["request_expect"] for r in records] == ["response", "fatal_exit"]
+    decision = FirmwareWorkflow._runtime_capacity_decision(records, 64)
+    assert decision["status"] == "established"
+
+
 def test_request_scoped_capacity_rejects_missing_or_early_terminated_trigger():
     def record(expect, nul):
         prefix = b"A" * 12 + b"\x00" + b"B" * 51 if nul else b"C" * 64
@@ -3761,6 +3939,25 @@ def test_request_scoped_capacity_rejects_missing_or_early_terminated_trigger():
         [record("response", True), record("fatal_exit", True)], 64)
     assert early["reason"] == "trigger_terminated_before_normal_bound"
     assert early["normal_termination_offset"] == 12
+
+    envp_normal = {
+        "request_expect": "response", "read_length": 4096,
+        "nul_offsets": [47, 64, 92, 4090], "pointer": 0x2b2abf18,
+        "writable_prefix": 4096,
+        "mapping": {"start": 0x2b2aa000},
+    }
+    envp_trigger = {
+        "request_expect": "fatal_exit", "request_status": "fault_confirmed",
+        "read_length": 4096,
+        "nul_offsets": [1500, 1517, 4090], "pointer": 0x2b2abf18,
+        "writable_prefix": 4096,
+        "mapping": {"start": 0x2b2aa000},
+    }
+    envp_decision = FirmwareWorkflow._runtime_capacity_decision(
+        [envp_normal, envp_trigger], 4096)
+    assert envp_decision["status"] == "established"
+    assert envp_decision["normal_termination_offset"] == 47
+    assert envp_decision["safe_max_offset"] == 48
 
 
 def test_request_scoped_capacity_requires_confirmed_trigger_fault():
@@ -3857,6 +4054,30 @@ def test_fatal_probe_distinguishes_delivered_no_fault_from_delivery_failure():
     assert confirmed_fault["failure_kind"] == "fatal_exit_not_dominating"
 
 
+def test_benign_lookup_variant_supports_query_and_form_fields():
+    from repair_tool.firmware.capacity_planner import CapacityPlannerMixin
+
+    q_trig = {
+        "id": "trig", "method": "GET",
+        "path": "/wireless.htm?WEPEncryption=" + ("A" * 64),
+        "expect": "fatal_exit",
+    }
+    q_var = CapacityPlannerMixin._benign_lookup_variant(q_trig, "WEPEncryption")
+    assert q_var is not None
+    assert q_var["expect"] == "response"
+    assert q_var["path"] == "/wireless.htm?WEPEncryption=1"
+
+    f_trig = {
+        "id": "trig", "method": "POST", "path": "/goform/set",
+        "form": {"pin": "1234", "hostname": "A" * 100},
+        "expect": "fatal_exit",
+    }
+    f_var = CapacityPlannerMixin._benign_lookup_variant(f_trig, "hostname")
+    assert f_var is not None
+    assert f_var["expect"] == "response"
+    assert f_var["form"] == {"pin": "1234", "hostname": "1"}
+
+
 def test_request_scoped_capacity_separates_delivery_failure_reasons():
     def record(status):
         return {
@@ -3930,7 +4151,7 @@ def test_hnap_allow_fault_absent_still_counts_confirmed_trigger(
     monkeypatch.setattr(
         reproduce_mod, "deliver_request", lambda *_args, **_kwargs: delivery)
     monkeypatch.setattr(
-        reproduce_mod, "_hnap_trigger_fault_record",
+        reproduce_mod, "hnap_trigger_fault_record",
         lambda _control, item, *, request, **_kwargs: {
             "id": item["id"], "expect": item.get("expect"),
             "request": request, "delivery": delivery, "exits": [],
@@ -4038,7 +4259,7 @@ def test_capacity_scenario_passes_trigger_request_to_fault_classifier(
         }
 
     monkeypatch.setattr(loop_mod, "deliver_request", fake_deliver)
-    monkeypatch.setattr(loop_mod, "_hnap_trigger_fault_record",
+    monkeypatch.setattr(loop_mod, "hnap_trigger_fault_record",
                         fake_fault_classifier)
 
     execution = flow._execute_capacity_scenarios(tmp_path)
@@ -4052,6 +4273,144 @@ def test_capacity_scenario_passes_trigger_request_to_fault_classifier(
         "xml_body": "<x/>",
     }
     assert captured[0][2]["response_timeout"] == 35.0
+
+
+def test_benign_lookup_variant_shortens_only_the_looked_up_field():
+    trigger = {
+        "soap_action": "http://x/Login",
+        "xml_body": ("<soap:Envelope><soap:Body><Login><Action>"
+                     + "A" * 84600
+                     + "</Action><Username>admin</Username></Login>"
+                     "</soap:Body></soap:Envelope>"),
+    }
+    variant = FirmwareWorkflow._benign_lookup_variant(trigger, "Action")
+    assert variant is not None
+    assert variant["soap_action"] == "http://x/Login"
+    assert "<Action>ok</Action>" in variant["xml_body"]
+    assert "<Username>admin</Username>" in variant["xml_body"]
+    assert "A" * 84600 not in variant["xml_body"]
+    # Ambiguous (two occurrences) or unknown field: no variant is invented.
+    assert FirmwareWorkflow._benign_lookup_variant(
+        {"xml_body": "<Action>a</Action><Action>b</Action>"}, "Action") is None
+    assert FirmwareWorkflow._benign_lookup_variant(trigger, "Missing") is None
+    assert FirmwareWorkflow._benign_lookup_variant(trigger, "Act<ion>") is None
+
+
+def test_lookup_capacity_prefix_uses_field_text_not_soapaction():
+    """A lookup-return record must be checked against the looked-up field's
+    text, not the SOAPAction header (DCS-960L CVE-2024-44589)."""
+    marker = FirmwareWorkflow._patch_site_hit_marker(0x40413C)
+    payload = b"".join([
+        marker,
+        (0x1000).to_bytes(4, "big"), (64).to_bytes(4, "big"),
+        b"A" * 64,
+        b"001000-002000 rw-p 00000000 00:00 0 [heap]\n",
+    ])
+    records = FirmwareWorkflow._parse_runtime_capacity_records(
+        payload, 0x40413C, 64)
+    execution = {"requests": [{
+        "id": "capacity_trigger", "expect": "fatal_exit",
+        "status": "fault_confirmed",
+        "request": {
+            "soap_action": "http://purenetworks.com/HNAP1/Login",
+            "xml_body": "<Login><Action>" + "A" * 84600 + "</Action></Login>",
+        },
+        "marker_bytes_before": 0,
+        "marker_bytes_after": len(payload),
+    }]}
+    # SOAPAction-based matching (legacy) must fail: the record is "AAA...".
+    legacy = FirmwareWorkflow._annotate_runtime_capacity_request_provenance(
+        [dict(records[0])], execution)
+    assert legacy[0]["prefix_match"] is False
+    # Field-text matching must succeed.
+    field = FirmwareWorkflow._annotate_runtime_capacity_request_provenance(
+        [dict(records[0])], execution, source_field="Action")
+    assert field[0]["prefix_match"] is True
+    assert field[0]["expected_source_field"] == "Action"
+    assert field[0]["expected_source_length"] == 84600
+
+
+def test_capacity_scenario_records_marker_windows_per_request(
+        tmp_path, monkeypatch):
+    """The per-request marker window must survive into execution["requests"].
+
+    Without it the capacity record binder falls back to sequential order and a
+    normal control that never reaches the lookup shifts the trigger record
+    into the normal bucket (DCS-960L CVE-2024-44589)."""
+    from repair_tool.firmware import loop as loop_mod
+    from repair_tool.firmware.protocol import (
+        HTTP_ASCII_HNAP_SOAPACTION_PORT80)
+
+    session = tmp_path / "session"
+    (session / "runtime").mkdir(parents=True)
+    marker = session / "runtime" / "PSC0040413c"
+    current = {"sha256": "baseline-sha"}
+
+    class Control:
+        timeout = 35.0
+
+        def current_target(self):
+            return dict(current)
+
+        def target_exits(self):
+            return []
+
+    flow = object.__new__(FirmwareWorkflow)
+    flow.control = Control()
+    flow.control.session = session
+    flow.deadline = None
+    flow.tests = []
+    flow.holdout = []
+    flow.cfg = {"firmware": {"poc_request_timeout": 0.1}}
+    flow.plan = {
+        "protocol": HTTP_ASCII_HNAP_SOAPACTION_PORT80,
+        "outcome": "fatal_exit",
+        "requests": [
+            {"id": "normal", "expect": "response",
+             "soap_action": "http://x/GetDeviceSettings", "xml_body": "<x/>"},
+            {"id": "trigger", "expect": "fatal_exit",
+             "soap_action": "http://x/Login", "xml_body": "<x/>"},
+        ],
+        "confirmations": ["trigger"],
+    }
+
+    normal_delivery = {
+        "sent": True, "receive": "eof", "http_complete": True,
+        "response_hex": b"HTTP/1.1 200 OK\r\n\r\nok".hex(),
+    }
+
+    def fake_deliver(_control, request, **_kwargs):
+        return dict(normal_delivery, sha256=_sha_bytes(
+            json.dumps(request, sort_keys=True).encode()))
+
+    def fake_fault_classifier(_control, item, *, request, **kwargs):
+        # Only the trigger reaches the lookup and appends a marker record.
+        marker.write_bytes(b"PATCH_SITE_HIT:0040413c\n" + b"A" * 120)
+        return {
+            "id": item["id"], "expect": item["expect"], "request": request,
+            "delivery": {"sent": True, "receive": "eof"},
+            "exits": [], "status": "fault_confirmed", "delivered": True,
+            "fault_observation": "confirmed_fault",
+        }
+
+    monkeypatch.setattr(loop_mod, "deliver_request", fake_deliver)
+    monkeypatch.setattr(loop_mod, "hnap_trigger_fault_record",
+                        fake_fault_classifier)
+
+    execution = flow._execute_capacity_scenarios(tmp_path, site=0x40413C)
+    normal, trigger = execution["requests"]
+    assert flow._runtime_capacity_marker_size(0x40413C) == marker.stat().st_size
+    assert normal["marker_bytes_before"] == 0
+    assert normal["marker_bytes_after"] == 0
+    assert trigger["marker_bytes_before"] == 0
+    assert trigger["marker_bytes_after"] == marker.stat().st_size > 0
+
+    contents = marker.read_bytes()
+    records = FirmwareWorkflow._parse_runtime_capacity_records(
+        contents, 0x40413C, 4096)
+    records = FirmwareWorkflow._annotate_runtime_capacity_request_provenance(
+        records, execution)
+    assert [r["request_expect"] for r in records] == ["fatal_exit"]
 
 
 def test_capacity_scenario_reports_target_identity_instead_of_asserting_it(
@@ -4102,7 +4461,7 @@ def test_capacity_scenario_reports_target_identity_instead_of_asserting_it(
             "fault_observation": "confirmed_fault",
         }
 
-    monkeypatch.setattr(loop_mod, "_hnap_trigger_fault_record", fault_confirmed)
+    monkeypatch.setattr(loop_mod, "hnap_trigger_fault_record", fault_confirmed)
     execution = flow._execute_capacity_scenarios(tmp_path)
 
     assert execution["stable_identity"] is False
@@ -4724,6 +5083,67 @@ def test_propose_carries_exact_site_argument_evidence(
     assert "must drive the wrapper" in prompt["prompt"]
 
 
+def test_propose_auto_seeds_call_arguments_from_ledger_callee(
+        fake_session, tmp_path, monkeypatch):
+    session, adapter = fake_session
+    poc = tmp_path / "autoseed-poc.py"
+    poc.write_text(POC_SOURCE)
+    flow = make_workflow(tmp_path, session / "rootfs", poc)
+    _wire_session(flow, session, adapter)
+    ledger = flow.ledger_for_target()
+    site_evidence = ledger.add("model_code_site", {
+        "annotation": "model-selected site", "site": 0x4121C4,
+        "bytes_hex": "22" * 16, "callee": "strcat"})
+    ledger.add("patch_site_probe", {
+        "annotation": "diagnostic call-through marker; not a repair",
+        "site": 0x4121C4, "site_hex": "0x004121c4", "outcome": "hit",
+        "failure_kind": None, "failed_steps": []})
+    _mark_localization_valid(flow, {
+        "evidence": [site_evidence], "reasoning": "selected", "queries": [],
+        "target_sha256": ledger.target_sha,
+        "selected_sites": [{"evidence": site_evidence, "site": 0x4121C4,
+                            "bytes_hex": "22" * 16}],
+    })
+    save_json(flow.root / "reproduce" / "1" / "fault-summary.json", {
+        "outcome": "fatal_exit", "request": {"method": "GET", "path": "/x"},
+        "signal": "SIGSEGV", "exit_record": {"pid": 10}})
+    seeded_sites = []
+
+    def fake_seed(site, reason):
+        seeded_sites.append((site, reason))
+        eid = ledger.add("controller_query", {
+            "target_kind": "baseline", "target_sha256": ledger.target_sha,
+            "status": "answered",
+            "query": {"op": "call_arguments", "address": site},
+            "answer": {"site": site, "site_hex": f"0x{site:08x}",
+                       "callee": "strcat", "arguments": [
+                           {"register": 5, "name": "$a1", "kind": "unknown"}]},
+        })
+        return ledger.get(eid)
+
+    monkeypatch.setattr(flow, "_seed_missing_call_arguments", fake_seed)
+    prompt = {}
+
+    class CaptureModel(ScriptedModel):
+        def ask(self, stage, payload, directory, **kwargs):
+            prompt.update(payload)
+            return {"edits": [{
+                "site": 0x4121C4, "expected_hex": "22" * 16,
+                "evidence": [site_evidence],
+                "contract": {"abi": "o32", "bounds": "bounded",
+                             "preserve": "short", "invalid": "long"},
+                "source": "int repair_entry(char*d,char*s){return s==0;}",
+            }]}
+
+    flow.model = CaptureModel(flow.cfg, flow.root)
+    flow.propose(tmp_path / "rounds" / "001", None)
+    assert seeded_sites == [(0x4121C4, "repair_proposal_missing_arguments")]
+    candidate = json.loads(
+        prompt["prompt"].split("Code sites selected during model localization:",
+                               1)[1].splitlines()[3].lstrip()[2:])
+    assert candidate["call_arguments_evidence"]["callee"] == "strcat"
+
+
 def test_fatal_gate_accepts_request_to_state_store_chain():
     source = {
         "string_word_vaddr": 0x1000,
@@ -5189,6 +5609,81 @@ def test_runtime_reachability_gate_rejects_only_observed_miss(tmp_path, monkeypa
     assert flow._runtime_probe_only_sites == {0x410640}
 
 
+def test_patch_site_runtime_reachability_exempts_input_lookups(
+        tmp_path, monkeypatch):
+    flow = object.__new__(FirmwareWorkflow)
+    flow.control = object()
+    flow.lock = None
+    flow.root = tmp_path
+    flow.report = {}
+    flow.plan = {"requests": [{"id": "trigger"}]}
+    flow.cfg = copy.deepcopy(DEFAULTS)
+    flow.cfg["repair"]["firmware_patch_site_probe_limit"] = 1
+    target = tmp_path / "baseline-httpd"
+    target.write_bytes(b"baseline")
+    flow.baseline_bytes = target
+    flow.session_dir = tmp_path
+    flow.ledger = None
+    flow._semantically_rejected_sites = set()
+    flow._runtime_retired_sites = set()
+    flow._runtime_not_observed_sites = set()
+    flow._runtime_probe_only_sites = set()
+    save_json(flow.root / "reproduce" / "fault-summary.json",
+              {"outcome": "fatal_exit"})
+    ledger = flow.ledger_for_target()
+    ledger.add("patch_site_probe", {
+        "annotation": "diagnostic call-through marker; not a repair",
+        "code_site_evidence": "prior-probe", "site": 0x400000,
+        "outcome": "not_observed"})
+    lookup_id = ledger.add("model_code_site", {
+        "site": 0x40F4D8, "bytes_hex": "11" * 16, "callee": "nvram_get"})
+    monkeypatch.setattr(
+        flow, "_patch_site_hit_probe",
+        lambda edit, directory: {
+            "site": edit["site"], "site_hex": f"0x{edit['site']:08x}",
+            "outcome": "hit", "failed_steps": []})
+    assert flow._patch_site_runtime_reachability(
+        {"evidence": lookup_id},
+        {"site": 0x40F4D8, "bytes_hex": "11" * 16, "callee": "nvram_get"},
+        "relocalize") is None
+
+
+def test_annotate_runtime_capacity_provenance_handles_query_and_form():
+    from repair_tool.firmware.capacity_planner import CapacityPlannerMixin
+
+    execution = {
+        "requests": [
+            {
+                "id": "benign_q",
+                "expect": "response",
+                "status": "ok",
+                "request": {"method": "GET", "path": "/wireless.htm?WEPEncryption=1"},
+            },
+            {
+                "id": "trig_f",
+                "expect": "fatal_exit",
+                "status": "fault_confirmed",
+                "request": {
+                    "method": "POST",
+                    "path": "/goform/set",
+                    "form": {"WEPEncryption": "ABCD"},
+                },
+            },
+        ]
+    }
+    records = [
+        {"argument_prefix_hex": b"1".hex(), "read_length": 1},
+        {"argument_prefix_hex": b"ABCD".hex(), "read_length": 4},
+    ]
+    annotated = CapacityPlannerMixin._annotate_runtime_capacity_request_provenance(
+        records, execution, source_field="WEPEncryption")
+    assert len(annotated) == 2
+    assert annotated[0]["expected_prefix_hex"] == b"1".hex()
+    assert annotated[0]["prefix_match"] is True
+    assert annotated[1]["expected_prefix_hex"] == b"ABCD".hex()
+    assert annotated[1]["prefix_match"] is True
+
+
 def test_fatal_copy_gets_probe_after_guard_misses(tmp_path, monkeypatch):
     """A rejected guard must not consume the downstream sink's marker probe."""
     flow = object.__new__(FirmwareWorkflow)
@@ -5509,6 +6004,41 @@ def test_runtime_probe_candidates_handle_empty_call_page(tmp_path):
     assert candidates == []
 
 
+def test_runtime_probe_candidates_rank_model_seen_sink_over_inventory(
+        tmp_path):
+    """DIR-1960: a sink that is both in the controller's static inventory and
+    seen by the model must rank first.  The ranking used to be computed
+    after candidate deduplication, so the inventory entry swallowed it and
+    every probe round spent its budget on the address-ordered tail."""
+    from repair_tool.firmware.evidence import EvidenceLedger
+
+    target = tmp_path / "probe-target"
+    target.write_bytes(b"baseline")
+    ledger = EvidenceLedger(tmp_path / "probe-ledger", target)
+    inventory_calls = [
+        {"vaddr": 0x406E20, "callee": "snprintf", "redirectable": True},
+        {"vaddr": 0x46F5DC, "callee": "sprintf", "redirectable": True,
+         "bytes_hex": "a885828f"},
+    ]
+    ledger.add("controller_query", {
+        "target_kind": "baseline",
+        "query": {"op": "function_calls", "address": None,
+                  "controller_inventory": True},
+        "answer": {"calls": inventory_calls},
+    })
+    ledger.add("controller_query", {
+        "target_kind": "baseline",
+        "query": {"op": "function_calls", "address": 0x46F5F0},
+        "answer": {"calls": [inventory_calls[1]]},
+    })
+
+    candidates = FirmwareWorkflow._runtime_probe_candidate_sinks(
+        ledger, {}, {"outcome": "fatal_exit"})
+
+    assert candidates[0]["site"] == 0x46F5DC
+    assert [item["site"] for item in candidates] == [0x46F5DC, 0x406E20]
+
+
 def test_runtime_probe_candidates_do_not_replay_completed_probes(tmp_path):
     """Every observed verdict retires its site; a non-dominating cut is
     already an answer and must not consume another multi-minute probe."""
@@ -5651,7 +6181,7 @@ def test_patch_probe_layers_split_redirect_wrapper_and_marker(
 
     monkeypatch.setattr("repair_tool.firmware.loop.build_candidate", fake_build)
     monkeypatch.setattr(
-        "repair_tool.firmware.loop._execute_hnap_fatal_plan", fake_execute)
+        "repair_tool.firmware.loop.execute_hnap_fatal_plan", fake_execute)
     marker_reads = []
 
     with monkeypatch.context() as ctx:
@@ -5867,7 +6397,7 @@ def test_fatal_runtime_sink_probe_classifies_dominance_and_rolls_back(
 
     monkeypatch.setattr("repair_tool.firmware.loop.build_candidate", fake_build)
     monkeypatch.setattr(
-        "repair_tool.firmware.loop._execute_hnap_fatal_plan", fake_execute)
+        "repair_tool.firmware.loop.execute_hnap_fatal_plan", fake_execute)
     record = {
         "site": 0x413AE8, "site_hex": "0x00413ae8", "callee": "strcpy",
         "bytes_hex": "41" * 16, "source_evidence": "e1",
@@ -5951,7 +6481,7 @@ def test_fatal_probe_absent_exit_is_not_reproduction_failure(
     monkeypatch.setattr("repair_tool.firmware.loop.build_candidate", fake_build)
     monkeypatch.setattr(reproduce_module, "crash_evidence", fake_crash_evidence)
     monkeypatch.setattr(reproduce_module, "deliver_request", fake_deliver)
-    monkeypatch.setattr(reproduce_module, "_observe_exits",
+    monkeypatch.setattr(reproduce_module, "observe_exits",
                         lambda *_a, **_k: [])
     record = {
         "site": 0x402324, "site_hex": "0x00402324", "callee": "strcpy",
@@ -6022,7 +6552,7 @@ def test_simple_get_fatal_runtime_sink_probe_uses_generic_replay(
 
     monkeypatch.setattr("repair_tool.firmware.loop.build_candidate", fake_build)
     monkeypatch.setattr(
-        "repair_tool.firmware.loop._execute_hnap_fatal_plan", fake_hnap)
+        "repair_tool.firmware.loop.execute_hnap_fatal_plan", fake_hnap)
     monkeypatch.setattr("repair_tool.firmware.loop.execute_plan",
                         fake_execute)
     record = {
@@ -6039,6 +6569,48 @@ def test_simple_get_fatal_runtime_sink_probe_uses_generic_replay(
     assert results[0]["status"] == "completed"
     assert results[0]["rollback_status"] == "baseline_restored"
     assert adapter.target_file.read_bytes() == flow.baseline_bytes.read_bytes()
+
+
+def test_simple_http_fatal_execute_plan_allow_fault_absent_yields_dominating(
+        fake_session, tmp_path, monkeypatch):
+    session, adapter = fake_session
+    poc = tmp_path / "simple-fatal-allow-absent-poc.py"
+    poc.write_text(POC_SOURCE)
+    flow = make_workflow(tmp_path, session / "rootfs", poc)
+    _wire_session(flow, session, adapter)
+    save_json(flow.root / "reproduce" / "fault-summary.json", {
+        "outcome": "fatal_exit", "signal": "SIGSEGV",
+        "request": {"method": "GET", "path": "/storage?uid=" + ("A" * 80)},
+    })
+    flow.plan = {
+        "protocol": HTTP_ASCII_GET_HEAD_PORT80,
+        "outcome": "fatal_exit",
+        "requests": [{"id": "trigger", "method": "GET",
+                      "path": "/storage?uid=" + ("A" * 80),
+                      "expect": "fatal_exit"}],
+        "confirmations": ["trigger"],
+    }
+    flow.reproduction = {"confirmed": True, "confirmed_ids": ["trigger"]}
+    cand = tmp_path / "simple-cand"
+    cand.write_bytes(b"simple-cand")
+    built = {"candidate": cand, "record": {"candidate_sha256": _sha_bytes(b"simple-cand")}}
+    monkeypatch.setattr("repair_tool.firmware.loop.build_candidate",
+                        lambda _t, _e, out_dir, **_kw: (out_dir.mkdir(parents=True, exist_ok=True), built)[1])
+    monkeypatch.setattr(flow.control, "deliver",
+                        lambda _req: {"sent": True, "receive": "eof", "bytes": 0, "response_hex": ""})
+    monkeypatch.setattr("repair_tool.firmware.reproduce.observe_exits",
+                        lambda *_args, **_kw: [])
+    records = [
+        {"site": 0x2364, "site_hex": "0x00002364", "callee": "strcpy",
+         "bytes_hex": "41" * 16, "source_evidence": "e1"},
+        {"site": 0x2380, "site_hex": "0x00002380", "callee": "strcpy",
+         "bytes_hex": "42" * 16, "source_evidence": "e2"},
+    ]
+    results = flow._runtime_sink_probe({}, records, flow.root / "runtime-sink-probes" / "001")
+    assert len(results) == 1
+    assert results[0]["status"] == "completed"
+    assert results[0]["passed"] is True
+    assert results[0]["dominance"] == "dominating"
 
 
 def _fatal_capacity_plan_flow(tmp_path, monkeypatch):
@@ -6337,6 +6909,86 @@ def test_source_boundary_candidates_accept_only_direct_redirectable_sites(
     assert candidates[0]["source_evidence"] == "e1"
 
 
+def test_source_boundary_candidates_fall_back_to_registered_lookup_sites(
+        tmp_path, monkeypatch):
+    """A model that registered a lookup without ever issuing
+    ``request_source_dataflow`` still gets a controller probe
+    (DIR-1960 CVE-2022-31414)."""
+    poc = tmp_path / "source-boundary-registered-poc.py"
+    poc.write_text(POC_SOURCE)
+    flow = make_workflow(tmp_path, tmp_path / "unused-rootfs", poc,
+                         analysis_target=b"fixture")
+    flow.baseline_bytes.parent.mkdir(parents=True)
+    flow.baseline_bytes.write_bytes(b"fixture")
+    monkeypatch.setattr(
+        FirmwareWorkflow, "_crash_distinctive_requests",
+        lambda *_: [{"soap_action": {"prefix": "x/", "text": "A",
+                                      "count": 4000}}])
+    monkeypatch.setattr(
+        FirmwareWorkflow, "_fatal_route_seed_terms",
+        lambda *_: ["HTTP_SOAPACTION"])
+    crash = {"start": 0x46F000, "end": 0x46F800,
+             "name": "SetWanSettings", "method": "symbol"}
+    monkeypatch.setattr(
+        flow, "_source_boundary_crash_functions",
+        lambda: {(crash["start"], crash["end"]): crash})
+    ledger = flow.ledger_for_target()
+    ledger.add("model_code_site", {
+        "site": 0x46F7C0,
+        "bytes_hex": "cc" * 16,
+        "nomination_status": "pending",
+        "callee": "ixmlGetElementValueByTag",
+        "function": crash,
+    })
+    # A sink registration (strcpy, not a lookup) must not become a candidate;
+    # a semantically rejected lookup still is one, because the probe exists
+    # to supply the capacity evidence the rejection said was missing.
+    ledger.add("model_code_site", {
+        "site": 0x46F900,
+        "bytes_hex": "dd" * 16,
+        "nomination_status": "rejected",
+        "callee": "strcpy",
+        "function": crash,
+    })
+    ledger.add("model_code_site", {
+        "site": 0x46F940,
+        "bytes_hex": "ee" * 16,
+        "nomination_status": "rejected",
+        "callee": "ixmlGetElementValueByTag",
+        "function": crash,
+    })
+
+    class FakeAnalysis:
+        def __init__(self, _path):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def indirect_call_at(self, site):
+            return {"sequence": "direct_jal",
+                    "callee": "strcpy" if site == 0x46F900
+                    else "ixmlGetElementValueByTag",
+                    "bytes_hex": {0x46F7C0: "cc", 0x46F900: "dd",
+                                  0x46F940: "ee"}[site] * 16}
+
+    _use_fake_analysis(flow, FakeAnalysis)
+
+    candidates = flow._source_boundary_candidates()
+
+    assert [item["site"] for item in candidates] == [0x46F7C0, 0x46F940]
+    first = candidates[0]
+    assert first["origin_class"] == "input_lookup"
+    assert first["return_value"] is True
+    assert first["argument_index"] == -1
+    assert first["registered_site_fallback"] is True
+    assert first["route_binding"] == "recovered_crash_route"
+    assert first["expected_hex"] == "cc" * 16
+
+
 def test_source_boundary_prefers_confirmed_lookup_on_actual_crash_handler(
         tmp_path, monkeypatch):
     poc = tmp_path / "source-boundary-lookup-poc.py"
@@ -6540,6 +7192,80 @@ def test_source_boundary_keeps_confirmed_lookup_when_route_recovers_other_functi
     assert candidates[1]["route_binding"] == "recovered_crash_route"
 
 
+def test_source_boundary_lookup_on_crash_route_outranks_alias_lookup(
+        tmp_path, monkeypatch):
+    """GO-RT-AC750 regression: three getenv lookups share the field literal;
+    the one inside hnap_main (the recovered crash route) must be primary, not
+    the alphabetically-first soapcgi_main alias."""
+    poc = tmp_path / "lookup-order-poc.py"
+    poc.write_text(POC_SOURCE)
+    flow = make_workflow(tmp_path, tmp_path / "unused-rootfs", poc,
+                         analysis_target=b"fixture")
+    flow.baseline_bytes.parent.mkdir(parents=True)
+    flow.baseline_bytes.write_bytes(b"fixture")
+    monkeypatch.setattr(
+        FirmwareWorkflow, "_crash_distinctive_requests",
+        lambda *_: [{"soap_action": {"prefix": "x/", "text": "A",
+                                      "count": 4000}}])
+    monkeypatch.setattr(
+        FirmwareWorkflow, "_fatal_route_seed_terms", lambda *_: ["HTTP_SOAPACTION"])
+    alias = {"start": 0x40E2AC, "end": 0x40E6F8, "name": "soapcgi_main",
+             "method": "symbol"}
+    handler = {"start": 0x411F20, "end": 0x4124C0, "name": "hnap_main",
+               "method": "symbol"}
+    answer = {
+        "op": "request_source_dataflow", "field": "HTTP_SOAPACTION",
+        "decision": "direct_source_available",
+        "input_lookups": [
+            {"site": 0x40E328, "callee": "getenv", "function": alias},
+            {"site": 0x411F8C, "callee": "getenv", "function": handler},
+        ],
+        "candidate_source_normalizers": [
+            {"site": 0x40E328, "callee": "getenv", "origin_class": "input_lookup",
+             "redirectable": True},
+            {"site": 0x411F8C, "callee": "getenv", "origin_class": "input_lookup",
+             "redirectable": True},
+        ],
+    }
+    flow.ledger_for_target().add("model_query", {
+        "status": "answered",
+        "query": {"op": "request_source_dataflow", "field": "HTTP_SOAPACTION"},
+        "answer": answer,
+    })
+
+    class FakeAnalysis:
+        def __init__(self, _path): pass
+        def __enter__(self): return self
+        def __exit__(self, *_args): return False
+        def indirect_call_at(self, _site):
+            return {"sequence": "split_t9_jalr", "callee": "getenv",
+                    "bytes_hex": "dd" * 12}
+
+    _use_fake_analysis(flow, FakeAnalysis)
+    monkeypatch.setattr(
+        flow, "_source_boundary_crash_functions",
+        lambda: {(handler["start"], handler["end"]): handler})
+
+    candidates = flow._source_boundary_candidates()
+
+    assert [item["site"] for item in candidates] == [0x411F8C, 0x40E328]
+    assert candidates[0]["route_binding"] == "recovered_crash_route"
+    assert candidates[1]["route_binding"] == (
+        "confirmed_source_lookup_without_recovered_route")
+
+
+def test_oversized_uri_basename_seeds_path_not_an_invalid_field():
+    """CVE-2025-6291: a 209-char basename must not become a field literal
+    (request_source_dataflow rejects names > 128 chars); seed the protocol
+    field instead."""
+    requests = [{"method": "GET", "path": "/" + "A" * 205 + ".gif"}]
+    terms = FirmwareWorkflow._fatal_route_seed_terms(requests)
+    assert terms == ["path", "uri"]
+    # A normal basename is still a usable seed.
+    assert FirmwareWorkflow._fatal_route_seed_terms(
+        [{"method": "GET", "path": "/login.cgi"}]) == ["login.cgi"]
+
+
 def test_source_first_escalation_gates_downstream_registration_after_runtime_refutations(
         tmp_path, monkeypatch):
     poc = tmp_path / "source-first-poc.py"
@@ -6704,6 +7430,144 @@ def test_source_capacity_controller_failure_gets_one_same_site_retry(
     assert second["outcome"] == "capacity_probe_failed"
     assert flow._source_boundary_controller_failures[0x411F8C] == 2
     assert flow._source_boundary_candidate_exhausted(candidate) is True
+
+
+def test_source_observation_conflict_exhausts_without_retry_and_ranks_http_over_nvram(
+        tmp_path, monkeypatch):
+    poc = tmp_path / "conflict-poc.py"
+    poc.write_text(POC_SOURCE)
+    flow = make_workflow(tmp_path, tmp_path / "unused-rootfs", poc,
+                         analysis_target=b"fixture")
+    flow.baseline_bytes.parent.mkdir(parents=True)
+    flow.baseline_bytes.write_bytes(b"fixture")
+    flow.control = object()
+    (flow.root / "reproduce").mkdir(parents=True, exist_ok=True)
+    (flow.root / "reproduce" / "fault-summary.json").write_text(
+        json.dumps({"outcome": "fatal_exit"}), encoding="utf-8")
+    candidate = {
+        "site": 0x4443C0, "callee": "nvram_bufget", "argument_index": -1,
+        "source_field": "WEPEncryption", "source_evidence": "e1",
+        "origin_class": "input_lookup", "expected_hex": "aa" * 12,
+    }
+    monkeypatch.setattr(flow, "_runtime_capacity_probe", lambda *_a, **_kw: {
+        "id": "e-cap", "decision": {"status": "not_established",
+                                    "reason": "source_content_mismatch"},
+    })
+    monkeypatch.setattr(flow, "_source_boundary_candidates", lambda: [candidate])
+    first = flow._probe_source_boundary(candidate, tmp_path / "source-conflict")
+    assert first["outcome"] == "source_observation_conflict"
+    assert flow._source_boundary_candidate_exhausted(candidate) is True
+
+
+def test_source_boundary_candidates_prefer_http_lookup_over_nvram(
+        tmp_path, monkeypatch):
+    poc = tmp_path / "rank-poc.py"
+    poc.write_text(POC_SOURCE)
+    flow = make_workflow(tmp_path, tmp_path / "unused-rootfs", poc,
+                         analysis_target=b"fixture")
+    flow.baseline_bytes.parent.mkdir(parents=True)
+    flow.baseline_bytes.write_bytes(b"fixture")
+    ledger = flow.ledger_for_target()
+    ledger.add("controller_query", {
+        "phase": "localize",
+        "status": "answered",
+        "query": {"op": "request_source_dataflow", "field": "WEPEncryption"},
+        "answer": {
+            "decision": "direct_source_available",
+            "input_lookups": [
+                {"site": 0x421C74, "callee": "websGetVar", "redirectable": True,
+                 "function": {"start": 0x421C00, "end": 0x421D00}},
+                {"site": 0x4443C0, "callee": "nvram_bufget", "redirectable": True,
+                 "function": {"start": 0x444300, "end": 0x444500}},
+            ],
+            "candidate_source_normalizers": [
+                {"site": 0x4443C0, "callee": "nvram_bufget",
+                 "origin_class": "input_lookup", "redirectable": True,
+                 "function": {"start": 0x444300, "end": 0x444500}},
+                {"site": 0x421C74, "callee": "websGetVar",
+                 "origin_class": "input_lookup", "redirectable": True,
+                 "function": {"start": 0x421C00, "end": 0x421D00}},
+            ],
+        },
+    })
+    monkeypatch.setattr(flow, "_confirmed_request_source_field",
+                        lambda: "WEPEncryption")
+    monkeypatch.setattr(flow, "_source_boundary_crash_functions", lambda: {})
+    class _FakeAnalysis:
+        def __enter__(self):
+            return self
+        def __exit__(self, *_a):
+            return False
+        def indirect_call_at(self, site):
+            return {"sequence": "canonical_16_byte", "bytes_hex": "11" * 16,
+                    "position_independent": False}
+    monkeypatch.setattr(flow.architecture_backend, "analyze_elf",
+                        lambda _p: _FakeAnalysis())
+    ranked = flow._source_boundary_candidates()
+    assert [item["callee"] for item in ranked] == ["websGetVar", "nvram_bufget"]
+
+
+def test_localize_seed_uses_suffix_and_compact_copy_inventory_without_debug_context(
+        fake_session, tmp_path):
+    session, adapter = fake_session
+    poc = tmp_path / "suffix-seed-poc.py"
+    poc.write_text(POC_SOURCE)
+    runner = build_runner(tmp_path / "suffix-runner")
+    runner_bytes = runner.read_bytes()
+    flow = make_workflow(tmp_path, session / "rootfs", poc,
+                         analysis_target=runner_bytes)
+    adapter.target_bytes = runner_bytes
+    _wire_session(flow, session, adapter)
+    flow.plan = {
+        "protocol": HTTP_ASCII_GET_HEAD_PORT80,
+        "outcome": "fatal_exit",
+        "requests": [{"id": "trigger", "method": "GET",
+                      "path": "/" + ("A" * 80) + ".gif",
+                      "expect": "fatal_exit"}],
+        "confirmations": ["trigger"],
+    }
+    flow.reproduction = {
+        "confirmed": True,
+        "outcome": "fatal_exit",
+        "confirmed_ids": ["trigger"],
+        "requests": flow.plan["requests"],
+    }
+    save_json(flow.root / "reproduce" / "1" / "fault-summary.json", {
+        "outcome": "fatal_exit",
+        "signal": "SIGSEGV",
+        "request": {"method": "GET", "path": "/" + ("A" * 80) + ".gif"},
+        "length_differential": {
+            "status": "first_crash_bounded",
+            "prefix": "/", "suffix": ".gif",
+        },
+    })
+    ledger = flow.ledger_for_target()
+    with flow.architecture_backend.analyze_elf(ledger.target_path) as analysis:
+        calls = analysis.indirect_calls("")
+    first_redirectable = next(
+        (c for c in calls if c.get("redirectable") is True), None)
+    if first_redirectable is None:
+        pytest.skip("fixture has no redirectable indirect call")
+    ledger.add("controller_query", {
+        "phase": "localize",
+        "target_kind": "baseline",
+        "status": "answered",
+        "query": {"op": "function_calls", "address": None, "controller_inventory": True},
+        "answer": {"op": "function_calls", "calls": [first_redirectable]},
+    })
+    import contextlib
+    with contextlib.ExitStack() as stack:
+        ctx = flow._prepare_localize_round_context(
+            stack=stack, stage="localize", budget=16, feedback=None,
+            query_history=[], candidate=None, candidate_sha256=None)
+    payload = ctx["payload"]
+    searched = [
+        item["query"].get("text")
+        for item in payload.get("controller_seed_query", {}).get("answers", [])
+        if isinstance(item, dict) and item.get("query", {}).get("op") == "ascii_search"
+    ]
+    assert ".gif" in searched
+    assert payload.get("controller_sink_inventory_seed", {}).get("calls")
 
 
 def test_source_capacity_trigger_observation_failure_is_infrastructure(
@@ -8147,16 +9011,18 @@ def test_evidence_bound_fatal_site_can_register_without_handler_sweep():
     assert rejection["stage_category"] == "marker_handler_coverage_required"
 
 
-def test_patch_probe_plan_passes_null_protocol_for_simple_get(
+def test_patch_probe_plan_without_fatal_evidence_uses_execute_steps(
         fake_session, tmp_path, monkeypatch):
+    """A GET plan with no fatal expectation and no confirmation is a plain
+    response replay; it keeps the legacy ``execute_steps`` path with the
+    protocol passed through as None."""
     session, _adapter = fake_session
     poc = tmp_path / "null-protocol-poc.py"
     poc.write_text(POC_SOURCE)
     flow = make_workflow(tmp_path, session / "rootfs", poc)
     flow.plan = {
-        "requests": [{"id": "trigger", "method": "GET", "path": "/A",
-                      "expect": "fatal_exit"}],
-        "confirmations": ["trigger"],
+        "requests": [{"id": "probe", "method": "GET", "path": "/A",
+                      "expect": "response"}],
     }
     captured = {}
 
@@ -8168,9 +9034,83 @@ def test_patch_probe_plan_passes_null_protocol_for_simple_get(
     monkeypatch.setattr("repair_tool.firmware.loop.execute_steps",
                         fake_execute)
     execution, results = flow._execute_patch_probe_plan(tmp_path)
-    assert captured == {"protocol": None, "request_ids": ["trigger"]}
+    assert captured == {"protocol": None, "request_ids": ["probe"]}
     assert execution["passed"] is True
     assert results == []
+
+
+def test_get_fatal_plan_with_control_routes_through_execute_plan(
+        fake_session, tmp_path, monkeypatch):
+    """CVE-2025-6291: a GET plan with a short control before the long-path
+    trigger has no explicit protocol.  ``execute_steps`` only accepts the
+    multi-step protocols, so the probe must use the simple-HTTP executor."""
+    session, _adapter = fake_session
+    poc = tmp_path / "get-fatal-control-poc.py"
+    poc.write_text(POC_SOURCE)
+    flow = make_workflow(tmp_path, session / "rootfs", poc)
+    flow.plan = {
+        "outcome": "fatal_exit",
+        "requests": [
+            {"id": "ctrl", "method": "GET", "path": "/short.gif",
+             "expect": "response"},
+            {"id": "trigger", "method": "GET", "path": "/" + "A" * 205 + ".gif",
+             "expect": "fatal_exit"},
+        ],
+        "confirmations": ["trigger"],
+    }
+    captured = {}
+
+    def fake_execute_plan(_control, plan, **kwargs):
+        captured["protocol"] = plan.get("protocol")
+        captured["ids"] = [item["id"] for item in plan["requests"]]
+        return {"results": [{"id": "trigger", "status": "fault_confirmed"}]}
+
+    monkeypatch.setattr("repair_tool.firmware.loop.execute_plan",
+                        fake_execute_plan)
+    monkeypatch.setattr("repair_tool.firmware.loop.execute_steps",
+                        lambda *_a, **_k: (_ for _ in ()).throw(
+                            AssertionError("execute_steps must not be used")))
+    _execution, results = flow._execute_patch_probe_plan(tmp_path)
+    assert captured["protocol"] == HTTP_ASCII_GET_HEAD_PORT80
+    assert captured["ids"] == ["ctrl", "trigger"]
+    assert results[0]["status"] == "fault_confirmed"
+
+
+def test_control_only_probe_of_get_fatal_plan_routes_through_execute_plan(
+        fake_session, tmp_path, monkeypatch):
+    """The passthrough probe layers replay only the control request; that
+    single-request view of a fatal GET plan must still avoid the
+    multi-step-only ``execute_steps`` (CVE-2025-6291 second regression)."""
+    session, _adapter = fake_session
+    poc = tmp_path / "control-only-get-poc.py"
+    poc.write_text(POC_SOURCE)
+    flow = make_workflow(tmp_path, session / "rootfs", poc)
+    flow.plan = {
+        "requests": [
+            {"id": "ctrl", "method": "GET", "path": "/short.gif",
+             "expect": "response"},
+            {"id": "trigger", "method": "GET", "path": "/" + "A" * 205 + ".gif",
+             "expect": "fatal_exit"},
+        ],
+        "confirmations": ["trigger"],
+    }
+    captured = {}
+
+    def fake_execute_plan(_control, plan, **_kwargs):
+        captured["ids"] = [item["id"] for item in plan["requests"]]
+        captured["confirmations"] = plan.get("confirmations")
+        return {"results": [{"id": "ctrl", "status": "ok"}]}
+
+    monkeypatch.setattr("repair_tool.firmware.loop.execute_plan",
+                        fake_execute_plan)
+    monkeypatch.setattr("repair_tool.firmware.loop.execute_steps",
+                        lambda *_a, **_k: (_ for _ in ()).throw(
+                            AssertionError("execute_steps must not be used")))
+    _execution, results = flow._execute_patch_probe_plan(
+        tmp_path, control_only=True)
+    assert captured["ids"] == ["ctrl"]
+    assert captured["confirmations"] == []
+    assert results[0]["status"] == "ok"
 
 
 def test_duplicate_deferred_nomination_does_not_burn_query_budget(
@@ -9773,6 +10713,24 @@ def test_credible_registration_candidates_require_runtime_or_field_evidence():
         "fatal_sink_registration_required")
 
 
+def test_marker_handler_gate_permits_runtime_dominating_site_registration():
+    coverage = {
+        "active": True,
+        "fault_outcome": "fatal_exit",
+        "handlers": [],
+        "rejected_sites": [],
+        "runtime_retired_sites": [],
+        "runtime_not_observed_sites": [],
+        "runtime_dominating_sites": [0x00404B44],
+        "crash_route": {"available": False, "addresses": [],
+                        "recovered_functions": [], "eligible_calls": []},
+    }
+    assert FirmwareWorkflow._marker_handler_gate(
+        {"op": "register_patch_site", "address": 0x00404B44},
+        coverage,
+    ) is None
+
+
 def test_final_registration_decision_cannot_bypass_marker_gate(
         fake_session, tmp_path, monkeypatch):
     """A forced final nomination is rejected before it executes or registers."""
@@ -10642,7 +11600,7 @@ def test_full_pipeline_happy_path(fake_session, tmp_path):
     localization = flow.root / "localize" / "result.json"
     localization.write_text("{}", encoding="utf-8")
     with pytest.raises(RepairError, match="lineage artifact changed"):
-        loop_mod._verify_manifest_file_hashes(
+        loop_mod.verify_manifest_file_hashes(
             flow.root, manifest, set(manifest["file_sha256"]))
 
 
@@ -11244,6 +12202,84 @@ def test_exact_site_semantic_rejection_retries_inside_round(
     assert flow.report["rounds"][0]["status"] == "candidate_accepted"
     assert (flow.root / "rounds" / "001" /
             "semantic-rejection-1.json").is_file()
+
+
+def test_source_boundary_semantic_rejection_authorizes_in_round(
+        fake_session, tmp_path, monkeypatch):
+    session, adapter = fake_session
+    poc = tmp_path / "source-auth-inround-poc.py"
+    poc.write_text(POC_SOURCE)
+    flow = make_workflow(tmp_path, session / "rootfs", poc)
+    _wire_session(flow, session, adapter)
+    flow.cfg["repair"]["max_rounds"] = 1
+    save_json(flow.root / "reproduce" / "fault-summary.json",
+              {"outcome": "fatal_exit"})
+    ledger = flow.ledger_for_target()
+    evidence = ledger.add("model_code_site", {
+        "site": 0x411F8C, "bytes_hex": "22" * 16, "callee": "getenv"})
+    _mark_localization_valid(flow, {
+        "evidence": [evidence], "reasoning": "input lookup",
+        "selected_sites": [{"evidence": evidence, "site": 0x411F8C,
+                            "bytes_hex": "22" * 16}],
+    })
+    candidate = tmp_path / "inround-cand"
+    candidate.write_bytes(b"candidate")
+    candidate_sha = _sha_bytes(candidate.read_bytes())
+    feedback_seen = []
+    proposal_calls = 0
+
+    monkeypatch.setattr(
+        flow, "_source_boundary_candidates",
+        lambda: [{"site": 0x411F8C, "origin_class": "input_lookup"}])
+
+    def fake_auth(_dir, fb, _payload):
+        flow._semantically_rejected_sites.discard(0x411F8C)
+        return {
+            "site": 0x411F8C,
+            "controller_authorized_effect": {
+                "site": 0x411F8C, "kind": "bounded_normalization",
+                "authorized": True, "max_offset": 48,
+            },
+        }
+
+    monkeypatch.setattr(flow, "_maybe_controller_source_transaction_plan", fake_auth)
+
+    def propose(_round_dir, feedback, **_):
+        feedback_seen.append(copy.deepcopy(feedback))
+        nonlocal proposal_calls
+        proposal_calls += 1
+        if proposal_calls == 1:
+            return {"edits": [], "rejection_reason": "need controller source auth",
+                    "retry_scope": "relocalize"}
+        return {"edits": [{
+            "site": 0x411F8C, "expected_hex": "22" * 16,
+            "evidence": [evidence], "mode": "wrapper",
+            "contract": {"abi": "o32", "bounds": "48",
+                         "preserve": "normal", "invalid": "trigger"},
+            "source": "int repair_entry(void){return 0;}",
+        }]}
+
+    def implant(proposal, round_dir, **_):
+        save_json(round_dir / "patch-record.json", {"candidate_sha256": candidate_sha})
+        return {"candidate": candidate, "record": {"candidate_sha256": candidate_sha}}
+
+    monkeypatch.setattr(flow, "propose", propose)
+    monkeypatch.setattr(flow, "implant", implant)
+    monkeypatch.setattr(flow, "_runtime_exit_cursor", lambda: 0)
+    monkeypatch.setattr(
+        flow, "deploy_and_verify",
+        lambda *_: {"candidate_sha256": candidate_sha, "verification": {}})
+    monkeypatch.setattr(flow, "finalize", lambda *_: None)
+    monkeypatch.setattr(
+        flow, "relocalize",
+        lambda *_: pytest.fail("authorized source site must retry in round"))
+
+    flow.repair_rounds()
+    assert len(feedback_seen) == 2
+    assert feedback_seen[1]["category"] == "controller_source_authorized"
+    assert feedback_seen[1]["controller_authorized_effect"]["site"] == 0x411F8C
+    assert 0x411F8C not in flow._semantically_rejected_sites
+    assert flow.report["rounds"][0]["status"] == "candidate_accepted"
 
 
 def test_failed_hit_site_does_not_force_wrapper_after_relocalize(
@@ -13234,9 +14270,9 @@ def test_archived_verify_keeps_independent_tests(fake_session, tmp_path, monkeyp
         "baseline_sha256": _sha_bytes(adapter.DEFECTIVE),
         "candidate_sha256": _sha_bytes(adapter.REPAIRED),
         "target_rel": "sbin/httpd",
-        "plan_sha256": loop_mod._canonical_json_sha256(validated_plan),
-        "tests_sha256": loop_mod._canonical_json_sha256(validated_tests),
-        "checks_sha256": loop_mod._canonical_json_sha256(checks)})
+        "plan_sha256": loop_mod.canonical_json_sha256(validated_plan),
+        "tests_sha256": loop_mod.canonical_json_sha256(validated_tests),
+        "checks_sha256": loop_mod.canonical_json_sha256(checks)})
     class Launcher:
         def start(self, **_):
             pass
@@ -13335,7 +14371,7 @@ def test_verify_firmware_run_uses_stored_check_protocol(tmp_path, monkeypatch):
     def validate(_checks, protocol=case_module.CURRENT_PROTOCOL):
         captured.append(protocol)
 
-    monkeypatch.setattr(case_module, "_validate_checks", validate)
+    monkeypatch.setattr(case_module, "validate_checks", validate)
 
     with pytest.raises(RepairError, match="Candidate binary missing"):
         loop_mod.verify_firmware_run(root)
@@ -13571,7 +14607,7 @@ def test_tests_prompt_carries_trigger_requests():
     """Audit issue 1: the generate-tests prompt must include the ACTUAL
     trigger request (method+path), not only id/expect/status -- each stage
     is an independent model call that cannot remember the reproduction."""
-    from repair_tool.firmware.tests import tests_prompt
+    from repair_tool.firmware.tests import required_trigger_scenarios, tests_prompt
     reproduction = {"requests": [
         {"id": "trigger", "expect": "fatal_exit", "status": "confirmed",
          "request": {"method": "GET", "path": "/" + "A" * 205 + ".gif"}}]}
@@ -14673,3 +15709,887 @@ def test_disassembly_history_compression_keeps_query_center():
     assert compact["removed_instruction_count"] == 512 - len(kept)
     assert compact["retained_range"][0] <= 0x1000
     assert compact["retained_range"][1] >= 0x1000
+
+
+def test_function_calls_history_compaction_keeps_fatal_sinks():
+    """DIR-1960: an 18-call function whose compacted page kept only the
+    direct JALs hid the redirectable sprintf from the controller's crash
+    route even though the model saw and registered it."""
+    from repair_tool.firmware.query import EvidenceSession
+    filler = [{"vaddr": 0x46f6d4 + index * 4, "kind": "direct_jal",
+               "callee": None, "sequence": "direct_jal",
+               "redirectable": True, "bytes_hex": "5091110c00000000",
+               "x" * 60: "f" * 200} for index in range(20)]
+    sink = {"vaddr": 0x46f5dc, "kind": "indirect_jalr", "callee": "sprintf",
+            "sequence": "split_t9_jalr", "redirectable": True,
+            "call_shape": "lw_gp_move_t9_jalr",
+            "bytes_hex": "a885828f0000000021c8400009f8200300000000"}
+    answer = {"op": "function_calls", "address": 0x46f5f0, "offset": 0,
+              "total": 21, "returned": 21, "calls": filler + [sink]}
+    compact = EvidenceSession._compact_answer(answer, keep_complete=False)
+    assert compact["truncated"] is True
+    kept_sites = {item["vaddr"] for item in compact["calls"]}
+    assert 0x46f5dc in kept_sites
+
+
+def test_localize_seed_handles_source_boundary_probe_failure_without_decision(
+        fake_session, tmp_path):
+    """source_boundary_probe failure records omit 'decision'; seeding must read 'reason'."""
+    import contextlib
+    session, _adapter = fake_session
+    poc = tmp_path / "sb-failure-poc.py"
+    poc.write_text(POC_SOURCE)
+    runner = build_runner(tmp_path / "sb-failure-runner")
+    runner_bytes = runner.read_bytes()
+    flow = make_workflow(tmp_path, session / "rootfs", poc,
+                         analysis_target=runner_bytes)
+    _adapter.target_bytes = runner_bytes
+    _wire_session(flow, session, _adapter)
+    flow.plan = {
+        "protocol": HTTP_ASCII_GET_HEAD_PORT80,
+        "outcome": "fatal_exit",
+        "requests": [{"id": "trigger", "method": "GET",
+                      "path": "/storage?uid=" + "A" * 104,
+                      "expect": "fatal_exit"}],
+        "confirmations": ["trigger"],
+    }
+    flow.reproduction = {
+        "confirmed": True,
+        "outcome": "fatal_exit",
+        "confirmed_ids": ["trigger"],
+        "requests": flow.plan["requests"],
+    }
+    save_json(flow.root / "reproduce" / "1" / "fault-summary.json", {
+        "outcome": "fatal_exit",
+        "signal": "SIGSEGV",
+        "request": {"method": "GET", "path": "/storage?uid=" + "A" * 104},
+    })
+    ledger = flow.ledger_for_target()
+    ledger.add("source_boundary_probe", {
+        "status": "inconclusive",
+        "outcome": "capacity_probe_failed",
+        "reason": "probe_build_failed",
+        "site": 0x004127f8,
+        "site_hex": "0x004127f8",
+    })
+    with contextlib.ExitStack() as stack:
+        ctx = flow._prepare_localize_round_context(
+            stack=stack, stage="relocalize", budget=16, feedback=None,
+            query_history=[], candidate=None, candidate_sha256=None)
+    failure = ctx["marker_coverage"]["capacity_observation_failure"]
+    assert failure["reason"] == "probe_build_failed"
+    assert failure["site"] == 0x004127f8
+
+
+def test_execute_patch_probe_plan_passes_transaction_and_allow_fault_absent_for_simple_http(
+        fake_session, tmp_path, monkeypatch):
+    """_execute_patch_probe_plan must forward lock transaction and allow_fault_absent=True."""
+    session, _adapter = fake_session
+    poc = tmp_path / "sb-tx-poc.py"
+    poc.write_text(POC_SOURCE)
+    flow = make_workflow(tmp_path, session / "rootfs", poc)
+    flow.lock = type("Lock", (), {"id": "tx-1234"})()
+    flow.plan = {
+        "protocol": HTTP_ASCII_GET_HEAD_PORT80,
+        "outcome": "fatal_exit",
+        "requests": [
+            {"id": "ctrl", "method": "GET", "path": "/storage?uid=admin",
+             "expect": "response"},
+            {"id": "trigger", "method": "GET",
+             "path": "/storage?uid=" + "A" * 104, "expect": "fatal_exit"},
+        ],
+        "confirmations": ["trigger"],
+    }
+    captured = {}
+
+    def fake_execute_plan(_control, _plan, **kwargs):
+        captured.update(kwargs)
+        return {"results": [{"id": "trigger", "status": "trigger_delivered_no_fault"}]}
+
+    monkeypatch.setattr("repair_tool.firmware.loop.execute_plan",
+                        fake_execute_plan)
+    _execution, results = flow._execute_patch_probe_plan(tmp_path)
+    assert captured["transaction"] == "tx-1234"
+    assert captured["allow_fault_absent"] is True
+    assert results[0]["status"] == "trigger_delivered_no_fault"
+
+
+def test_controller_seed_supports_data_table_context(tmp_path):
+    """EvidenceSession.controller_seed must accept data_table_context queries."""
+    from repair_tool.arch.mips32 import ElfAnalysis
+    from repair_tool.firmware.evidence import EvidenceLedger
+    from repair_tool.firmware.query import EvidenceSession
+    runner = build_runner(tmp_path / "seed-dtc-runner")
+    ledger = EvidenceLedger(tmp_path / "ledger.json", target_path=runner)
+    with ElfAnalysis(runner) as analysis:
+        session = EvidenceSession(ledger, analysis, phase="localize")
+        rodata = next(
+            (s for s in analysis.elf.iter_sections() if s.name == ".rodata"),
+            None)
+        addr = rodata["sh_addr"] if rodata is not None else analysis.entry
+        answer = session.controller_seed({
+            "op": "data_table_context", "address": addr,
+        })
+        assert answer["op"] == "data_table_context"
+        assert session.answers[-1]["origin"] == "controller"
+
+
+def test_execute_patch_probe_plan_reads_requests_key_from_execute_plan(
+        fake_session, tmp_path, monkeypatch):
+    """_execute_patch_probe_plan must extract 'requests' returned by execute_plan."""
+    session, _adapter = fake_session
+    poc = tmp_path / "req-key-poc.py"
+    poc.write_text(POC_SOURCE)
+    flow = make_workflow(tmp_path, session / "rootfs", poc)
+    flow.plan = {
+        "protocol": HTTP_ASCII_GET_HEAD_PORT80,
+        "outcome": "fatal_exit",
+        "requests": [
+            {"id": "ctrl", "method": "GET", "path": "/ok", "expect": "response"},
+            {"id": "trigger", "method": "GET", "path": "/" + "A" * 200,
+             "expect": "fatal_exit"},
+        ],
+        "confirmations": ["trigger"],
+    }
+    monkeypatch.setattr(
+        "repair_tool.firmware.loop.execute_plan",
+        lambda *_a, **_k: {"requests": [{"id": "ctrl", "status": "ok"}]})
+    _execution, results = flow._execute_patch_probe_plan(
+        tmp_path, control_only=True)
+    assert results == [{"id": "ctrl", "status": "ok"}]
+    assert flow._patch_probe_control_status(results) == "ok"
+
+
+def test_capacity_provenance_matches_strstr_query_key_prefix():
+    """strstr query-key return values (?uid=...) must satisfy request provenance."""
+    def make_record(raw_prefix: bytes, offset: int) -> dict:
+        return {
+            "site": 0x004127f8,
+            "marker_offset": offset,
+            "pointer": 0x10000000,
+            "read_length": 4096,
+            "argument_prefix_hex": raw_prefix.hex(),
+            "writable_prefix": 4096,
+            "nul_offsets": [raw_prefix.index(0)] if 0 in raw_prefix else [],
+        }
+
+    execution = {
+        "requests": [
+            {"id": "norm1", "expect": "response", "status": "ok",
+             "marker_bytes_before": 0, "marker_bytes_after": 4200,
+             "request": {"method": "GET", "path": "/storage?uid=AAAA"}},
+            {"id": "norm2", "expect": "response", "status": "ok",
+             "marker_bytes_before": 4200, "marker_bytes_after": 8400,
+             "request": {"method": "GET", "path": "/storage?uid=1"}},
+            {"id": "trig", "expect": "fatal_exit", "status": "fault_confirmed",
+             "marker_bytes_before": 8400, "marker_bytes_after": 12600,
+             "request": {"method": "GET", "path": "/storage?uid=" + "A" * 104}},
+        ],
+    }
+    records = [
+        make_record(b"?uid=AAAA\x00" + b"\x00" * 64, 0),
+        make_record(b"?uid=1\x00" + b"\x00" * 64, 4200),
+        make_record(b"?uid=" + b"A" * 104 + b"\x00", 8400),
+    ]
+    annotated = FirmwareWorkflow._annotate_runtime_capacity_request_provenance(
+        records, execution, source_field="uid")
+    assert all(item["prefix_match"] is True for item in annotated)
+    decision = FirmwareWorkflow._runtime_capacity_decision(
+        annotated, 4096, require_request_prefix=True)
+    assert decision["status"] == "established"
+    assert decision["safe_max_offset"] == 10
+
+    nvram_records = [make_record(b"\x00" * 64, 0), make_record(b"\x00" * 64, 4200),
+                     make_record(b"\x00" * 64, 8400)]
+    bad_annotated = FirmwareWorkflow._annotate_runtime_capacity_request_provenance(
+        nvram_records, execution, source_field="uid")
+    bad_decision = FirmwareWorkflow._runtime_capacity_decision(
+        bad_annotated, 4096, require_request_prefix=True)
+    assert bad_decision["status"] == "not_established"
+    assert bad_decision["reason"] == "source_content_mismatch"
+
+
+def test_simple_http_tests_prompt_compacts_long_path_and_canonicalizes_placeholder():
+    """HTTP_ASCII_GET_HEAD_PORT80 tests_prompt compacts >512B paths to <confirmed>."""
+    from repair_tool.firmware.tests import required_trigger_scenarios, tests_prompt
+    long_path = "/" + "A" * 4000
+    plan = {
+        "protocol": HTTP_ASCII_GET_HEAD_PORT80,
+        "outcome": "fatal_exit",
+        "requests": [
+            {"id": "ctrl", "method": "GET", "path": "/short", "expect": "response"},
+            {"id": "trig", "method": "GET", "path": long_path, "expect": "fatal_exit"},
+        ],
+        "confirmations": ["trig"],
+    }
+    reproduction = {
+        "confirmed": True,
+        "outcome": "fatal_exit",
+        "confirmed_ids": ["trig"],
+        "detail": [
+            {"id": "ctrl", "expect": "response", "status": "ok", "http_status": 200,
+             "request": plan["requests"][0]},
+            {"id": "trig", "expect": "fatal_exit", "status": "fault_confirmed",
+             "request": plan["requests"][1]},
+        ],
+    }
+    prompt = tests_prompt(reproduction, "checks", plan)
+    assert 'every test MUST use "steps"' not in prompt["instruction"]
+    assert '"path": "<confirmed>"' in prompt["instruction"]
+    assert long_path not in json.dumps(prompt)
+    assert prompt["confirmed_triggers"][0]["path"] == "<confirmed>"
+    assert prompt["confirmed_triggers"][0]["path_summary"]["length"] == 4001
+
+    scenarios = required_trigger_scenarios(reproduction, plan)
+    generated = {"tests": [{
+        "id": "vuln", "kind": "vulnerability", "expect": "fatal_exit",
+        "protocol": HTTP_ASCII_GET_HEAD_PORT80,
+        "request": {"method": "GET", "path": "<confirmed>"},
+    }]}
+    changes = FirmwareWorkflow._canonicalize_repeated_trigger(generated, scenarios)
+    assert changes and generated["tests"][0]["request"]["path"] == long_path
+
+
+def test_source_boundary_no_retry_on_deterministic_missing_gate_or_trigger(
+        fake_session, tmp_path):
+    """Deterministic probe_gate_not_reached and trigger_observation_missing do not retry."""
+    session, _adapter = fake_session
+    poc = tmp_path / "sb-det-poc.py"
+    poc.write_text(POC_SOURCE)
+    flow = make_workflow(tmp_path, session / "rootfs", poc)
+    for idx, reason in enumerate(
+            ("probe_gate_not_reached", "trigger_observation_missing",
+             "normal_observation_missing"), start=1):
+        site = 0x0040f400 + idx * 4
+        flow._source_boundary_attempted_sites.add(site)
+        flow._source_boundary_controller_failures[site] = 1
+        flow._source_boundary_probe_state[f"0x{site:08x}"] = {
+            "outcome": "capacity_probe_failed", "reason": reason,
+        }
+        assert flow._source_boundary_candidate_exhausted({"site": site}) is True
+    transient_site = 0x0040f500
+    flow._source_boundary_attempted_sites.add(transient_site)
+    flow._source_boundary_controller_failures[transient_site] = 1
+    flow._source_boundary_probe_state[f"0x{transient_site:08x}"] = {
+        "outcome": "capacity_probe_failed", "reason": "probe_build_failed",
+    }
+    assert flow._source_boundary_candidate_exhausted(
+        {"site": transient_site}) is False
+
+
+def test_simple_http_tests_prompt_handles_plan_without_explicit_protocol():
+    """Controller-parsed simple GET plans omit 'protocol' and still compact >512B paths."""
+    from repair_tool.firmware.tests import tests_prompt
+    long_path = "/" + "A" * 1200
+    plan = {
+        "analysis": "Controller parsed the PoC's literal GET request.",
+        "requests": [
+            {"id": "ctrl", "method": "GET", "path": "/" + "A" * 60, "expect": "response"},
+            {"id": "trig", "method": "GET", "path": long_path, "expect": "fatal_exit"},
+        ],
+        "confirmations": ["trig"],
+    }
+    reproduction = {
+        "confirmed": True,
+        "outcome": "fatal_exit",
+        "confirmed_ids": ["trig"],
+        "detail": [
+            {"id": "ctrl", "expect": "response", "status": "ok", "http_status": 401,
+             "request": plan["requests"][0]},
+            {"id": "trig", "expect": "fatal_exit", "status": "fault_confirmed",
+             "request": plan["requests"][1]},
+        ],
+    }
+    prompt = tests_prompt(reproduction, "checks", plan)
+    assert 'every test MUST use "steps"' not in prompt["instruction"]
+    assert '"path": "<confirmed>"' in prompt["instruction"]
+    assert long_path not in json.dumps(prompt)
+    assert prompt["confirmed_triggers"][0]["path"] == "<confirmed>"
+
+
+def test_validate_tests_drops_unvalidated_guessed_statuses_on_fatal_exit():
+    """fatal_exit tests cannot validate guessed HTTP status lists on baseline."""
+    from repair_tool.firmware.tests import required_trigger_scenarios, validate_tests
+    plan = {
+        "protocol": HTTP_ASCII_GET_HEAD_PORT80,
+        "outcome": "fatal_exit",
+        "requests": [
+            {"id": "ctrl", "method": "GET", "path": "/storage?uid=AAAAAAAA",
+             "expect": "response"},
+            {"id": "trig", "method": "GET", "path": "/storage?uid=" + "A" * 104,
+             "expect": "fatal_exit"},
+        ],
+        "confirmations": ["trig"],
+    }
+    reproduction = {"outcome": "fatal_exit", "confirmed_ids": ["trig"]}
+    scenarios = required_trigger_scenarios(reproduction, plan)
+    data = {"tests": [
+        {"id": "reg", "kind": "regression", "expect": "pass", "basis": "ok",
+         "protocol": HTTP_ASCII_GET_HEAD_PORT80,
+         "request": {"method": "GET", "path": "/storage?uid=AAAAAAAA"},
+         "response": {"statuses": [401], "contains": ""}},
+        {"id": "vuln", "kind": "vulnerability", "expect": "fatal_exit",
+         "basis": "crash", "protocol": HTTP_ASCII_GET_HEAD_PORT80,
+         "request": scenarios[0]["request"],
+         "response": {"statuses": [200, 400, 404, 500], "contains": ""}},
+        {"id": "ind", "kind": "independent", "expect": "pass", "basis": "ok",
+         "protocol": HTTP_ASCII_GET_HEAD_PORT80,
+         "request": {"method": "HEAD", "path": "/"},
+         "response": {"statuses": [401], "contains": ""}},
+    ]}
+    tests = validate_tests(data, required_trigger_scenarios=scenarios)
+    assert "response" not in tests[1]
+    assert tests[0]["response"]["statuses"] == [401]
+
+
+def test_runtime_probe_candidate_sinks_skips_memset_and_prioritizes_primary_copies(
+        tmp_path):
+    """fatal_exit sink probes must skip memset and rank strcpy/sprintf ahead of helpers."""
+    from repair_tool.firmware.evidence import EvidenceLedger
+    target_bin = tmp_path / "bin"
+    target_bin.write_bytes(b"ELF")
+    ledger = EvidenceLedger(tmp_path / "ledger.json", target_path=target_bin)
+    ledger.add("model_query", {
+        "phase": "localize",
+        "target_kind": "baseline",
+        "status": "answered",
+        "query": {"op": "function_calls", "address": 0x16b4},
+        "answer": {"op": "function_calls", "calls": [
+            {"vaddr": 0x1964, "callee": "buffer_copy_string", "redirectable": True},
+            {"vaddr": 0x1980, "callee": "memset", "redirectable": True},
+            {"vaddr": 0x1998, "callee": "memset", "redirectable": True},
+            {"vaddr": 0x19b4, "callee": "strcpy", "redirectable": True},
+            {"vaddr": 0x19d0, "callee": "sprintf", "redirectable": True},
+        ]},
+    })
+    ranked = FirmwareWorkflow._runtime_probe_candidate_sinks(
+        ledger, None, {"outcome": "fatal_exit"})
+    assert [item["callee"] for item in ranked] == [
+        "strcpy", "sprintf", "buffer_copy_string"]
+
+
+def test_source_boundary_skips_non_value_lookups_so_websgetvar_is_not_shadowed(
+        fake_session, tmp_path, monkeypatch):
+    """Non-value tester/setter callees must not shadow websGetVar in the same function."""
+    from repair_tool.arch.mips32 import ElfAnalysis
+    session, _adapter = fake_session
+    poc = tmp_path / "wep-poc.py"
+    poc.write_text(POC_SOURCE)
+    runner = build_runner(tmp_path / "wep-runner")
+    runner_bytes = runner.read_bytes()
+    flow = make_workflow(tmp_path, session / "rootfs", poc,
+                         analysis_target=runner_bytes)
+    _adapter.target_bytes = runner_bytes
+    _wire_session(flow, session, _adapter)
+    with ElfAnalysis(runner) as analysis:
+        template = next(c for c in analysis.indirect_calls("") if c.get("redirectable"))
+    mock_sites = {
+        0x00421c54: {**template, "vaddr": 0x00421c54, "callee": "websTestVar",
+                     "position_independent": False, "sequence": "canonical_16_byte"},
+        0x00421c74: {**template, "vaddr": 0x00421c74, "callee": "websGetVar",
+                     "position_independent": False, "sequence": "canonical_16_byte"},
+        0x0044634c: {**template, "vaddr": 0x0044634c, "callee": "websParaDefine",
+                     "position_independent": False, "sequence": "canonical_16_byte"},
+        0x004299e4: {**template, "vaddr": 0x004299e4, "callee": "nvram_bufset",
+                     "position_independent": False, "sequence": "canonical_16_byte"},
+    }
+    orig_indirect_call_at = ElfAnalysis.indirect_call_at
+    monkeypatch.setattr(
+        ElfAnalysis, "indirect_call_at",
+        lambda self, addr: mock_sites[addr] if addr in mock_sites
+        else orig_indirect_call_at(self, addr))
+    fn = {"start": 0x421c00, "end": 0x421f00, "name": "checkpresharedkey"}
+    ledger = flow.ledger_for_target()
+    ledger.add("model_query", {
+        "phase": "localize",
+        "target_kind": "baseline",
+        "status": "answered",
+        "query": {"op": "request_source_dataflow", "field": "WEPEncryption"},
+        "answer": {
+            "op": "request_source_dataflow",
+            "field": "WEPEncryption",
+            "decision": "direct_source_available",
+            "input_lookups": [
+                {"site": 0x00421c54, "callee": "websTestVar",
+                 "function": fn, "redirectable": True},
+                {"site": 0x00421c74, "callee": "websGetVar",
+                 "function": fn, "redirectable": True},
+                {"site": 0x0044634c, "callee": "websParaDefine",
+                 "function": {"start": 0x446200, "end": 0x446400, "name": "formDefineWireless"},
+                 "redirectable": True},
+                {"site": 0x004299e4, "callee": "nvram_bufset",
+                 "function": {"start": 0x429500, "end": 0x429b00, "name": "WriteWirelessVar"},
+                 "redirectable": True},
+            ],
+            "candidate_source_normalizers": [
+                {"site": 0x00421c54, "callee": "websTestVar",
+                 "function": fn, "redirectable": True, "origin_class": "input_lookup"},
+                {"site": 0x00421c74, "callee": "websGetVar",
+                 "function": fn, "redirectable": True, "origin_class": "input_lookup"},
+                {"site": 0x0044634c, "callee": "websParaDefine",
+                 "function": {"start": 0x446200, "end": 0x446400, "name": "formDefineWireless"},
+                 "redirectable": True, "origin_class": "input_lookup"},
+                {"site": 0x004299e4, "callee": "nvram_bufset",
+                 "function": {"start": 0x429500, "end": 0x429b00, "name": "WriteWirelessVar"},
+                 "redirectable": True, "origin_class": "input_lookup"},
+            ],
+        },
+    })
+    monkeypatch.setattr(flow, "_confirmed_request_source_field", lambda: "WEPEncryption")
+    candidates = flow._source_boundary_candidates()
+    assert [item["callee"] for item in candidates] == ["websGetVar"]
+    assert candidates[0]["site"] == 0x00421c74
+
+
+def test_validate_proposal_accepts_low_et_dyn_site_below_0x1000(tmp_path):
+    """Valid ET_DYN .text call sites below 0x1000 must pass validate_proposal."""
+    from repair_tool.firmware.propose import validate_proposal
+    from repair_tool.firmware.evidence import EvidenceLedger
+
+    target = tmp_path / "target.so"
+    target.write_bytes(b"ELF")
+    ledger = EvidenceLedger(tmp_path / "ledger", target)
+    ev_id = ledger.add("model_code_site", {
+        "site": 0x0F28,
+        "site_hex": "0x00000f28",
+        "bytes_hex": "8f998010000000000320f80900402821",
+        "callee": "strcpy",
+        "sequence": "canonical_16_byte",
+        "redirectable": True,
+    })
+    proposal = {
+        "edits": [{
+            "site": 0x0F28,
+            "expected_hex": "8f998010000000000320f80900402821",
+            "evidence": [ev_id],
+            "contract": {
+                "abi": "o32",
+                "bounds": "cap <= 64",
+                "preserve": "normal GET succeeds",
+                "invalid": "overflow >= 64 blocked",
+            },
+            "mode": "leaf",
+            "source": "void repair_entry(void) {}",
+        }],
+    }
+    validated = validate_proposal(proposal, ledger)
+    assert validated["edits"][0]["site"] == 0x0F28
+
+
+def test_finalize_fatal_probe_dominance_keeps_non_dominating_hits_open():
+    """Zero dominating sink must keep co-crashing non-dominating sinks unretired."""
+    from repair_tool.firmware.localization_helpers import finalize_fatal_probe_dominance
+
+    block_only = set()
+    structured = set()
+    retired = set()
+    guidance = finalize_fatal_probe_dominance(
+        [
+            {"site": 0x19B4, "status": "completed", "dominance": "path_relevant_non_dominating"},
+            {"site": 0x1C94, "status": "completed", "dominance": "path_relevant_non_dominating"},
+        ],
+        has_existing_dominator=False,
+        block_only_retired=block_only,
+        structured_retired=structured,
+        retired=retired,
+    )
+    assert guidance is not None
+    assert block_only == {0x19B4, 0x1C94}
+    assert structured == set()
+    assert retired == set()
+    assert len(guidance["batch_register_example"]["queries"]) == 2
+
+    # Once a dominator exists, non-dominating hits are retired from single-site selection.
+    guidance2 = finalize_fatal_probe_dominance(
+        [
+            {"site": 0x19B4, "status": "completed", "dominance": "path_relevant_non_dominating"},
+            {"site": 0x1000, "status": "completed", "dominance": "dominating"},
+        ],
+        has_existing_dominator=False,
+        block_only_retired=block_only,
+        structured_retired=structured,
+        retired=retired,
+    )
+    assert guidance2 is None
+    assert retired == {0x19B4}
+
+
+def test_conclusion_payload_accepts_multiple_registered_sites(tmp_path):
+    """Multi-site registration conclusion payload surfaces all evidence ids."""
+    from repair_tool.firmware.evidence import EvidenceLedger
+    from repair_tool.firmware.source_boundary import SourceBoundaryMixin
+
+    class DummyFlow(SourceBoundaryMixin):
+        def __init__(self, ledger):
+            self._ledger = ledger
+            self._semantically_rejected_sites = set()
+            self._partially_effective_sites = {0x00412814}
+            self.reproduction = {}
+
+        def ledger_for_target(self):
+            return self._ledger
+
+        def _query_address(self, value):
+            return value if isinstance(value, int) else None
+
+        def _semantic_site_eligibility(self, entry, fault):
+            return {"decision": "accepted", "semantic_class": "buffer_write"}
+
+        def _fault_prompt_view(self, fault):
+            return fault
+
+        def _attach_repair_planning_view(self):
+            return None
+
+    target = tmp_path / "target.bin"
+    target.write_bytes(b"ELF2")
+    ledger = EvidenceLedger(tmp_path / "ledger", target)
+    e1 = ledger.add("model_code_site", {
+        "site": 0x004127AC, "bytes_hex": "aa" * 16,
+        "callee": "strcpy", "sequence": "canonical_16_byte",
+    })
+    e2 = ledger.add("model_code_site", {
+        "site": 0x00412814, "bytes_hex": "bb" * 16,
+        "callee": "strcpy", "sequence": "canonical_16_byte",
+    })
+    flow = DummyFlow(ledger)
+    # Even if 0x00412814 was rejected earlier, pairing it in _partially_effective_sites is valid.
+    flow._semantically_rejected_sites.add(0x00412814)
+    payload = flow._conclusion_payload(
+        "relocalize",
+        [{"evidence": e1}, {"evidence": e2}],
+        {"outcome": "fatal_exit"},
+    )
+    assert len(payload["registered_patch_sites"]) == 2
+    assert payload["conclusion_required"]["exact_example"]["evidence"] == [e1, e2]
+
+
+def test_patch_probe_simple_http_without_marker_is_not_observed(
+        fake_session, tmp_path, monkeypatch):
+    """HTTP_ASCII_GET_HEAD_PORT80 replay writes 'requests'/'confirmed'; absence of marker is not_observed."""
+    session, _adapter = fake_session
+    poc = tmp_path / "simple-http-poc.py"
+    poc.write_text(POC_SOURCE)
+    flow = make_workflow(tmp_path, session / "rootfs", poc)
+    _wire_session(flow, session, _adapter)
+    flow.plan = {
+        "protocol": "http-ascii-get-head-port80",
+        "outcome": "fatal_exit",
+        "requests": [
+            {"id": "ctrl", "method": "GET", "path": "/", "expect": "response"},
+            {"id": "trig", "method": "GET", "path": "/" + "A" * 512, "expect": "fatal_exit"},
+        ],
+        "confirmations": ["trig"],
+    }
+    candidate = tmp_path / "cand.bin"
+    candidate.write_bytes(b"cand")
+    built = {"candidate": candidate, "record": {"candidate_sha256": _sha_bytes(b"cand"), "implants": [{"vaddr": 0x460000}]}}
+    monkeypatch.setattr("repair_tool.firmware.loop.build_candidate", lambda *_a, **_k: built)
+    monkeypatch.setattr("repair_tool.firmware.loop.execute_plan", lambda *_a, **_k: {
+        "confirmed": True, "stable_identity": True,
+        "requests": [
+            {"id": "ctrl", "expect": "response", "status": "ok"},
+            {"id": "trig", "expect": "fatal_exit", "status": "fault_confirmed"},
+        ],
+    })
+    with monkeypatch.context() as ctx:
+        ctx.setattr(FirmwareWorkflow, "_patch_site_hit_proposal",
+                    classmethod(lambda cls, edit: {"edits": [{**edit, "mode": "wrapper", "source": "int m(void)"}], "diagnostic": True}))
+        ctx.setattr(FirmwareWorkflow, "_redirect_passthrough_trampoline",
+                    staticmethod(lambda _r, _v: {"code_hex": "00000000"}))
+        ctx.setattr(FirmwareWorkflow, "_find_patch_site_hit",
+                    classmethod(lambda cls, site: {"found": False, "marker": "PATCH_SITE_HIT:0", "guest_path": "/tmp/PSH0"}))
+        flow._test_patch_site_record = {"bytes_hex": flow.baseline_bytes.read_bytes().hex(), "sequence": "direct_jal", "target": 0x400010}
+        obs = flow._patch_site_hit_probe({"site": 0, "expected_hex": flow.baseline_bytes.read_bytes().hex()}, flow.root / "simple-probe")
+    assert obs["outcome"] == "not_observed"
+    assert obs["failure_kind"] is None
+
+
+def test_stored_state_multistep_capacity_promotes_overlong_write_trigger():
+    """Stored-state multi-step write_trigger + fatal_exit render establishes capacity when render doesn't re-read."""
+    execution = {
+        "requests": [
+            {"id": "login", "expect": "response", "status": "ok", "request": {"method": "POST", "path": "/login.cgi"}},
+            {"id": "write_control", "expect": "response", "status": "ok", "request": {"method": "POST", "path": "/countdown.cgi", "form": {"countdown_time": "A" * 40}}},
+            {"id": "write_trigger", "expect": "response", "status": "ok", "request": {"method": "POST", "path": "/countdown.cgi", "form": {"countdown_time": "A" * 4096}}},
+            {"id": "render_trigger", "expect": "fatal_exit", "status": "fault_confirmed", "request": {"method": "GET", "path": "/restore_default.cgi"}},
+        ]
+    }
+    records = [
+        {"site": 0x4105C4, "read_length": 4096, "nul_offsets": [40], "pointer": 0x10001000, "writable_prefix": 4096, "mapping": {"start": 0x10000000}},
+        {"site": 0x4105C4, "read_length": 4096, "nul_offsets": [], "pointer": 0x10001000, "writable_prefix": 4096, "mapping": {"start": 0x10000000}},
+    ]
+    annotated = FirmwareWorkflow._annotate_runtime_capacity_request_provenance(
+        records, execution, source_field="countdown_time")
+    assert [r["request_expect"] for r in annotated] == ["response", "fatal_exit"]
+    assert annotated[1].get("stored_trigger_write") is True
+    decision = FirmwareWorkflow._runtime_capacity_decision(annotated, 4096, require_request_prefix=False)
+    assert decision["status"] == "established"
+    assert decision["safe_max_offset"] == 41
+
+
+def test_plugin_so_empty_handlers_allows_model_inspected_copy_sink():
+    """Plugin modules (.so) with no recovered handlers allow model-inspected copy sinks."""
+    answers = [{
+        "query": {"op": "function_calls", "address": 3732, "limit": 100},
+        "answer": {"op": "function_calls", "function": {"start": 3732, "end": 9200}, "calls": [
+            {"vaddr": 0x1964, "callee": "buffer_copy_string", "redirectable": True, "sequence": "canonical_16_byte"},
+            {"vaddr": 0x19B4, "callee": "strcpy", "redirectable": True, "sequence": "canonical_16_byte"},
+        ]},
+    }]
+    cov = FirmwareWorkflow._marker_handler_coverage(
+        {"outcome": "fatal_exit"},
+        {"confirmed": True, "outcome": "fatal_exit", "detail": []},
+        {"protocol": "http-ascii-get-head-port80", "outcome": "fatal_exit", "requests": []},
+        answers,
+    )
+    assert cov["handlers"] == []
+    assert 0x1964 in cov["model_inspected_fatal_calls"]
+    assert FirmwareWorkflow._marker_handler_gate({"op": "register_patch_site", "address": 0x1964}, cov) is None
+    assert FirmwareWorkflow._marker_handler_gate({"op": "register_patch_site", "address": 0x19B4}, cov) is None
+
+
+def test_fatal_exit_probe_observation_accepts_execute_steps_results():
+    """execute_steps results with HTTP status and empty exits count as no-fault."""
+    flow = FirmwareWorkflow.__new__(FirmwareWorkflow)
+    obs = flow._fatal_exit_probe_observation(
+        {"results": [
+            {"id": "login", "status": "ok", "http_status": 200, "exits": []},
+            {"id": "render_trigger", "status": "ok", "http_status": 200, "exits": []},
+        ]},
+        scenario=[
+            {"id": "login", "expect": "response"},
+            {"id": "render_trigger", "expect": "fatal_exit"},
+        ],
+    )
+    assert obs["status"] == "completed"
+    assert obs["passed"] is True
+    assert obs["dominance"] == "dominating"
+
+
+def test_proposal_strategy_and_round_isolation():
+    """New strategies, multi-site, controller normalizer, and fresh sites are isolated."""
+    assert FirmwareWorkflow._proposal_strategy({
+        "edits": [{"site": 0x412814, "mode": "wrapper", "source": "int repair_entry(void){return 0;}"}],
+    }) == "compatibility:wrapper"
+    assert FirmwareWorkflow._proposal_strategy({
+        "edits": [{"site": 0x412814, "mode": "wrapper", "source": "int repair_entry(char *s){s[10]=0;return 0;}"}],
+    }) == "inplace-normalization:wrapper"
+    assert FirmwareWorkflow._proposal_strategy({
+        "controller_strategy": "controller-repeated-uri-normalizer",
+        "edits": [{"site": 0x2364, "mode": "wrapper", "source": "int repair_entry(void){return 0;}"}],
+    }) == "controller-repeated-uri-normalizer"
+    assert FirmwareWorkflow._proposal_strategy({
+        "edits": [
+            {"site": 0x412814, "mode": "wrapper", "source": "int a(void){return 0;}"},
+            {"site": 0x4127AC, "mode": "wrapper", "source": "int b(void){return 0;}"},
+        ],
+    }) == "multi-site:wrapper:2"
+
+    flow = FirmwareWorkflow.__new__(FirmwareWorkflow)
+    flow._repair_planning_events = [
+        {"event_id": "r1", "strategy": "compatibility:wrapper", "outcome": "candidate_rejected", "site": 0x3608},
+    ]
+    assert flow._round_proposal_strategy({
+        "edits": [{"site": 0x2364, "mode": "wrapper", "source": "int repair_entry(void){return 0;}"}],
+    }) == "compatibility:wrapper:0x00002364"
+    assert flow._round_proposal_strategy({
+        "edits": [{"site": 0x3608, "mode": "wrapper", "source": "int repair_entry(void){return 0;}"}],
+    }) == "compatibility:wrapper"
+
+
+def test_validate_proposal_rejects_mismatched_fallback_and_callee_return_value(tmp_path: Path):
+    """Structured effect validates fallback per kind and rejects callee_return_value on bounded_normalization."""
+    import pytest
+    from repair_tool.firmware.evidence import EvidenceLedger
+    from repair_tool.firmware.propose import validate_proposal
+
+    target = tmp_path / "httpd"
+    target.write_bytes(b"target")
+    ledger = EvidenceLedger(tmp_path / "ledger", target)
+    site_id = ledger.add("model_code_site", {
+        "site": 0x4105C4,
+        "bytes_hex": "3c1c0fc1279c949c0399e021",
+        "target_sha256": ledger.target_sha,
+    })
+    cap_id = ledger.add("runtime_capacity_observation", {
+        "site": 0x4105C4,
+        "argument_index": -1,
+        "observation": "callee_return_value",
+        "target_sha256": ledger.target_sha,
+    })
+    arg_cap_id = ledger.add("runtime_capacity_observation", {
+        "site": 0x4105C4,
+        "argument_index": 0,
+        "observation": "call_argument",
+        "target_sha256": ledger.target_sha,
+    })
+    base_edit = {
+        "site": 0x4105C4,
+        "expected_hex": "3c1c0fc1279c949c0399e021",
+        "mode": "wrapper",
+        "contract": {"abi": "o32", "bounds": "40", "preserve": "valid", "invalid": "truncate"},
+    }
+    with pytest.raises(RepairError, match="fallback"):
+        validate_proposal({"edits": [{
+            **base_edit,
+            "evidence": [site_id, arg_cap_id],
+            "effect": {
+                "kind": "bounded_normalization", "argument": "$a0",
+                "max_offset": 40, "termination": 0, "fallback": "empty",
+                "evidence": [arg_cap_id],
+            },
+        }]}, ledger)
+    with pytest.raises(RepairError, match="callee_return_value"):
+        validate_proposal({"edits": [{
+            **base_edit,
+            "evidence": [site_id, cap_id],
+            "effect": {
+                "kind": "bounded_normalization", "argument": "$a0",
+                "max_offset": 40, "termination": 0, "fallback": "call_original",
+                "evidence": [cap_id],
+            },
+        }]}, ledger)
+
+
+def test_write_localization_retains_partially_effective_sites_on_relocalize(tmp_path: Path):
+    """Relocalization retains non-rejected partially effective sites alongside the new site."""
+    from repair_tool.firmware.evidence import EvidenceLedger
+
+    target = tmp_path / "httpd"
+    target.write_bytes(b"target")
+    ledger = EvidenceLedger(tmp_path / "ledger", target)
+    old_id = ledger.add("model_code_site", {
+        "site": 0x412814, "bytes_hex": "00" * 16, "target_sha256": ledger.target_sha,
+    })
+    new_id = ledger.add("model_code_site", {
+        "site": 0x4127AC, "bytes_hex": "11" * 16, "target_sha256": ledger.target_sha,
+    })
+    flow = FirmwareWorkflow.__new__(FirmwareWorkflow)
+    flow.root = tmp_path / "run"
+    flow._target_ledger = ledger
+    flow.ledger_for_target = lambda: ledger
+    flow.fault_summary = lambda: {}
+    flow._partially_effective_sites = {0x412814}
+    flow._site_eligibility = lambda entry, fault, session: {"decision": "eligible", "semantic_class": "copy_sink"}
+    flow._attach_repair_planning_view = lambda: None
+    flow._repair_planning_events = []
+    flow.architecture_backend = type("_Arch", (), {"name": "mips32be"})()
+
+    class _Session:
+        session_id = "s1"
+        answers = [{"query": {"op": "register_patch_site"}, "answer": {
+            "op": "register_patch_site", "evidence": new_id,
+            "site": 0x4127AC, "bytes_hex": "11" * 16,
+        }}]
+
+    result = flow._write_localization(
+        {"evidence": [new_id], "reasoning": "found upstream copy"},
+        _Session(),
+        stage="relocalize",
+    )
+    assert result == [new_id, old_id]
+
+
+def test_controller_authorized_return_normalization_emits_proposal_and_prompt(tmp_path: Path):
+    """proposal_prompt explains return_normalization and propose() short-circuits controller_generated auth."""
+    from repair_tool.firmware.evidence import EvidenceLedger
+    from repair_tool.firmware.propose import proposal_prompt
+
+    target = tmp_path / "httpd"
+    target.write_bytes(b"target")
+    ledger = EvidenceLedger(tmp_path / "ledger", target)
+    site_id = ledger.add("model_code_site", {
+        "site": 0x4105C4,
+        "bytes_hex": "3c1c0fc1279c949c0399e021",
+        "target_sha256": ledger.target_sha,
+    })
+    prompt = proposal_prompt(
+        {"target_sha256": ledger.target_sha, "model_code_sites": [ledger.get(site_id)]},
+        {"outcome": "fatal_exit"},
+        rounds_left=1,
+        feedback={"controller_authorized_effect": {
+            "kind": "return_normalization", "plan_id": "c" * 64,
+            "site_hex": "0x004105c4", "max_offset": 41, "termination": 0,
+            "fallback": "return_original", "required_evidence": [site_id],
+        }},
+    )
+    assert "authorizes exactly one return_normalization structured effect" in prompt
+    assert "Copy the supplied plan_id, max_offset, termination, fallback" in prompt
+
+    flow = FirmwareWorkflow.__new__(FirmwareWorkflow)
+    flow._target_ledger = ledger
+    flow.ledger_for_target = lambda: ledger
+    flow._controller_repair_plans_by_site = {
+        0x4105C4: {
+            "plan": {"plan_id": "c" * 64, "strategy": "input-boundary-normalizer"},
+            "authorization": {
+                "controller_generated": True,
+                "strategy": "input-boundary-normalizer",
+                "site": 0x4105C4,
+                "plan_id": "c" * 64,
+            },
+        },
+    }
+    expected = {"plan_id": "c" * 64, "edits": [{"site": 0x4105C4, "mode": "wrapper"}]}
+    flow._controller_proposal_from_plan = lambda rec: expected
+    flow.cfg = {"repair": {"max_rounds": 4, "firmware_max_rounds": 4, "firmware_repair_timeout_seconds": 60}}
+    flow.deadline = 1e18
+    flow.tests = []
+    flow._anomalous_request_fields = lambda: []
+    flow._attach_repair_planning_view = lambda: None
+    flow._repair_planning_events = []
+    flow.architecture_backend = type("_Arch", (), {"name": "mips32be"})()
+    flow.localization_valid = True
+    flow._localization_state_valid = lambda: True
+    flow.fault_summary = lambda: {"outcome": "fatal_exit"}
+    flow._shared_constraint_view = lambda: {}
+    flow._confirmed_request_source_field = lambda: "countdown_time"
+    flow.root = tmp_path / "run"
+    (flow.root / "localize").mkdir(parents=True)
+    save_json(flow.root / "localize" / "result.json", {"evidence": [site_id], "selected_sites": []})
+    flow.ask = lambda *a, **k: (_ for _ in ()).throw(AssertionError("model should not be called"))
+
+    round_dir = flow.root / "rounds" / "002"
+    got = flow.propose(round_dir, feedback={"controller_authorized_effect": {
+        "kind": "return_normalization", "site": 0x4105C4, "plan_id": "c" * 64,
+    }})
+    assert got == expected
+    assert (round_dir / "controller-proposal.json").is_file()
+
+
+def test_marker_handler_gate_evidence_bound_conclusion_and_query_aliases(tmp_path: Path):
+    """Evidence-bound sites pass localization_conclusion gate and query normalization handles filter/*_hex."""
+    from repair_tool.arch.registry import architecture_backend
+    from repair_tool.firmware.evidence import EvidenceLedger
+    from repair_tool.firmware.query import EvidenceSession, parse_model_queries
+
+    parsed = parse_model_queries({
+        "op": "function_calls", "address_hex": "0x00421b40",
+        "filter": "strcpy", "suggested": "strcpy",
+    })
+    assert parsed == [{"op": "function_calls", "address": 0x00421B40, "contains": "strcpy"}]
+
+    cov = {
+        "fault_outcome": "command_injection_marker",
+        "handlers": [{"address": 0x421B40, "covered": False, "eligible_calls": []}],
+        "eligible_calls": [],
+        "evidence_bound_calls": [0x4443C0],
+    }
+    assert FirmwareWorkflow._marker_handler_gate({
+        "op": "localization_conclusion", "evidence": ["e24"], "sites": [0x4443C0],
+    }, cov) is None
+
+    target = tmp_path / "bin"
+    target.write_bytes(b"")
+    ledger = EvidenceLedger(tmp_path / "ledger", target)
+    backend = architecture_backend("mips32be")
+    class _FakeAnalysis:
+        def function_calls(self, _a):
+            return []
+        def containing_function(self, _a):
+            return {"start": 0x421B40, "end": 0x421C00}
+    sess = EvidenceSession(ledger, _FakeAnalysis(), session_id="s")
+    ans = sess.handle({"op": "function_calls", "address_hex": "0x00421b40", "filter": "strcpy", "suggested": "strcpy"})
+    assert ans["op"] == "function_calls"
+    assert ans["contains"] == "strcpy"

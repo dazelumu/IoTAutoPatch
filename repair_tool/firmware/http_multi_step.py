@@ -11,14 +11,16 @@ from __future__ import annotations
 import json
 import re
 import stat
+import time
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath
 from typing import Iterable
 
-from ..config import RepairError
+from ..errors import RepairError
 from ..storage import save_json
 from .http import parse_response
+from . import rehost
 from .rehost import deliver_request
 from .protocol import (FORM_CONTENT_TYPE,
                        HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
@@ -40,6 +42,7 @@ COMPLETE_RECEIVE_STATES = frozenset({"eof", "response", "complete", "timeout"})
 
 @dataclass
 class StepState:
+    """Hold response data carried between steps in a session."""
     cookies: dict[str, str]
     captures: dict[str, str]
 
@@ -220,6 +223,7 @@ def _capture_xml_values(body: bytes, names: list[str]) -> dict[str, str]:
 
 
 def validate_marker(marker: object) -> str:
+    """Check a marker path against the guest path constraints or raise RepairError."""
     if not isinstance(marker, str) or not marker.startswith("/") \
             or len(marker) > MAX_MARKER_PATH_CHARS or "\\" in marker or "\x00" in marker:
         raise RepairError("preparation_failed",
@@ -231,6 +235,7 @@ def validate_marker(marker: object) -> str:
 
 
 def validate_steps(steps: object, *, protocol: str) -> list[dict]:
+    """Normalize scenario steps for the declared protocol. Invalid input raises RepairError."""
     if protocol not in {HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
                         HTTP_ASCII_SOAP_MULTI_PORT,
                         HTTP_ASCII_HNAP_SESSION_PORT80}:
@@ -398,6 +403,7 @@ def _guest_path_bindings(session: Path) -> dict[PurePosixPath, str]:
 
 
 def observe_marker(session: Path, marker: str) -> dict:
+    """Read existence and size from the session marker. An invalid file raises RepairError."""
     path = _marker_path(session, marker)
     try:
         mode = path.lstat().st_mode
@@ -501,7 +507,9 @@ def execute_steps(control, steps: object, *, protocol: str,
                   exit_timeout: float = 10.0,
                   deadline: float | None = None,
                   allow_fatal_exit: bool = False,
-                  final_statuses: list | None = None) -> dict:
+                  final_statuses: list | None = None,
+                  post_response_exit_timeout: float | None = None,
+                  marker_size_fn=None) -> dict:
     """Execute a bounded scenario and return observation records.
 
     In ``baseline`` phase, a step may expect ``marker_created`` or an
@@ -510,8 +518,6 @@ def execute_steps(control, steps: object, *, protocol: str,
     probes are the only candidate-phase caller that may opt into an
     attributable fatal exit when replaying the already-confirmed trigger.
     """
-    from .tests import _observe_exits
-
     if phase not in {"baseline", "candidate", "fixed"}:
         raise RepairError("preparation_failed", "Invalid multi-step phase")
     clean_steps = validate_steps(steps, protocol=protocol)
@@ -560,12 +566,26 @@ def execute_steps(control, steps: object, *, protocol: str,
                     "content_type", FORM_CONTENT_TYPE)
             if state.cookies:
                 request["cookies"] = dict(sorted(state.cookies.items()))
+            marker_before_bytes = (int(marker_size_fn())
+                                   if marker_size_fn is not None else None)
             exits_before = len(control.target_exits())
+            req_timeout = max(0.0, float(exit_timeout))
+            if (isinstance(target_start, dict)
+                    and target_start.get("lifecycle") == "per-request-cgi"):
+                req_timeout = max(req_timeout, 90.0)
             delivery = deliver_request(
                 control, request, protocol=protocol,
-                timeout=max(0.0, float(exit_timeout)))
-            new_exits = _observe_exits(
-                control, exits_before, exit_timeout, deadline=deadline)
+                timeout=req_timeout)
+            exit_wait = (
+                exit_timeout
+                if (post_response_exit_timeout is None
+                    or item.get("expect") == "fatal_exit")
+                else max(0.0, float(post_response_exit_timeout))
+            )
+            new_exits = rehost.observe_exits(
+                control, exits_before, exit_wait, deadline=deadline)
+            marker_after_bytes = (int(marker_size_fn())
+                                  if marker_size_fn is not None else None)
             response = bytes.fromhex(delivery.get("response_hex", ""))
             method = request.get("method", "GET")
             parsed = parse_response(response, method)
@@ -579,9 +599,27 @@ def execute_steps(control, steps: object, *, protocol: str,
                              for key in ("bytes", "sha256", "receive", "protocol")},
                 "http_status": parsed.status if parsed is not None else None,
                 "exits": new_exits,
+                **({"marker_bytes_before": marker_before_bytes,
+                    "marker_bytes_after": marker_after_bytes}
+                   if marker_size_fn is not None else {}),
             }
             if marker is not None:
-                record["marker_after"] = observe_marker(control.session, marker)
+                marker_after = observe_marker(control.session, marker)
+                if (not marker_after.get("exists")
+                        and item.get("expect") == "marker_created"):
+                    wait_cap = (
+                        min(3.0, max(0.5, float(exit_timeout)))
+                        if phase == "baseline" else 0.3
+                    )
+                    poll_deadline = time.monotonic() + wait_cap
+                    if deadline is not None:
+                        poll_deadline = min(poll_deadline, deadline)
+                    while time.monotonic() < poll_deadline:
+                        time.sleep(0.1)
+                        marker_after = observe_marker(control.session, marker)
+                        if marker_after.get("exists"):
+                            break
+                record["marker_after"] = marker_after
             if new_exits:
                 last_exit = new_exits[-1]
                 attributable = (
@@ -699,6 +737,7 @@ def execute_steps(control, steps: object, *, protocol: str,
 
 
 def marker_scenario_passed(report: dict, *, phase: str) -> bool:
+    """Check recorded marker results against the expectations for the given phase."""
     if not report.get("passed"):
         return False
     if phase != "baseline":
@@ -714,5 +753,6 @@ def marker_scenario_passed(report: dict, *, phase: str) -> bool:
 
 
 def save_progress(path: Path, report: dict) -> None:
+    """Write a JSON-compatible snapshot of the progress report."""
     safe = json.loads(json.dumps(report, ensure_ascii=False, default=str))
     save_json(path, safe)

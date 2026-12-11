@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ..config import RepairError
+from ..errors import RepairError
 from ..storage import sha
 
 if TYPE_CHECKING:
@@ -23,6 +23,7 @@ def _target_sha(target: object) -> str | None:
 def replacement_failure(
         kind: str, message: str, *, expected_sha256: str,
         phase: str, layer: str | None = None, **details) -> RepairError:
+    """Build a structured error describing which replacement check failed."""
     exc = RepairError("infrastructure_failed", message)
     exc.failure = {
         "kind": kind,
@@ -125,6 +126,7 @@ def verify_replacement(
 
 
 def append_deployment_audit(path: Path, event: dict) -> None:
+    """Append the deployment event to the audit log at the specified path."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(event, ensure_ascii=False,

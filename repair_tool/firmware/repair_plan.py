@@ -250,6 +250,7 @@ def _validate_action(value: Any, index: int) -> dict[str, Any]:
 
 
 def canonical_plan_payload(plan: dict[str, Any]) -> bytes:
+    """Serialize the identity-bearing plan fields deterministically as UTF-8."""
     payload = {key: value for key, value in plan.items() if key != "plan_id"}
     return json.dumps(
         payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
@@ -257,6 +258,7 @@ def canonical_plan_payload(plan: dict[str, Any]) -> bytes:
 
 
 def compute_plan_id(plan: dict[str, Any]) -> str:
+    """Return the SHA-256 hex digest of the canonical plan payload."""
     return hashlib.sha256(canonical_plan_payload(plan)).hexdigest()
 
 
@@ -471,6 +473,7 @@ PLAN_TRANSITIONS = {
 
 
 def validate_plan_transition(current: dict[str, Any], next_plan: dict[str, Any]) -> dict[str, Any]:
+    """Validate a successor against the current plan and return the normalized successor."""
     current = validate_repair_plan(current)
     next_payload = dict(next_plan)
     next_payload.pop("plan_id", None)
@@ -503,6 +506,7 @@ def strategy_key(plan: dict[str, Any]) -> str:
 def validate_not_closed_strategy(
     plan: dict[str, Any], closed_strategy_keys: set[str] | list[str]
 ) -> None:
+    """Raise RepairError if the plan reuses a closed strategy."""
     key = strategy_key(plan)
     if key in set(closed_strategy_keys):
         raise _fail(

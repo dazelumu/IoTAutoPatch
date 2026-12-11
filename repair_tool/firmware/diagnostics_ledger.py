@@ -59,6 +59,7 @@ class DiagnosticsLedger:
         self.load()
 
     def load(self) -> None:
+        """Load a saved ledger if present and validate its schema before accepting records."""
         if not self.path.is_file():
             return
         try:
@@ -136,9 +137,11 @@ class DiagnosticsLedger:
             seen_decisions.add(raw["id"])
 
     def save(self) -> None:
+        """Persist a snapshot of the current ledger."""
         save_json(self.path, self.document())
 
     def document(self) -> dict:
+        """Return the serializable ledger, including import metadata and decisions."""
         records = deepcopy(self.records)
         imports = deepcopy(self.imports)
         decisions = deepcopy(self.decisions)
@@ -152,6 +155,7 @@ class DiagnosticsLedger:
         }
 
     def add(self, record: dict) -> str:
+        """Validate a record and return its assigned diagnostic identifier."""
         if not isinstance(record, dict):
             raise RepairError("preparation_failed", "Diagnostic record must be an object")
         candidate = dict(record)
@@ -197,6 +201,7 @@ class DiagnosticsLedger:
         return deepcopy(metadata)
 
     def register_import(self, metadata: dict) -> None:
+        """Persist import metadata and reject duplicate import identifiers."""
         normalized = self._validate_import(metadata)
         if any(item.get("import_id") == normalized["import_id"]
                for item in self.imports):
@@ -206,6 +211,7 @@ class DiagnosticsLedger:
         self.save()
 
     def append_decision(self, diagnostic_id: str, decision: str, reason: str) -> str:
+        """Record a disposition for an existing diagnostic and return the new decision identifier."""
         if not isinstance(diagnostic_id, str) or not isinstance(decision, str):
             raise RepairError("preparation_failed", "Invalid diagnostic decision")
         if self.get(diagnostic_id) is None:
@@ -221,6 +227,7 @@ class DiagnosticsLedger:
         return decision_id
 
     def get(self, diagnostic_id: str) -> dict | None:
+        """Return a copy of the matching record, or None when the identifier is unknown."""
         record = next((item for item in self.records
                        if item["id"] == diagnostic_id), None)
         return deepcopy(record) if record is not None else None
@@ -228,6 +235,7 @@ class DiagnosticsLedger:
     def list(self, *, offset: int = 0, limit: int = 20,
              backend: str | None = None, kind: str | None = None,
              binding: str | None = None) -> dict:
+        """Return a filtered page of copied records with total and returned counts."""
         if type(offset) is not int or type(limit) is not int or offset < 0 or limit < 1:
             raise RepairError("preparation_failed", "Invalid diagnostic list pagination")
         if binding is not None and (

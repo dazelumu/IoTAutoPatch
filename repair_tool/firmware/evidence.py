@@ -22,6 +22,19 @@ from ..storage import sha
 
 MAX_FUNCTION_RANGE = 0x10000
 
+# libc copies that write a request-owned string into a fixed destination.
+# Shared by the crash-route builder (loop.py) and the evidence compaction
+# (query.py) so a compacted function_calls page never drops the sink the
+# route needs.
+FATAL_COPY_CALLEE_NAMES = {
+    "strcpy", "strncpy", "strcat", "strncat", "sprintf", "snprintf",
+    "vsprintf", "vsnprintf", "memcpy", "memmove", "bcopy", "concat", "copy",
+    "memset", "read", "recv", "fgets", "gets", "scanf",
+    # Firmware-local buffer APIs are common upstream copy boundaries.
+    "buffer_copy_string", "buffer_copy_string_buffer",
+}
+INPUT_LOOKUP_CALLEE_NAMES = {"get_cgi", "websGetVar", "httpGetEnv", "getenv"}
+
 
 class EvidenceLedger:
     """Append-only ledger; every claim in later stages cites ledger ids."""
@@ -35,15 +48,18 @@ class EvidenceLedger:
         self.load()
 
     def load(self):
+        """Restore evidence entries for this target from the saved ledger."""
         path = self.root / "evidence-ledger.json"
         if path.is_file():
             self.entries = json.loads(path.read_text(encoding="utf-8"))
 
     def save(self):
+        """Write the current evidence ledger to its run directory."""
         path = self.root / "evidence-ledger.json"
         path.write_text(json.dumps(self.entries, indent=2), encoding="utf-8")
 
     def add(self, kind: str, payload: dict) -> str:
+        """Add a typed payload and return the assigned evidence identifier."""
         evidence_id = f"e{len(self.entries) + 1}"
         payload = dict(payload)
         if payload.get("target_sha256") is None:
@@ -55,9 +71,11 @@ class EvidenceLedger:
         return evidence_id
 
     def get(self, evidence_id: str) -> dict | None:
+        """Return the entry identified by evidence_id, or None when absent."""
         return next((e for e in self.entries if e["id"] == evidence_id), None)
 
     def by_kind(self, kind: str) -> list[dict]:
+        """Return entries of the requested kind in ledger order."""
         return [e for e in self.entries if e["kind"] == kind]
 
     def append_probe_refinement(self, probe_evidence: str, payload: dict) -> str:
@@ -98,9 +116,11 @@ class EvidenceLedger:
         return probes
 
     def ids(self) -> list[str]:
+        """Return the stored evidence identifiers in insertion order."""
         return [e["id"] for e in self.entries]
 
     def code_site_rejected(self, evidence_id: str) -> bool:
+        """Check whether the ledger records a rejection for the given evidence."""
         entry = self.get(evidence_id)
         return bool(entry and (
             entry.get("nomination_status") == "rejected"
@@ -249,6 +269,7 @@ def containing_function(analysis: ElfAnalysis, vaddr: int) -> dict | None:
 
 
 def register_runtime_exits(ledger: EvidenceLedger, exits: list[dict]) -> list[str]:
+    """Record observed process exits and return the associated evidence identifiers."""
     ids = []
     for record in exits:
         evidence_id = ledger.add("runtime_exit", {

@@ -9,6 +9,7 @@ from .storage import is_binary, safe_file, source_files, SKIP_DIRS
 
 
 def parse_asan(text: str, project: Path, catalog: set[str] | None = None) -> dict:
+    """Extract sanitizer metadata and map reported frames to project source paths."""
     error = re.search(r"ERROR: AddressSanitizer: ([\w-]+)", text)
     access = re.search(r"(READ|WRITE) of size (\d+)", text)
     frames = []
@@ -38,11 +39,13 @@ def parse_asan(text: str, project: Path, catalog: set[str] | None = None) -> dic
 
 
 def fingerprint(evidence: dict) -> tuple:
+    """Build a comparable signature from the error type, access and source frames."""
     return (evidence["type"], evidence["access"],
             tuple((f.get("file"), f.get("line")) for f in evidence["frames"] if "file" in f)[:3])
 
 
 def function_context(path: Path, line: int) -> tuple[str, str]:
+    """Return numbered source lines near the requested line and the selection method."""
     data = path.read_bytes()
     lines = data.decode("utf-8", errors="replace").splitlines()
     try:
@@ -67,6 +70,7 @@ def function_context(path: Path, line: int) -> tuple[str, str]:
 
 
 def initial_context(project: Path, evidence: dict, limit: int) -> dict:
+    """Collect bounded source snippets and a catalog for the initial analysis."""
     snippets, used = {}, 0
     for frame in evidence["frames"]:
         if "file" not in frame or frame["file"] in snippets:
@@ -95,6 +99,7 @@ def initial_context(project: Path, evidence: dict, limit: int) -> dict:
 
 
 def read_requested(project: Path, requests: list, limit: int, poc_root: Path | None = None) -> dict:
+    """Resolve and read the requested context within the configured size limit."""
     result, used = {}, 0
     if len(requests) > CONTEXT_FILES:
         raise ValueError(f"At most {CONTEXT_FILES} context entries per batch")

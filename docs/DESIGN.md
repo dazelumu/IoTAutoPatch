@@ -1,166 +1,121 @@
 # IoT AutoRepair 技术设计文档
 
-## 1 项目概览与当前能力
+## 1 设计目标与能力边界
 
-本系统用于对无源码 IoT 固件进行自动化漏洞修复。用户只需提供固件包、可复现漏洞的 PoC 以及验收条件（包含固定功能检查和漏洞的可观察表现），系统即可自动完成解包、重托管、漏洞复现、定位、补丁生成、部署与验证，最终输出二进制补丁及一份支持离线复验的报告。
+Project Vuln Repair 用于对无源码 IoT 固件执行自动化漏洞修复。操作者提供固件镜像（或已物化的 rootfs）、可稳定复现漏洞的声明式 PoC 及功能检查定义，控制器完成解包、隔离重托管、PoC 重现、只读调查、交叉编译与二进制植入、多维正确性验证及事务回滚。
 
-整个系统的设计底线很明确：大模型只负责调查和提出修复方案，所有交叉编译、ELF 改写、进程启停、请求发送与结果判定，全部由确定性代码完成。
+核心设计原则是**职责分离**：大模型仅在受限只读会话中解释二进制证据并提交结构化修复计划或提案；所有 ELF 解析、机器码重定向、进程身份锁定、请求编码、部署验证与结果裁定均由确定性控制器代码完成。
 
-**当前已支持：**
-- **架构**：MIPS32 BE / LE（o32 ABI）
-- **协议**：80 端口受限 ASCII HTTP，覆盖 GET/HEAD、表单 POST（含多步认证与 Cookie 捕获）、HNAP `SOAPAction` + XML body 以及 HNAP challenge-response session
-- **漏洞类型**：栈溢出导致的致命退出、命令注入（通过空文件 marker 判定）、长值状态污染引发的渲染崩溃
-- **实测范围**：已跑通 11 个受控 D-Link 固件/CVE 端到端修复闭环
+**已验证能力范围（0.3.4）：**
+- **架构与 ABI**：MIPS32 BE / LE（o32 ABI），涵盖常驻主程序、动态共享对象（`ET_DYN` DSO）与 per-request CGI/FastCGI 子进程。
+- **协议驱动**：80 端口 GET/HEAD（含长 URI `PATH`）、多步表单认证与 Cookie/字段捕获（`http-ascii-auth-form-multi-step-port80`）、HNAP `SOAPAction` + XML body、`http-ascii-hnap-session-port80`，以及多端口 SOAP POST（`http-ascii-soap-multi-port`）。
+- **漏洞形态**：栈溢出导致的非自愿致命崩溃（含跨函数调用者栈槽容量回溯与 NVRAM 状态污染）、OS 命令注入（`system` / `popen`，以预声明 guest 空文件 marker 差分判定）。
+- **实测覆盖**：已在 11 个受控 D-Link 固件/CVE 组合上完成闭环修复与独立 `repair verify`。
 
-**当前暂不支持：**
-- ARM32 / AArch64 架构
-- HTTPS、任意非 80 端口、multipart 及私有 TCP/UDP 协议（已注册案例的显式
-  SOAP 目标端口除外）
-- 堆溢出、UAF、格式化字符串与整数溢出漏洞
-- 物理真机环境验证
+**当前明确不支持：**
+- ARM32 / AArch64 / x86 等非 MIPS32 架构；
+- HTTPS、multipart 上传、任意原始 HTTP 报文与非 HTTP TCP/UDP 服务；
+- 堆溢出、UAF、格式化字符串与整数溢出漏洞闭环；
+- 物理硬件设备真机端验证。
 
-## 2 端到端实现机制
+## 2 接入、隔离重托管与故障归因
 
-### 2.0 主流程
+### 2.0 端到端闭环
 
 ```text
-固件包 + PoC + 验收条件
+固件包 + PoC + 功能检查
   │
-  ├─ FirmAE → Greenhouse → Firmwell 依次尝试（仅作诊断，不参与修复判定）
-  ├─ 校验导出产物 → 受限 rootfs 解包（不挂载、不执行映像内脚本）
-  ├─ 解析设备 profile
+  ├─ triage 级联（shrs -> firmae -> greenhouse -> firmwell，仅作提取与诊断输入）
+  ├─ intake 有界物化私有 rootfs，校验符号链接与权限边界
+  ├─ boot-plan / boot-trial 解析设备 profile
   ▼
-repair doctor ──不满足──▶ unsupported（明确指出缺失能力）
+repair doctor ──能力不完整──▶ 显式拒绝并报告缺失项
   │ ready
   ▼
 repair run
-  ├─ prepare        启动隔离会话，绑定目标 PID / ELF SHA / 启动身份
-  ├─ poc-analysis   模型分析 PoC，输出声明式请求计划
-  ├─ reproduce      执行请求计划，归因非自愿致命退出
-  ├─ localize       模型通过只读查询调查，提交 register_patch_site
-  ├─ generate-tests 模型生成声明式测试，由未打补丁基线确认预期
-  ├─ repair-rounds  提案 → 编译植入 → 部署 → 验证；失败则回滚并反馈
-  └─ finalize       回滚基线 → 重新部署 → 独立复验 → 输出报告与补丁记录
+  ├─ prepare        建立隔离会话，锁定目标 PID / 启动身份 / ELF SHA256
+  ├─ poc-analysis   将 PoC 解析并校验为受限声明式请求计划
+  ├─ reproduce      运行固定检查并触发 PoC，验证基线可归因故障
+  ├─ localize       模型经只读 ELF 查询收敛路径，提交 fresh register_patch_site
+  ├─ generate-tests 生成 public + holdout 声明式测试并经基线 Oracle 验证
+  ├─ repair-rounds  提案 -> 编译植入 -> 部署 -> 多维验证（失败即回滚并归因反馈）
+  └─ finalize       强制回滚基线确认原故障复现 -> 重部署候选 -> 输出审计报告
 ```
 
-### 2.1 重托管与崩溃归因
+### 2.1 级联提取与重托管隔离
 
-`repair rehost` 会按 FirmAE → Greenhouse → Firmwell 的顺序依次尝试启动固件，这三个后端只负责回答“固件能否正常拉起”，只要任一后端成功便立即停止，并将其导出产物复制为私有 rootfs；只有三者全部失败时，才进入新 profile 适配流程。
+`repair triage` / `repair rehost` 按 `shrs` → `firmae` → `greenhouse` → `firmwell` 顺序依次尝试。`shrs` 在本地进程内解包 AES-128-CBC 加密的固件镜像（经过三层 SHA512 校验）；其余外部后端通过固定 wrapper 与副本隔离运行，导出结果统一由 `firmware/intake.py` 执行静态物化（禁止执行镜像脚本，拒绝越界软链与特殊设备节点）。
 
-运行时由控制器自行创建隔离的 user / net / pid / mount namespace，复制固件 rootfs，根据 ELF 端序选用 `qemu-mips` 或 `qemu-mipsel` 拉起目标守护进程。进程控制走 admin RPC socket，业务请求则通过会话私有的 HTTP Unix socket 隧道收发。会话建立之初，系统便会锁定目标进程的 PID、启动身份、命令行和可执行文件的 SHA-256。
+权威运行阶段由 `SessionSupervisor` 构建独立 Linux user/net/pid/mount namespace，经 PRoot + QEMU user 拉起目标服务，通过会话私有 Unix socket admin RPC 控制进程生命周期，业务流量全部经由会话私有 HTTP Unix socket 隧道投递。支持默认探测并启用未对齐访存模拟版 `qemu-user`（通过汇编探针确认返回 `emulated` 后记录于会话报告）。
 
-崩溃归因必须同时满足三个条件：退出记录中的 PID 和 SHA-256 与当前活动目标一致；`intentional` 标记为 `false`；终止信号属于 `{SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGFPE}`。像服务管理触发的 SIGTERM/SIGKILL、守护进程正常退出，以及 PID 复用残留的旧记录都会被过滤掉。如果请求发出后目标进程未退出，系统直接报 `reproduction_failed`。
+### 2.2 目标生命周期与 CGI/FastCGI 退出捕获
 
-### 2.2 受控调查与 Repair IR
+控制器显式区分三类进程生命周期模型：
+1. **常驻 daemon（`resident-daemon`）**：每次 `replace` 或 `restart` 均重起目标进程。
+2. **每请求 CGI（`per-request-cgi`）**：常驻 httpd 每次处理请求时 `execve` 磁盘二进制，因此 phase 边界无需重启常驻 daemon。针对厂商 httpd 在 `execve` CGI 前清空环境变量导致无法读取配置的问题，QEMU wrapper 在编译期嵌入日志目录，每次执行从 `/tmp/log/qemu-wrapper.{target,options}` 读取目标过滤表及调试参数（并按 CGI 符号链接别名归一身份），将退出原因和崩溃日志写入 `/runtime-log/cgi-exits.jsonl` 与 `/tmp/log/cgi-<pid>.qemu.log`。
+3. **常驻 FastCGI worker（`cgi_fastcgi_resident`）**：检测到 lighttpd 配置中包含 `fastcgi.server` + `bin-path` 时，即使主控模型按 CGI 归因，控制器仍会在每次替换二进制与回滚阶段停止并拉起服务，强制重新派生加载新字节的 worker。
 
-模型只能通过受限的只读接口查看 ELF，支持的操作包括：`elf_info` / `symbols` / `ascii_search`（获取 ELF 头、符号与字符串）、`disassemble` / `containing_function`（反汇编窗口，单次上限 128 条指令）、`function_calls` / `callers` / `call_arguments`（调用关系与实参）、`indirect_calls` / `data_references`（间接调用与数据引用）、`request_source_dataflow` / `argument_flow`（请求字段到 sink 的数据流），以及 `register_patch_site`（注册补丁位点）。每次查询均受字节预算限制，查询记录统一存档。
+故障归因严格要求：退出记录绑定当前活跃会话的目标身份/别名与 ELF SHA256、`intentional == false`、终止信号属于致命信号集合（`SIGSEGV`、`SIGBUS`、`SIGILL`、`SIGABRT`、`SIGFPE`）。对命令注入，以预声明 guest 绝对路径空文件 marker 在正常请求与触发请求间的存在性差分作为唯一依据。
 
-控制器只提供中性事实，不主动枚举“可疑调用点”，也不向模型注入候选地址、函数名或补丁模板，补丁位点必须由模型独立提交。这样做一方面是为了保证评估可归因——如果控制器提前泄题，就分不清修好漏洞靠的是整体能力还是硬编码启发式；另一方面是避免把定位退化成“在候选项里蒙一个”的选择题。
+## 3 受控只读调查、静态数据流与定位门控
 
-定位阶段，模型输出一批查询并在末尾注册位点：
+### 3.1 只读 ELF 查询原语
 
-```
-{
-  "queries": [
-    {"op": "disassemble", "address": 4266124, "around": 16},
-    {"op": "argument_flow", "address": 4266124, "field": "SOAPAction"},
-    {"op": "register_patch_site", "address": 4266124}
-  ]
-}
-```
+`EvidenceSession` 仅向模型开放中性只读查询：`elf_info`、`symbols`、`ascii_search`、`disassemble`（单窗 ≤128 指令）、`containing_function`、`function_calls`、`callers`、`call_arguments`、`indirect_calls`、`data_references`、`request_source_dataflow`、`argument_flow` 与 `register_patch_site`。每次调用均受查询预算与输出字节截断限制，重点高危拷贝调用（`FATAL_COPY_CALLEE_NAMES`）在结果裁剪中享有优先保留权。控制器绝不向模型泄露候选漏洞地址清单或标准答案。
 
-控制器会校验该地址处的字节是否构成可重定向的间接调用序列，通过后返回对应的证据 ID。进入修复阶段，模型基于该证据提交结构化提案：
+### 3.2 MIPS32 调用形识别与静态数据流精度
 
-```
-{
-  "site_evidence": "ev-0041",
-  "mode": "source_predicate_wrapper",
-  "argument_index": 0,
-  "capacity": 256,
-  "action": "normalize"
-}
-```
+针对真实固件中常见的 GCC PIC 调用约定，`arch/mips32.py` 与 `arch/mips32_dataflow.py` 同时识别规范的 `lw $t9, off($gp); nop; jalr $t9` 与 GCC split `lw $rX, off($gp); ...; move $t9, $rX; jalr $t9` 两种间接调用形状。
 
-### 2.3 二进制补丁植入与回滚
+在参数与容量分析层面：
+- `call_arguments` 遇 `jal`/`jalr` 沿途对 `$a0-$a3`/`$t*` 标记 caller-saved 寄存器失效（`clobbered_by_call`），防止历史寄存器残留污染当前输入溯源；当调用方使用同一常量地址或同一 `$sp+offset` 缓冲区重载作为上一条 `sprintf` 等生产者的输出（`call_output_buffer`）时，自动穿透关联至下游 `system`/`popen`；
+- 目的缓冲区容量支持栈帧偏移、同缓冲 `memset(..., N)` 立即数，以及唯一直接调用者场景下的跨函数回溯（`via_caller`）；
+- `request_source_dataflow` 严格校验直接 `address` 绑定，避免将陈旧调用链历史误当成输入查找表。
 
-植入体使用 clang 进行交叉编译（`mips32be` 对应 `mips-linux-gnu`，`mips32le` 对应 `mipsel-linux-gnu`），编译参数固定为 `-O0 -fomit-frame-pointer -fno-pic -fno-builtin -ffreestanding`。其中 `-O0` 是硬性约束：一旦开启 `-O1` 及以上优化，编译器可能生成绝对跳转指令 `j`，代码搬移到任意植入地址后跳转偏移就会失效。编译产物必须通过检查：格式为 ELF32 MIPS `ET_REL`、端序匹配、无未定义符号、代码全部落在 `.text` 段。
+### 3.3 动态探针排序与源边界升级
 
-系统支持四种补丁形态，按场景选用：
+对于多候选取向且存在命令注入可疑调用点的场景，控制器优先按模型在 `function_calls` 中真实观测到的次序调度 Runtime sink 差分探针，从第 1 步认证步骤完整重放计划并将通信/认证失败独立记为 `inconclusive`。当至少两个下游拷贝策略被运行时判为 `hit_but_unfixed` 且崩溃路线存在已确认输入 lookup（且未留存崩溃函数内部高优先级 `unprobed_crash_function_sink`）时，控制器通过 `required_queries` 显式引导模型向输入源头边界收敛。
 
-- **leaf 替换**：直接覆写目标指令字节。适用于根因集中在单条指令或叶函数，且改写不改变控制流的场景。
-- **wrapper**：将调用点的 16 字节 `[lw $t9,off($gp)][nop][jalr $t9][delay slot]` 改写为 `[lui $t9,hi][ori $t9,$t9,lo][jalr $t9][原 delay slot]`，跳板末尾恢复原目标地址后执行 `jr $t9`，被覆盖的 gap 指令由跳板负责回放。适用于调用点可重定向、ABI 可静态恢复的场景。
-- **in-place**：将归一化逻辑写入映像内的代码洞。适用于没有合适外部调用点的场景。代码洞优先取自可执行 `PT_LOAD` 段的填充区，要求文件偏移与虚拟地址模 `0x10000` 同余；空间不足时则追加新的 `PT_LOAD` 段，并同步更新 `p_filesz` 和 `p_memsz`。
-- **source predicate wrapper**：在输入边界按数据形状进行判定和限长。当下游加固会干扰合法请求的正常处理路径时，必须将修复上移至输入源头。
+## 4 二进制补丁编译、植入与事务回滚
 
-部署完成后，由 `verify_replacement` 依次校验源文件、RPC 回报、活动进程和磁盘文件四层 SHA-256，全部与候选补丁一致才算部署成功。回滚时写回基线字节，并再次校验活动目标与 rootfs 磁盘文件的 SHA-256 是否恢复，任一不符即抛出 `integrity_failed`。
+### 4.1 Freestanding 交叉编译契约
 
-### 2.4 失败反馈循环
+所有补丁均由控制器调用 `clang`（`--target=mips-linux-gnu` / `mipsel-linux-gnu`）编译，固定参数 `-O0 -fomit-frame-pointer -fno-pic -fno-builtin -ffreestanding`。禁止开启优化，防止编译器生成依赖固定绝対基址的 `j` 指令破坏重定位搬移。产出 `.o` 需通过端序、ELF32 MIPS `ET_REL`、零未定义符号与 `.text` 独段校验。
 
-提案失败后，控制器不会让模型盲目重试，而是将失败归入五类互斥原因并回传反馈：
+### 4.2 四类植入形态与 PIC 延迟槽修复
 
-- **定位错误**（`not_observed`，补丁点未落在触发路径上）：要求重新调查定位；
-- **路径未覆盖**（`hit_but_unfixed`，补丁命中但 PoC 依然触发崩溃）：要求上移至输入源头或更换策略；
-- **容量矛盾**（`capacity_contradicted`，实测容量与提案假设冲突）：要求重新采集容量证据；
-- **语义失败**（`semantic_failure`，功能检查出现回归）：要求放宽谓词条件；
-- **环境与控制器错误**（传输异常、会话建立失败等）：属于基础设施故障，不计入模型失败，也不否证当前策略。
+控制器支持四类补丁载体：`leaf` 原位指令覆写、`wrapper` 跳板重定向、`in-place` 代码洞归一化与 `source_predicate_wrapper` 源头边界拦截。重定向覆盖原有 16 字节规范调用点，或在 `split_t9_jalr`（12 字节 PIC 序列）上重定向 `jalr` 并设置 `return_skip`。对于带延迟槽的 PIC `split_t9_jalr` 位点，`_wrapper_source()` 会在进入 `repair_entry` 之前及跳过 `jalr+4` 返回前保留并正确重放被跳过的延迟槽指令（如参数准备 `move $a0, $s1`），避免未命中截断边界的合法请求出现寄存器未初始化导致的逻辑偏离。
 
-系统会持续记录每条策略假设的生命周期，已被运行时证据否证的策略，不允许仅靠换一个地址再次复活。单次修复最多进行三轮提案，耗尽仍未通过即终止。
+空间分配优先复用同对齐代码洞，空间不足时扩展/追加 `PT_LOAD` 段并强制对齐至 64 KiB 页边界（隔离 `.data` 不可执行页权限污染）；对于 `ET_DYN` 动态库（如 `mod_graph_auth.so`），使用基于 PC 相对 `BAL` 与首可执行 `PT_LOAD` 尾空间的 `dynamic_first_load_tail` 位置无关跳板。
 
-## 3 Patch 正确性验证
+### 4.3 部署四层校验与事务回滚
 
-### 3.1 现有验证的不足
+`verify_replacement()` 依次核对源文件、admin RPC 回报、活动进程内存映射/可执行目标以及 session rootfs 磁盘文件四层 SHA256。任意一层不一致立即中止；回滚阶段写回基线字节（FastCGI 目标同步触发 daemon 重建）并验证 SHA256 恢复，确保基线缺陷可稳定再次触发。
 
-目前，候选补丁要获得 `validated_candidate` 标记，需依次通过固定功能检查、PoC 重放、模型生成测试、回滚复现和重部署复验五道关卡。但这些测试输入高度同源：PoC 由操作者提供，模型生成的测试又是分析 PoC 写的，输入形态大幅重合。因此，现有验证只能证明“补丁挡住了已知的触发路径”，无法证明“补丁真正消除了这一类漏洞”。
+## 5 多维补丁正确性验证设计
 
-我们在真实样本中已经遇到过这类问题：在 GO-RT AC750（CVE-2024-27683）的第一轮修复中，模型提交了一个下游 block-only wrapper，部署后触发请求依然导致崩溃，被判为 `hit_but_unfixed`。此时系统虽然知道“没修好”，却无法区分究竟是“漏掉了某条路径”，还是“补丁写得过窄、只挡住了 PoC 那一串特定字节”。要区分这两者，必须引入独立于 PoC 的攻击类输入。
+为解决“PoC 与生成测试高度同源，无法识别过窄补丁或正常业务回归”的问题，0.3.4 在 `equivalence_cases.py`、`equivalence.py` 与 `verify.py` 中实现了六层正确性验证体系（由 `firmware.equivalence_validation.enabled` 控制，默认开启）。
 
-### 3.2 等价类自动生成
+### 5.1 触发提取、加权选型与证据回填
 
-> 注：本节以及 3.3、3.4 节目前处于设计阶段，尚未合入代码，以下均为待实现方案。
+`extract_trigger_info()` 从触发请求中按统一策略提取传输载体与受测字段：
+- 支持 `xml_tag_name`（按超长标签名优先于普通短 XML 叶节点）、`xml`、`soap_action`、`form_dict`、`form_str`、`query` 以及纯 URI `path_segment`（`PATH`）；
+- 当请求存在 `command_injection_marker` 时，采用 `_shell_injection_score()` 按 marker 命中与 shell 元字符密度选出真正触发注入的参数（避免误选中同步提交的 `html_response_page`、`account` 等辅助字段）；
+- `enrich_equivalence_evidence()` 在静态账本缺失容量上限时，优先从 `effect.max_offset` 回填为 `established`，否则依据 PoC 与正常控制请求的长度差分推导 `established_empirical`；对于 `extract_trigger_info(..., trigger_field=None)` 返回为空的长 URI 路径漏洞自动启用 `trigger_field="PATH"`。
 
-等价类测试用例全部从已有阶段的证据中自动推导，不依赖人工编写：
+### 5.2 等价用例维度与反过杀设计
 
-1. **PoC 请求结构**：模型阅读 PoC 后输出声明式请求计划，经控制器校验后执行。触发字段及其在请求中的位置由模型提取、控制器校验。
-2. **容量边界 c**：控制器在候选位点植入只读探针并重放 PoC，将实际观测到的最长参数写入 guest 侧文件，再由控制器读回解析。容量完全来自运行时实测，既不是静态推测，也不采信模型自报。
-3. **同路径兄弟字段**：由控制器通过静态分析获取。`argument_flow` 从调用点出发，追踪指定请求字段在寄存器与栈槽之间的传播，找出共用同一条复制路径的其他字段。
+`generate_equivalence_cases()` 基于协议线级边界（`protocol_allows_payload`）自动生成：
+- **攻击等价类**：边界长度序列（`c-1`、`c`、`c+1`、`2c`、`10c`，在协议/缓冲区容量允许范围内）；内容变换（全 `A`、`nul_byte`、`format_str`、`xml_special`、`utf8_multi`）；编码变换（`url_encoded`、`double_url_encoded`、`field_upper`、`field_mixed`，针对 `PATH` 额外生成 `path_url_encoded`、`path_traversal`、`repeated_slash`）；扩展命令注入绕过变体（含 `cmd_bare_subshell`、`cmd_quote_balance`、`cmd_tab`、`cmd_brace_ifs`）；同路径兄弟字段迁移（`sibling_migration`）。不支持特定字符集的协议自动将对应条目归入 `inapplicable_classes` 而非强行发包。
+- **正常对照类**：合法截断请求（`normal:truncated`）、上限边缘请求（`normal:max_valid`）、空值/缺省值（对会导致基线自身崩溃的 `xml_tag_name`/`path_segment` 缺省场景自动标为 `inapplicable`）、良性符号样本（`normal:benign_symbols`）与 PoC 原生控制请求值（`normal:control_value`）。
 
-拿到三类证据后，系统直接在原请求计划上做字段级替换，并复用现有的执行器发送请求，不另起炉灶。
+### 5.3 共现参数探测、差分去噪与 Oracle 评级
 
-- **攻击类用例**（预期：进程不崩溃、无命令注入 marker）：覆盖边界长度（`c-1`、`c`、`c+1`、`2c`、`10c`）；同字段内容变换（全 `A`、含 NUL、含 `%s`/`%n`、含 `<>&"`、多字节 UTF-8）；编码变换（URL 编码、双重编码、字段名大小写）；以及将超长内容迁移到同路径兄弟字段。
-- **正常类用例**（预期：行为与未打补丁基线一致）：包含 PoC 的合法化版本（将超长字段截断至 `c` 以内）、空值或缺省该字段，以及长度恰好为 `c` 的最长合法值。
+- **共现未补全字段探测**：`_probe_co_occurring_fields()` 提取同一请求中未参与当前补丁的其余共现参数并施加边界负载。若在候选上触发崩溃/异常，自动回放基线区分固有缺陷（`unrelated_sibling_findings`）与真实补丁引入回归（`validation_failed_regression`）。
+- **正常差分去噪**：在基线侧与候选侧重复执行正常用例。状态码采用单步及多步 `step_statuses` 集合比对；响应长度采用基线中位数 ±`length_tolerance`（默认 `±10%`）；`Set-Cookie` 丢弃随机会话取值只比对 cookie 名称与属性；候选若触发正常用例崩溃，通过 `_baseline_phase` 上下文（换字节并强制重启进程）回放基线去噪。
+- **预言质量与覆盖分层**：报告显式给出 `normal_oracle_quality`（`strong`、`weak_empty_body`、`unanswerable`、`none`）与 `coverage_tier`（`full`、`partial`、`skipped`），如实反映“全维度覆盖通过”与“已执行攻击及变异测试、仅缺静态跨字段迁移线索”之间的区别。
 
-如果证据缺失，系统绝不臆造边界。当容量为 `not_established` 时，跳过所有依赖 `c` 的用例，将对应等价类标为未覆盖，并将最终结论降级为 `validation_incomplete`，同时把“缺少容量证据”反馈给定位阶段。`argument_flow` 返回为空时按同样逻辑处理。
+### 5.4 有界变异、两遍最小化与不变量/连续稳定性
 
-### 3.3 正常类差分去噪
-
-正常类用例采用基线差分对比：将同一请求分别发给未打补丁基线和候选补丁，比对 HTTP 状态码、响应体长度和关键响应头三项指标。
-
-由于固件响应普遍包含时间戳、Session ID 和随机 token，逐字节比对必然导致大量误报。因此，响应长度改用相对容差判定：先在基线上重复发送同一请求以获取长度中位数，只要候选响应的长度落在该中位数的 ±10%（阈值可配置）以内，即视为一致。相比固定字节边界（如 1KB），相对容差可以避免 1020B 与 1030B 因跨线而产生的误报。针对 `Set-Cookie` 等动态头，只比对 cookie 名称和属性（如 `Path`、`HttpOnly`），不比对具体取值；响应体也不做逐字节比对。
-
-只有当候选与基线在状态码、响应长度（超出相对容差）或关键响应头上出现差异时，才判定为功能回归。
-
-### 3.4 有界变异测试
-
-重托管固件运行在 QEMU user + PRoot 环境下，单次请求延迟比原生环境高出一到两个数量级，且服务往往带有状态（如登录会话、NVRAM 缓存），因此变异测试必须限时限速。种子选用原始 PoC 加上攻击类中未触发故障的最长请求；变异算子优先作用于触发字段，按 2 的幂次伸缩长度，随机插入 NUL、格式符、XML 特殊字符，或将负载转移至兄弟字段。默认预算为 5 分钟，按请求总数与耗时双维度截断。
-
-考虑到 QEMU + PRoot 下重启进程的开销过大，测试期间采用连续发包策略，不做逐请求重启；仅在发生崩溃、超时、连接异常或达到固定请求批次数时，才重启目标进程并校验部署字节的 SHA-256。如果重启后目标身份或 SHA-256 校验失败，整个变异阶段直接判为环境失败，不产出验证结论。
-
-一旦变异测试触发新的崩溃，按以下四步处理：
-
-1. **请求最小化**：对触发请求执行 delta 调试，逐步删减或缩短字段，保留仍能触发崩溃的最小输入。
-2. **基线复核**：将最小化请求发往未打补丁基线进行分流——若基线同样崩溃，说明补丁未覆盖该变体，判为 `validation_failed_equivalence`（补丁过窄）；若基线正常而候选崩溃，说明补丁自身引入了新缺陷，判为 `validation_failed_regression`。
-3. **用例归档**：将最小化请求连同运行时证据保存为新的攻击类用例。
-4. **反馈回灌**：终止本次验证，并将失败类别翻译为具体的修改指令传回修复循环。
-
-三类验证失败状态对应的流转逻辑如下：
-
-- `validation_failed_equivalence`：表明补丁过窄，附带仍能触发崩溃的最小化请求及其命中的等价类，提示模型上移修复点或扩大谓词覆盖范围；
-- `validation_failed_regression`：表明补丁破坏了原有功能或引入了新崩溃，附带基线与候选的差异（状态码、响应长度、响应头）或新崩溃现场，提示模型放宽谓词或改用 `source predicate` 形态；
-- `validation_incomplete`：不进入修复循环，直接退回定位阶段补充缺失证据。
-
-## 4 下一步开发重点
-
-- **验证层落地**：将等价类生成、差分判定和变异执行器接入现有执行链路，避免另起一套并行框架。
-- **提升容量探针可靠性**：目前依赖诊断 wrapper 实测容量，需进一步验证在多步认证和 per-request CGI 场景下的稳定性。
-- **扩充非 D-Link 样本**：现有 9 个闭环全部来自 D-Link，存在明显的厂商聚集效应，需补充其他厂商固件。
-- **新架构与协议适配**：补齐 ARM32 / AArch64 的 ELF/ABI、调用序列与重定向编码，以及 HTTPS、multipart 等协议驱动。
+- **有界变异**：以原始 PoC 及攻击类下最长存活请求为种子，按 2 的幂次缩放、插入控制符与迁移测试；受总预算时间、最大请求数和批大小约束，批次重启并核验 SHA256。一旦捕获新崩溃，立即执行两遍最小化（前缀二分 + ddmin 分块删除）并在重启后的基线上分流为 `validation_failed_equivalence`（补丁过窄）或 `validation_failed_regression`（补丁引入问题）。
+- **结构不变量（`verify_patch_invariants`）与连续稳定性（`run_stability_check`）**：验证候选与基线二进制字节确实发生变化、ELF 头结构完整且 `patch_record` 植入地址/尺寸与 SHA256 自洽；并在不重启服务的前提下连续运行 3 轮固定健康检查，确保服务无延迟崩溃、内存状态污染或目标文件被损坏。

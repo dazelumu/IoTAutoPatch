@@ -155,7 +155,7 @@ def validate_proposal(proposal, ledger: EvidenceLedger, *,
             raise RepairError("model_output_invalid",
                               "edit.mode must be leaf or wrapper")
         site = edit.get("site")
-        if type(site) is not int or not 0x1000 < site < 0x80000000 or site % 4 != 0:
+        if type(site) is not int or not 0 < site < 0x80000000 or site % 4 != 0:
             raise RepairError("model_output_invalid",
                               "site must be a word-aligned 32-bit virtual address")
         if any(abs(e["site"] - site) < 16 for e in clean):
@@ -286,6 +286,26 @@ def validate_proposal(proposal, ledger: EvidenceLedger, *,
                     f"effect evidence not cited by this edit: {unknown}")
             clean_effect = {key: effect[key]
                             for key in STRUCTURED_EFFECT_FIELDS[effect["kind"]]}
+            required_fallback = {
+                "bounded_normalization": "call_original",
+                "capacity_guard": "skip_original",
+                "return_normalization": "return_original",
+            }.get(clean_effect["kind"])
+            if (required_fallback is not None
+                    and clean_effect.get("fallback") != required_fallback):
+                raise RepairError(
+                    "model_output_invalid",
+                    f"edit.effect.fallback for {clean_effect['kind']} must be "
+                    f"{required_fallback!r}")
+            if clean_effect["kind"] == "bounded_normalization":
+                for ev_id in effect_evidence:
+                    ev_entry = ledger.get(ev_id) or {}
+                    if (ev_entry.get("observation") == "callee_return_value"
+                            or ev_entry.get("argument_index") == -1):
+                        raise RepairError(
+                            "model_output_invalid",
+                            "bounded_normalization cannot cite "
+                            "callee_return_value capacity evidence")
         clean.append({"site": site,
                       "expected_hex": edit["expected_hex"].lower(),
                       "evidence": cited,
@@ -330,7 +350,10 @@ def candidate_payload(entry: dict) -> dict:
         payload["call_arguments_evidence"] = {
             key: call_arguments[key]
             for key in ("evidence", "site", "site_hex", "callee",
-                        "op", "arguments", "request_source_decision",
+                        "op", "arguments", "destination_stack_capacity",
+                        "callee_internal_stack_buffer",
+                        "downstream_callee_stack_buffer",
+                        "request_source_decision",
                         "request_source_warnings", "capacity",
                         "wrapper_guard_evidence")
             if key in call_arguments
@@ -456,12 +479,19 @@ bytes_hex exactly.
         feedback.get("controller_authorized_effect")
         if isinstance(feedback, dict) else None)
     if isinstance(capacity_authorization, dict) \
-            and capacity_authorization.get("kind") == "capacity_guard":
+            and capacity_authorization.get("kind") in {
+                "capacity_guard", "bounded_normalization",
+                "return_normalization"}:
+        fields_note = (
+            "plan_id, max_offset, termination, fallback, and every required "
+            if capacity_authorization.get("kind") == "return_normalization"
+            else "plan_id, argument, max_offset, fallback, and every required "
+        )
         localization_rules += (
             "\n- A controller repair plan authorizes exactly one "
             f"{capacity_authorization.get('kind')} structured effect for site "
             f"{capacity_authorization.get('site_hex')}. Copy the supplied "
-            "plan_id, argument, max_offset, fallback, and every required "
+            f"{fields_note}"
             "evidence id exactly. Omit C source. Do not choose another site, "
             "argument, bound, or fallback.")
     if isinstance(feedback, dict) \
@@ -480,20 +510,34 @@ bytes_hex exactly.
             if isinstance(hypotheses, list) else [])
         constraint_lines = []
         for item in hypotheses[:16]:
+            entry = {
+                "hypothesis": item.get("hypothesis"),
+                "status": item.get("status"),
+                "runtime_state": item.get("runtime_state"),
+                "evidence": item.get("evidence"),
+                "meaning": item.get("meaning"),
+            }
+            if item.get("actionable") is True:
+                entry["actionable"] = True
+                entry["required_action"] = (
+                    "this lookup-return site is a valid patch target: wrap "
+                    "the original call, bound the returned request-owned "
+                    "value in place or truncate at the controller-proven "
+                    "bound, then return the original lookup result")
             constraint_lines.append(
-                "  - " + json.dumps({
-                    "hypothesis": item.get("hypothesis"),
-                    "status": item.get("status"),
-                    "runtime_state": item.get("runtime_state"),
-                    "evidence": item.get("evidence"),
-                    "meaning": item.get("meaning"),
-                }, separators=(",", ":"), ensure_ascii=False))
+                "  - " + json.dumps(entry, separators=(",", ":"),
+                                   ensure_ascii=False))
         if constraint_lines:
             localization_rules += (
                 "\n- Shared runtime constraints below are authoritative "
                 "history. Never revive a hypothesis marked "
                 "contradicted_by_runtime unless newer runtime evidence "
                 "explicitly supersedes it.\n" + "\n".join(constraint_lines))
+            inference = shared_constraints.get("controller_inference")
+            if isinstance(inference, str) and inference:
+                localization_rules += (
+                    "\n- Controller inference over these constraints: "
+                    + inference)
     source_escalation = (
         feedback.get("source_first_escalation")
         if isinstance(feedback, dict) else None)
@@ -527,6 +571,15 @@ bytes_hex exactly.
                         "avoid": item.get("avoid"),
                     }, separators=(",", ":"), ensure_ascii=False)
                     for item in records[:4]))
+    if len(candidates) > 1:
+        localization_rules += (
+            "\n- Multiple model_code_sites are registered above. When a "
+            "single edit cannot protect every buffer/callee limit along the "
+            "path, `edits` may contain 1 to 4 edit entries (each citing its "
+            "own `model_code_site` evidence id and exact `site` + "
+            "`expected_hex`). Respect any `downstream_callee_stack_buffer` or "
+            "`callee_internal_stack_buffer` bounds alongside destination "
+            "capacity.")
     return f"""{target_description}
 Confirmed fault: {fault_description}{pid_description}.
 {trigger_sizes_description}

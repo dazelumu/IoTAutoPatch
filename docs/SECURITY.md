@@ -1,81 +1,43 @@
 # 安全策略
 
-Project Vuln Repair 会执行不可信固件、调用外部模型服务并以受控方式运行诊断工具。使用前请理解以下边界。
+Project Vuln Repair 会在受控环境中加载执行第三方固件、调用本地容器/提取工具并按配置请求外部模型 API。使用或扩展本工具前，请核查以下安全边界与不变量。
 
-## 支持版本
+## 支持范围与漏洞报告
 
-安全修复只针对最新发布分支。当前发布版本见 [README](../README.md) 和 [变更记录](CHANGELOG.md)。
+安全修复仅针对当前发布版本（见 [README](../README.md) 与 [CHANGELOG](CHANGELOG.md)）。如发现沙箱隔离绕过、原始输入被修改、凭据泄漏或错误验证放行等问题，请私下反馈维护者，避免在公开 issue、PR 或案例文档中暴露未脱敏利用细节。提交报告时请附带：软件版本、操作系统、脱敏后的配置结构、复现步骤及是否涉及外部模型数据发送。
 
-## 报告安全漏洞
+## 信任边界与隔离控制
 
-仓库公开后，请优先使用 GitHub Security Advisory 私密报告。公开前阶段请直接联系维护者，不要在 issue、PR 或案例文档中发布未处理的利用细节。
+### 1. 不可信输入处理
+原始固件镜像、外部诊断报告（FirmAE / Greenhouse / Firmwell）、第三方 PoC 脚本与大模型响应均视为不可信输入。控制器仅只读读取原始输入计算 SHA256，并在独立私有副本或受控临时会话目录中运行，绝不原地修改用户原始固件或目标工程。
 
-报告应包含：
+### 2. 运行时进程与网络隔离
+当前权威运行时 `native-proot-mips32be` 与 `native-proot-mips32le` 通过独立 Linux user/net/pid/mount namespace、PRoot、QEMU user、会话私有 HTTP Unix socket 隧道与文件锁隔离被测服务。该机制用于工程可控重托管，不等同于硬件虚拟化隔离；分析来源不明的恶意固件时仍应置于独立快照虚拟机并限制外网权限。
 
-1. 项目版本和运行环境；
-2. 受影响命令与最小配置结构；
-3. 复现步骤或失败工件；
-4. 影响评估，例如沙箱逃逸、原始固件篡改、凭据泄漏或错误验证；
-5. 是否已经外发给模型服务商。
+### 3. 受控外部提取后端与物化审计
+- **显式参数**：外部后端通过固定 wrapper 与显式 argv 列表调用，不使用 shell 字符串拼接。
+- **副本隔离与完整性**：外部工具仅接触专用 work 副本并执行调用前后双向 SHA256 校验，发现副本篡改即拒绝导入。
+- **容器边界**：FirmAE wrapper 禁止 `run/-r` 模式；Greenhouse 与 Firmwell 容器只挂载专用输入副本，严禁挂载源码目录、模型配置或历史结果，捕获输出统一限幅为 16 MiB。
+- **有界静态物化**：`firmware/intake.py` 在不挂载、不执行映像内脚本的前提下复制文件，拒绝设备节点、UNIX socket、setuid/setgid 权限位及越界符号链接。
 
-## 信任边界
+### 4. 模型外发与凭据保护
+执行 `repair run` 会将 ELF 片段、反汇编上下文、PoC 摘要和探针结果发送至配置的 OpenAI 兼容服务端。操作者运行前须确认具备合法外发授权；交互式路线 A 向导在首次调用模型前强制要求手动输入大写 `YES` 确认。API key 通过未被 Git 追踪的本地 `config.yaml` 或 `model.api_key_env` 指定的环境变量经 `repair_tool.credentials.model_secret()` 读取，所有落盘报告、异常链与控制台摘要均经 `redact` / `redact_data` 脱敏。
 
-### 原始输入
+## 核心安全不变量
 
-固件、第三方 PoC、外部诊断报告和模型输出都按不可信输入处理。原始固件不会被原地修改；实验使用私有副本。
+- 未注册 runtime、架构、协议或设备 profile 时，`repair doctor` 必须显式拒绝；
+- 定位阶段必须在本会话内新鲜完成 `register_patch_site` 注册并通过字节与证据校验；
+- 候选补丁启动前崩溃禁止借用基线重试掩盖，必须按实失败归档；
+- 回滚基线失败或回滚后无法重新触发原漏洞时，立即中止并报 `rollback_failed` 或 `infrastructure_failed`；
+- 未完成模型生成 POST 不自动重放；命令注入仅认可声明式 guest 空文件 `marker` 差分，禁止将 HTTP 状态码当作注入凭证；
+- 清理告警必须写入 `cleanup.json`，仅当确认不影响验证结论时才可标为 `verified_with_cleanup_warnings`。
 
-### 运行时隔离
+## 高安全敏感模块
 
-权威运行时当前是 `native-proot-mips32be`，使用隔离 namespace、PRoot/QEMU、私有网络和会话锁。这个环境用于受控实验，不等于硬件级安全边界，也不适合运行未知恶意固件。
-
-如果固件来源不明，建议在专用虚拟机和快照中执行，并限制网络访问。
-
-### 外部工具
-
-FirmAE 只通过受控 wrapper 执行 compatibility/analysis。wrapper：
-
-- 使用显式 argv，不经过 shell；
-- 复制固件而不是暴露原始路径；
-- 执行前后校验固件 SHA；
-- 有界捕获 stdout/stderr；
-- 拒绝 `run/-r` 等权威执行模式。
-
-Greenhouse/Firmwell 有 diagnostic-only 受控 wrapper，并已在 DIR-825 B 2.03 样本上完成 rehost 冒烟；这不表示任意固件兼容，也不能授予权威验收。FirmAE 之外的 Greenhouse/Firmwell 容器同样要求 privileged。控制器只挂载专用 work 副本和 `/dev`，不挂载项目源码、模型配置或历史结果；执行后副本 SHA 变化即拒绝导入。
-
-Firmwell 通过固定 Docker wrapper 执行 `firmwell:local`。该镜像由官方源码在实验机本地构建；wrapper 不接受镜像名、Docker 参数或任意命令，输入只能是控制器创建的固件副本；控制器在执行前后校验原始固件与控制器副本 SHA-256，副本变化时拒绝导入诊断。由于 Firmwell 要求 privileged 容器，只能在专用 WSL/VM 实验环境运行，且不能访问源代码、模型密钥或生产网络。
-
-### 模型数据外发
-
-真实 `repair run` 会向配置的模型服务商发送目标证据、PoC、诊断和分析数据。操作者必须确认：
-
-1. 拥有固件和漏洞数据的合法授权；
-2. 模型服务商的数据政策满足项目要求；
-3. 案例中没有不能外发的第三方机密；
-4. 向导第 5 步的显式 `YES` 只代表当次授权。
-
-API key 通过环境变量或本地被忽略的 `config.yaml` 装载，不进入报告、案例或 Git。
-
-## 关键不变量
-
-- 未注册 runtime、架构、协议或 profile 时，doctor 必须拒绝；
-- 模型必须本会话执行 `register_patch_site`；
-- 候选 pre-ready 崩溃不能被 baseline 重试掩盖；
-- 回滚失败必须中断并报告；
-- 未完成的模型生成 POST 不自动重放；
-- HTTP 状态码不是命令注入证据；
-- 清理警告不能被隐藏，但只有确认不影响验证证据时才允许 `verified_with_cleanup_warnings`。
-
-## 安全相关代码审查点
-
-修改以下模块时必须补充定向测试：
-
+改动以下路径时必须附带针对边界校验、失败分诊、回滚或脱敏的定向单元测试：
 - `repair_tool/firmware/session/`
-- `repair_tool/firmware/runtime.py`
-- `repair_tool/firmware/protocol.py`
-- `repair_tool/firmware/intake.py`
-- `repair_tool/firmware/triage*.py`
-- `repair_tool/arch/`
-- `repair_tool/firmware/implant.py`
-- `repair_tool/model.py`
-
-这些模块的变更需要在 PR 中明确说明失败分类、回滚行为、数据外发和权限边界。
+- `repair_tool/firmware/runtime.py`、`repair_tool/firmware/protocol.py`、`repair_tool/firmware/capabilities.py`
+- `repair_tool/firmware/intake.py`、`repair_tool/firmware/triage*.py`
+- `repair_tool/arch/`、`repair_tool/firmware/implant.py`
+- `repair_tool/firmware/equivalence*.py`、`repair_tool/firmware/verify.py`
+- `repair_tool/credentials.py`、`repair_tool/model.py`、`repair_tool/paths.py`

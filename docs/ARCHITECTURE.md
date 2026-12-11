@@ -1,180 +1,81 @@
-# Project Vuln Repair 架构说明 0.3.3
+# Project Vuln Repair 架构说明 (0.3.4)
 
-## 定位
+## 定位与原则
 
-这个系统是控制器，不是模型外层的简单 shell。控制器拥有证据、执行、验证、回滚和最终状态；模型负责调查或提案。模型输出是否可执行、候选是否被接受，均由控制器判定。
+本系统是确定性漏洞修复控制器，而非模型外壳脚本。控制器掌控固件接入、隔离重托管、证据采集、请求编码、补丁交叉编译与植入、功能/漏洞验证及事务回滚；大模型只在受限只读查询会话中分析 ELF 并输出结构化提案，无权直接修改文件系统、构造任意网络报文或裁定候选是否通过。
 
-## 顶层流程
+## 顶层工作流
 
-### 固件路线 A
+1. **接入与物化（`triage` / `intake` / `rehost`）**：按 SHRS → FirmAE → Greenhouse → Firmwell 固定顺序尝试提取，绑定原始固件 SHA256，校验导出报告并安全物化有界私有 rootfs。
+2. **环境准入（`doctor`）**：校验模型配置、Linux namespace 能力、已注册 runtime、架构后端、协议驱动、设备 profile 与 `checks` 定义。任一项未注册即拒绝启动。
+3. **基线复现（`reproduce`）**：启动隔离会话并运行固定功能检查与声明式 PoC，确认基线在正常请求下存活、在触发请求下稳定产出可归因致命退出或预声明 marker 文件。
+4. **受控定位（`localize`）**：模型通过只读 ELF 查询原语调查静态数据流与调用点，必要时结合控制器动态覆盖与 runtime sink 差分探针收敛候选，最后必须在当前会话内调用 `register_patch_site` 注册目标位点。
+5. **测试生成（`generate-tests`）**：模型生成经控制器校验的 public 与 holdout 测试集，并在未打补丁基线上验证预期 Oracle。
+6. **修复轮次与多维验证（`repair_rounds` / `verify`）**：控制器将提案编译为 freestanding C 植入体并写入目标私有副本，部署后依次执行固定检查、PoC 重放、生成测试、补丁结构不变量校验、等价类与共现参数探测及无重启连续稳定性校验。
+7. **回滚与独立复验（`finalize` / `repair verify`）**：强制回滚基线确认原故障可稳定复现，再重新部署候选做全量二次确认，并支持脱离模型离线执行 `repair verify`。
 
-1. 校验 intake 模板、原始固件、品牌、目标、固定检查和 PoC。
-2. 通过受控 wrapper 以 diagnostic-only `compatibility` 或 `analysis` 模式运行 FirmAE。
-3. 把导出产物绑定到固件 SHA，并校验报告。
-4. 从导出映像物化有界、不执行脚本的 rootfs。
-5. 生成 `case.generated.yaml`。
-6. 对 generated case 运行 doctor。
-7. 在权威原生重托管运行时中执行 `repair run`。
-8. inspect，并按需独立 verify。
+## 证据与身份模型
 
-FirmAE 不执行固件 `run` 模式，也不是权威修复运行时。
+控制器将每一次运行的关键状态绑定到可审计工件：
+- **静态身份**：原始固件 SHA256、物化后目标 ELF（或加载的 DSO）SHA256、PoC 与固定检查字节摘要。
+- **进程身份**：活动目标进程 PID、启动时间戳、`cmdline`、`exe`/映射路径与 ELF SHA256，防止 PID 复用或子进程退出误归因。
+- **故障语义**：崩溃类漏洞仅认可绑定到当前目标身份的非自愿致命信号（`SIGSEGV`、`SIGABRT`、`SIGBUS`、`SIGILL`、`SIGFPE`），排除 `SIGTERM`/`SIGKILL`；命令注入类漏洞仅认可预声明 guest 绝对路径空文件 `marker` 的差分生成，不以 HTTP 状态码作为判断依据；per-request CGI 崩溃由会话级 QEMU wrapper 从退出记录与 `cgi-<pid>.qemu.log` 恢复。
+- **变更身份**：baseline / candidate / rollback 三阶段的二进制 SHA256 转换链与部署审计日志。
 
-## 固件证据模型
+## 物化与安全边界
 
-固件流程绑定以下身份：
-
-- 固件和目标 ELF SHA256；
-- 活动目标 PID、进程启动身份、命令行和程序 SHA；
-- 请求字节和请求 SHA；
-- 响应完整性与固定检查；
-- 非自愿致命退出记录，或显式声明的空文件 marker 副作用；
-- 模型新鲜注册的补丁位点；
-- 基线/候选/回滚 SHA 转换；
-- 生成测试进度和结果；
-- supervisor 事件与清理诊断。
-
-只有退出是非自愿、致命且绑定到当前目标身份时，才能作为故障证据。服务管理类 SIGTERM/SIGKILL 不是候选证据。
-
-## 路线 A 物化
-
-`repair_tool.firmware.intake` 接受成功的 FirmAE analysis run，在不挂载映像、不执行映像脚本的前提下物化导出结果。物化器应用条目数、总字节数和符号链接数量限制，拒绝不安全文件类型，并记录转换映像中绝对链接的归一化结果。
-
-生成的 case 独立于原始固件文件，指向物化 rootfs、已校验目标、PoC、固定检查、诊断导入和输出目录。
+`repair_tool.firmware.intake` 从不直接挂载镜像或执行固件内脚本，而是以有界复制和静态审计构建私有工作区：
+- 限制文件条目数、总字节数、符号链接深度及重托管注入清单上限；
+- 拒绝设备节点、UNIX socket、setuid/setgid 文件及逃逸出 rootfs 的符号链接；
+- 规范化指向 guest 绝对路径的符号链接（基于 `link.parent` 计算相对路径）；
+- 输出独立的 `case.generated.yaml`，仅记录案例对全局 `triage` 配置的显式覆盖项。
 
 ## 设备接入分层
 
-固件运行时不再把 DIR-825 逻辑放在核心路径中。当前分层是：
+设备特定启动细节下沉至 `firmware/profiles/`，核心会话控制与运行时保持通用：
 
-| 层 | 职责 | 当前内容 |
+| 分层 | 路径 | 职责 |
 |---|---|---|
-| `firmware/session/` | 通用 Linux 进程身份、PID 复用防护、listener owner、清理、rootfs 复制和会话私有 HTTP Unix socket 隧道 | 与设备无关 |
-| `firmware/runtimes/` | 执行运行时自己的装载事实 | `native-proot-mips32be` / `native-proot-mips32le` 的 ELF32 MIPS32 BE/LE LOAD 解析和 QEMU 日志处理 |
-| `firmware/profiles/` | 某设备/固件版本的启动契约 | 内置 `dlink/dir825b-2.03`、GO-RT 兼容 profile 和案例本地 verified auto profile |
-| `firmware/profiles/boot_plan.py` | 新固件的只读候选启动推断 | 常见 HTTP 服务路径、init 线索、ELF 架构、置信度和候选 launch mode |
+| 会话与隔离 | `firmware/session/` | Linux namespace、进程与 listener 身份校验、安全目录清理、私有 HTTP Unix socket 隧道 |
+| 运行时装载 | `firmware/runtimes/` | `native-proot-mips32be` 与 `native-proot-mips32le` 对应的 ELF LOAD 解析与 QEMU 日志适配 |
+| 设备 Profile | `firmware/profiles/` | 封闭内置兼容 profile、通用 `GenericDaemonSupervisor`（常驻 daemon / `per-request-cgi` / FastCGI）及本地 verified auto profile |
+| 启动推断 | `firmware/profiles/boot_plan.py` | 只读扫描 rootfs 服务程序、init 脚本、`runcgi` 前缀表、lighttpd 配置与 CGI 符号链接别名 |
 
-`repair boot-plan --rootfs <rootfs>` 只读取物化 rootfs，输出候选目标、架构和 init 证据。它会标注架构/协议是否已在封闭注册表中注册，并显式声明 `candidate-only`。未知候选不能直接启动 `repair run`；`repair rehost` 的 auto 路径会把候选转换成数据化 draft，通过受控 Boot Trial 后生成案例本地 verified profile，doctor 才可能给出 `ready`。
+当 `firmware.adapter: auto` 时，`repair rehost` 基于 `BootPlan` 生成 `auto-device-profile-v1` 草案并执行最多 3 个候选的受控 Boot Trial；仅当启动与 HTTP readiness 验证通过且绑定目标身份后，才持久化为案例本地 `auto-profile.json`。
 
-设备专属知识不能完全消灭：私有 NVRAM backend、厂商 rc 语义、特殊守护进程包装器或非 HTTP 协议仍需要 profile。目标是把这类知识从核心程序降到 profile 层；未来常见设备优先使用数据化 profile 和 BootPlan 候选，只有确实无法通用表达的私有行为才新增少量 profile 代码。
+## 能力注册表与编排拆分
 
-## 能力注册表
+### 封闭能力注册表
+1. **权威运行时**：`native-proot-mips32be`、`native-proot-mips32le`，在独立 user/net/pid/mount namespace 中运行 PRoot + QEMU user（支持自动探测并使用构建好的未对齐访存 `qemu-user`）。
+2. **接入与诊断后端**：`shrs`（内置加密固件本地提取）、`firmae`、`greenhouse`、`firmwell`。外部分析仅作 diagnostic-only 输入，不直接授权 `validated_candidate`。
+3. **架构后端（`arch/`）**：`mips32be` 与 `mips32le`（o32 ABI），支持规范 `lw $t9, off($gp); nop; jalr $t9` 与 GCC PIC split `move $t9, $rX; jalr $t9` 调用重定向、空洞植入、追加 `PT_LOAD` 段（含 64 KiB 页隔离）及 `ET_DYN` DSO 首 RX 段尾植入。
+4. **封闭协议驱动（`firmware/protocol.py`）**：
+   - `http-ascii-get-head-port80`：有界 ASCII GET/HEAD（含长 URI `PATH`）
+   - `http-ascii-auth-form-multi-step-port80`：受限表单 POST、Cookie/HTML 字段捕获与多步流程
+   - `http-ascii-hnap-soapaction-port80`：80 端口 `POST /HNAP1`（`/HNAP1/`）+ 有界 XML body + `SOAPAction`
+   - `http-ascii-hnap-session-port80`：支持 `/HNAP1/Login` challenge-response 与 HMAC-MD5 `HNAP_AUTH`
+   - `http-ascii-soap-multi-port`：显式端口的 SOAP POST 与查询参数组合
 
-### 运行时
+所有线级编码（URL 编码、`Content-Length`、Cookie 注入、`SOAPAction` 引号选项）均由协议驱动确定性构造，模型与操作者均不可注入原始 HTTP 报文字节流。
 
-当前 `native-proot-mips32be` 和 `native-proot-mips32le` 是权威运行时。它们创建隔离 user/net/pid/mount namespace，复制固件 root，按 ELF 端序选择 `qemu-mips` / `qemu-mipsel`，暴露 admin RPC socket 与私有 HTTP 隧道，并记录目标退出与 supervisor 事件。
+### 编排架构与静态门禁
 
-FirmAE、Greenhouse 与 Firmwell 是诊断后端。它们可以提供事实，但当前不能授权 `validated_candidate`。rehost 选择器固定按 FirmAE → Greenhouse → Firmwell 尝试；FirmAE 需要报告确认可启动，Greenhouse 需要显式 `results.rehost: success`，Firmwell 需要官方导出成功标记和结果目录。每个失败尝试记录状态、run ID、输出目录和失败原因；三者失败后才进入新 profile/适配流程。后端执行配置默认来自软件级 `config.yaml`，案例按字段覆盖且未写字段继承全局默认；生成 case 只持久化案例显式覆盖项，不快照全局配置。
-Greenhouse wrapper 固定调用官方评估镜像 `/gh/run.sh`，使用 `pipefail` 保留 Python 退出码，并只在官方结果目录成功导出时报告 rehost success。
-Firmwell wrapper 采用“显式导出成功标记 + 导出目录”的成功契约，保留官方清理阶段非零退出作为证据。`repair rehost` 把固定级联、后端 intake 和 doctor 连接为一条准备链；模型修复仍由显式 `repair run` 触发。Greenhouse/Firmwell 的 minimal `fs` 会先复制为私有 rootfs、规范化绝对 guest 符号链接、扫描安全边界并清单化 rehost 注入文件；当前 rehost 注入清单上限为 4096 条。
+`firmware/loop.py`（`FirmwareWorkflow`）作为顶层工作流门面，通过组合 9 个无环单向 Mixin 驱动各阶段状态机：`capacity_planner`、`site_probes`、`coverage`、`coverage_gates`、`source_boundary`、`localize_seed`、`localize_stage`、`repair_proposals`、`repair_stage`。
 
-### 修复规划升级方向
+仓库通过 [tests/test_architecture_guards.py](../tests/test_architecture_guards.py) 与 `scripts/audit_package.py --check-arch` 强制执行四项静态门禁：
+1. 全包零运行时循环依赖（Tarjan SCC 检测，覆盖函数内延迟导入）；
+2. 零跨模块私有符号导入（`from ... import _xxx`）；
+3. 严格单向分层依赖（`workflow.py` 与 `firmware/loop.py` 互斥，所有下层/Mixin 模块禁止反向导入 `firmware/loop.py`）；
+4. 单文件规模不超过 2,000 行，`firmware/loop.py` 受 `LOOP_MAX_LINES = 1850` 棘轮阈值约束。
 
-当前权威工作流仍以 leaf / wrapper / 受控 in-place 为主。`docs/REPAIR_PLANNING.md` 定义下一阶段的 Source–Copy–Sink–Capacity 图、Repair IR v2 和 property probe：修复搜索从 crash 附近的可重定向地址扩展到输入边界、协议 driver、共享 sink、容量和生命周期层。Phase 1 的 `scripts/repair_planning_replay.py` 只读回放历史 run，用于先证明策略分类和失败模式，不改变线上流程。
+## 模型循环与多维候选验收
 
-### 架构
+- **只读查询与差分探针**：所有定位查询受字节预算和阶段超时约束；流式 SSE 仅在 chunk JSON 损坏并落盘现场证据后允许同参数重试一次。多候选取向的命令注入场景通过 runtime sink differential probe 确认实际阻断效果，通信/认证失败记为 `inconclusive`。
+- **补丁正确性验证门禁**：通过基础固定检查、PoC 重放和生成测试的候选，仍需接受：
+  1. **结构不变量校验（`verify_patch_invariants`）**：验证基线/候选字节变更、ELF32 MIPS 头结构与植入边界；
+  2. **等价类与变异验证（`equivalence_cases.py` + `equivalence.py`）**：自动推导攻击类（含边界长度、内容变换、编码变换、`PATH`、超长 XML 标签、扩展命令注入绕过）、反过杀语义正常样本与同请求共现参数探测；崩溃输入经前缀二分 + ddmin 两遍最小化并在重启基线后精确归因；
+  3. **连续稳定性校验（`run_stability_check`）**：无重启连续执行 `3` 轮健康检查并校验目标 SHA256。
 
-当前注册 `mips32be` 和 `mips32le`。二者共享同一套 MIPS32/o32 分析语义，分别报告 ELF 端序、分析操作、调用序列编码、重定向编码、编译器 target/flags、植入区和 ABI 假设；LE 编译目标为 `mipsel-linux-gnu`。未支持架构在补丁生成前失败。
+## 扩展边界与不支持范围
 
-### 协议
-
-当前注册五个封闭协议：
-
-- `http-ascii-get-head-port80`：有界 ASCII GET/HEAD，无请求体，已有 CVE-2025-6291 真实修复闭环证据。
-- `http-ascii-auth-form-multi-step-port80`：有界 ASCII GET/POST、表单编码、有限 Cookie/字段捕获和多步认证，已有 CVE-2024-57595 真实修复闭环证据。
-- `http-ascii-hnap-soapaction-port80`：仅允许 `POST /HNAP1`、有界 ASCII `SOAPAction` 和有界合法 XML body，已有 CVE-2024-27683 真实修复闭环证据。
-- `http-ascii-hnap-session-port80`：在同上 HNAP body 约束下允许 `/HNAP1/` 与
-  `/HNAP1/Login`，执行有界 Cookie 捕获/重放、XML challenge 字段捕获、HMAC-MD5
-  派生和 `HNAP_AUTH` 头；已在真实 DIR-1960 rehost 中验证登录路径可到达
-  FastCGI，厂商 session/xmldb 认证状态尚未初始化。
-- `http-ascii-soap-multi-port`：用于已显式声明的非 80 端口 SOAP POST，
-  已有 CVE-2018-6530 真实修复闭环证据。
-
-该协议固定 `application/x-www-form-urlencoded` 表单、有限 Cookie 捕获/重放、声明式隐藏字段捕获和多步请求。POST 表单由驱动统一 URL 编码并计算 `Content-Length`；模型和 operator 都不能提供原始 body、任意 header 或网络脚本。多步执行器只捕获显式声明的 HTML input 字段和 Set-Cookie，后续请求只能引用这些已捕获值。
-
-命令注入 marker 验收只允许一个预声明 guest 绝对路径、空普通文件。执行器检查路径无 `..`、无符号链接、父目录均位于 session rootfs 内；清理也只针对这个声明文件。基线必须证明合法控制请求不创建 marker、注入请求创建空 marker、目标身份稳定；候选必须证明登录/控制请求仍正常、注入请求不再创建 marker。
-
-## 模型循环
-
-控制器支持 OpenAI 兼容 Chat Completions 服务。当前真实证据使用智谱 GLM-5.3。
-
-契约如下：
-
-- 输出必须解析为请求的 JSON 对象；
-- 定位查询是中性且只读的；
-- 诊断是不可信事实，永远不会变成权威答案；
-- 查询预算和阶段截止时间由本地执行；
-- 未完成生成 POST 不重放；固件流式 SSE chunk JSON 损坏是有界例外，仅在保存传输证据后同参数重试一次；
-- 截断输出使用有界恢复；
-- 修复提案必须引用已接受证据和已注册位点；
-- 每个定位/重定位会话都要求新鲜注册。
-
-控制器不会在定位中注入已知答案、候选地址列表、函数名或补丁模板。
-
-### Runtime sink differential probe
-
-当一个已确认的命令注入 marker 存在多个候选 command sink 时，控制器可以在私有 session 副本上执行有界差分探测。候选只来自模型已经收到并保存在 evidence ledger 中的 `function_calls` 答案，且必须是 redirectable command-execution 调用；真实候选反馈或此前差分探针已证明 marker 未被拦截的 wrapper site 会被排除。首轮定位阶段会在 marker handler 覆盖完成且模型已看到至少两个候选 sink 后动态执行一次；重定位阶段仍可在候选失败后使用剩余候选继续探测。
-
-每个探测使用控制器固定生成的诊断 wrapper，不接受模型提供的判定代码。控制器部署该 wrapper 后，从已验证计划的第一步开始重放认证、字段捕获、cookie 等前置状态，直到确认的 marker 触发步骤；不能只发送最终触发请求。探测观察 marker 是否消失、目标身份是否稳定，然后立即回滚 baseline。回滚失败按基础设施失败处理，不能被后续探测掩盖。
-
-探测结论分为三类：`marker_blocked=true` 是决定性诊断证据；`marker_present=true` 表示该 wrapper 未拦截当前触发流；认证、传输或会话建立失败属于 `transport_or_session_failure`，结果必须记录为 `inconclusive`，不能被表述为“未阻断”。同一探测阶段出现这种场景失败时停止消耗后续候选 sink。提供给模型和写入 evidence 的结论都包含 `failure_kind` 与具体失败步骤，不能只传布尔值。探测结果写入 evidence ledger 和 run 工件，并作为诊断事实提供给模型；它不是修复候选，也不能替代模型在同一会话中新鲜执行 `register_patch_site`。默认每个探测阶段最多探测 3 个 site，找到有效拦截点后停止。
-
-## 验证
-
-生成测试先规范化为 public tests 后接 holdout tests。修复前，原始基线必须满足回归行为，并对漏洞测试表现出声明的外部可观察行为：崩溃类测试绑定非自愿致命退出；命令注入类测试绑定声明 marker 的出现/消失。HTTP 状态码本身不是命令注入证据。
-
-候选被接受前，必须在重放中保持稳定身份、通过固定检查、通过生成测试，并通过回滚/重部署检查。最终清单绑定接受轮次、基线/候选 SHA、PoC 快照、测试、检查、rootfs 清单和产物。
-
-`repair verify` 执行离线完整性检查，并在不调用模型的情况下重托管 run。清理警告本身不会让候选验证失效，但会被完整保留。
-
-## 安全边界
-
-- 原始固件不会被原地修改。
-- 外部工具收到固件副本，不收到原始路径。
-- 外部诊断执行前后都会校验原始固件 SHA。
-- 外部 stdout/stderr 和生成报告有界保存。
-- 受控 wrapper 使用显式 argv 和最小化环境。
-- 物化拒绝挂载、设备节点、socket、setuid/setgid 文件和不安全链接。
-- 会话变更必须持有活动事务锁。
-- 凭据通过 `model_secret` 装载，并在报告中脱敏。
-- 私有本地路径和原始诊断载荷在进入模型反馈前会被过滤。
-
-## 扩展要求
-
-新增一类固件必须同时补齐：
-
-1. `repair boot-plan` 的静态候选证据；
-2. 运行时能力与隔离证明；
-3. 架构后端和编译器/ABI 契约；
-4. 协议驱动和请求编码器；
-5. 诊断规范化与身份绑定；
-6. profile 注册和 doctor 能力门禁；
-7. 定位/查询语义；
-8. 植入与回滚行为；
-9. 确定性测试和真实端到端运行。
-
-Greenhouse 与额外架构属于后续扩展路径。不能只因为文件名或 CPU 架构相似就启用它们。
-
-## 通用化演进
-
-项目长期目标是支持绝大多数 IoT 固件的自动漏洞修复，当前路线按 [ROADMAP.md](ROADMAP.md) 推进：
-
-- **P1 输入与诊断泛化：** 让 `.bin/.zip + PoC` 成为常规输入，自动识别固件格式、品牌线索和架构线索，并归一化外部诊断报告；`repair boot-plan` 已提供只读候选启动推断，但还不代表可运行；
-- **P2 架构族扩展：** 从 MIPS32BE 扩展到 MIPS32LE、ARM32、AArch64 等常见 IoT 架构，补齐 ELF/ABI、调用序列、重定向和交叉编译契约；
-- **P3 runtime 泛化：** 参数化现有 native runtime，并长期发展控制器自建受控 QEMU 路线；
-- **P4 协议与服务泛化：** 已落地的受限表单 POST/auth/多步 HTTP 是第一小步，后续继续扩展 HTTPS、UPnP 和录制回放的私有协议；
-- **P5 漏洞类型扩展：** 从栈溢出类内存破坏扩展到堆破坏、UAF、格式化字符串、整数溢出和注入类缺陷；
-- **P6 批量评测：** 用成功、失败、成本和人工干预指标度量真实通用化程度。
-
-当前真实闭环证据来自 DIR-825 两个固件构建的 MIPS32 big-endian `/sbin/httpd` 样本、GO-RT AC750 的 `/htdocs/cgibin` HNAP 样本、DAP-1620 的 MIPS32 little-endian `/sbin/lighttpd` 与 lighttpd 加载的 `lib/mod_graph_auth.so` 样本，以及 DCS-5020L 的 MIPS32 little-endian `bin/alphapd` 样本：DIR-825 B 2.03 覆盖 CVE-2025-6291 栈溢出与 CVE-2024-57595 命令注入，DIR-825 B1 2.09EU 覆盖 CVE-2025-10666 长值状态污染/渲染栈溢出，GO-RT AC750 覆盖 CVE-2024-27683 长 `SOAPAction` 栈溢出，DAP-1620 覆盖 CVE-2025-2621 `uid` 栈溢出与 CVE-2025-2620 重复 URI DSO 边界溢出，DCS-5020L 覆盖 CVE-2019-10999 认证 GET `WEPEncryption` 查询参数栈溢出。完整矩阵见 [SUPPORTED_FIRMWARE.md](SUPPORTED_FIRMWARE.md)。以上演进项不能把七个样本的历史结果当作通用能力完成证明。
-
-## 当前限制
-
-- 协议已有五个注册项；GET/HEAD、受限表单 POST/多步、HNAP `SOAPAction`
-  和 49152 端口 SOAP 已在各自声明场景完成真实修复闭环。HNAP session 的登录
-  路由与 challenge-response 执行契约已实现，但尚缺一个端到端真实认证修复案例。
-- 权威 runtime 和架构后端覆盖 MIPS32 BE/LE；MIPS32LE 已通过 DAP-1620 `sbin/lighttpd`、lighttpd 加载的 `lib/mod_graph_auth.so` 和 DCS-5020L `bin/alphapd` 完成三条真实 GLM 修复闭环与独立 verify。相关链路覆盖无空闲 PHDR ELF 的追加 LOAD、PIC/`ET_DYN` first-RX-LOAD-tail 植入、请求字段别名定位、独立 daemon 受控启动和无效定位终态分类。
-- 内置 profile 只保留已验证设备兼容路径；新固件优先走数据化 auto profile。私有 NVRAM、IPC 或厂商启动语义仍可能需要新增受限 profile。
-- 已验证固件工作仍限定 DIR-825 B 2.03 / B1 2.09EU、MIPS32 big-endian/o32 和 `sbin/httpd`；漏洞类型覆盖栈溢出、命令注入和长值状态污染/渲染崩溃，仍为同型号家族内样本。
-- FirmAE 只承担 analysis/intake。
-- Greenhouse/Firmwell 已在 DIR-825 B 2.03 样本上完成 diagnostic-only rehost 冒烟；DAP-1620 的 Greenhouse 导出已进入 CVE-2025-2621 真实闭环，FirmAE 导出已进入 CVE-2025-2620 真实闭环，FirmAE 导出也已进入 DCS-5020L / CVE-2019-10999 真实闭环。其他固件和后端产物的真实模型修复闭环仍未验证。
-- 不声称物理硬件验证。
-- 不支持任意 HTTP header/body、HTTPS、非 80 端口、multipart、文件上传和原始 TCP/UDP。
+新增固件类别必须具备完整的多维证据链与真实 `validated_candidate` 闭环验证，严禁仅因架构或文件相似而放行。当前明确不支持：ARM32 / AArch64 / x86 架构、HTTPS、multipart 文件上传、任意自定义 header/body、原始非 HTTP TCP/UDP 服务、堆溢出/UAF/整数溢出漏洞闭环，以及物理硬件实机验收。

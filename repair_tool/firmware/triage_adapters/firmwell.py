@@ -5,17 +5,15 @@ import json
 import os
 import re
 import shutil
-import signal
-import subprocess
-import time
 from pathlib import Path
 from typing import Any
 
+from ...paths import contains_or_equals
 from ...config import RepairError
 from ...storage import save_json, sha
 from ..diagnostics_intake import FIRMWELL_REPORT_SCHEMA, load_report
 from ..diagnostics_ledger import DiagnosticsLedger
-from ..runtime import capability_report
+from ._process import DiagnosticProcess
 
 
 _CONFIG_KEYS = {"enabled", "executable", "work_root", "timeout_seconds", "required"}
@@ -23,16 +21,12 @@ _BRAND = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _SERVICE = re.compile(r"^[A-Za-z0-9/_:][A-Za-z0-9._:+/-]{0,127}$")
 _REPORT_BEGIN = b"-----BEGIN FIRMWELL REPORT-----"
 _REPORT_END = b"-----END FIRMWELL REPORT-----"
-MAX_CAPTURE_BYTES = 16 * 1024 * 1024
 
 
-def _contains_or_equals(left: Path, right: Path) -> bool:
-    return left == right or left in right.parents or right in left.parents
-
-
-class FirmwellAdapter:
+class FirmwellAdapter(DiagnosticProcess):
     """Run the fixed Firmwell wrapper without accepting arbitrary Docker args."""
 
+    display_name = "Firmwell"
     backend = "firmwell"
 
     def __init__(self, executable: Path | None, work_root: Path | None,
@@ -58,6 +52,7 @@ class FirmwellAdapter:
 
     @classmethod
     def from_config(cls, cfg: dict) -> "FirmwellAdapter":
+        """Resolve adapter settings and work directories from the case configuration."""
         triage = cfg.get("triage", {})
         values = triage.get("firmwell", {}) if isinstance(triage, dict) else None
         if not isinstance(values, dict):
@@ -97,6 +92,7 @@ class FirmwellAdapter:
                    expose_to_model=expose, peer_work_roots=tuple(peers))
 
     def configuration_status(self) -> tuple[bool, str]:
+        """Return readiness and the reason when the adapter cannot run."""
         if not self.enabled:
             return False, "disabled"
         if self.executable is None:
@@ -111,6 +107,7 @@ class FirmwellAdapter:
 
     def validate_execution(self, firmware: Path, *, brand: str,
                            service: str) -> None:
+        """Raise RepairError if the input file or requested options are invalid."""
         if not isinstance(brand, str) or not _BRAND.fullmatch(brand):
             raise RepairError("preparation_failed", "Firmwell brand is invalid")
         if not isinstance(service, str) or not _SERVICE.fullmatch(service):
@@ -134,72 +131,16 @@ class FirmwellAdapter:
         return value, None
 
     @staticmethod
-    def _terminate(process: subprocess.Popen) -> None:
-        if os.name == "posix":
-            try:
-                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-                return
-            except (OSError, PermissionError, ProcessLookupError):
-                pass
-        process.kill()
+    def _child_env() -> dict[str, str]:
+        return {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", ""),
+                "LANG": os.environ.get("LANG", "C.UTF-8")}
 
     def _execute(self, command: list[str], cwd: Path, raw_dir: Path) -> dict:
-        started = time.monotonic()
-        stdout_path = raw_dir / "stdout.bin"
-        stderr_path = raw_dir / "stderr.bin"
-        process: subprocess.Popen | None = None
-        timed_out = False
-        limited = False
-        try:
-            with stdout_path.open("wb") as stdout_stream, \
-                    stderr_path.open("wb") as stderr_stream:
-                process = subprocess.Popen(
-                    command, cwd=cwd, stdin=subprocess.DEVNULL,
-                    stdout=stdout_stream, stderr=stderr_stream,
-                    env={"PATH": os.environ.get("PATH", ""),
-                         "HOME": os.environ.get("HOME", ""),
-                         "LANG": os.environ.get("LANG", "C.UTF-8")},
-                    start_new_session=True)
-                while process.poll() is None:
-                    elapsed = time.monotonic() - started
-                    if elapsed >= self.timeout_seconds:
-                        timed_out = True
-                    elif max(stdout_path.stat().st_size,
-                             stderr_path.stat().st_size) >= MAX_CAPTURE_BYTES:
-                        limited = True
-                    if timed_out or limited:
-                        self._terminate(process)
-                        break
-                    time.sleep(0.05)
-                returncode = process.wait()
-        except OSError as exc:
-            if process is not None and process.poll() is None:
-                self._terminate(process)
-            return {"returncode": None, "stdout": b"", "stderr": b"",
-                    "timed_out": False, "output_limited": False,
-                    "error": f"Cannot execute Firmwell: {exc}",
-                    "duration_seconds": round(time.monotonic() - started, 6)}
-        stdout = stdout_path.read_bytes()[:MAX_CAPTURE_BYTES]
-        stderr = stderr_path.read_bytes()[:MAX_CAPTURE_BYTES]
-        return {"returncode": returncode,
-                "stdout": stdout, "stderr": stderr,
-                "timed_out": timed_out, "output_limited": limited,
-                "error": None,
-                "duration_seconds": round(time.monotonic() - started, 6)}
-
-    @staticmethod
-    def _finish(output: Path, report: dict) -> dict:
-        capability = capability_report("firmwell")
-        if capability["capabilities"]["authoritative_verification"] is not False:
-            raise RepairError("preparation_failed",
-                              "Firmwell capability must remain diagnostic-only")
-        save_json(output / "capability-report.json", capability)
-        report["output"] = str(output)
-        save_json(output / "report.json", report)
-        return report
+        return self._execute_process(command, cwd, raw_dir)
 
     def execute(self, firmware: Path, *, output: Path, run_id: str,
                 brand: str, service: str) -> dict:
+        """Write the diagnostic artifacts under output and return the final status record."""
         firmware = Path(firmware).resolve()
         self.validate_execution(firmware, brand=brand, service=service)
         output = output.resolve()
@@ -223,11 +164,11 @@ class FirmwellAdapter:
             return self._finish(output, report)
         roots = [self.work_root.resolve(), *self.peer_work_roots]
         for index, left in enumerate(roots):
-            if _contains_or_equals(left, output) or _contains_or_equals(left, firmware):
+            if contains_or_equals(left, output) or contains_or_equals(left, firmware):
                 raise RepairError("preparation_failed",
                                   "Firmwell work directory overlaps protected inputs/output")
             for right in roots[index + 1:]:
-                if _contains_or_equals(left, right):
+                if contains_or_equals(left, right):
                     raise RepairError("preparation_failed",
                                       "Backend work directories must not contain each other")
         work_run = self.work_root.resolve() / run_id
@@ -243,12 +184,7 @@ class FirmwellAdapter:
         command = [str(self.executable), "diagnostic-only", "--firmware",
                    str(firmware_copy), "--brand", brand, "--service", service]
         captured = self._execute(command, work_run, output / "raw")
-        (output / "raw" / "stdout.bin").write_bytes(captured["stdout"])
-        (output / "raw" / "stderr.bin").write_bytes(captured["stderr"])
-        (output / "stdout" / "stdout.txt").write_text(
-            captured["stdout"].decode("utf-8", errors="replace"), encoding="utf-8")
-        (output / "stderr" / "stderr.txt").write_text(
-            captured["stderr"].decode("utf-8", errors="replace"), encoding="utf-8")
+        self._write_capture(output, captured["stdout"], captured["stderr"])
         report["execution"] = {key: value for key, value in captured.items()
                                if key not in {"stdout", "stderr"}}
         report["execution"].update({"command": command, "shell": False,

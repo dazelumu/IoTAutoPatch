@@ -8,6 +8,7 @@ from pathlib import Path
 
 
 def split_args(text: str) -> list[str]:
+    """Split a traced argument list at top-level separators."""
     parts, start, depth, quoted, escaped, annotation = [], 0, 0, False, False, False
     for index, char in enumerate(text):
         if quoted:
@@ -38,6 +39,7 @@ def split_args(text: str) -> list[str]:
 
 
 def unquote(value: str) -> str | None:
+    """Decode a quoted traced string into a filesystem path string, or None."""
     if not re.fullmatch(r'"(?:[^"\\]|\\.)*"', value):
         return None
     content = value[1:-1]
@@ -70,6 +72,7 @@ def unquote(value: str) -> str | None:
 
 
 def fd_path(value: str) -> Path | None:
+    """Extract an absolute path from a traced file descriptor when available."""
     match = re.fullmatch(r'\d+<(.+)>', value)
     if not match or match[1].endswith(" (deleted)"):
         return None
@@ -81,6 +84,7 @@ def fd_path(value: str) -> Path | None:
 
 
 def syscalls(text: str) -> tuple[list, list[str]]:
+    """Return ordered syscall records and parse errors from trace text."""
     calls, pending, errors = [], {}, []
     for index, line in enumerate(text.splitlines()):
         prefix = re.match(r'^\s*(?:\[pid\s+(\d+)\]\s*|(\d+)\s+)?(.*)$', line)

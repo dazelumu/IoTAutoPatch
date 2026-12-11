@@ -8,6 +8,7 @@ from .contracts import PLACEHOLDERS
 
 
 def attempt_summary(data) -> dict:
+    """Select the fields of an attempt suitable for stage feedback."""
     if not isinstance(data, dict):
         return {}
     # Never expose holdout details to repair requests, including added tests.
@@ -26,6 +27,7 @@ def attempt_summary(data) -> dict:
 
 
 def helper_hints(files) -> list[str]:
+    """Return review hints for the supplied helper files."""
     hints = []
     for file in files or []:
         if isinstance(file, dict) and isinstance(file.get("content"), str):
@@ -38,6 +40,7 @@ def helper_hints(files) -> list[str]:
 
 
 def failure_feedback(stage: str, exc, attempts: list, data=None) -> dict:
+    """Summarize the failing stage, observed rule and prior attempts."""
     data = getattr(exc, "model_output", data)
     category = getattr(exc, "status", "model_output_invalid")
     error = str(exc)

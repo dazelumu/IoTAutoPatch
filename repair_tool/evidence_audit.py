@@ -102,6 +102,7 @@ def pagination_summary(records: list[dict], *,
 
 
 def audit_records(records: list[dict]) -> dict:
+    """Summarize a collection of archived evidence records without modifying the run."""
     rejected = {
         entry.get("evidence") for entry in records
         if isinstance(entry, dict)
@@ -125,6 +126,7 @@ def audit_records(records: list[dict]) -> dict:
 
 
 def main() -> None:
+    """Read the supplied evidence files and print their audit summary."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("ledger", type=Path, help="Saved evidence-ledger.json")
     args = parser.parse_args()

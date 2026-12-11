@@ -10,9 +10,14 @@ from __future__ import annotations
 from copy import deepcopy
 from types import MappingProxyType
 
-from ..arch.names import MIPS32BE, MIPS32LE, architecture_names
-from ..config import RepairError
-from .protocol import (HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
+from ..arch.names import ARCHITECTURE_CAPABILITY_SCHEMA, MIPS32BE, MIPS32LE, architecture_names
+from ..errors import RepairError
+from .capabilities import (
+    matches_declaration,
+    validate_any_capability_declaration,
+    validate_capability_declaration,
+)
+from .protocol import (PROTOCOL_CAPABILITY_SCHEMA, PROTOCOL_DRIVERS, HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
                        HTTP_ASCII_GET_HEAD_PORT80,
                        HTTP_ASCII_HNAP_SESSION_PORT80,
                        HTTP_ASCII_HNAP_SOAPACTION_PORT80,
@@ -227,10 +232,15 @@ RUNTIME_CAPABILITIES: MappingProxyType[str, dict] = MappingProxyType({
 
 
 def runtime_names() -> tuple[str, ...]:
+    """Return the runtime identifiers registered in declaration order."""
     return tuple(RUNTIME_CAPABILITIES)
 
 
 def capability_report(runtime: str) -> dict:
+    """Return an independent copy of a runtime declaration.
+
+    Raises:
+        RepairError: The runtime identifier is unknown."""
     try:
         return deepcopy(RUNTIME_CAPABILITIES[runtime])
     except (KeyError, TypeError) as exc:
@@ -239,10 +249,12 @@ def capability_report(runtime: str) -> dict:
 
 
 def is_authoritative(runtime: str) -> bool:
+    """Return whether this runtime can provide authoritative verification."""
     return bool(capability_report(runtime)["capabilities"]["authoritative_verification"])
 
 
 def supports(runtime: str, capability: str) -> bool:
+    """Read a named capability or raise RepairError for an unknown capability."""
     report = capability_report(runtime)
     capabilities = report["capabilities"]
     if not isinstance(capabilities, dict):
@@ -259,28 +271,57 @@ def supports(runtime: str, capability: str) -> bool:
 
 
 def supports_architecture(runtime: str, architecture: str) -> bool:
+    """Check whether the runtime declares the supplied architecture."""
     return architecture in capability_report(runtime)["supported_architectures"]
 
 
 def supports_protocol(runtime: str, protocol: str) -> bool:
+    """Check whether the runtime declares the supplied protocol."""
     return protocol in capability_report(runtime)["supported_protocols"]
 
 
+_matches_declaration = matches_declaration
+
+
+def validate_registered_report(report: dict, schema: str) -> dict:
+    """Validate a capability report against declarations of the requested kind.
+
+    Protocol drivers can share a protocol label, so the entire declaration
+    identifies a match. Architecture and runtime identifiers select a single
+    declaration and retain their specific lookup errors.
+
+    Returns:
+        The original report on an exact match.
+
+    Raises:
+        RepairError: The schema, identifier or declared capability is invalid.
+    """
+    if not isinstance(report, dict) or report.get("schema") != schema:
+        raise RepairError("preparation_failed", f"Expected {schema}")
+    if schema == PROTOCOL_CAPABILITY_SCHEMA:
+        return validate_any_capability_declaration(
+            report,
+            (driver.capability_report() for driver in PROTOCOL_DRIVERS.values()),
+            schema=PROTOCOL_CAPABILITY_SCHEMA,
+            kind="Protocol",
+            name=report.get("protocol"),
+        )
+    if schema == ARCHITECTURE_CAPABILITY_SCHEMA:
+        from ..arch.registry import capability_report as architecture_report
+
+        name = report.get("architecture")
+        expected = architecture_report(name)
+        kind = "Architecture"
+    elif schema == RUNTIME_CAPABILITY_SCHEMA:
+        name = report.get("runtime")
+        expected = capability_report(name)
+        kind = "Runtime"
+    else:
+        raise RepairError("preparation_failed", f"Unknown capability schema: {schema}")
+    return validate_capability_declaration(
+        report, expected, schema=schema, kind=kind, name=name)
+
+
 def validate_capability_report(report: dict) -> dict:
-    if not isinstance(report, dict) or report.get("schema") != RUNTIME_CAPABILITY_SCHEMA:
-        raise RepairError("preparation_failed",
-                          f"Expected {RUNTIME_CAPABILITY_SCHEMA}")
-    runtime = report.get("runtime")
-    try:
-        known_runtime = runtime in RUNTIME_CAPABILITIES
-    except TypeError as exc:
-        raise RepairError("unsupported_runtime",
-                          f"Unsupported firmware runtime: {runtime}") from exc
-    if not known_runtime:
-        raise RepairError("unsupported_runtime",
-                          f"Unsupported firmware runtime: {runtime}")
-    expected = RUNTIME_CAPABILITIES[runtime]
-    if report != expected:
-        raise RepairError("preparation_failed",
-                          f"Runtime capability mismatch: {runtime}")
-    return report
+    """Return the original report after verifying its runtime declaration."""
+    return validate_registered_report(report, RUNTIME_CAPABILITY_SCHEMA)

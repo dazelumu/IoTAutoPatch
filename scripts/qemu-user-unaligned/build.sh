@@ -8,8 +8,8 @@
 #
 # INSTALL_DIR defaults to $HOME/tools/qemu-user-unaligned and receives
 # qemu-mipsel and qemu-mips.  Point the software config at it with
-#   firmware:
-#     qemu_user_dir: /path/to/INSTALL_DIR
+#   repair:
+#     firmware_qemu_user_dir: /path/to/INSTALL_DIR
 set -euo pipefail
 
 QEMU_VERSION="${QEMU_VERSION:-8.2.2}"
@@ -26,10 +26,17 @@ mkdir -p "$PREFIX"
 if [ ! -f "$SRC/configure" ]; then
   echo "fetching qemu $QEMU_VERSION"
   mkdir -p "$SRC"
-  curl -fsSL -o "$PREFIX/qemu-$QEMU_VERSION.tar.xz" \
-    "https://download.qemu.org/qemu-$QEMU_VERSION.tar.xz"
+  if [ ! -s "$PREFIX/qemu-$QEMU_VERSION.tar.xz" ] \
+      || ! xz -t "$PREFIX/qemu-$QEMU_VERSION.tar.xz" 2>/dev/null; then
+    curl -fSL --retry 3 -o "$PREFIX/qemu-$QEMU_VERSION.tar.xz" \
+      "https://download.qemu.org/qemu-$QEMU_VERSION.tar.xz"
+  fi
+  xz -t "$PREFIX/qemu-$QEMU_VERSION.tar.xz"
   tar -xJf "$PREFIX/qemu-$QEMU_VERSION.tar.xz" -C "$SRC" --strip-components=1
-  ( cd "$SRC" && patch -p1 --forward < "$HERE/0001-linux-user-mips-emulate-unaligned-access.patch" )
+  for patch_file in "$HERE"/*.patch; do
+    echo "applying $(basename "$patch_file")"
+    ( cd "$SRC" && patch -p1 --forward < "$patch_file" )
+  done
 fi
 
 # Python 3.12 removed distutils; qemu 8.2's meson.build still imports it.

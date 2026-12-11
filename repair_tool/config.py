@@ -4,16 +4,13 @@ import copy
 import os
 from pathlib import Path
 from urllib.parse import urlparse
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 
-
-class RepairError(Exception):
-    def __init__(self, status: str, message: str):
-        super().__init__(message)
-        self.status = status
-        self.details = {}
+from .paths import contains_or_equals
+from .credentials import model_secret
+from .errors import RepairError
 
 
 # Every configured triage backend, in cascade order.  ``shrs`` is the
@@ -31,6 +28,16 @@ DEFAULTS = {
                  "poc_request_timeout": 10, "total_timeout_seconds": 1800,
                  "checks": [{"request": {"path": "/"}, "statuses": [200],
                              "contains": ""}],
+                 # Patch-correctness validation (DESIGN.md 3.2-3.4): enabled
+                 # by default; set to false to skip the whole stage.
+                 "equivalence_validation": {
+                     "enabled": True,
+                     "capacity": None, "capacity_status": None,
+                     "sibling_fields": [], "trigger_field": None,
+                     "length_tolerance": 0.10, "baseline_repeats": 3,
+                     "mutation_budget_seconds": 300,
+                     "mutation_max_requests": 200, "mutation_batch_size": 20,
+                 },
                  "diagnostics": {"expose_to_model": False, "max_record_bytes": 32768,
                                  "max_page_size": 20, "imports": []}},
     "triage": {"output_root": None,
@@ -202,10 +209,6 @@ def _validate_schema(value: Any, default: Any, label: str) -> None:
                               f"{label} must be an integer >= {minimum}")
         return
     if isinstance(default, str):
-        if default is None:
-            if value is not None and not isinstance(value, str):
-                raise RepairError("preparation_failed", f"{label} must be text or null")
-            return
         if not isinstance(value, str):
             raise RepairError("preparation_failed", f"{label} must be text")
         return
@@ -219,23 +222,22 @@ def _validate_schema(value: Any, default: Any, label: str) -> None:
                 raise RepairError("preparation_failed",
                                   f"{label} must be a nonempty argv array")
             return
+        if label.endswith(".capacity") and isinstance(value, int) and not isinstance(value, bool):
+            if value <= 0:
+                raise RepairError("preparation_failed",
+                                  f"{label} must be a positive integer or null")
+            return
         if value is not None and not isinstance(value, str):
             raise RepairError("preparation_failed", f"{label} must be text or null")
-
-
-def _contains_or_equals(left: Path, right: Path) -> bool:
-    return left == right or left in right.parents or right in left.parents
 
 
 def _resolve_triage_paths(cfg: dict, base: Path) -> None:
     triage = cfg.get("triage")
     if not isinstance(triage, dict):
         return
-    for key in ("output_root",):
-        value = triage.get(key)
-        if isinstance(value, str) and value:
-            path = Path(value)
-            triage[key] = str((path if path.is_absolute() else base / path).resolve())
+    value = triage.get("output_root")
+    if isinstance(value, str) and value:
+        triage["output_root"] = str((base / value).resolve())
     for backend in TRIAGE_BACKENDS:
         values = triage.get(backend)
         if not isinstance(values, dict):
@@ -243,8 +245,7 @@ def _resolve_triage_paths(cfg: dict, base: Path) -> None:
         for key in ("executable", "work_root"):
             value = values.get(key)
             if isinstance(value, str) and value:
-                path = Path(value)
-                values[key] = str((path if path.is_absolute() else base / path).resolve())
+                values[key] = str((base / value).resolve())
 
 
 def _validate_writable_layout(cfg: dict, *, include_default_triage: bool,
@@ -274,14 +275,14 @@ def _validate_writable_layout(cfg: dict, *, include_default_triage: bool,
             writable.append((path if path.is_absolute() else base / path).resolve())
     repair_output = cfg.get("output", {}).get("directory")
     if isinstance(repair_output, str) and repair_output:
-        writable.append(Path(repair_output).resolve())
+        writable.append((base / repair_output).resolve())
     for index, left in enumerate(writable):
         for right in writable[index + 1:]:
-            if _contains_or_equals(left, right):
+            if contains_or_equals(left, right):
                 raise RepairError(
                     "preparation_failed",
                     "Triage/work/output directories must not contain each other")
-        if _contains_or_equals(left, rootfs):
+        if contains_or_equals(left, rootfs):
             raise RepairError(
                 "preparation_failed",
                 "Triage/work/output directories must not contain firmware.rootfs "
@@ -291,7 +292,7 @@ def _validate_writable_layout(cfg: dict, *, include_default_triage: bool,
 def _load_yaml_mapping(path: Path, label: str) -> dict:
     try:
         value = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError) as exc:
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         raise RepairError("preparation_failed",
                           f"Cannot read {label} {path}: {exc}") from exc
     if value is None:
@@ -307,25 +308,7 @@ def _merge_software_layer(cfg: dict) -> None:
     if global_path is None:
         return
     layer = _load_yaml_mapping(global_path, "software config")
-    triage = layer.get("triage")
-    if isinstance(triage, dict):
-        base = global_path.parent
-
-        def resolve_path(value: Any) -> Any:
-            if not isinstance(value, str) or not value:
-                return value
-            candidate = Path(value)
-            if candidate.is_absolute():
-                return value
-            return str((base / candidate).resolve())
-
-        if triage.get("output_root") is not None:
-            triage["output_root"] = resolve_path(triage.get("output_root"))
-        for backend in TRIAGE_BACKENDS:
-            values = triage.get(backend)
-            if isinstance(values, dict):
-                values["executable"] = resolve_path(values.get("executable"))
-                values["work_root"] = resolve_path(values.get("work_root"))
+    _resolve_triage_paths(layer, global_path.parent)
     _merge_layer(cfg, layer, str(global_path),
                  restrict_to=SOFTWARE_CONFIG_SECTIONS)
 
@@ -348,16 +331,23 @@ def case_triage_overrides(cfg: dict) -> dict:
     return _changed_values(cfg.get("triage", {}), baseline.get("triage", {}))
 
 
-def load_config(path: str | Path) -> dict:
-    path = Path(path).resolve()
-    raw = _load_yaml_mapping(path, "configuration")
+def _merged_config(path: Path, raw: dict) -> dict:
+    """Apply the same defaults, layer precedence and schema to every loader."""
     cfg = copy.deepcopy(DEFAULTS)
-    # Layer 1: software-level config.yaml (shared model credentials etc.).
     _merge_software_layer(cfg)
-    # Layer 2: the case YAML always wins.
     _merge_layer(cfg, raw, str(path))
     for section, values in cfg.items():
         _validate_schema(values, DEFAULTS[section], section)
+    return cfg
+
+
+def load_config(path: str | Path) -> dict:
+    """Merge software defaults and case overrides, resolve relative paths and validate the result.
+
+    Raises:
+        RepairError: The configuration cannot be loaded or violates the case schema."""
+    path = Path(path).resolve()
+    cfg = _merged_config(path, _load_yaml_mapping(path, "configuration"))
     if not isinstance(cfg["firmware"]["rootfs"], str) or not cfg["firmware"]["rootfs"]:
         if cfg["firmware"]["mode"]:
             raise RepairError("preparation_failed", "firmware.rootfs must be a path in firmware mode")
@@ -375,9 +365,9 @@ def load_config(path: str | Path) -> dict:
         cfg[section][key] = str((path.parent / value).resolve())
     _resolve_triage_paths(cfg, path.parent)
     _validate_writable_layout(cfg, include_default_triage=False, base=path.parent)
-    from .firmware.case import validate_firmware_config
-    validate_firmware_config(cfg, path)
     if cfg["firmware"]["mode"]:
+        from .firmware.case import validate_firmware_config
+        validate_firmware_config(cfg, path)
         # Firmware mode: the rehosted image is the target; no source project.
         validate_model_config(cfg)
         cfg["config_path"] = str(path)
@@ -415,12 +405,7 @@ def load_triage_config(path: str | Path) -> dict:
     create an output directory.
     """
     path = Path(path).resolve()
-    raw = _load_yaml_mapping(path, "configuration")
-    cfg = copy.deepcopy(DEFAULTS)
-    _merge_software_layer(cfg)
-    _merge_layer(cfg, raw, str(path))
-    for section, values in cfg.items():
-        _validate_schema(values, DEFAULTS[section], section)
+    cfg = _merged_config(path, _load_yaml_mapping(path, "configuration"))
     if cfg["firmware"].get("adapter") == "auto":
         cfg["firmware"]["target"] = None
     firmware = cfg["firmware"]
@@ -480,11 +465,7 @@ def load_rehost_execute_config(path: str | Path) -> dict:
     firmware = raw.get("firmware")
     if isinstance(firmware, dict) and firmware.get("rootfs"):
         return load_triage_config(path)
-    cfg = copy.deepcopy(DEFAULTS)
-    _merge_software_layer(cfg)
-    _merge_layer(cfg, raw, str(path))
-    for section, values in cfg.items():
-        _validate_schema(values, DEFAULTS[section], section)
+    cfg = _merged_config(path, raw)
     if cfg["firmware"]["mode"] is not True:
         raise RepairError("preparation_failed",
                           "repair triage requires firmware.mode=true")
@@ -509,11 +490,7 @@ def load_intake_config(path: str | Path) -> dict:
     """
     path = Path(path).resolve()
     raw = _load_yaml_mapping(path, "intake configuration")
-    cfg = copy.deepcopy(DEFAULTS)
-    _merge_software_layer(cfg)
-    _merge_layer(cfg, raw, str(path))
-    for section, values in cfg.items():
-        _validate_schema(values, DEFAULTS[section], section)
+    cfg = _merged_config(path, raw)
 
     firmware = cfg["firmware"]
     if firmware["mode"] is not True:
@@ -521,9 +498,7 @@ def load_intake_config(path: str | Path) -> dict:
     from .firmware.profiles.registry import resolve_profile
     if firmware["adapter"] == "auto":
         if "target" not in (raw.get("firmware") or {}):
-            firmware["target"] = None
             del firmware["target"]
-        _validate_schema(firmware, DEFAULTS["firmware"], "firmware")
         profile = None
         supported_protocols = (firmware["protocol"],)
     else:
@@ -629,25 +604,47 @@ def validate_model_config(cfg: dict) -> None:
         raise RepairError("preparation_failed", "Remote model endpoints require HTTPS")
 
 
-def model_secret(cfg: dict) -> str:
-    inline = cfg["model"].get("api_key")
-    if isinstance(inline, str) and inline.strip():
-        return inline
-    return os.environ.get(cfg["model"]["api_key_env"], "")
+def public_config(cfg: dict, *, mode: Literal["clear", "placeholder"] = "clear") -> dict:
+    """Copy configuration for storage, masking sensitive paths in triage reports.
 
+    Clear mode keeps the credential variable name for reloading saved runs.
+    Placeholder mode also conceals the variable name and configured triage paths.
+    """
+    if mode not in ("clear", "placeholder"):
+        raise ValueError(f"Unknown public configuration mode: {mode}")
+    model = cfg.get("model", {})
+    secret = model_secret(cfg) if model.get("api_key") or model.get("api_key_env") else ""
 
-def public_config(cfg: dict) -> dict:
-    """Remove inline credentials from saved configuration."""
-    result = copy.deepcopy(cfg)
-    secret = model_secret(cfg)
-    if secret:
-        for section, values in result.items():
+    def mask(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: mask(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [mask(item) for item in value]
+        if isinstance(value, str) and secret:
+            if value == secret or len(secret) >= 16:
+                return value.replace(secret, "<redacted>")
+        return copy.deepcopy(value)
+
+    result = mask(cfg)
+    if "model" in result:
+        result["model"]["api_key"] = (
+            "<redacted>" if mode == "placeholder" and model.get("api_key") else None)
+    if mode == "clear":
+        return result
+    if model.get("api_key_env"):
+        result["model"]["api_key_env"] = "<redacted-env-name>"
+    diagnostics = result.get("firmware", {}).get("diagnostics", {})
+    if isinstance(diagnostics, dict):
+        for item in diagnostics.get("imports", []):
+            if isinstance(item, dict):
+                item["path"] = "<case-relative-or-absolute-path>"
+    triage = result.get("triage", {})
+    if isinstance(triage, dict):
+        for backend in TRIAGE_BACKENDS:
+            values = triage.get(backend, {})
             if isinstance(values, dict):
-                for key, value in values.items():
-                    if isinstance(value, str):
-                        if value == secret:
-                            values[key] = "<redacted>"
-                        elif len(secret) >= 16:
-                            values[key] = value.replace(secret, "<redacted>")
-    result["model"]["api_key"] = None
+                values["executable"] = "<configured-or-null>"
+                values["work_root"] = "<configured-or-null>"
+        if triage.get("output_root") is not None:
+            triage["output_root"] = "<configured-or-null>"
     return result

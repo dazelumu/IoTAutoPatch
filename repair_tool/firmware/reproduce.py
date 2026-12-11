@@ -14,16 +14,17 @@ from pathlib import Path
 
 from ..config import RepairError
 from ..storage import save_json
+from .http import http_status
 from .http_multi_step import (execute_steps, marker_scenario_passed,
                               save_progress)
 from .rehost import (FATAL_SIGNALS, SessionControl, crash_evidence,
-                     deliver_request, request_bytes)
+                     deliver_request, observe_exits, request_bytes)
 from .protocol import (HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
                        HTTP_ASCII_GET_HEAD_PORT80,
                        HTTP_ASCII_HNAP_SESSION_PORT80,
                        HTTP_ASCII_HNAP_SOAPACTION_PORT80,
                        HTTP_ASCII_SOAP_MULTI_PORT)
-from .tests import _http_status, _observe_exits, delivery_complete
+from .tests import delivery_complete
 
 MAX_RESPONSE_HEX = 4096  # stored per request
 MAX_BASELINE_RESPONSE_BYTES = 64 * 1024
@@ -62,7 +63,7 @@ def _length_probe(control: SessionControl, request: dict, baseline: dict, *,
                           "Length differential target bytes changed")
     before = len(control.target_exits())
     delivery = control.deliver(request)
-    exits = _observe_exits(control, before, exit_timeout, deadline=deadline)
+    exits = observe_exits(control, before, exit_timeout, deadline=deadline)
     if exits:
         record = exits[-1]
         if (record.get("pid") == target["pid"]
@@ -71,7 +72,7 @@ def _length_probe(control: SessionControl, request: dict, baseline: dict, *,
                 and record.get("signal_name") in FATAL_SIGNALS):
             return "fatal"
         return "inconclusive"
-    if delivery_complete(delivery) and _http_status(
+    if delivery_complete(delivery) and http_status(
             bytes.fromhex(delivery.get("response_hex", ""))) is not None:
         return "safe"
     return "inconclusive"
@@ -200,12 +201,14 @@ def measure_length_differential(control: SessionControl, reproduction: dict,
 def execute_plan(control: SessionControl, plan: dict, *,
                  stage_dir: Path, exit_timeout: float = 10.0,
                  transaction: str | None = None,
-                 deadline: float | None = None) -> dict:
+                 deadline: float | None = None,
+                 allow_fault_absent: bool = False,
+                 marker_size_fn=None) -> dict:
     """Run requests in plan order; every confirmation must yield a fatal exit."""
     if plan.get("protocol") == HTTP_ASCII_HNAP_SOAPACTION_PORT80:
         if plan.get("outcome") != "fatal_exit":
             raise RepairError("preparation_failed", "Unsupported HNAP plan")
-        return _execute_hnap_fatal_plan(
+        return execute_hnap_fatal_plan(
             control, plan, stage_dir=stage_dir, exit_timeout=exit_timeout,
             deadline=deadline)
     if plan.get("protocol") in {HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
@@ -232,13 +235,19 @@ def execute_plan(control: SessionControl, plan: dict, *,
                               "execution")
         request = {"method": item.get("method", "GET"), "path": item["path"]}
         expect = item.get("expect", "response")
+        marker_before = (int(marker_size_fn())
+                         if marker_size_fn is not None else None)
         if expect == "response":
             exits_before = len(control.target_exits())
             delivery = control.deliver(request)
-            new_exits = _observe_exits(control, exits_before, exit_timeout,
-                                       deadline=deadline)
+            new_exits = observe_exits(
+                control, exits_before, min(float(exit_timeout), 1.0),
+                deadline=deadline)
             record = {"id": item["id"], "expect": expect, "request": request,
                       "delivery": delivery, "status": "ok", "exits": new_exits}
+            if marker_size_fn is not None:
+                record["marker_bytes_before"] = marker_before
+                record["marker_bytes_after"] = int(marker_size_fn())
             if new_exits:
                 record["status"] = "control_killed_service"
                 results.append(record)
@@ -247,7 +256,7 @@ def execute_plan(control: SessionControl, plan: dict, *,
                 record["status"] = "control_incomplete_response"
                 results.append(record)
                 break
-            if _http_status(bytes.fromhex(delivery["response_hex"])) is None:
+            if http_status(bytes.fromhex(delivery["response_hex"])) is None:
                 record["status"] = "control_no_response"
                 results.append(record)
                 break
@@ -257,15 +266,25 @@ def execute_plan(control: SessionControl, plan: dict, *,
                 raise RepairError("integrity_failed",
                                   "Trigger target bytes differ from the "
                                   "reproduction baseline")
-            evidence = crash_evidence(control, request,
-                                      exit_timeout=exit_timeout,
-                                      deadline=deadline)
-            confirmed.add(item["id"])
-            record = {"id": item["id"], "expect": expect, "request": request,
-                      "delivery": evidence["delivery"],
-                      "observation": evidence["observation"],
-                      "exit_record": evidence["exit_record"],
-                      "status": "fault_confirmed"}
+            if allow_fault_absent:
+                record = _simple_http_trigger_fault_record(
+                    control, item, request=request,
+                    exit_timeout=exit_timeout, deadline=deadline)
+                if record.get("status") == "fault_confirmed":
+                    confirmed.add(item["id"])
+            else:
+                evidence = crash_evidence(control, request,
+                                          exit_timeout=exit_timeout,
+                                          deadline=deadline)
+                confirmed.add(item["id"])
+                record = {"id": item["id"], "expect": expect, "request": request,
+                          "delivery": evidence["delivery"],
+                          "observation": evidence["observation"],
+                          "exit_record": evidence["exit_record"],
+                          "status": "fault_confirmed"}
+            if marker_size_fn is not None:
+                record["marker_bytes_before"] = marker_before
+                record["marker_bytes_after"] = int(marker_size_fn())
         results.append(record)
         save_json(stage_dir / "reproduction-progress.json",
                   {"results": results})
@@ -307,13 +326,19 @@ def execute_plan(control: SessionControl, plan: dict, *,
         "confirmed_ids": sorted(confirmed),
         "missing": missing,
         "control_failures": [r["id"] for r in broken_controls],
-        "requests": [{k: r.get(k) for k in ("id", "expect", "status", "request")}
-                     for r in results],
-        "detail": [{**r, "delivery": {k: r["delivery"].get(k) for k in
+        "requests": [{k: r.get(k) for k in (
+            "id", "expect", "status", "request",
+            *(k for k in ("delivered", "fault_observation", "exits",
+                          "exit_record") if k in r),
+        )} for r in results],
+        "detail": [{**r, "delivery": {k: r.get("delivery", {}).get(k) for k in
                                       ("receive", "bytes", "sha256")}}
                    for r in results],
         "target_start": target0,
         "target_end": target_end,
+        "stable_identity": (
+            isinstance(target_end, dict)
+            and target_end.get("sha256") == baseline_sha),
         "baseline_exits": baseline_exits,
     }
     save_json(stage_dir / "reproduction.json", reproduction)
@@ -340,28 +365,17 @@ def _hnap_trigger_delivery_reached_upstream(delivery: dict) -> bool:
                 None, "upstream_error", "transport_error"})
 
 
-def _hnap_trigger_fault_record(control: SessionControl, item: dict, *,
-                               request: dict, exit_timeout: float,
-                               deadline: float | None,
-                               response_timeout: float | None) -> dict:
-    """Deliver an HNAP fault trigger and classify absent fault conservatively.
-
-    Baseline reproduction keeps the strict ``crash_evidence`` path.  Candidate
-    diagnostics use this path: only a request that reached the session target
-    followed by a complete no-exit observation may be called a delivered
-    no-fault result.  Delivery and observation failures stay diagnostic
-    failures rather than being interpreted as a successful patch.
-    """
-    if response_timeout is None:
-        response_timeout = getattr(control, "timeout", None)
+def _deliver_trigger_fault_record(
+    control: SessionControl, item: dict, *,
+    request: dict, exit_timeout: float,
+    deadline: float | None,
+    deliver_fn,
+) -> dict:
+    """Deliver one fatal-exit trigger and classify absent fault conservatively."""
     target = control.current_target()
     exits_before = len(control.target_exits())
-    delivery_kwargs = ({} if response_timeout is None else
-                       {"timeout": max(0.0, float(response_timeout))})
     try:
-        delivery = deliver_request(
-            control, request, protocol=HTTP_ASCII_HNAP_SOAPACTION_PORT80,
-            **delivery_kwargs)
+        delivery = deliver_fn()
     except (RepairError, OSError, TimeoutError) as exc:
         return {
             "id": item["id"], "expect": item.get("expect"),
@@ -372,7 +386,7 @@ def _hnap_trigger_fault_record(control: SessionControl, item: dict, *,
             "fault_error": str(exc)[:500],
         }
     try:
-        new_exits = _observe_exits(
+        new_exits = observe_exits(
             control, exits_before, exit_timeout, deadline=deadline)
     except (RepairError, OSError, TimeoutError) as exc:
         return {
@@ -436,11 +450,45 @@ def _hnap_trigger_fault_record(control: SessionControl, item: dict, *,
     }
 
 
-def _execute_hnap_fatal_plan(control: SessionControl, plan: dict, *,
-                             stage_dir: Path, exit_timeout: float,
-                             deadline: float | None,
-                             response_timeout: float | None = None,
-                             allow_fault_absent: bool = False) -> dict:
+def _simple_http_trigger_fault_record(control: SessionControl, item: dict, *,
+                                      request: dict, exit_timeout: float,
+                                      deadline: float | None) -> dict:
+    """Deliver a simple HTTP fatal trigger and classify absent fault."""
+    return _deliver_trigger_fault_record(
+        control, item, request=request,
+        exit_timeout=exit_timeout, deadline=deadline,
+        deliver_fn=lambda: control.deliver(request))
+
+
+def hnap_trigger_fault_record(control: SessionControl, item: dict, *,
+                              request: dict, exit_timeout: float,
+                              deadline: float | None,
+                              response_timeout: float | None) -> dict:
+    """Deliver an HNAP fault trigger and classify absent fault conservatively.
+
+    Baseline reproduction keeps the strict ``crash_evidence`` path.  Candidate
+    diagnostics use this path: only a request that reached the session target
+    followed by a complete no-exit observation may be called a delivered
+    no-fault result.  Delivery and observation failures stay diagnostic
+    failures rather than being interpreted as a successful patch.
+    """
+    if response_timeout is None:
+        response_timeout = getattr(control, "timeout", None)
+    delivery_kwargs = ({} if response_timeout is None else
+                       {"timeout": max(0.0, float(response_timeout))})
+    return _deliver_trigger_fault_record(
+        control, item, request=request,
+        exit_timeout=exit_timeout, deadline=deadline,
+        deliver_fn=lambda: deliver_request(
+            control, request, protocol=HTTP_ASCII_HNAP_SOAPACTION_PORT80,
+            **delivery_kwargs))
+
+
+def execute_hnap_fatal_plan(control: SessionControl, plan: dict, *,
+                            stage_dir: Path, exit_timeout: float,
+                            deadline: float | None,
+                            response_timeout: float | None = None,
+                            allow_fault_absent: bool = False) -> dict:
     """Execute a bounded HNAP control/trigger pair for a per-request CGI."""
     results = []
     confirmed: set[str] = set()
@@ -463,10 +511,10 @@ def _execute_hnap_fatal_plan(control: SessionControl, plan: dict, *,
                                {"timeout": max(0.0, float(response_timeout))})
             delivery = deliver_request(control, request, protocol=protocol,
                                        **delivery_kwargs)
-            new_exits = _observe_exits(
+            new_exits = observe_exits(
                 control, exits_before, exit_timeout, deadline=deadline)
             response_bytes = bytes.fromhex(delivery.get("response_hex", ""))
-            parsed_status = _http_status(response_bytes)
+            parsed_status = http_status(response_bytes)
             record = {"id": item["id"], "expect": expect, "request": request,
                       "delivery": delivery, "status": "ok",
                       "exits": new_exits}
@@ -494,7 +542,7 @@ def _execute_hnap_fatal_plan(control: SessionControl, plan: dict, *,
                 }
         else:
             if allow_fault_absent:
-                record = _hnap_trigger_fault_record(
+                record = hnap_trigger_fault_record(
                     control, item, request=request,
                     exit_timeout=exit_timeout, deadline=deadline,
                     response_timeout=response_timeout)
@@ -547,6 +595,10 @@ def _execute_hnap_fatal_plan(control: SessionControl, plan: dict, *,
     }
     save_json(stage_dir / "reproduction.json", reproduction)
     return reproduction
+
+
+_hnap_trigger_fault_record = hnap_trigger_fault_record
+_execute_hnap_fatal_plan = execute_hnap_fatal_plan
 
 
 def _execute_marker_plan(control: SessionControl, plan: dict, *,

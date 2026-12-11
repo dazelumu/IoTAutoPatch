@@ -12,8 +12,6 @@ import os
 import re
 import shutil
 import subprocess
-import signal
-import time
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +19,7 @@ from ...config import RepairError
 from ...storage import save_json, sha
 from ..diagnostics_intake import FIRMAE_REPORT_SCHEMA, load_report
 from ..diagnostics_ledger import DiagnosticsLedger
-from ..runtime import capability_report
+from ._process import DiagnosticProcess, MAX_CAPTURE_BYTES, output_bytes
 
 
 FIRMAE_MODES = {
@@ -31,30 +29,15 @@ FIRMAE_MODES = {
 _CONFIG_KEYS = {
     "enabled", "executable", "work_root", "timeout_seconds", "required",
 }
-MAX_CAPTURE_BYTES = 16 * 1024 * 1024
-CAPTURE_POLL_SECONDS = 0.05
 _BRAND = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _REPORT_BEGIN = b"-----BEGIN FIRMAE REPORT-----"
 _REPORT_END = b"-----END FIRMAE REPORT-----"
 
 
-def _contains_or_equals(left: Path, right: Path) -> bool:
-    return left == right or left in right.parents or right in left.parents
-
-
-def _output_bytes(value: Any) -> bytes:
-    if value is None:
-        return b""
-    if isinstance(value, bytes):
-        return value
-    if isinstance(value, str):
-        return value.encode("utf-8", errors="replace")
-    return bytes(value)
-
-
-class FirmAEAdapter:
+class FirmAEAdapter(DiagnosticProcess):
     """Execute FirmAE as an untrusted, diagnostic-only backend."""
 
+    display_name = "FirmAE"
     backend = "firmae"
 
     def __init__(self, executable: Path | None, work_root: Path | None,
@@ -83,6 +66,7 @@ class FirmAEAdapter:
 
     @classmethod
     def from_config(cls, cfg: dict) -> "FirmAEAdapter":
+        """Resolve adapter settings and work directories from the case configuration."""
         triage = cfg.get("triage", {})
         if not isinstance(triage, dict):
             raise RepairError("preparation_failed", "triage must be an object")
@@ -127,6 +111,7 @@ class FirmAEAdapter:
         )
 
     def configuration_status(self) -> tuple[bool, str]:
+        """Return readiness and the reason when the adapter cannot run."""
         if not self.enabled:
             return False, "disabled"
         if self.executable is None:
@@ -140,6 +125,7 @@ class FirmAEAdapter:
         return True, "configured"
 
     def validate_execution(self, firmware: Path, mode: str, brand: str) -> None:
+        """Raise RepairError if the input file or requested options are invalid."""
         if mode not in FIRMAE_MODES:
             raise RepairError("preparation_failed",
                               f"Unsupported FirmAE mode: {mode}")
@@ -150,14 +136,6 @@ class FirmAEAdapter:
         if not firmware.is_file():
             raise RepairError("preparation_failed",
                               f"FirmAE firmware image is missing: {firmware}")
-
-    @staticmethod
-    def _child_env() -> dict[str, str]:
-        env = {"PATH": os.environ.get("PATH", "")}
-        for name in ("HOME", "LANG"):
-            if name in os.environ:
-                env[name] = os.environ[name]
-        return env
 
     @staticmethod
     def _extract_report(stdout: bytes) -> tuple[dict | None, str | None]:
@@ -178,162 +156,9 @@ class FirmAEAdapter:
             return None, f"FirmAE stdout is not a valid report: expected {FIRMAE_REPORT_SCHEMA}"
         return report, None
 
-    def _validate_work_layout(self, output: Path,
-                              protected_inputs: tuple[Path, ...]) -> None:
-        work_roots = [self.work_root.resolve()] + [
-            root.resolve() for root in self.peer_work_roots
-        ]
-        protected = [path.resolve() for path in protected_inputs]
-        protected.append(self.executable.resolve())
-        output_root = output.parent
-        for index, left in enumerate(work_roots):
-            for right in work_roots[index + 1:]:
-                if _contains_or_equals(left, right):
-                    raise RepairError(
-                        "preparation_failed",
-                        "Rehost backend work directories must not contain each other")
-            if _contains_or_equals(left, output) or \
-                    _contains_or_equals(left, output_root):
-                raise RepairError(
-                    "preparation_failed",
-                    "Rehost backend work and triage output directories "
-                    "must not contain each other")
-            if any(_contains_or_equals(left, path) or
-                   _contains_or_equals(path, left) for path in protected):
-                raise RepairError(
-                    "preparation_failed",
-                    "FirmAE work directory must not contain configured inputs "
-                    "or its executable")
-
-    @staticmethod
-    def _write_capture(output: Path, stdout: bytes, stderr: bytes) -> None:
-        (output / "raw" / "stdout.bin").write_bytes(stdout)
-        (output / "raw" / "stderr.bin").write_bytes(stderr)
-        (output / "stdout" / "stdout.txt").write_text(
-            stdout.decode("utf-8", errors="replace"), encoding="utf-8")
-        (output / "stderr" / "stderr.txt").write_text(
-            stderr.decode("utf-8", errors="replace"), encoding="utf-8")
-
-    @staticmethod
-    def _terminate_process_group(process: subprocess.Popen) -> None:
-        """Terminate FirmAE and descendants left in its process group."""
-        if os.name == "posix":
-            try:
-                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-                return
-            except (OSError, ProcessLookupError, PermissionError):
-                pass
-        process.kill()
-
-    @staticmethod
-    def _input_unchanged(path: Path, expected_sha256: str) -> bool:
-        try:
-            return sha(path) == expected_sha256
-        except OSError:
-            return False
-
-    def _execute_process(self, command: list[str], cwd: Path,
-                         raw_dir: Path) -> dict:
-        """Capture tool output to files with a hard per-stream limit."""
-        stdout_path = raw_dir / "stdout.bin"
-        stderr_path = raw_dir / "stderr.bin"
-        started = time.monotonic()
-        returncode: int | None = None
-        execution_error: str | None = None
-        process: subprocess.Popen | None = None
-        reason: str | None = None
-        try:
-            with stdout_path.open("wb") as stdout_stream, \
-                    stderr_path.open("wb") as stderr_stream:
-                process = subprocess.Popen(
-                    command,
-                    cwd=cwd,
-                    stdin=subprocess.DEVNULL,
-                    stdout=stdout_stream,
-                    stderr=stderr_stream,
-                    env=self._child_env(),
-                    start_new_session=True,
-                )
-                while process.poll() is None:
-                    elapsed = time.monotonic() - started
-                    if elapsed >= self.timeout_seconds:
-                        reason = "timeout"
-                    elif max(stdout_path.stat().st_size,
-                             stderr_path.stat().st_size) >= MAX_CAPTURE_BYTES:
-                        reason = "output_limit"
-                    if reason is not None:
-                        self._terminate_process_group(process)
-                        break
-                    time.sleep(CAPTURE_POLL_SECONDS)
-                returncode = process.wait()
-                if reason is None and max(stdout_path.stat().st_size,
-                                          stderr_path.stat().st_size) >= MAX_CAPTURE_BYTES:
-                    reason = "output_limit"
-        except OSError as exc:
-            execution_error = f"Cannot execute FirmAE: {exc}"
-            if process is not None and process.poll() is None:
-                self._terminate_process_group(process)
-                returncode = process.wait()
-        output_limited = reason == "output_limit"
-        if output_limited:
-            for path in (stdout_path, stderr_path):
-                with path.open("r+b") as stream:
-                    stream.truncate(MAX_CAPTURE_BYTES)
-
-        def read_bounded(path: Path) -> bytes:
-            with path.open("rb") as stream:
-                return stream.read(MAX_CAPTURE_BYTES)
-
-        return {
-            "stdout": read_bounded(stdout_path),
-            "stderr": read_bounded(stderr_path),
-            "returncode": returncode,
-            "timed_out": reason == "timeout",
-            "output_limited": output_limited,
-            "failure_reason": reason,
-            "error": execution_error,
-            "duration_seconds": round(time.monotonic() - started, 6),
-            "capture_limit_bytes": MAX_CAPTURE_BYTES,
-            "process_group": True,
-        }
-
-    def _base_report(self, run_id: str, mode: str, firmware: Path,
-                     firmware_sha256: str) -> dict:
-        return {
-            "schema": "triage-report-v1",
-            "kind": "firmware-triage",
-            "backend": "firmae",
-            "status": "firmae_execution_failed",
-            "mode": mode,
-            "run_id": run_id,
-            "authoritative": False,
-            "configuration": {
-                "enabled": self.enabled,
-                "required": self.required,
-                "executable": str(self.executable) if self.executable else None,
-                "work_root": str(self.work_root) if self.work_root else None,
-                "timeout_seconds": self.timeout_seconds,
-            },
-            "firmware": {
-                "sha256": firmware_sha256,
-                "size": firmware.stat().st_size,
-                "original_unchanged": True,
-            },
-        }
-
-    @staticmethod
-    def _finish(output: Path, report: dict) -> dict:
-        capability = capability_report("firmae")
-        if capability["capabilities"]["authoritative_verification"] is not False:
-            raise RepairError("preparation_failed",
-                              "FirmAE capability must remain diagnostic-only")
-        save_json(output / "capability-report.json", capability)
-        report["output"] = str(output)
-        save_json(output / "report.json", report)
-        return report
-
     def execute(self, firmware: Path, *, output: Path, run_id: str,
                 mode: str = "compatibility", brand: str = "unknown") -> dict:
+        """Write the diagnostic artifacts under output and return the final status record."""
         firmware = Path(firmware).resolve()
         self.validate_execution(firmware, mode, brand)
         for directory in ("raw", "stdout", "stderr", "normalized"):
@@ -382,8 +207,8 @@ class FirmAEAdapter:
 
         captured = self._execute_process(command, cwd=work_run,
                                          raw_dir=output / "raw")
-        stdout = _output_bytes(captured["stdout"])
-        stderr = _output_bytes(captured["stderr"])
+        stdout = output_bytes(captured["stdout"])
+        stderr = output_bytes(captured["stderr"])
         self._write_capture(output, stdout, stderr)
         original_unchanged = self._input_unchanged(firmware, firmware_sha256)
 

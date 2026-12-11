@@ -32,6 +32,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ...paths import contains_or_equals
 from ...config import RepairError
 from ...storage import save_json, sha
 
@@ -60,10 +61,6 @@ MAX_ROOTFS_FILES = 100_000
 MAX_PATH_BYTES = 4096
 
 
-def _contains_or_equals(left: Path, right: Path) -> bool:
-    return left == right or left in right.parents or right in left.parents
-
-
 class ShrsAdapter:
     """Local, dependency-free SHRS unwrap producing a rehost-style export."""
 
@@ -77,6 +74,7 @@ class ShrsAdapter:
 
     @classmethod
     def from_config(cls, cfg: dict) -> "ShrsAdapter":
+        """Resolve the case settings and construct the local diagnostic adapter."""
         triage = cfg.get("triage", {})
         values = triage.get("shrs", {}) if isinstance(triage, dict) else {}
         if not isinstance(values, dict):
@@ -102,11 +100,13 @@ class ShrsAdapter:
                    expose_to_model=values.get("expose_to_model", False) is True)
 
     def configuration_status(self) -> tuple[bool, str | None]:
+        """Return readiness with the configuration reason."""
         if not self.enabled:
             return False, "shrs_disabled"
         return True, None
 
     def validate_execution(self, firmware: Path, *, brand: str) -> None:
+        """Raise RepairError if the supplied input cannot be processed."""
         configured, reason = self.configuration_status()
         if not configured:
             raise RepairError("preparation_failed", reason or "shrs not configured")
@@ -313,6 +313,7 @@ class ShrsAdapter:
 
     def execute(self, firmware: Path, *, output: Path, run_id: str,
                 brand: str) -> dict:
+        """Write the diagnostic artifacts under output and return the final status record."""
         firmware = Path(firmware).resolve()
         self.validate_execution(firmware, brand=brand)
         output = output.resolve()
@@ -334,7 +335,7 @@ class ShrsAdapter:
         }
         work_root = self.work_root.resolve()
         for protected in (output, firmware):
-            if _contains_or_equals(work_root, protected):
+            if contains_or_equals(work_root, protected):
                 raise RepairError("preparation_failed",
                                   "SHRS work directory overlaps protected inputs/output")
         work_run = work_root / run_id

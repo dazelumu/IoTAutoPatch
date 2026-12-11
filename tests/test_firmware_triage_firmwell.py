@@ -296,6 +296,7 @@ def test_auto_rehost_workflow_records_backend_exception_and_continues(
     assert report["attempts"][0] == {
         "backend": "firmae",
         "triage_status": "infrastructure_failed",
+        "exception_type": "RuntimeError",
         "failure_reason": "RuntimeError: launcher crashed",
     }
     assert report["selected_backend"] == "greenhouse"
@@ -371,3 +372,45 @@ def test_firmwell_wrapper_accepts_global_rehost_work_copy(
 
     assert wrapper.validate_firmware(str(accepted)) == accepted.resolve()
 
+
+def test_unexpected_workflow_error_logs_redacted_traceback(tmp_path, monkeypatch, caplog):
+    secret = "private-" * 5
+    cfg = {"model": {"api_key": secret}}
+
+    def fail(*args, **kwargs):
+        raise AssertionError(f"unexpected {secret}")
+
+    monkeypatch.setattr(triage, "_run_auto_rehost_workflow", fail)
+    report = triage.run_auto_rehost_workflow(
+        cfg, tmp_path / "sample", brand="example", service="example",
+        output_root=tmp_path / "out")
+    assert report["exception_type"] == "AssertionError"
+    assert report["error"] == "AssertionError: unexpected <redacted>"
+    assert "Traceback" in caplog.text
+    assert secret not in caplog.text
+
+
+def test_workflow_boundary_logs_redacted_domain_error_chain(tmp_path, monkeypatch, caplog):
+    secret = "test-only-private-value"
+
+    def fail(*args, **kwargs):
+        try:
+            raise OSError(f"read failed for {secret}")
+        except OSError as cause:
+            raise RepairError("preparation_failed", f"invalid input {secret}") from cause
+
+    monkeypatch.setattr(triage, "_run_auto_rehost_workflow", fail)
+    out = tmp_path / "out"
+    report = triage.run_auto_rehost_workflow(
+        {"model": {"api_key": secret}}, tmp_path / "sample",
+        brand="example", service="example", output_root=out)
+
+    assert report["status"] == "preparation_failed"
+    assert report["exception_type"] == "RepairError"
+    assert report == json.loads((out / "auto-rehost-workflow.json").read_text())
+    assert secret not in json.dumps(report)
+    record, = (entry for entry in caplog.records if entry.name == triage.__name__)
+    assert record.exc_info is None
+    assert "read failed for <redacted>" in record.getMessage()
+    assert "invalid input <redacted>" in record.getMessage()
+    assert secret not in caplog.text

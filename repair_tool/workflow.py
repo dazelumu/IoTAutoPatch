@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import copy
-import html
 import json
 import os
 import re
@@ -9,6 +8,7 @@ import shutil
 import subprocess
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 from . import __version__
@@ -21,6 +21,7 @@ from .evidence import fingerprint, initial_context, parse_asan, read_requested
 from .execution import (FLAGS, Runner, artifact_inventory, binding_evidence, build_plan,
                         discover_project_tests, expand, artifact_summary, binding_summary,
                         generated_binding, content_excerpt as tail)
+from .firmware.reporting import render_html
 from .model import ModelClient, redact, redact_data
 from .patching import apply_patch
 from .storage import (SOURCE_SUFFIXES, fresh_project, inventory, protected_source, safe_file,
@@ -111,10 +112,15 @@ APPEND_TEST_SPEC = (
 
 
 def fixed_inventory(paths: list[Path]) -> dict:
+    """Index the inventories of existing snapshot paths by their original names."""
     return {str(path): inventory(path) for path in paths if path.exists()}
 
 
 def write_model_files(root: Path, files: list) -> None:
+    """Validate a batch of helper paths and contents before creating files under root.
+
+    Raises:
+        RepairError: A path, file type, size, or Python syntax check failed."""
     if not isinstance(files, list) or not files or len(files) > HELPER_MAX_FILES:
         raise RepairError("model_output_invalid", f"Expected 1..{HELPER_MAX_FILES} helper files")
     seen, validated = set(), []
@@ -154,7 +160,8 @@ def write_model_files(root: Path, files: list) -> None:
         path.chmod(0o700)
 
 
-def argv(value) -> list[str]:
+def argv(value: object) -> list[str]:
+    """Validate a nonempty argument vector and return its string arguments."""
     if not isinstance(value, list) or not value or not value[0] or not all(isinstance(a, str) for a in value):
         raise RepairError("model_output_invalid", "Expected nonempty argv array")
     if Path(value[0]).name in {"sudo", "curl", "wget"}:
@@ -163,6 +170,7 @@ def argv(value) -> list[str]:
 
 
 def check_helper_references(command: list[str], placeholder: str, root: Path) -> None:
+    """Check that helper inputs referenced through the placeholder exist beneath root."""
     for index, arg in enumerate(command):
         match = re.search(re.escape(placeholder) + r"[/\\]", arg)
         if not match:
@@ -186,7 +194,9 @@ def check_helper_references(command: list[str], placeholder: str, root: Path) ->
 
 
 class Workflow:
-    def __init__(self, cfg: dict, model_factory=ModelClient):
+    """Manage a source repair run, its immutable inputs and per-round review artifacts."""
+    def __init__(self, cfg: dict, model_factory: Callable[[dict, Path], ModelClient] = ModelClient) -> None:
+        """Create the run directory and record the initial source inventory."""
         self.cfg = cfg
         self.root = Path(cfg["output"]["directory"]) / (time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8])
         self.root.mkdir(parents=True)
@@ -208,21 +218,31 @@ class Workflow:
         self.started = time.monotonic()
         self.fixed_start = None
 
-    def event(self, stage: str):
+    def event(self, stage: str) -> None:
+        """Record the active stage in report.json and print progress."""
         self.report["stage"] = stage
         save_json(self.root / "report.json", self.report)
         print(f"[{self.root.name}] {stage}", flush=True)
 
     def immutable_paths(self) -> list[Path]:
+        """List the snapshot directories guarded across child process execution."""
         return [self.root / "baseline", self.root / "inputs", self.root / "adapter",
                 self.root / "generated-tests"]
 
-    def guard(self, before: dict):
+    def guard(self, before: dict) -> None:
+        """Raise an integrity error if any previously inventoried input changed."""
         if fixed_inventory([Path(p) for p in before]) != before:
             raise RepairError("integrity_failed", "Protected baseline/input/adapter/test files changed during execution")
 
     def execute(self, command: list[str], project: Path, log: Path, timeout: int,
-                extra_env: dict | None = None, trace=False) -> dict:
+                extra_env: dict | None = None, trace: bool = False) -> dict:
+        """Run a command and validate tracked files even when the child fails.
+
+        Returns:
+            The runner record with status, timing and log paths.
+
+        Raises:
+            RepairError: A protected input changed during execution."""
         before = fixed_inventory(self.immutable_paths())
         tracked = {}
         if self.baseline.exists():
@@ -245,7 +265,8 @@ class Workflow:
                     raise RepairError("integrity_failed", f"Execution modified a tracked input file: {filename}")
         return result
 
-    def prepare(self):
+    def prepare(self) -> None:
+        """Snapshot the case inputs and initialize the configured model client."""
         self.event("snapshot")
         snapshot(Path(self.cfg["project"]["path"]), self.baseline)
         # Save the PoC directory so adjacent payloads/imports remain usable.
@@ -298,6 +319,7 @@ class Workflow:
         self.model = self.model_factory(self.cfg, self.root)
 
     def build(self, project: Path, logs: Path) -> dict:
+        """Build the project and return the artifact and build evidence record."""
         kind, commands = build_plan(self.cfg, project, self.poc)
         source_hashes = {str(p): sha(p) for p in source_files(project)}
         env = {"CFLAGS": FLAGS, "CXXFLAGS": FLAGS, "LDFLAGS": "-fsanitize=address"}
@@ -323,6 +345,7 @@ class Workflow:
         return record
 
     def external_command(self, project: Path) -> list[str] | None:
+        """Return the external suite command for this project, or None when absent."""
         if not self.external:
             return None
         if self.cfg["tests"]["external_command"]:
@@ -339,6 +362,7 @@ class Workflow:
         raise RepairError("test_information_required", "Set tests.external_command for external tests")
 
     def run_existing(self, project: Path, build: dict, logs: Path) -> list[dict]:
+        """Collect the per-suite results of the existing project and external tests."""
         commands = copy.deepcopy(build["project_tests"])
         external = self.external_command(project)
         if external:
@@ -393,6 +417,7 @@ class Workflow:
         return results
 
     def poc_command(self, project: Path) -> list[str]:
+        """Expand the configured input command for this project copy."""
         if self.adapter is None:
             raise RepairError("adaptation_failed", "No fixed PoC adapter")
         command = expand(self.adapter["command"], project, self.poc, self.external,
@@ -402,6 +427,7 @@ class Workflow:
         return command
 
     def run_poc(self, project: Path, build: dict, logs: Path, baseline: bool) -> list[dict]:
+        """Collect run records for the archived input against the supplied build."""
         count = self.cfg["validation"]["baseline_runs" if baseline else "poc_runs"]
         results = []
         fingerprints = []
@@ -456,6 +482,7 @@ class Workflow:
         return results
 
     def reset_project(self, project: Path, logs: Path) -> dict:
+        """Recreate the working copy from the baseline and return its build record."""
         resolved = project.resolve()
         if (self.root.resolve() not in resolved.parents or
                 any(resolved == p.resolve() or p.resolve() in resolved.parents for p in self.immutable_paths())):
@@ -465,6 +492,7 @@ class Workflow:
         return self.build(project, logs)
 
     def adapt(self, project: Path, build: dict) -> list[dict]:
+        """Check the configured input adapter and return its baseline results."""
         adapter_dir = self.root / "adapter"
         adapter_dir.mkdir()
         if self.cfg["poc"]["command"]:
@@ -515,6 +543,7 @@ class Workflow:
         raise RepairError("adaptation_failed", json.dumps(feedback))
 
     def ask_with_context(self, stage: str, payload: dict, project: Path, directory: Path) -> dict:
+        """Return the stage response after servicing bounded source context requests."""
         additions = {}
         budget = self.cfg["repair"]["context_max_bytes"]
         used = len(json.dumps(payload.get("context", {}), ensure_ascii=False).encode())
@@ -547,7 +576,8 @@ class Workflow:
             self.report["source_upload"].extend(content.keys())
         raise AssertionError("unreachable")
 
-    def analyze(self, project: Path, results: list[dict]):
+    def analyze(self, project: Path, results: list[dict]) -> None:
+        """Persist the baseline diagnosis and the source locations selected for review."""
         self.evidence = results[0]["evidence"]
         if not any("file" in f for f in self.evidence["frames"]):
             raise RepairError("reproduction_failed", "ASan lacks project source locations; install llvm-symbolizer and build with -g")
@@ -583,7 +613,8 @@ class Workflow:
                 feedback = failure_feedback("impact-analysis", exc, attempts, data)
         raise RepairError("model_output_invalid", json.dumps(feedback))
 
-    def allowed_files(self, project: Path, files) -> set[str]:
+    def allowed_files(self, project: Path, files: list[str]) -> set[str]:
+        """Validate the proposed edit paths against the project source catalog."""
         if not isinstance(files, list) or not files or not all(isinstance(x, str) for x in files):
             raise RepairError("model_output_invalid", "Impact analysis must list affected_files")
         for relative in files:
@@ -599,7 +630,8 @@ class Workflow:
                         raise RepairError("patch_rejected", f"PoC/external test source is protected: {relative}")
         return set(files)
 
-    def install_tests(self, data: dict, prefix: str, *, allow_independent=True, require_base=False) -> list[dict]:
+    def install_tests(self, data: dict, prefix: str, *, allow_independent: bool = True, require_base: bool = False) -> list[dict]:
+        """Stage a validated test batch and return the installed test definitions."""
         entries = data.get("tests")
         if not isinstance(entries, list) or not entries:
             raise RepairError("model_output_invalid", "Nonempty tests array required")
@@ -665,6 +697,7 @@ class Workflow:
 
     def generated_test(self, test: dict, project: Path, logs: Path, baseline: bool,
                        *, build_artifacts: dict | None = None) -> dict:
+        """Execute one installed test in a private suite copy and return its result."""
         work = logs / ("work-" + test["id"])
         work.mkdir(parents=True)
         suite = work / "suite"
@@ -724,7 +757,8 @@ class Workflow:
             raise RepairError("generated_test_failed", json.dumps({"result": summary, "log_excerpt": tail(result["log"])}))
         return result
 
-    def generate_base_tests(self, project: Path):
+    def generate_base_tests(self, project: Path) -> None:
+        """Create and validate the initial suite against the baseline project."""
         if not self.cfg["validation"]["generate_tests"]:
             return
         feedback = None
@@ -756,7 +790,8 @@ class Workflow:
                 feedback = failure_feedback("generate-base-tests", exc, attempts, data)
         raise RepairError("contract_information_required", "Generated test baseline could not be established: " + json.dumps(feedback))
 
-    def append_tests(self, entries, round_dir: Path):
+    def append_tests(self, entries: list, round_dir: Path) -> None:
+        """Validate additional tests before appending them to the persisted suite."""
         if entries is None or entries == []:
             return
         try:
@@ -792,7 +827,8 @@ class Workflow:
         save_json(self.root / "generated-tests" / "index.json", self.tests)
         save_json(logs / "test-results.json", results)
 
-    def validate(self, project: Path, logs: Path, independent=False) -> dict:
+    def validate(self, project: Path, logs: Path, independent: bool = False) -> dict:
+        """Run the requested validation suites and return their combined verdict."""
         build = self.build(project, logs)
         before_sources = {p.relative_to(project).as_posix(): sha(p) for p in source_files(project)}
         existing = self.run_existing(project, build, logs)
@@ -813,7 +849,8 @@ class Workflow:
         save_json(logs / "validation.json", result)
         return result
 
-    def repair(self, baseline_project: Path):
+    def repair(self, baseline_project: Path) -> None:
+        """Record each candidate round and publish the first accepted source patch."""
         feedback = None
         attempts = []
         previous = None
@@ -907,6 +944,7 @@ class Workflow:
         self.report.update({"status": "rounds_exhausted", "error": feedback})
 
     def run(self) -> dict:
+        """Execute the configured stages and return the final review record."""
         try:
             self.prepare()
             self.event("baseline-build")
@@ -936,7 +974,8 @@ class Workflow:
             self.finish()
         return self.report
 
-    def finish(self):
+    def finish(self) -> None:
+        """Check input integrity and write the redacted JSON and HTML reports."""
         if self.fixed_start and fixed_inventory([Path(p) for p in self.fixed_start]) != self.fixed_start:
             self.report.update({"status": "integrity_failed", "error": "Baseline or input snapshot changed"})
         if inventory(Path(self.cfg["project"]["path"])) != self.original_inventory:
@@ -950,26 +989,10 @@ class Workflow:
         final = self.root / "final"
         final.mkdir(exist_ok=True)
         save_json(final / "report.json", report)
-        body = html.escape(json.dumps(report, ensure_ascii=False, indent=2))
-        status = html.escape(report["status"])
-        rows = "".join(f'<tr><td>{r["number"]}</td><td>{html.escape(r["status"])}</td></tr>'
-                       for r in report["rounds"])
-        warnings = "".join(f"<li>{html.escape(w)}</li>" for w in report["warnings"])
-        sources = "".join(f"<li>{html.escape(p)}</li>" for p in report.get("changed_files", []))
         patch_path = final / "patch.diff"
-        patch_html = '<h2>候选补丁</h2><p><a href="patch.diff">下载 diff</a></p><pre>' + \
-            html.escape(patch_path.read_text(errors="replace")) + '</pre>' if patch_path.exists() else ''
+        patch_text = patch_path.read_text(encoding="utf-8", errors="replace") if patch_path.exists() else None
         (final / "report.html").write_text(
-            '<!doctype html><meta charset="utf-8"><title>Repair report</title>'
-            '<style>body{max-width:1100px;margin:30px auto;padding:20px;font:16px system-ui}'
-            'pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f3f5f7;padding:16px}'
-            'td,th{padding:8px 16px;border:1px solid #ddd}table{border-collapse:collapse}</style>'
-            '<h1>漏洞修复审查报告</h1><p>通过既定测试不等于完整正确性证明。集成前请审查补丁。</p>'
-            f'<h2>状态：{status}</h2><p>运行耗时：{report["seconds"]} 秒；模型调用：{len(report["model_calls"])} 次。</p>'
-            f'<h2>修改文件</h2><ul>{sources}</ul><h2>修复轮次</h2>'
-            f'<table><tr><th>轮次</th><th>结果</th></tr>{rows}</table>'
-            f'<h2>验证限制</h2><ul>{warnings}</ul>{patch_html}'
-            f'<details><summary>完整证据和运行记录</summary><pre>{body}</pre></details>', encoding="utf-8")
+            render_html(report, source=True, patch_text=patch_text), encoding="utf-8")
         if not self.cfg["output"]["keep_round_projects"]:
             for path in (self.root / "rounds").glob("*/project"):
                 if path.is_dir() and not path.is_symlink():
@@ -978,6 +1001,16 @@ class Workflow:
 
 
 def verify_run(root: Path) -> dict:
+    """Verify the accepted patch and fixed inputs from a saved run.
+
+    Args:
+        root: Directory containing the run manifest and final candidate.
+
+    Returns:
+        The verification result for the archived candidate.
+
+    Raises:
+        RepairError: An expected digest differs or validation fails."""
     root = root.resolve()
     cfg = json.loads((root / "config.json").read_text())
     candidate = json.loads((root / "final" / "candidate.json").read_text())

@@ -681,6 +681,68 @@ action_field:
     .asciz "Action"
 """
 
+LOOKUP_AND_DIRECT_SAME_FUNCTION_ASM = r"""
+/* getenv lookup and a direct strlen consumer share one function, and a later
+    unrelated call keeps the lookup's *stale* $a3 via a clobbered_by_call
+    chain.  Regression for GO-RT-AC750: the stale register history must not
+    turn fopen into an input lookup, and the real getenv must still be a
+    candidate source normalizer. */
+    .set noreorder
+    .set noat
+
+    .text
+    .globl entry
+    .type entry, @function
+entry:
+    addiu   $sp, $sp, -128
+    sw      $ra, 120($sp)
+    lui     $a0, %hi(field)
+    ori     $a0, $a0, %lo(field)
+    lw      $t9, %call16(getenv)($gp)
+    nop
+    jalr    $t9
+    nop
+    move    $a3, $v0          /* keep lookup result in $a3 */
+    move    $a0, $v0
+    lw      $t9, %call16(strlen)($gp)
+    nop
+    jalr    $t9
+    nop
+    lui     $a0, %hi(path)
+    ori     $a0, $a0, %lo(path)
+    move    $a1, $zero
+    lw      $t9, %call16(fopen)($gp)
+    nop
+    jalr    $t9
+    nop
+    lw      $ra, 120($sp)
+    addiu   $sp, $sp, 128
+    jr      $ra
+    nop
+
+    .globl getenv
+    .type getenv, @function
+getenv:
+    jr      $ra
+    nop
+    .globl strlen
+    .type strlen, @function
+strlen:
+    jr      $ra
+    nop
+    .globl fopen
+    .type fopen, @function
+fopen:
+    jr      $ra
+    nop
+
+    .section .rodata
+field:
+    .asciz "HTTP_SOAPACTION"
+path:
+    .asciz "/tmp/x"
+"""
+
 
 @pytest.fixture(scope="module")
 def synthetic_elf(tmp_path_factory) -> Path:
@@ -1093,21 +1155,89 @@ def test_one_gap_split_call_with_argument_setup_is_redirectable(
         assert word & 0x03FFFFFF == target >> 2
 
 
+def test_lw_gp_move_t9_jalr_shape_is_a_redirectable_call(tmp_path_factory):
+    """DIR-1960 (MIPSel GCC PIC) loads the PLT slot into $v0 and only
+    moves it into $t9 right before jalr.  The scan used to stop at the
+    ``move $t9,$v0`` and hid every libc call in the crash function."""
+    try:
+        probe = subprocess.run(
+            ["sh", "-c", "command -v clang && clang --version | head -1"],
+            capture_output=True, text=True)
+    except FileNotFoundError:
+        pytest.skip("POSIX shell/clang not available for synthetic ELF")
+    if probe.returncode != 0:
+        pytest.skip("clang not available for synthetic ELF")
+    source_text = SPLIT_SYNTHETIC_ASM.replace(
+        "    lw      $t9, %call16(split_impl)($gp)\n"
+        "    addiu   $sp, $sp, -32\n"
+        "    sw      $ra, 28($sp)\n"
+        "    sw      $s0, 24($sp)\n"
+        "    move    $s0, $a0\n"
+        "    jalr    $t9\n",
+        "    lw      $t9, %call16(split_impl)($gp)\n"
+        "    nop\n"
+        "    jalr    $t9\n",
+    )
+    work = tmp_path_factory.mktemp("mips-move-t9")
+    source = work / "move-t9.s"
+    source.write_text(source_text)
+    binary = work / "move-t9"
+    result = subprocess.run(
+        ["clang", "--target=mips-linux-gnu", "-march=mips32", "-mabi=32",
+         "-EB", "-fuse-ld=lld", "-nostdlib", "-no-pie", "-Wl,-e,entry",
+         str(source), "-o", str(binary)],
+        capture_output=True, text=True)
+    if result.returncode != 0:
+        pytest.skip(f"cross toolchain link failed: {result.stderr[:200]}")
+
+    data = bytearray(binary.read_bytes())
+    with ElfAnalysis(binary) as probe_analysis:
+        lw_vaddr = probe_analysis.symbol("entry")
+        lw_offset = probe_analysis.vaddr_to_offset(lw_vaddr)
+    # lw $t9 -> lw $v0 (rt=25 -> rt=2); nop -> move $t9,$v0 (addu $25,$2,$0)
+    lw_word = struct.unpack_from(">I", data, lw_offset)[0]
+    assert lw_word >> 26 == 0x23 and (lw_word >> 16) & 0x1F == 25
+    assert struct.unpack_from(">I", data, lw_offset + 4)[0] == 0
+    struct.pack_into(">I", data, lw_offset, (lw_word & ~(0x1F << 16)) | (2 << 16))
+    struct.pack_into(">I", data, lw_offset + 4, 0x0040C821)
+    binary.write_bytes(data)
+
+    with ElfAnalysis(binary) as analysis:
+        call = analysis.indirect_calls(SPLIT_CALLEE)[0]
+        assert call["sequence"] == "split_t9_jalr"
+        assert call["call_shape"] == "lw_gp_move_t9_jalr"
+        assert call["loaded_register"] == 2
+        assert call["redirectable"] is True
+        assert call["redirect_vaddr"] == call["jalr_vaddr"]
+        assert call["redirect_span"] == 4
+        assert call["replayed_gap_hex"] == ""
+        registered = analysis.indirect_call_at(call["vaddr"])
+        assert registered["callee"] == SPLIT_CALLEE
+        target = analysis.symbol(SPLIT_CALLEE)
+        redirect = analysis.redirect_words(call["vaddr"], target)
+        assert len(redirect) == 4
+        word = struct.unpack(">I", redirect)[0]
+        assert word >> 26 == 3
+        assert word & 0x03FFFFFF == target >> 2
+
+
 def test_split_call_with_branch_into_redirect_window_is_rejected(
         tmp_path_factory):
-    """A branch aimed at the old jalr must not be redirected."""
-    source_text = SPLIT_SYNTHETIC_ASM.replace(
-        "    jalr    $t9\n     move   $a1, $s0\n",
+    """An external branch bypassing `lw $t9` into `jalr` must stay rejected;
+    an internal branch after `lw $t9` blocks 12-byte replay and falls back
+    to the 4-byte 1-word `jalr` redirect."""
+    external_source = SPLIT_SYNTHETIC_ASM.replace(
+        "    lw      $t9, %call16(split_impl)($gp)\n",
         "    beqz    $a0, 1f\n"
         "     nop\n"
-        "    nop\n"
-        "    nop\n"
-        "1:  jalr    $t9\n"
-        "     move   $a1, $s0\n",
+        "    lw      $t9, %call16(split_impl)($gp)\n",
+    ).replace(
+        "    jalr    $t9\n     move   $a1, $s0\n",
+        "1:  jalr    $t9\n     move   $a1, $s0\n",
     )
     work = tmp_path_factory.mktemp("mips-split-branch")
     source = work / "split-branch.s"
-    source.write_text(source_text)
+    source.write_text(external_source)
     binary = work / "split-branch"
     result = subprocess.run(
         ["clang", "--target=mips-linux-gnu", "-march=mips32", "-mabi=32",
@@ -1129,6 +1259,35 @@ def test_split_call_with_branch_into_redirect_window_is_rejected(
         assert evidence["patch_site_eligible"] is False
         with pytest.raises(ValueError):
             analysis.indirect_call_at(call["vaddr"])
+
+    internal_source = SPLIT_SYNTHETIC_ASM.replace(
+        "    jalr    $t9\n     move   $a1, $s0\n",
+        "    beqz    $a0, 1f\n"
+        "     nop\n"
+        "    nop\n"
+        "    nop\n"
+        "1:  jalr    $t9\n"
+        "     move   $a1, $s0\n",
+    )
+    internal_src = work / "split-internal-branch.s"
+    internal_src.write_text(internal_source)
+    internal_bin = work / "split-internal-branch"
+    result2 = subprocess.run(
+        ["clang", "--target=mips-linux-gnu", "-march=mips32", "-mabi=32",
+         "-EB", "-fuse-ld=lld", "-nostdlib", "-no-pie", "-Wl,-e,entry",
+         str(internal_src), "-o", str(internal_bin)],
+        capture_output=True, text=True)
+    if result2.returncode != 0:
+        pytest.skip(f"cross toolchain link failed: {result2.stderr[:200]}")
+    with ElfAnalysis(internal_bin) as analysis:
+        call = analysis.indirect_calls(SPLIT_CALLEE)[0]
+        assert call["sequence"] == "split_t9_jalr"
+        assert call["redirectable"] is True
+        assert call["redirect_vaddr"] == call["jalr_vaddr"]
+        assert call["redirect_span"] == 4
+        assert call["replayed_gap_hex"] == ""
+        site = analysis.indirect_call_at(call["vaddr"])
+        assert site["redirect_span"] == 4
 
 
 def test_gap_zero_split_call_allows_branch_to_preserved_delay_slot(
@@ -1533,6 +1692,25 @@ def test_request_source_lookup_is_recognized_by_field_literal(
         guard = flow["wrapper_guard_evidence"]
         assert guard["source_argument_index"] == 1
         assert guard["destination_capacity"]["bytes"] == 16
+
+
+def test_request_source_lookup_survives_stale_register_history(tmp_path):
+    """GO-RT-AC750 regression: a later unrelated call whose $a3 still carries
+    the getenv result via a clobbered_by_call chain must not be classified as
+    an input lookup, and the real getenv must still reach the normalizer list
+    even though the same function also has a direct consumer."""
+    binary = _compile_synthetic(LOOKUP_AND_DIRECT_SAME_FUNCTION_ASM, tmp_path)
+    with ElfAnalysis(binary) as analysis:
+        dataflow = analysis.request_source_dataflow("HTTP_SOAPACTION")
+        assert [item["callee"] for item in dataflow["input_lookups"]] == [
+            "getenv"]
+        normalizers = dataflow["candidate_source_normalizers"]
+        assert normalizers[0]["callee"] == "strlen"
+        assert normalizers[0]["origin_class"] == "direct"
+        lookups = [item for item in normalizers
+                   if item["origin_class"] == "input_lookup"]
+        assert [item["callee"] for item in lookups] == ["getenv"]
+        assert lookups[0]["basis"] == "confirmed_redirectable_request_lookup"
 
 
 def test_firmware_buffer_copy_string_has_destination_capacity(
@@ -2120,3 +2298,295 @@ def test_real_httpd_static_candidates():
         # The real httpd layout has executable padding for implants.
         padding = analysis.padding_region(256)
         assert padding["capacity"] >= 256
+
+
+def test_rodata_ascii_word_does_not_split_cold_block_function():
+    """ASCII string tails like 'TED\\0' must not inject fake function starts
+    or truncate forward-branched cold blocks past an early return epilogue."""
+    from repair_tool.arch.mips32 import encode_beq, encode_bne, REG_SP
+
+    analysis = object.__new__(ElfAnalysis)
+    analysis.byte_order = "<"
+    analysis.word_struct = struct.Struct("<I")
+    analysis.elf = SimpleNamespace(
+        header={"e_entry": 0x0044438C},
+        iter_sections=lambda: [
+            SimpleNamespace(name=".text", header={
+                "sh_type": "SHT_PROGBITS", "sh_flags": 0x6,
+                "sh_addr": 0x0044438C, "sh_offset": 0, "sh_size": 0x200,
+            }),
+            SimpleNamespace(name=".rodata", header={
+                "sh_type": "SHT_PROGBITS", "sh_flags": 0x2,
+                "sh_addr": 0x00490000, "sh_offset": 0x200, "sh_size": 0x20,
+            }),
+        ],
+    )
+    analysis.sections = {s.name: s for s in analysis.elf.iter_sections()}
+    analysis.symbol_records = []
+    analysis._function_starts_cache = None
+    analysis._load_segments_cache = None
+    # Function 0x0044438c..0x0044457c with an early return at 0x00444508
+    # and a forward branch 0x00444524 -> 0x00444554 (same bytes as "TED\0").
+    words = {
+        0x0044438C: encode_addiu(REG_SP, REG_SP, -0x48),
+        0x00444390: encode_sw(16, REG_SP, 0x28),
+        0x0044440C: encode_beq(2, 0, (0x00444510 - 0x00444410) // 4),
+        0x00444508: encode_jr(31),
+        0x0044450C: 0,
+        0x00444524: encode_bne(2, 0, (0x00444554 - 0x00444528) // 4),
+        0x00444528: 0,
+        0x00444574: encode_j(0x00444574, 0x00444420),
+        0x0044457C: encode_lui(28, 0xB),
+    }
+    text_bytes = bytearray(0x200)
+    for addr, w in words.items():
+        struct.pack_into("<I", text_bytes, addr - 0x0044438C, w)
+    # 0x00444554 little-endian == b"TED\0" after b"ENCRYP"
+    rodata = b"ENCRYP" + b"TED\0" + b"\x00" * 22
+    analysis.data = bytes(text_bytes) + rodata
+    analysis.load_segments = lambda: [
+        {"vaddr": 0x0044438C, "filesz": 0x200, "memsz": 0x200, "offset": 0, "flags": 5},
+        {"vaddr": 0x00490000, "filesz": 0x20, "memsz": 0x20, "offset": 0x200, "flags": 4},
+    ]
+    analysis.executable_segments = lambda: [analysis.load_segments()[0]]
+    analysis.read_word = lambda vaddr: (
+        struct.unpack_from("<I", analysis.data, vaddr - 0x0044438C)[0]
+        if 0x0044438C <= vaddr < 0x0044458C else None
+    )
+    analysis.bytes_at = lambda vaddr, size: analysis.data[vaddr - 0x0044438C:vaddr - 0x0044438C + size]
+    analysis._dynsym_by_value = lambda: {}
+
+    starts = analysis._function_start_candidates()
+    assert 0x00444554 not in starts
+    fn = analysis.containing_function(0x0044438C)
+    assert fn is not None
+    assert fn["end"] >= 0x00444558
+    fn_cold = analysis.containing_function(0x00444558)
+    assert fn_cold is not None and fn_cold["start"] == 0x0044438C
+
+
+def test_stack_destination_capacity_accepts_call_output_buffer_and_downstream_callee():
+    """Both call_output_buffer destinations and local callee stack buffers are reported."""
+    analysis = object.__new__(ElfAnalysis)
+    words = {
+        0x1000: encode_addiu(29, 29, -0x48),
+        0x1004: encode_sw(16, 29, 0x28),
+    }
+    analysis.read_word = lambda vaddr: words.get(vaddr)
+    capacity = analysis._stack_destination_capacity({
+        "callee": "strcpy",
+        "function": {"start": 0x1000, "end": 0x1100},
+        "arguments": [{
+            "kind": "call_output_buffer", "base_register": 29, "offset": 0x18,
+            "produced_by": {"callee": "memset", "call_vaddr": 0x1010, "arguments": []},
+        }],
+    })
+    assert capacity is not None
+    assert capacity["bytes"] == 0x28 - 0x18
+
+    # Simulate caller calling a local helper with an internal 608-byte buffer.
+    helper_words = {
+        0x2000: encode_addiu(29, 29, -0x280),
+        0x2004: encode_sw(16, 29, 0x278),
+        0x2008: encode_addiu(2, 29, 0x18),
+        0x200C: 0xA0440000,  # sb $a0, 0($v0)
+    }
+    analysis.read_word = lambda vaddr: helper_words.get(vaddr)
+    analysis._dynsym_by_value = lambda: {}
+    analysis.executable_segments = lambda: [
+        {"vaddr": 0x1000, "filesz": 0x2000, "memsz": 0x2000, "offset": 0, "flags": 5}
+    ]
+    analysis.containing_function = lambda addr: (
+        {"start": 0x2000, "end": 0x2100} if 0x2000 <= addr < 0x2100
+        else {"start": 0x1000, "end": 0x1200}
+    )
+    analysis.function_calls = lambda start: (
+        [{"vaddr": 0x1050, "target": 0x2000, "sequence": "direct_jal"}]
+        if start == 0x1000 else []
+    )
+    analysis.call_arguments = lambda site, _include_callee_buffers=True: {
+        "arguments": [{"kind": "register_offset", "base_register": 29, "offset": 0x40}]
+    }
+    buf_info = analysis._local_callee_internal_stack_buffer(0x2000)
+    assert buf_info is not None
+    assert buf_info["saved_register_boundary_bytes"] == 0x278 - 0x18
+    downstream = analysis._downstream_local_stack_buffer(
+        {"start": 0x1000, "end": 0x1200}, 0x1020,
+        {"kind": "register_offset", "base_register": 29, "offset": 0x40},
+        1024,
+    )
+    assert downstream is not None
+    assert downstream["call_site"] == 0x1050
+    assert downstream["effective_capacity_bytes"] == 0x260
+
+
+def test_split_t9_jalr_falls_back_to_one_word_when_internal_branch_blocks_12_byte():
+    """Gap >= 2 split calls with internal branches to jalr fall back to 4-byte jal redirect."""
+    from repair_tool.arch.mips32 import encode_bne, REG_GP, REG_T9
+
+    analysis = object.__new__(ElfAnalysis)
+    analysis.byte_order = "<"
+    analysis.word_struct = struct.Struct("<I")
+    analysis.elf = SimpleNamespace(header={"e_type": "ET_EXEC"})
+    analysis._dynsym_by_value_cache = None
+    analysis._relocation_got_map_cache = None
+    analysis._all_indirect_calls_cache = None
+    analysis._branch_targets_cache = None
+    analysis._branch_sources_by_target_cache = None
+    got_vaddr = 0x10008010
+    analysis._gp_value = lambda: 0x10008000
+    analysis._relocation_got_map = lambda: {got_vaddr: "get_cgi"}
+    analysis._dynsym_by_value = lambda: {0x00401000: "get_cgi"}
+    # lw $t9, 0x10($gp); bne $2, $0, jalr_vaddr; nop; addiu; addiu; jalr $t9; addiu $4,$0,0
+    lw_vaddr = 0x004105C4
+    jalr_vaddr = 0x004105DC
+    words = {
+        lw_vaddr: encode_lw(REG_T9, REG_GP, 0x10),
+        0x004105C8: encode_bne(2, 0, (jalr_vaddr - 0x004105CC) // 4),
+        0x004105CC: 0,
+        0x004105D0: encode_addiu(5, 5, 1),
+        0x004105D4: encode_addiu(6, 6, 2),
+        0x004105D8: encode_addiu(7, 7, 3),
+        jalr_vaddr: encode_jalr(REG_T9),
+        jalr_vaddr + 4: encode_addiu(4, 4, 4),
+        got_vaddr: 0x00401000,
+    }
+    analysis.load_segments = lambda: [
+        {"vaddr": 0x004105C0, "filesz": 0x30, "memsz": 0x30, "offset": 0, "flags": 5}
+    ]
+    analysis.executable_segments = analysis.load_segments
+    analysis.read_word = lambda v: words.get(v, 0)
+    analysis.bytes_at = lambda v, span: b"".join(
+        word_to_bytes(words.get(v + i, 0), "<") for i in range(0, span, 4)
+    )
+
+    calls = analysis._scan_indirect_calls()
+    assert len(calls) == 1
+    assert calls[0]["redirectable"] is True
+    assert calls[0]["redirect_vaddr"] == jalr_vaddr
+    assert calls[0]["redirect_span"] == 4
+    assert calls[0]["replayed_gap_hex"] == ""
+    site = analysis.indirect_call_at(lw_vaddr)
+    assert site["redirectable"] is True
+    assert site["redirect_span"] == 4
+    # A branch from outside (before lw_vaddr) targeting jalr_vaddr must still block.
+    assert analysis._one_word_redirect_blocker(jalr_vaddr, lw_vaddr) is None
+    assert analysis._one_word_redirect_blocker(jalr_vaddr, jalr_vaddr) is not None
+
+
+def test_exported_dynsym_local_callee_keeps_internal_stack_buffer():
+    """Exported .text helpers present in .dynsym (non-stub) expose internal stack buffers."""
+    from types import SimpleNamespace
+    from repair_tool.arch.mips32 import ElfAnalysis, REG_SP, REG_RA, REG_GP, REG_T9, word_to_bytes
+    from repair_tool.arch.mips32_encoding import encode_addiu, encode_sw, encode_lui, encode_jr
+
+    REG_A0 = 4
+
+    def encode_sb(rt, rs, offset):
+        return (0x28 << 26) | (rs << 21) | (rt << 16) | (offset & 0xFFFF)
+
+    analysis = object.__new__(ElfAnalysis)
+    analysis.byte_order = "<"
+    analysis.word_struct = struct.Struct("<I")
+    stub_sec = SimpleNamespace(name=".MIPS.stubs", **{"__getitem__": lambda s, k: {"sh_addr": 0x426A80, "sh_size": 0x100}[k]})
+    class FakeSec:
+        def __init__(self, name, addr, size):
+            self.name = name
+            self._d = {"sh_addr": addr, "sh_size": size}
+        def __getitem__(self, k):
+            return self._d[k]
+    analysis.elf = SimpleNamespace(
+        header={"e_type": "ET_EXEC"},
+        iter_sections=lambda: [FakeSec(".text", 0x412000, 0x1000), FakeSec(".MIPS.stubs", 0x426A80, 0x100)],
+    )
+    analysis._dynsym_by_value_cache = None
+    analysis._callee_stack_buffer_cache = None
+    callee_start = 0x00412594
+    words = {
+        callee_start: encode_addiu(REG_SP, REG_SP, -616),
+        callee_start + 4: encode_sw(REG_RA, REG_SP, 612),
+        callee_start + 8: encode_sb(REG_A0, REG_SP, 12),
+        callee_start + 12: encode_jr(REG_RA),
+        callee_start + 16: encode_addiu(REG_SP, REG_SP, 616),
+    }
+    analysis.executable_segments = lambda: [
+        {"vaddr": 0x00412500, "filesz": 0x2000, "memsz": 0x2000, "offset": 0, "flags": 5}
+    ]
+    analysis.load_segments = analysis.executable_segments
+    analysis._dynsym_by_value = lambda: {callee_start: "replace_special_char", 0x426A80: "strcpy"}
+    analysis.containing_function = lambda addr: (
+        {"start": callee_start, "end": callee_start + 20, "name": "replace_special_char"}
+        if callee_start <= addr < callee_start + 20 else None
+    )
+    analysis.function_calls = lambda start: []
+    analysis.read_word = lambda v: words.get(v, 0)
+    analysis.bytes_at = lambda v, span: b"".join(word_to_bytes(words.get(v + i, 0), "<") for i in range(0, span, 4))
+
+    assert analysis._is_imported_stub_address(callee_start) is False
+    assert analysis._is_imported_stub_address(0x426A80) is True
+    buf = analysis._local_callee_internal_stack_buffer(callee_start)
+    assert isinstance(buf, dict)
+    assert buf["effective_capacity_bytes"] == 600
+    assert analysis._local_callee_internal_stack_buffer(0x426A80) is None
+
+
+def test_non_fallthrough_branch_and_early_return_preserve_stack_capacity():
+    """Mid-function jr $ra epilogues and non-fallthrough barriers preserve incoming branch $a0 stack capacity."""
+    from types import SimpleNamespace
+    from repair_tool.arch.mips32 import ElfAnalysis, REG_SP, REG_RA, REG_T9, word_to_bytes
+    from repair_tool.arch.mips32_encoding import (
+        INSTRUCTION_JR_RA, encode_addiu, encode_beq, encode_bne, encode_jr, encode_lw, NOP,
+    )
+
+    REG_GP = 28
+    REG_A0 = 4
+    analysis = object.__new__(ElfAnalysis)
+    analysis.byte_order = ">"
+    analysis.word_struct = struct.Struct(">I")
+    analysis.elf = SimpleNamespace(header={"e_type": "ET_EXEC"}, iter_sections=lambda: [])
+    analysis._dynsym_by_value_cache = None
+    analysis._reloc_got_cache = None
+
+    fn_start = 0x00409100
+    site = 0x00409200
+    words = {
+        fn_start: encode_addiu(REG_SP, REG_SP, -3368),
+        # mid-function early return with delay-slot $sp pop
+        0x00409140: INSTRUCTION_JR_RA,
+        0x00409144: encode_addiu(REG_SP, REG_SP, 3368),
+        # conditional branch jumping over another block directly to site, setting $a0 in delay slot
+        0x00409180: encode_bne(2, 0, (site - (0x00409180 + 4)) >> 2),
+        0x00409184: encode_addiu(REG_A0, REG_SP, 0x0CB0),
+        # unrelated prior call right before barrier
+        0x004091C0: encode_lw(REG_T9, REG_GP, -0x78E8 & 0xFFFF),
+        0x004091C4: encode_lw(REG_T9, REG_GP, -0x78E8 & 0xFFFF),
+        0x004091C8: 0x0320F809,  # jalr $t9 (clobbers $a0 along fallthrough path)
+        0x004091CC: NOP,
+        0x004091F8: encode_beq(0, 0, -4),  # unconditional b (non-fallthrough barrier at site - 8)
+        0x004091FC: NOP,
+        site: encode_lw(REG_T9, REG_GP, -0x79D4 & 0xFFFF),
+        site + 4: NOP,
+        site + 8: 0x0320F809,  # jalr $t9
+        site + 12: NOP,
+    }
+    analysis.read_word = lambda v: words.get(v, NOP if fn_start <= v < site + 20 else None)
+    analysis.bytes_at = lambda v, span: b"".join(word_to_bytes(words.get(v + i, NOP), ">") for i in range(0, span, 4))
+    analysis.containing_function = lambda addr: (
+        {"start": fn_start, "end": site + 20, "name": None} if fn_start <= addr < site + 20 else None
+    )
+    analysis.indirect_calls = lambda _f="": [{
+        "vaddr": site, "jalr_vaddr": site + 8, "callee": "strcat", "sequence": "canonical_16_byte",
+        "redirectable": True, "got_value": 0x420000,
+    }]
+    analysis._relocation_got_map = lambda: {}
+    analysis._dynsym_by_value = lambda: {0x420000: "strcat"}
+    analysis._gp_value = lambda: 0x10008000
+    analysis._ascii_at = lambda _v: None
+    analysis.direct_callers = lambda _a: []
+    analysis._downstream_local_stack_buffer = lambda *_a, **_k: None
+    analysis._local_callee_internal_stack_buffer = lambda *_a, **_k: None
+
+    res = analysis.call_arguments(site)
+    assert res["arguments"][0]["kind"] == "register_offset"
+    assert res["arguments"][0]["offset"] == 0x0CB0
+    assert res["capacity"]["bytes"] == 3368 - 0x0CB0

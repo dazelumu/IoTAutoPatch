@@ -12,7 +12,8 @@ from typing import Protocol
 from urllib.parse import quote
 from xml.etree import ElementTree
 
-from ..config import RepairError
+from ..errors import RepairError
+from .capabilities import validate_any_capability_declaration
 
 
 PROTOCOL_CAPABILITY_SCHEMA = "protocol-capability-v1"
@@ -47,13 +48,21 @@ class ProtocolDriver(Protocol):
 
     name: str
 
-    def capability_report(self) -> dict: ...
+    def capability_report(self) -> dict:
+        """Describe the request schema and limits accepted by this driver."""
+        ...
 
-    def validate_request(self, request: dict) -> None: ...
+    def validate_request(self, request: dict) -> None:
+        """Raise RepairError if a request contains unsupported fields or values."""
+        ...
 
-    def encode_request(self, request: dict) -> bytes: ...
+    def encode_request(self, request: dict) -> bytes:
+        """Validate the request and return its HTTP wire representation as bytes."""
+        ...
 
-    def parse_response(self, raw: bytes, method: str = "GET") -> object: ...
+    def parse_response(self, raw: bytes, method: str = "GET") -> object:
+        """Parse the received HTTP bytes according to the request method."""
+        ...
 
 
 class HttpAsciiGetHeadPort80Driver:
@@ -62,6 +71,7 @@ class HttpAsciiGetHeadPort80Driver:
     name = HTTP_ASCII_GET_HEAD_PORT80
 
     def capability_report(self) -> dict:
+        """Describe the request schema and limits accepted by this driver."""
         return {
             "schema": PROTOCOL_CAPABILITY_SCHEMA,
             "protocol": "http",
@@ -73,6 +83,7 @@ class HttpAsciiGetHeadPort80Driver:
         }
 
     def validate_request(self, request: dict) -> None:
+        """Raise RepairError if a request contains unsupported fields or values."""
         if not isinstance(request, dict) or set(request) - {"method", "path", "host", "port"}:
             raise RepairError("preparation_failed", "Invalid request fields")
         method, path = request.get("method", "GET"), request.get("path", "/")
@@ -96,6 +107,7 @@ class HttpAsciiGetHeadPort80Driver:
             raise RepairError("preparation_failed", "Path must be ASCII without whitespace/control bytes")
 
     def encode_request(self, request: dict) -> bytes:
+        """Validate the request and return its HTTP wire representation as bytes."""
         self.validate_request(request)
         method = request.get("method", "GET")
         path = request.get("path", "/")
@@ -108,6 +120,7 @@ class HttpAsciiGetHeadPort80Driver:
 
     def parse_response(self, raw: bytes, method: str = "GET"):
         # Reuse the acceptance parser; this driver adds no response semantics.
+        """Parse the received HTTP bytes according to the request method."""
         from .http import parse_response
         return parse_response(raw, method)
 
@@ -126,6 +139,7 @@ class HttpAsciiAuthFormMultiStepPort80Driver:
     name = HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80
 
     def capability_report(self) -> dict:
+        """Describe the request schema and limits accepted by this driver."""
         return {
             "schema": PROTOCOL_CAPABILITY_SCHEMA,
             "protocol": "http",
@@ -222,6 +236,7 @@ class HttpAsciiAuthFormMultiStepPort80Driver:
         return method, path, host, port
 
     def validate_request(self, request: dict) -> None:
+        """Raise RepairError if a request contains unsupported fields or values."""
         method, _, _, _ = self._validate_common(request)
         if request.get("content_type", FORM_CONTENT_TYPE) != FORM_CONTENT_TYPE:
             raise RepairError(
@@ -268,6 +283,7 @@ class HttpAsciiAuthFormMultiStepPort80Driver:
         return "&".join(f"{name}={value}" for name, value in pairs).encode("ascii")
 
     def encode_request(self, request: dict) -> bytes:
+        """Validate the request and return its HTTP wire representation as bytes."""
         self.validate_request(request)
         method = request.get("method", "GET")
         path = request.get("path", "/")
@@ -300,6 +316,7 @@ class HttpAsciiAuthFormMultiStepPort80Driver:
         return ("\r\n".join(lines) + "\r\n").encode("ascii") + body
 
     def parse_response(self, raw: bytes, method: str = "GET"):
+        """Parse the received HTTP bytes according to the request method."""
         from .http import parse_response
         return parse_response(raw, method)
 
@@ -319,6 +336,7 @@ class HttpAsciiHnapSoapActionPort80Driver:
     name = HTTP_ASCII_HNAP_SOAPACTION_PORT80
 
     def capability_report(self) -> dict:
+        """Describe the request schema and limits accepted by this driver."""
         return {
             "schema": PROTOCOL_CAPABILITY_SCHEMA,
             "protocol": "http",
@@ -427,6 +445,7 @@ class HttpAsciiHnapSoapActionPort80Driver:
         return encoded
 
     def validate_request(self, request: dict) -> None:
+        """Raise RepairError if a request contains unsupported fields or values."""
         if not isinstance(request, dict) or set(request) - {
                 "method", "path", "host", "port", "soap_action",
                 "soap_action_quoted", "xml_body"}:
@@ -453,6 +472,7 @@ class HttpAsciiHnapSoapActionPort80Driver:
         self._xml_body(request.get("xml_body"))
 
     def encode_request(self, request: dict) -> bytes:
+        """Validate the request and return its HTTP wire representation as bytes."""
         self.validate_request(request)
         action = self._soap_action(request["soap_action"])
         if self._quoted(request):
@@ -468,6 +488,7 @@ class HttpAsciiHnapSoapActionPort80Driver:
         ).encode("ascii") + body
 
     def parse_response(self, raw: bytes, method: str = "POST"):
+        """Parse the received HTTP bytes according to the request method."""
         from .http import parse_response
         return parse_response(raw, method)
 
@@ -491,6 +512,7 @@ class HttpAsciiHnapSessionPort80Driver(HttpAsciiHnapSoapActionPort80Driver):
     name = HTTP_ASCII_HNAP_SESSION_PORT80
 
     def capability_report(self) -> dict:
+        """Describe the request schema and limits accepted by this driver."""
         return {
             "schema": PROTOCOL_CAPABILITY_SCHEMA,
             "protocol": "http",
@@ -512,6 +534,7 @@ class HttpAsciiHnapSessionPort80Driver(HttpAsciiHnapSoapActionPort80Driver):
         }
 
     def validate_request(self, request: dict) -> None:
+        """Raise RepairError if a request contains unsupported fields or values."""
         if not isinstance(request, dict) or set(request) - {
                 "method", "path", "host", "port", "soap_action",
                 "soap_action_quoted", "xml_body", "cookies", "hnap_auth"}:
@@ -551,6 +574,7 @@ class HttpAsciiHnapSessionPort80Driver(HttpAsciiHnapSoapActionPort80Driver):
             raise RepairError("preparation_failed", "Invalid HNAP_AUTH value")
 
     def encode_request(self, request: dict) -> bytes:
+        """Validate the request and return its HTTP wire representation as bytes."""
         self.validate_request(request)
         action = self._soap_action(request["soap_action"])
         if self._quoted(request):
@@ -593,6 +617,7 @@ class HttpAsciiSoapMultiPortDriver:
     name = HTTP_ASCII_SOAP_MULTI_PORT
 
     def capability_report(self) -> dict:
+        """Describe the request schema and limits accepted by this driver."""
         return {
             "schema": PROTOCOL_CAPABILITY_SCHEMA,
             "protocol": "http",
@@ -671,6 +696,7 @@ class HttpAsciiSoapMultiPortDriver:
         return encoded
 
     def validate_request(self, request: dict) -> None:
+        """Raise RepairError if a request contains unsupported fields or values."""
         if not isinstance(request, dict) or set(request) - {
                 "method", "path", "host", "port", "soap_action",
                 "soap_action_quoted", "xml_body"}:
@@ -697,6 +723,7 @@ class HttpAsciiSoapMultiPortDriver:
         self._xml_body(request.get("xml_body"))
 
     def encode_request(self, request: dict) -> bytes:
+        """Validate the request and return its HTTP wire representation as bytes."""
         self.validate_request(request)
         action = self._soap_action(request["soap_action"])
         if self._quoted(request):
@@ -712,6 +739,7 @@ class HttpAsciiSoapMultiPortDriver:
         ).encode("ascii") + body
 
     def parse_response(self, raw: bytes, method: str = "POST"):
+        """Parse the received HTTP bytes according to the request method."""
         from .http import parse_response
         return parse_response(raw, method)
 
@@ -732,10 +760,12 @@ PROTOCOL_DRIVERS: MappingProxyType[str, ProtocolDriver] = MappingProxyType({
 
 
 def protocol_names() -> tuple[str, ...]:
+    """List the registered driver identifiers in declaration order."""
     return tuple(PROTOCOL_DRIVERS)
 
 
 def protocol_driver(protocol: str) -> ProtocolDriver:
+    """Look up a driver by identifier or raise RepairError for an unknown value."""
     try:
         return PROTOCOL_DRIVERS[protocol]
     except (KeyError, TypeError) as exc:
@@ -747,10 +777,12 @@ def protocol_driver(protocol: str) -> ProtocolDriver:
 
 
 def capability_report(protocol: str) -> dict:
+    """Return the named driver’s published request contract."""
     return protocol_driver(protocol).capability_report()
 
 
 def supports_protocol(protocol: str) -> bool:
+    """Return whether the value names a registered driver."""
     try:
         return protocol in PROTOCOL_DRIVERS
     except TypeError:
@@ -758,15 +790,12 @@ def supports_protocol(protocol: str) -> bool:
 
 
 def validate_capability_report(report: dict) -> dict:
-    if not isinstance(report, dict):
-        raise RepairError("preparation_failed",
-                          f"Expected {PROTOCOL_CAPABILITY_SCHEMA}")
-    if report.get("schema") != PROTOCOL_CAPABILITY_SCHEMA:
-        raise RepairError("preparation_failed",
-                          f"Expected {PROTOCOL_CAPABILITY_SCHEMA}")
-    for driver in PROTOCOL_DRIVERS.values():
-        if report == driver.capability_report():
-            return report
-    raise RepairError(
-        "preparation_failed",
-        f"Protocol capability mismatch: {report.get('protocol')!r}")
+    """Return the report if its full contract matches a registered driver."""
+    name = report.get("protocol") if isinstance(report, dict) else None
+    return validate_any_capability_declaration(
+        report,
+        (driver.capability_report() for driver in PROTOCOL_DRIVERS.values()),
+        schema=PROTOCOL_CAPABILITY_SCHEMA,
+        kind="Protocol",
+        name=name,
+    )

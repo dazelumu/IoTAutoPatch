@@ -6,7 +6,6 @@ a verified runtime, architecture and protocol.
 """
 from __future__ import annotations
 
-import hashlib
 import os
 import re
 import stat
@@ -17,6 +16,7 @@ from xml.etree import ElementTree
 from ...arch.names import (MIPS32BE_E_FLAGS_ABI_MASK,
                            MIPS32BE_E_FLAGS_ABI_O32,
                            MIPS32BE_E_FLAGS_MICROMIPS)
+from ...storage import sha as _sha256
 BOOT_PLAN_SCHEMA = "candidate-boot-plan-v1"
 MAX_HINTS = 16
 MAX_INIT_FILES = 256
@@ -29,6 +29,7 @@ _HTTPD_USAGE = re.compile(r"%s\s*\[Port\]\s*\[AuthType\]", re.IGNORECASE)
 
 @dataclass(frozen=True)
 class TargetRule:
+    """Describe the selection criteria for a target in a boot plan."""
     path: str
     service: str
     protocol: str
@@ -172,14 +173,6 @@ def _elf_identity(path: Path) -> dict:
     if machine_code == 8 and candidate is not None:
         result["e_flags"] = e_flags
     return result
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def _init_evidence(rootfs: Path) -> tuple[list[dict], dict[str, list[str]]]:

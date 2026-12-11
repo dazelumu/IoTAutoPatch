@@ -359,10 +359,12 @@ def _validate_fatal_step_plan(plan: dict, protocol: str) -> dict:
 
 
 def load_plan(path: Path) -> dict:
+    """Read the plan from disk and apply the configured validation rules."""
     return validate_plan(json.loads(Path(path).read_text(encoding="utf-8")))
 
 
 def transport_note() -> str:
+    """Return the transport guidance associated with the selected protocol."""
     return ("HTTP/1.1 requests are delivered verbatim through the session's "
             "private Unix-socket tunnel to the rehosted service (default HTTP "
             "port). Registered protocols are ASCII GET/HEAD, bounded ASCII "

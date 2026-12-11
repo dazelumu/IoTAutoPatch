@@ -20,7 +20,8 @@ from typing import Any
 from ..arch.mips32 import ElfAnalysis
 from ..config import RepairError
 from ..storage import sha
-from .evidence import EvidenceLedger, register_model_code_site
+from .evidence import (EvidenceLedger, register_model_code_site,
+                       FATAL_COPY_CALLEE_NAMES)
 from .diagnostics_intake import (BACKENDS, BINDING_STATUSES,
                                  DIAGNOSTIC_KINDS, is_sha256,
                                  copy_report_snapshot, load_report)
@@ -163,6 +164,41 @@ def _hex_address(value: int) -> str:
     return f"0x{value:08x}"
 
 
+def _normalize_query_keys(query: dict) -> dict:
+    """Normalize common model aliases (filter, *_hex, echoed hints) into query keys."""
+    item = dict(query)
+    fields = item.pop("fields", None)
+    if isinstance(fields, dict):
+        for key, value in fields.items():
+            if key == "site|function" and isinstance(value, int):
+                item.setdefault("site", value)
+            else:
+                item.setdefault(key, value)
+    if isinstance(item.get("site|function"), int):
+        item.setdefault("site", item.pop("site|function"))
+    if "filter" in item:
+        filter_val = item.pop("filter")
+        if isinstance(filter_val, str):
+            item.setdefault("contains", filter_val)
+    item.pop("suggested", None)
+    for hex_key, base_key in (
+        ("address_hex", "address"),
+        ("site_hex", "site"),
+        ("function_hex", "function"),
+    ):
+        if hex_key in item:
+            hex_val = item.pop(hex_key)
+            if base_key not in item:
+                item[base_key] = hex_val
+    for addr_key in ("address", "site", "function", "call"):
+        addr_val = item.get(addr_key)
+        if isinstance(addr_val, str) and re.fullmatch(
+                r"(?:0x[0-9a-fA-F]+|[0-9]+)", addr_val):
+            item[addr_key] = int(
+                addr_val, 16 if addr_val.startswith("0x") else 10)
+    return item
+
+
 def parse_model_queries(data) -> list[dict] | None:
     """Tolerant parser for model query replies.
 
@@ -207,28 +243,11 @@ def parse_model_queries(data) -> list[dict] | None:
                 "register_patch_site decision must contain one address")
     if not raw:
         return None
-    clean = []
-    for query in raw:
-        item = dict(query)
-        fields = item.pop("fields", None)
-        if isinstance(fields, dict):
-            for key, value in fields.items():
-                if key == "site|function" and isinstance(value, int):
-                    item.setdefault("site", value)
-                else:
-                    item.setdefault(key, value)
-        if isinstance(item.get("site|function"), int):
-            item.setdefault("site", item.pop("site|function"))
-        address = item.get("address")
-        if isinstance(address, str) and re.fullmatch(
-                r"(?:0x[0-9a-fA-F]+|[0-9]+)", address):
-            item["address"] = int(
-                address, 16 if address.startswith("0x") else 10)
-        clean.append(item)
-    return clean
+    return [_normalize_query_keys(query) for query in raw]
 
 
 class EvidenceSession:
+    """Maintain the evidence ledger, query history and budgets for one investigation."""
     def __init__(self, ledger: EvidenceLedger, analysis: ElfAnalysis, *,
                  budget: int = BUDGET_BYTES, trace_path: Path | None = None,
                  phase: str = "localize", session_id: str | None = None,
@@ -385,6 +404,9 @@ class EvidenceSession:
 
     # -- query handling ----------------------------------------------------
     def handle(self, query: dict) -> dict:
+        """Process one evidence query and record its outcome in the session history."""
+        if isinstance(query, dict):
+            query = _normalize_query_keys(query)
         op = query.get("op") if isinstance(query, dict) else None
         candidate_query = isinstance(op, str) and op.startswith("candidate_")
         target_kind = "candidate" if candidate_query else "baseline"
@@ -456,6 +478,7 @@ class EvidenceSession:
         handlers = {
             "ascii_search": self._ascii_search,
             "data_references": self._data_references,
+            "data_table_context": self._data_table_context,
             "containing_function": self._containing_function,
             "function_calls": self._function_calls,
             "call_arguments": self._call_arguments,
@@ -1019,7 +1042,13 @@ class EvidenceSession:
         try:
             answer = self.analysis.request_source_dataflow(field)
         except ValueError as exc:
-            raise RepairError("model_output_invalid", str(exc)) from exc
+            # A malformed field name is the *caller's* fault (a controller
+            # seed or a model query); classify by who issued it so a seed
+            # bug is never reported as the model producing invalid output.
+            status = ("localization_failed"
+                      if getattr(self, "_log_origin", "model") == "controller"
+                      else "model_output_invalid")
+            raise RepairError(status, str(exc)) from exc
         answer = {"op": "request_source_dataflow", **answer}
         self._log(query, answer)
         return answer
@@ -1266,6 +1295,7 @@ class EvidenceSession:
 
     # -- prompt surface ----------------------------------------------------
     def describe(self) -> dict:
+        """Return the enabled operations and limits for this session."""
         return {"vocabulary": self.describe_static(
             include_candidate=self.candidate_analysis is not None,
             include_diagnostics=self.diagnostics is not None),
@@ -1328,7 +1358,11 @@ class EvidenceSession:
              "meaning": "file-backed bytes at a model-provided or cited address"},
             {"op": "register_patch_site", "fields": ["address"],
              "meaning": ("verify and cite a model-selected call site; use the "
-                         "entry vaddr for indirect calls or direct JAL")}]
+                         "entry vaddr for indirect calls or direct JAL. "
+                         "An input-lookup call that returns a request-owned "
+                         "value is a valid patch site: the repair wraps the "
+                         "original call and bounds the returned value, so "
+                         "it is not limited to copy sinks")}]
         if include_diagnostics:
             vocabulary.extend([
                 {"op": "diagnostic_list",
@@ -1355,6 +1389,7 @@ class EvidenceSession:
 
     @staticmethod
     def compact_query(query: dict) -> dict:
+        """Return the subset of query fields retained in the audit history."""
         allowed = ("op", "address", "site", "function", "around",
                    "offset", "size", "limit", "contains", "text", "evidence",
                    "id", "backend", "kind", "binding", "call",
@@ -1399,7 +1434,7 @@ class EvidenceSession:
                   "data_references", "data_table_context", "function_calls"}:
             compact = {key: answer[key] for key in
                        ("op", "contains", "text", "address", "offset", "total",
-                        "returned", "next_offset", "truncated")
+                        "returned", "next_offset", "truncated", "function")
                        if key in answer}
             result_key = {"symbols": "symbols", "ascii_search": "matches",
                       "indirect_calls": "calls",
@@ -1415,6 +1450,16 @@ class EvidenceSession:
                 def call_priority(item: dict) -> int:
                     if not isinstance(item, dict):
                         return 2
+                    # A fatal copy is the primary crash-route fact.  The
+                    # controller rebuilds its crash route from this compacted
+                    # ledger answer, so dropping a redirectable sprintf here
+                    # (DIR-1960: 18-call function, page kept only the 5 direct
+                    # JALs and 3 memsets) hides the real overflow from the
+                    # controller even though the model saw and registered it.
+                    if (item.get("redirectable") is True
+                            and str(item.get("callee") or "").lower()
+                            in FATAL_COPY_CALLEE_NAMES):
+                        return -1
                     if item.get("kind") == "direct_jal":
                         return 0 if item.get("redirectable") is True else 1
                     # Protocol/input helper names are firmware-specific;

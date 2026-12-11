@@ -157,9 +157,9 @@ def test_marker_plan_reproduces_and_cleans_side_effect(tmp_path):
 
 
 def test_marker_scenario_uses_configured_request_timeout(tmp_path, monkeypatch):
-    import repair_tool.firmware.tests as firmware_tests
+    import repair_tool.firmware.rehost as firmware_rehost
 
-    monkeypatch.setattr(firmware_tests, "_observe_exits",
+    monkeypatch.setattr(firmware_rehost, "observe_exits",
                         lambda *args, **kwargs: [])
     control = MarkerControl(tmp_path / "session")
     reproduction = reproduce_and_report(
@@ -429,7 +429,7 @@ def test_multi_step_execution_delivers_auth_and_user_agent():
 
 
 def test_fatal_step_plan_reproduces_stateful_crash(tmp_path, monkeypatch):
-    import repair_tool.firmware.tests as firmware_tests
+    import repair_tool.firmware.rehost as firmware_rehost
 
     control = StatefulCrashControl(tmp_path / "session")
 
@@ -440,7 +440,7 @@ def test_fatal_step_plan_reproduces_stateful_crash(tmp_path, monkeypatch):
         session.dead = bool(records)
         return records
 
-    monkeypatch.setattr(firmware_tests, "_observe_exits", observe_exits)
+    monkeypatch.setattr(firmware_rehost, "observe_exits", observe_exits)
     reproduction = reproduce_and_report(
         control, fatal_step_plan(), tmp_path / "reproduce", exit_timeout=0)
 
@@ -455,7 +455,7 @@ def test_fatal_step_plan_reproduces_stateful_crash(tmp_path, monkeypatch):
 
 def test_probe_candidate_can_confirm_expected_fatal_exit(
         tmp_path, monkeypatch):
-    import repair_tool.firmware.tests as firmware_tests
+    import repair_tool.firmware.rehost as firmware_rehost
 
     control = StatefulCrashControl(tmp_path / "allowed")
     def observe_exits(session, before, timeout, **kwargs):
@@ -465,7 +465,7 @@ def test_probe_candidate_can_confirm_expected_fatal_exit(
         session.dead = bool(records)
         return records
 
-    monkeypatch.setattr(firmware_tests, "_observe_exits", observe_exits)
+    monkeypatch.setattr(firmware_rehost, "observe_exits", observe_exits)
     plan = fatal_step_plan()
     execution = execute_steps(
         control, plan["requests"], protocol=HTTP_PROTOCOL,
@@ -478,7 +478,7 @@ def test_probe_candidate_can_confirm_expected_fatal_exit(
 
 def test_normal_candidate_replay_rejects_fatal_exit(
         tmp_path, monkeypatch):
-    import repair_tool.firmware.tests as firmware_tests
+    import repair_tool.firmware.rehost as firmware_rehost
 
     control = StatefulCrashControl(tmp_path / "rejected")
     def observe_exits(session, before, timeout, **kwargs):
@@ -488,7 +488,7 @@ def test_normal_candidate_replay_rejects_fatal_exit(
         session.dead = bool(records)
         return records
 
-    monkeypatch.setattr(firmware_tests, "_observe_exits", observe_exits)
+    monkeypatch.setattr(firmware_rehost, "observe_exits", observe_exits)
     plan = fatal_step_plan()
     execution = execute_steps(
         control, plan["requests"], protocol=HTTP_PROTOCOL,
@@ -517,7 +517,7 @@ def test_fatal_step_candidate_replay_and_test_survive(tmp_path):
 
 
 def test_fatal_step_generated_test_uses_complete_scenario(tmp_path, monkeypatch):
-    import repair_tool.firmware.tests as firmware_tests
+    import repair_tool.firmware.rehost as firmware_rehost
 
     control = StatefulCrashControl(tmp_path / "session")
 
@@ -528,7 +528,7 @@ def test_fatal_step_generated_test_uses_complete_scenario(tmp_path, monkeypatch)
         session.dead = bool(records)
         return records
 
-    monkeypatch.setattr(firmware_tests, "_observe_exits", observe_exits)
+    monkeypatch.setattr(firmware_rehost, "observe_exits", observe_exits)
     plan = fatal_step_plan()
     reproduction = reproduce_and_report(
         control, plan, tmp_path / "reproduce", exit_timeout=0)
@@ -546,3 +546,32 @@ def test_fatal_step_generated_test_uses_complete_scenario(tmp_path, monkeypatch)
         StatefulCrashControl(tmp_path / "baseline"), test,
         phase="baseline", exit_timeout=0)
     assert baseline["passed"] is True
+
+
+def test_execute_steps_polls_async_marker_creation(tmp_path, monkeypatch):
+    import repair_tool.firmware.http_multi_step as multi_step_mod
+
+    control = StatefulCrashControl(tmp_path / "session")
+    (control.rootfs / "var/htdocs/upnp/LAN-1").mkdir(parents=True)
+    control.deliver = lambda request, timeout=6.0, protocol=None: control._response(b"ok")
+    observations = {"calls": 0}
+
+    def fake_observe_marker(session, marker):
+        observations["calls"] += 1
+        if observations["calls"] >= 4:
+            return {"exists": True, "empty": True, "regular_file": True, "size": 0, "guest_path": marker}
+        return {"exists": False, "guest_path": marker}
+
+    monkeypatch.setattr(multi_step_mod, "observe_marker", fake_observe_marker)
+    monkeypatch.setattr(multi_step_mod.time, "sleep", lambda _s: None)
+    result = execute_steps(
+        control,
+        [{"id": "trig", "method": "GET", "path": "/go", "expect": "marker_created"}],
+        protocol=HTTP_PROTOCOL,
+        phase="baseline",
+        marker="/var/htdocs/upnp/LAN-1/Q",
+        exit_timeout=1.0,
+    )
+    assert observations["calls"] == 4
+    assert result["results"][0]["status"] == "ok"
+    assert result["results"][0]["marker_after"]["exists"] is True

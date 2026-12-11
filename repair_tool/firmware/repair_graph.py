@@ -48,6 +48,7 @@ def _valid_record(record: Any) -> bool:
 
 @dataclass
 class GraphNode:
+    """A typed, identified graph entity with its supporting evidence."""
     kind: str
     identity: str
     label: str
@@ -55,6 +56,7 @@ class GraphNode:
     properties: dict[str, Any] = field(default_factory=dict)
 
     def payload(self) -> dict[str, Any]:
+        """Return the serializable node including its qualified identifier."""
         return {
             "id": f"{self.kind}:{self.identity}",
             "kind": self.kind,
@@ -67,6 +69,7 @@ class GraphNode:
 
 @dataclass
 class GraphEdge:
+    """A directed relationship with evidence and an assessment state."""
     source: str
     target: str
     relation: str
@@ -75,6 +78,7 @@ class GraphEdge:
     properties: dict[str, Any] = field(default_factory=dict)
 
     def payload(self) -> dict[str, Any]:
+        """Return the relationship endpoints, state and provenance."""
         return {
             "source": self.source,
             "target": self.target,
@@ -86,6 +90,7 @@ class GraphEdge:
 
 
 class RepairGraphBuilder:
+    """Collect graph entities and deduplicate their evidence while processing a ledger."""
     def __init__(self, *, max_nodes: int = MAX_NODES,
                  max_edges: int = MAX_EDGES) -> None:
         self.max_nodes = max_nodes
@@ -97,6 +102,7 @@ class RepairGraphBuilder:
 
     def node(self, kind: str, identity: str, label: str | None = None,
              evidence: str | None = None, **properties: Any) -> str:
+        """Add or update an entity and return its qualified identifier."""
         node_id = f"{kind}:{identity}"
         node = self.nodes.setdefault(
             node_id,
@@ -117,6 +123,7 @@ class RepairGraphBuilder:
 
     def edge(self, source: str, target: str, relation: str, state: str,
              evidence: str | None = None, **properties: Any) -> str | None:
+        """Register a relationship when its endpoints are available and return its identifier."""
         if source not in self.nodes or target not in self.nodes:
             return None
         key = (source, target, relation)
@@ -320,6 +327,7 @@ def build_repair_graph(
     ledger: Iterable[Any], *, source_field: str = "HTTP_SOAPACTION",
     crash_pc: int | None = None,
 ) -> dict[str, Any]:
+    """Summarize ledger observations as a graph with counts and warnings."""
     records = [item for item in ledger if _valid_record(item)]
     if not records:
         raise _fail("No valid graph query records were supplied")
@@ -383,6 +391,7 @@ def build_repair_graph(
 
 
 def json_canonical(value: Any) -> bytes:
+    """Encode JSON with sorted keys and compact separators for stable hashing."""
     import json
     return json.dumps(
         value, ensure_ascii=False, sort_keys=True, separators=(",", ":")

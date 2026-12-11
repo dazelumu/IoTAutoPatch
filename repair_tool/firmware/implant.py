@@ -20,6 +20,7 @@ import hashlib
 import time
 from pathlib import Path
 
+from ..arch.compiler import CLANG, compile_c_object
 from ..arch.mips32 import (CALL_SEQUENCE_SPAN, OPCODE_J, OPCODE_JAL,
                            build_patch_trampoline,
                            REG_GP, REG_T9,
@@ -30,7 +31,6 @@ from ..arch.registry import architecture_backend
 from ..config import RepairError
 from ..storage import sha
 
-CLANG = "clang"
 # -O0 keeps every branch PC-relative (b/beq/bne): clang uses absolute `j`
 # (R_MIPS_26 against .text) for long-range jumps at -O1+, which cannot be
 # transplanted to an arbitrary implant address. -G0 keeps $gp at bay for
@@ -55,36 +55,16 @@ def compile_repair_object(source: str, workdir: Path,
                           architecture: str = "mips32be",
                           position_independent: bool = False) -> Path:
     """Cross-compile repair C for a registered MIPS32 backend."""
-    workdir.mkdir(parents=True, exist_ok=True)
-    source_path = workdir / "repair.c"
-    source_path.write_text(source, encoding="utf-8")
-    object_path = workdir / "repair.o"
     backend = architecture_backend(architecture)
-    compile_flags = flags or [
-        f"--target={backend.compiler_target}", *backend.compiler_flags,
-        "-O0", "-fomit-frame-pointer", *(["-fPIC"] if position_independent else ["-fno-pic"]),
-        "-fno-builtin", "-ffreestanding", "-c"]
-    argv = [CLANG, *compile_flags, str(source_path),
-            "-o", str(object_path)]
-    compile_timeout = 60.0
-    if deadline is not None:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise RepairError("infrastructure_failed",
-                              "firmware.total_timeout_seconds exceeded")
-        compile_timeout = min(compile_timeout, remaining)
-    try:
-        result = subprocess.run(argv, capture_output=True, text=True,
-                                timeout=compile_timeout)
-    except FileNotFoundError as exc:
-        raise RepairError("infrastructure_failed",
-                          "clang not available for cross compilation") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise RepairError("infrastructure_failed", "clang timed out") from exc
-    if result.returncode != 0:
-        raise RepairError("repair_invalid",
-                          f"Repair source failed to compile: {result.stderr[:400]}")
-    return object_path
+    return compile_c_object(
+        source, workdir,
+        compiler_target=backend.compiler_target,
+        compiler_flags=backend.compiler_flags,
+        deadline=deadline,
+        flags=flags,
+        position_independent=position_independent,
+        clang=CLANG,
+    )
 
 
 def validate_repair_object(object_path: Path, *, mode: str = "leaf",
@@ -289,14 +269,26 @@ def _wrapper_source(source: str, replayed_gap_hex: str = "",
                     position_independent: bool = False,
                     redirect_vaddr: int | None = None,
                     return_vaddr: int | None = None) -> str:
-    # The delay slot remains inline after JAL/JALR and has already executed
-    # when the wrapper is entered.  Only gap words displaced by the redirect
-    # are replayed here.
-    # Split-JALR windows preserve the final delay slot inline at the call
-    # site. Canonical eight-byte windows displace it, so PIC wrappers must
-    # replay it before returning to the original callee.
-    replay_hex = replayed_gap_hex + (
-        replayed_delay_hex if sequence == "canonical_16_byte" else "")
+    return_skip = 0
+    if position_independent and original_target is None:
+        if redirect_vaddr is None or return_vaddr is None:
+            raise RepairError(
+                "repair_invalid",
+                "Position-independent wrapper lacks return geometry")
+        return_skip = int(return_vaddr) - (int(redirect_vaddr) + 4)
+        if return_skip not in (0, 8, 12):
+            raise RepairError(
+                "repair_invalid",
+                "Position-independent wrapper return geometry is unsupported")
+    # Split-JALR windows preserve the final delay slot inline when return_skip == 0.
+    # Whenever PIC bal skips past the original jalr delay slot (canonical 8-byte
+    # windows or 12-byte split windows), replay it before saving registers so
+    # $a0..$a3 match the original call site ABI.
+    replay_delay = (
+        sequence == "canonical_16_byte"
+        or (position_independent and original_target is None and return_skip > 0)
+    )
+    replay_hex = replayed_gap_hex + (replayed_delay_hex if replay_delay else "")
     replay_words = [
         int.from_bytes(
             bytes.fromhex(replay_hex[index:index + 8]),
@@ -348,17 +340,6 @@ def _wrapper_source(source: str, replayed_gap_hex: str = "",
         '        "jr $t9\\n\\t"\n'
         '        "nop\\n\\t"\n'
     )
-    return_skip = 0
-    if position_independent:
-        if redirect_vaddr is None or return_vaddr is None:
-            raise RepairError(
-                "repair_invalid",
-                "Position-independent wrapper lacks return geometry")
-        return_skip = int(return_vaddr) - (int(redirect_vaddr) + 4)
-        if return_skip not in (0, 8, 12):
-            raise RepairError(
-                "repair_invalid",
-                "Position-independent wrapper return geometry is unsupported")
     internal_call_asm = (
         '        "bal repair_entry\\n\\t"\n        "nop\\n\\t"\n'
         if position_independent else
@@ -643,7 +624,6 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                 codes.append(code)
                 jump_tables.append([])
                 branch_tables.append([])
-                branch_tables.append([])
                 external_target_tables.append({})
                 entry_offsets.append(0)
                 original_site = analysis.indirect_call_at(edit["site"])
@@ -678,12 +658,13 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                         "repair_invalid",
                         "Structured patch effects must not contain C source")
                 site = original_span
-                if site.get("sequence") not in {
-                        "direct_jal", "split_t9_jalr"}:
+                if (site.get("position_independent")
+                        or site.get("sequence") not in {
+                            "direct_jal", "split_t9_jalr", "canonical_16_byte"}):
                     raise RepairError(
                         "repair_invalid",
-                        "structured patch effects require a direct JAL or "
-                        "safe split JALR site")
+                        "structured patch effects require a non-PIC direct JAL, "
+                        "safe split JALR, or canonical site")
                 # A placeholder length is sufficient for placement; the final
                 # gate is re-emitted below at its actual address and proof.
                 operation = {
@@ -848,10 +829,13 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                     "return_normalization": "return_normalization_gate",
                     "diagnostic_return_capacity": "return_capacity_gate",
                 }[effect["kind"]]
-                gate = build_patch_trampoline(
-                    site, operation, 0x1000,
-                    entry_offset=entry_offset, intent=effect,
-                    byte_order=backend.byte_order)
+                try:
+                    gate = build_patch_trampoline(
+                        site, operation, 0x1000,
+                        entry_offset=entry_offset, intent=effect,
+                        byte_order=backend.byte_order)
+                except ValueError as exc:
+                    raise RepairError("repair_invalid", str(exc)) from exc
                 expected_size = entry_offset + len(gate["code_hex"]) // 2
                 if expected_size != len(code):
                     raise RepairError(
@@ -943,10 +927,13 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                     "return_normalization": "return_normalization_gate",
                     "diagnostic_return_capacity": "return_capacity_gate",
                 }[effect["kind"]]
-                gate = build_patch_trampoline(
-                    site, operation, int(place["vaddr"]),
-                    entry_offset=entry_offset, intent=effect,
-                    byte_order=backend.byte_order)
+                try:
+                    gate = build_patch_trampoline(
+                        site, operation, int(place["vaddr"]),
+                        entry_offset=entry_offset, intent=effect,
+                        byte_order=backend.byte_order)
+                except ValueError as exc:
+                    raise RepairError("repair_invalid", str(exc)) from exc
                 gate_code = bytes.fromhex(gate["code_hex"])
                 if len(gate_code) != len(code) - entry_offset:
                     raise RepairError(
@@ -1193,6 +1180,11 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                 position_independent=(
                     analysis.elf.header["e_type"] == "ET_DYN"))
             site_off = analysis.vaddr_to_offset(region["vaddr"])
+            if len(redirect) != region["span"]:
+                raise RepairError(
+                    "repair_invalid",
+                    f"Redirect size {len(redirect)} does not match "
+                    f"window span {region['span']}")
             data[site_off:site_off + region["span"]] = redirect
         candidate = out_dir / "candidate"
         candidate.write_bytes(bytes(data))

@@ -7,13 +7,15 @@ diagnostic-only.
 """
 from __future__ import annotations
 
-import copy
-import json
+import logging
 import time
+import traceback
 from pathlib import Path
 
-from ..config import RepairError, TRIAGE_BACKENDS
-from ..storage import sha
+from ..config import RepairError, TRIAGE_BACKENDS, public_config
+from ..credentials import model_secret, redact
+from ..paths import contains_or_equals
+from ..storage import save_json, sha
 from .diagnostics_intake import (FIRMAE_REPORT_SCHEMA, GREENHOUSE_REPORT_SCHEMA,
                                  FIRMWELL_REPORT_SCHEMA,
                                  copy_report_snapshot, load_report)
@@ -37,10 +39,6 @@ def _output_root(cfg: dict, config_path: Path) -> Path:
     return (path if path.is_absolute() else config_path.parent / path).resolve()
 
 
-def _contains_or_equals(left: Path, right: Path) -> bool:
-    return left == right or left in right.parents or right in left.parents
-
-
 def _validate_output_layout(cfg: dict, output_root: Path) -> None:
     firmware = cfg.get("firmware", {})
     rootfs_value = firmware.get("rootfs") if isinstance(firmware, dict) else None
@@ -49,7 +47,7 @@ def _validate_output_layout(cfg: dict, output_root: Path) -> None:
         rootfs = Path(rootfs_value).resolve()
         protected = [rootfs]
         for path in writable:
-            if any(_contains_or_equals(path, item) for item in protected):
+            if any(contains_or_equals(path, item) for item in protected):
                 raise RepairError(
                     "preparation_failed",
                     "Triage directories must not contain or be inside firmware.rootfs")
@@ -68,12 +66,12 @@ def _validate_output_layout(cfg: dict, output_root: Path) -> None:
         path = Path(value)
         work_root = (path if path.is_absolute()
                      else Path(cfg.get("config_path", ".")).resolve().parent / path).resolve()
-        if any(_contains_or_equals(work_root, item) for item in protected):
+        if any(contains_or_equals(work_root, item) for item in protected):
             raise RepairError(
                 "preparation_failed",
                 "Backend work directories must not contain or be inside firmware.rootfs")
         for previous in writable:
-            if _contains_or_equals(previous, work_root):
+            if contains_or_equals(previous, work_root):
                 raise RepairError(
                     "preparation_failed",
                     "Triage output and backend work directories must not contain each other")
@@ -107,27 +105,8 @@ def _verified_target_sha256(cfg: dict) -> str | None:
 
 
 def _redact_config(cfg: dict) -> dict:
-    redacted = copy.deepcopy(cfg)
-    model = redacted.get("model", {})
-    if isinstance(model, dict):
-        model["api_key"] = "<redacted>" if model.get("api_key") else None
-        if model.get("api_key_env"):
-            model["api_key_env"] = "<redacted-env-name>"
-    diagnostics = redacted.get("firmware", {}).get("diagnostics", {})
-    if isinstance(diagnostics, dict):
-        for item in diagnostics.get("imports", []):
-            if isinstance(item, dict):
-                item["path"] = "<case-relative-or-absolute-path>"
-    triage = redacted.get("triage", {})
-    if isinstance(triage, dict):
-        for backend in TRIAGE_BACKENDS:
-            values = triage.get(backend, {})
-            if isinstance(values, dict):
-                values["executable"] = "<configured-or-null>"
-                values["work_root"] = "<configured-or-null>"
-        if triage.get("output_root") is not None:
-            triage["output_root"] = "<configured-or-null>"
-    return redacted
+    """Return the public configuration view used by diagnostic reports."""
+    return public_config(cfg, mode="placeholder")
 
 
 def _imports(cfg: dict, backend_filter: str | None) -> list[dict]:
@@ -260,11 +239,8 @@ def run_import_triage(cfg: dict, *, backend: str | None = None) -> dict:
         "counts": ledger.document()["counts"],
         "output": str(output),
     }
-    (output / "config-redacted.json").write_text(
-        json.dumps(_redact_config(cfg), ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8")
-    (output / "report.json").write_text(
-        json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    save_json(output / "config-redacted.json", _redact_config(cfg))
+    save_json(output / "report.json", report)
     return report
 
 
@@ -288,9 +264,7 @@ def run_firmae_triage(cfg: dict, firmware: Path | str, *,
     if output.exists():
         raise RepairError("preparation_failed", f"Triage output already exists: {output}")
     output.mkdir(parents=True)
-    (output / "config-redacted.json").write_text(
-        json.dumps(_redact_config(cfg), ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8")
+    save_json(output / "config-redacted.json", _redact_config(cfg))
     return adapter.execute(firmware_path, output=output, run_id=run_id,
                            mode=mode, brand=brand)
 
@@ -327,9 +301,7 @@ def run_greenhouse_triage(cfg: dict, firmware: Path | str, *,
         raise RepairError("preparation_failed",
                           f"Triage output already exists: {output}")
     output.mkdir(parents=True)
-    (output / "config-redacted.json").write_text(
-        json.dumps(_redact_config(cfg), ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8")
+    save_json(output / "config-redacted.json", _redact_config(cfg))
     return adapter.execute(firmware_path, output=output, run_id=run_id,
                            service=service, brand=brand, mode=mode,
                            replay_input=replay_path,
@@ -360,9 +332,7 @@ def run_shrs_triage(cfg: dict, firmware: Path | str, *,
     if output.exists():
         raise RepairError("preparation_failed", f"Triage output already exists: {output}")
     output.mkdir(parents=True)
-    (output / "config-redacted.json").write_text(
-        json.dumps(_redact_config(cfg), ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8")
+    save_json(output / "config-redacted.json", _redact_config(cfg))
     return adapter.execute(firmware_path, output=output, run_id=run_id,
                            brand=brand)
 
@@ -387,9 +357,7 @@ def run_firmwell_triage(cfg: dict, firmware: Path | str, *,
         raise RepairError("preparation_failed",
                           f"Triage output already exists: {output}")
     output.mkdir(parents=True)
-    (output / "config-redacted.json").write_text(
-        json.dumps(_redact_config(cfg), ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8")
+    save_json(output / "config-redacted.json", _redact_config(cfg))
     return adapter.execute(firmware_path, output=output, run_id=run_id,
                            brand=brand, service=service)
 
@@ -464,9 +432,21 @@ def run_rehost_cascade(cfg: dict, firmware: Path | str, *,
                         "create_declarative_profile_then_custom_adapter_if_required"),
         "output": str(output),
     }
-    (output / "report.json").write_text(
-        json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    save_json(output / "report.json", result)
     return result
+
+
+def _exception_detail(cfg: dict, exc: Exception, *, log_expected: bool = False) -> tuple[str, str]:
+    model = cfg.get("model") or {}
+    key = model_secret(cfg) if model.get("api_key") or model.get("api_key_env") else ""
+    message = redact(str(exc), key)
+    if log_expected or not isinstance(exc, RepairError):
+        # Handlers must only receive the redacted chain, including its exception messages.
+        trace = "".join(traceback.format_exception(exc))
+        logging.getLogger(__name__).exception("%s", redact(trace, key).rstrip(), exc_info=None)
+    if isinstance(exc, RepairError):
+        return exc.status, message
+    return "infrastructure_failed", f"{type(exc).__name__}: {message}"
 
 
 def run_auto_rehost_workflow(cfg: dict, firmware: Path | str, *,
@@ -492,46 +472,22 @@ def run_auto_rehost_workflow(cfg: dict, firmware: Path | str, *,
         return _run_auto_rehost_workflow(
             cfg, firmware, brand=brand, service=service,
             output_root=output_root)
-    except RepairError as exc:
-        result = {
-            "schema": "auto-rehost-workflow-v1",
-            "status": exc.status,
-            "error": str(exc),
-            "order": list(REHOST_BACKEND_ORDER),
-            "attempts": [],
-            "selected_backend": None,
-            "generated_case": None,
-            "output": str(output_root),
-            "next_action": "review the backend reports in triage-results",
-        }
-        _write_auto_rehost_report(output_root, result)
-        return result
     except Exception as exc:
+        # This boundary must persist a final report even for an unexpected backend failure.
+        status, message = _exception_detail(cfg, exc, log_expected=True)
         result = {
-            "schema": "auto-rehost-workflow-v1",
-            "status": "infrastructure_failed",
-            "error": f"{type(exc).__name__}: {exc}",
-            "order": list(REHOST_BACKEND_ORDER),
-            "attempts": [],
-            "selected_backend": None,
-            "generated_case": None,
-            "output": str(output_root),
-            "next_action": "review the backend reports in triage-results",
+            "schema": "auto-rehost-workflow-v1", "status": status, "error": message,
+            "exception_type": type(exc).__name__, "order": list(REHOST_BACKEND_ORDER),
+            "attempts": [], "selected_backend": None, "generated_case": None,
+            "output": str(output_root), "next_action": "review the backend reports in triage-results",
         }
-        _write_auto_rehost_report(output_root, result)
+        write_auto_rehost_report(output_root, result)
         return result
-
-
-def _write_auto_rehost_report(output_root: Path, result: dict) -> None:
-    output_root.mkdir(parents=True, exist_ok=True)
-    (output_root / "auto-rehost-workflow.json").write_text(
-        json.dumps(result, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8")
 
 
 def write_auto_rehost_report(output_root: Path | str, result: dict) -> None:
-    """Persist the public final auto-rehost workflow artifact."""
-    _write_auto_rehost_report(Path(output_root), result)
+    """Persist the final workflow report atomically under the chosen output root."""
+    save_json(Path(output_root) / "auto-rehost-workflow.json", result)
 
 
 def _run_auto_rehost_workflow(cfg: dict, firmware: Path | str, *,
@@ -558,14 +514,12 @@ def _run_auto_rehost_workflow(cfg: dict, firmware: Path | str, *,
             else:
                 triage_report = run_firmwell_triage(
                     cfg, firmware, brand=brand, service=service)
-        except Exception as exc:
-            status = (exc.status if isinstance(exc, RepairError)
-                      else "infrastructure_failed")
-            reason = (str(exc) if isinstance(exc, RepairError)
-                      else f"{type(exc).__name__}: {exc}")
+        except (RepairError, OSError, ValueError, KeyError, RuntimeError) as exc:
+            status, reason = _exception_detail(cfg, exc)
             attempts.append({
                 "backend": backend,
                 "triage_status": status,
+                "exception_type": type(exc).__name__,
                 "failure_reason": reason,
             })
             continue
@@ -583,12 +537,10 @@ def _run_auto_rehost_workflow(cfg: dict, firmware: Path | str, *,
         attempt["intake_output"] = str(intake_root)
         try:
             intake = run_intake(cfg, triage_report["output"], intake_root)
-        except Exception as exc:
-            status = (exc.status if isinstance(exc, RepairError)
-                      else "infrastructure_failed")
-            reason = (str(exc) if isinstance(exc, RepairError)
-                      else f"{type(exc).__name__}: {exc}")
+        except (RepairError, OSError, ValueError, KeyError, RuntimeError) as exc:
+            status, reason = _exception_detail(cfg, exc)
             attempt["intake_status"] = status
+            attempt["exception_type"] = type(exc).__name__
             attempt["failure_reason"] = reason
             attempts.append(attempt)
             continue
@@ -621,5 +573,5 @@ def _run_auto_rehost_workflow(cfg: dict, firmware: Path | str, *,
     }
     if selected:
         result["intake"] = selected["intake"]
-    _write_auto_rehost_report(output_root, result)
+    write_auto_rehost_report(output_root, result)
     return result

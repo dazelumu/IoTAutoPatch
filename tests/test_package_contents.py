@@ -42,6 +42,10 @@ def test_package_manifest_includes_curated_documentation() -> None:
     relative = {path.relative_to(root).as_posix() for path in module.collect_files(root)}
     expected = {
         "docs/ARCHITECTURE.md",
+        "docs/MODULES.md",
+        "docs/audit/iteration-debt.md",
+        "docs/audit/package-audit.json",
+        "docs/audit/undocumented-public.txt",
         "docs/SUPPORTED_FIRMWARE.md",
         "cases/README.md",
         "cases/dlink/dir825b-2.03/cve-2025-6291/README.md",

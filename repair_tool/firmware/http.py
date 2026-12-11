@@ -131,3 +131,10 @@ def response_complete(data: bytes, method: str, receive: str) -> bool:
         or method == "HEAD"
         or parsed.status in {204, 304}
     )
+
+
+def http_status(response: bytes) -> int | None:
+    """Extract the 3-digit HTTP/1.x status code from the response status line."""
+    head = response.split(b"\r\n", 1)[0]
+    match = re.match(rb"HTTP/\d\.\d (\d{3})", head)
+    return int(match.group(1)) if match else None

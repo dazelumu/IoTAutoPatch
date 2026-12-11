@@ -29,6 +29,7 @@ def valid_pin(pin: str) -> bool:
 
 
 class WirelessControlBackend:
+    """Maintain the emulated wireless control state and its request log."""
     def __init__(self, socket_path, evidence_dir, completion_delay=0.25):
         self.socket_path = Path(socket_path)
         self.evidence_dir = Path(evidence_dir)
@@ -46,6 +47,7 @@ class WirelessControlBackend:
                       "rejected_requests": [], "last_completed_job": None}
 
     def record(self, kind, **values):
+        """Append a wireless control event to the evidence stream."""
         self.sequence += 1
         item = {"sequence": self.sequence, "kind": kind, "time": time.time(), **values}
         with (self.evidence_dir / "protocol.jsonl").open("a", encoding="utf-8") as stream:
@@ -53,11 +55,13 @@ class WirelessControlBackend:
         return item
 
     def save_state(self):
+        """Persist the current control state for inspection."""
         temporary = self.evidence_dir / "state.json.new"
         temporary.write_text(json.dumps(self.state, indent=2))
         os.replace(temporary, self.evidence_dir / "state.json")
 
     def start(self):
+        """Create the evidence directory and start the control listener."""
         self.evidence_dir.mkdir(parents=True, exist_ok=True)
         self.socket_path.parent.mkdir(parents=True, exist_ok=True)
         if len(os.fsencode(self.socket_path)) >= 108:
@@ -74,16 +78,19 @@ class WirelessControlBackend:
         self.thread.start()
 
     def reply(self, peer, data):
+        """Send a control response to the requesting peer."""
         self.sock.sendto(data, peer)
         self.record("response", peer=peer, payload=data.decode("ascii"))
 
     def reject(self, peer, command, reason, unknown=False):
+        """Record a rejected command and return the rejection to the peer."""
         self.state["rejected_requests"].append({"command": command, "reason": reason})
         self.record("rejected", peer=peer, command=command, reason=reason)
         self.reply(peer, b"UNKNOWN COMMAND\n" if unknown else b"FAIL\n")
         self.save_state()
 
     def handle(self, data, peer):
+        """Dispatch a received control command and record its outcome."""
         try:
             command = data.decode("ascii")
         except UnicodeDecodeError:
@@ -124,6 +131,7 @@ class WirelessControlBackend:
             self.reject(peer, command, "command outside implemented observed subset", unknown=True)
 
     def complete_due(self):
+        """Complete pending state changes whose scheduled time has arrived."""
         now = time.monotonic()
         remaining = []
         for deadline, peer, job in self.pending:
@@ -150,6 +158,7 @@ class WirelessControlBackend:
         self.pending = remaining
 
     def serve(self):
+        """Process control messages until shutdown."""
         selector = selectors.DefaultSelector()
         selector.register(self.sock, selectors.EVENT_READ)
         try:
@@ -171,10 +180,12 @@ class WirelessControlBackend:
             selector.close()
 
     def snapshot(self):
+        """Return an independent copy of state under the backend lock."""
         with self.lock:
             return json.loads(json.dumps(self.state))
 
     def stop(self):
+        """Signal shutdown and release the control socket."""
         self.stop_event.set()
         if self.thread is not None:
             self.thread.join(timeout=2)

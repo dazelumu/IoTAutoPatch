@@ -2,6 +2,23 @@
 
 本文件保留压缩后的版本历史。详细历史证据和旧发布记录保存在被忽略的本机归档中，不进入团队源码树。
 
+## 0.3.4 - 2026-12-11
+
+完整说明见 [0.3.4 发布说明](releases/0.3.4.md)。
+
+- **系统性架构重构与静态门禁落地**：
+  - 将 `repair_tool/firmware/loop.py` 由 16,173 行按阶段拆解为门面 + 9 个无环单向 Mixin（`capacity_planner`、`site_probes`、`coverage`、`coverage_gates`、`source_boundary`、`localize_seed`、`localize_stage`、`repair_proposals`、`repair_stage`）及下层独立辅助模块（`authorization`、`localization_helpers`、`equivalence_cases`、`manifest`、`reporting`、`credentials`、`errors`、`paths`、`arch/compiler`、`arch/mips32_dataflow`、`arch/mips32_encoding`）。
+  - 在 `scripts/audit_package.py` 与 `tests/test_architecture_guards.py` 建立硬门禁：单文件 `<= 2000` 行、`loop.py <= 1850` 行、Tarjan SCC 零运行时循环依赖、零跨模块 `_xxx` 私有导入、零下层反向依赖、零公开 docstring 缺口；同时修复了类级可变缓存共享（D1）、类级计数器污染（D3）、硬编码路径（D4）、独占临时文件原子写入（D9）及相对目录权限清理（D10）等 13 项结构隐患。
+- **多维补丁正确性验证体系（`equivalence_cases.py`、`equivalence.py`、`verify.py`）**：
+  - 补齐 `PATH`（`path_url_encoded`、`path_traversal`、`repeated_slash`）、超长 `xml_tag_name`（豁免 `normal:omitted`）、容量边界自动回填（`effect.max_offset` 与经验长度差分）、4 类命令注入绕过与反过杀良性对照样本。
+  - 修复触发字段提取中误选辅助参数（`wps_pin`、`UID` 与 `xml_tag_name` 优先序），新增同请求共现参数探测（`_probe_co_occurring_fields`）、多步 `step_statuses` 差分、Oracle 质量分级与覆盖分层（`full` / `partial` / `skipped`）、两遍最小化（前缀二分 + ddmin）、ELF/植入结构不变量校验（`verify_patch_invariants`）及 3 轮无重启连续稳定性校验（`run_stability_check`）。
+- **运行时、植入与静态分析修复**：
+  - 修复 `ET_DYN` PIC `split_t9_jalr`（`return_skip > 0`）在 `_wrapper_source()` 遗漏延迟槽指令重放的 ABI 缺陷，经由 DAP-1620 `CVE-2025-2620` 全流程重跑验证消除。
+  - 打通 lighttpd `fastcgi.server` + `bin-path` 常驻 worker 在部署与回滚阶段的自动重建、per-request CGI QEMU wrapper 基于编译期日志目录配置的崩溃捕获、`scripts/qemu-user-unaligned/` `/proc/self/exe` 日志环境变量延续补丁、MIPSel PIC `move $t9, $rX; jalr $t9` 调用识别、`call_output_buffer` 跨调用溯源、`memset` 容量推导与按字节窗口绑定的源边界容量 Oracle。
+- **全量验证与质量审计收口**：
+  - 全部 11 个固件/CVE 闭环在 0.3.4 强化验证下达成 `validated_candidate` 且独立 `repair verify` 为 `verified`；WSL 部署环境全量 `pytest -q` 通过 `1532 passed, 3 skipped`（0 failed）。
+  - 清理 `_AutoProfileView` 死类、补齐 `_LOWER_FIRMWARE_MODULES` 反向依赖检查、对齐 `requirements.txt` 与构建脚本注释，清理工作区废弃临时文件与非规范残余并同步重写全套文档。
+
 ## 0.3.3 - 2026-11-13
 
 - 2026-12-02 新增通用 HNAP session 协议

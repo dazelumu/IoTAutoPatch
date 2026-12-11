@@ -2331,6 +2331,10 @@ def test_dynamic_split_wrapper_uses_first_load_tail_and_pc_relative_redirect(
     source = (tmp_path / "dynamic-wrapper" / "repair.c").read_text()
     assert "bal repair_entry" in source
     assert "addiu $ra, $ra," in source
+    with ElfAnalysis(dynamic) as analysis:
+        reg_site = analysis.indirect_call_at(registered["vaddr"])
+    delay_word = int(reg_site["preserved_delay_hex"], 16)
+    assert f".word 0x{delay_word:08x}" in source
 
 
 def test_dynamic_canonical_wrapper_uses_bal_and_replays_delay(
@@ -2442,3 +2446,172 @@ def test_candidate_patch_record(runner, ledger, tmp_path):
     with ElfAnalysis(runner) as analysis:
         original = analysis.bytes_at(edit["site"], 16)
     assert redirect[12:] == original[12:]                 # delay preserved
+
+
+def test_dynamic_zero_gap_split_wrapper_preserves_delay_and_file_layout(
+        tmp_path, monkeypatch):
+    if not _tool_ok():
+        pytest.skip("clang not available")
+    source_asm = SPLIT_JALR_NORMALIZATION_ASM.replace(
+        "    lw $t9, %call16(normalize_me)($gp)\n"
+        "    addiu $a3, $a3, 4\n"
+        "    addiu $a2, $zero, 1\n"
+        "    jalr $t9\n"
+        "     move $a1, $zero\n",
+        "    lw $t9, %call16(normalize_me)($gp)\n"
+        "    lw $a1, 0($sp)\n"
+        "    jalr $t9\n"
+        "     move $a0, $s0\n")
+    target, registered = build_executable_split_jalr_target(
+        tmp_path, source_asm=source_asm)
+    data = bytearray(target.read_bytes())
+    monkeypatch.setattr(
+        ElfAnalysis, "executable_padding_regions",
+        lambda self, alignment=8: [])
+    struct.pack_into(">H", data, 16, 3)  # ET_DYN
+    dynamic = tmp_path / "split-zero-gap-dynamic"
+    dynamic.write_bytes(data)
+    dynamic.chmod(0o755)
+    with ElfAnalysis(dynamic) as analysis:
+        registered_at = analysis.indirect_call_at(registered["vaddr"])
+        assert analysis.elf.header["e_type"] == "ET_DYN"
+        assert registered_at["sequence"] == "split_t9_jalr"
+        assert registered_at["redirect_span"] == 4
+
+    edit = {
+        "site": registered["vaddr"],
+        "expected_hex": registered["bytes_hex"],
+        "evidence": ["test"], "mode": "wrapper",
+        "contract": {"abi": "test", "bounds": "test", "preserve": "test",
+                     "invalid": "test"},
+        "source": "int repair_entry(void) { return 0; }",
+    }
+    built = build_candidate(dynamic, [edit], tmp_path / "zero-gap-wrapper")
+    edit_record = built["record"]["edits"][0]
+    redirect_bytes = bytes.fromhex(edit_record["redirect_hex"])
+    assert len(redirect_bytes) == 4
+    word = struct.unpack(">I", redirect_bytes)[0]
+    assert word & 0xFFFF0000 == 0x04110000  # bal <offset>
+    cand_bytes = built["candidate"].read_bytes()
+    orig_bytes = dynamic.read_bytes()
+    with ElfAnalysis(dynamic) as analysis:
+        redirect_off = analysis.vaddr_to_offset(edit_record["redirect_vaddr"])
+    # Original tail after the 4-byte jalr slot must not be shifted.
+    assert cand_bytes[redirect_off + 4:len(orig_bytes)] == orig_bytes[redirect_off + 4:]
+
+
+def test_canonical_non_pic_supports_return_capacity_and_return_normalization_gates(
+        runner, ledger, tmp_path):
+    from repair_tool.arch.mips32 import build_patch_trampoline
+
+    _, sites = ledger
+    canonical = dict(sites[0])
+    canonical["sequence"] = "canonical_16_byte"
+    canonical["position_independent"] = False
+
+    cap_gate = build_patch_trampoline(
+        canonical, "return_capacity_gate", 0x00450000, entry_offset=64)
+    assert cap_gate["source_sequence"] == "canonical_16_byte"
+    assert cap_gate["delay_slot_policy"] == "preserve_original_inline_delay_slot"
+    assert cap_gate["proof"]["writes"]
+
+    norm_gate = build_patch_trampoline(
+        canonical, "return_normalization_gate", 0x00450000, entry_offset=0,
+        intent={
+            "kind": "return_normalization",
+            "max_offset": 48,
+            "termination": 0,
+            "fallback": "return_original",
+            "evidence": ["e1"],
+        })
+    assert norm_gate["source_sequence"] == "canonical_16_byte"
+    assert norm_gate["delay_slot_policy"] == "preserve_original_inline_delay_slot"
+    assert "return" in norm_gate["original_call_recovery"]
+
+    edit = {
+        "site": canonical["vaddr"],
+        "expected_hex": canonical["bytes_hex"],
+        "evidence": ["e1"],
+        "mode": "wrapper",
+        "contract": {"abi": "o32", "bounds": "48", "preserve": "valid",
+                     "invalid": "overflow"},
+        "effect": {
+            "kind": "return_normalization",
+            "max_offset": 48,
+            "termination": 0,
+            "fallback": "return_original",
+            "evidence": ["e1"],
+        },
+    }
+    built = build_candidate(runner, [edit], tmp_path / "canonical-ret-norm")
+    assert built["record"]["implants"][0]["patch_ir"]["operation"] == "return_normalization_gate"
+
+
+def test_pic_redirect_passthrough_uses_gp_got_load_instead_of_absolute_target(
+        runner, tmp_path, monkeypatch):
+    """ET_DYN redirect_passthrough must reload $t9 via $gp GOT load, and
+    build_candidate must reject structured effects on position-independent sites."""
+    from repair_tool.arch.mips32_encoding import build_patch_trampoline
+    split_site = {
+        "vaddr": 0x19b4,
+        "callee": "strcpy",
+        "sequence": "split_t9_jalr",
+        "position_independent": True,
+        "redirect_vaddr": 0x19bc,
+        "jalr_vaddr": 0x19bc,
+        "redirect_span": 4,
+        "got_value": 0x2b30,
+        "bytes_hex": "f080998f0000458c09f8200321200002",
+        "replayed_gap_hex": "",
+        "preserved_delay_hex": "21200002",
+    }
+    split_tramp = build_patch_trampoline(
+        split_site, "redirect_passthrough", 0x3b60, byte_order="<")
+    # lw $t9, -32528($gp) (f080998f), jr $t9 (08002003), nop (00000000)
+    assert split_tramp["code_hex"] == "f080998f0800200300000000"
+    assert "lw $t9, off($gp)" in split_tramp["original_call_recovery"]
+
+    canonical_site = {
+        "vaddr": 0x1800,
+        "callee": "strcpy",
+        "sequence": "canonical_16_byte",
+        "position_independent": True,
+        "redirect_vaddr": 0x1800,
+        "redirect_span": 8,
+        "got_value": 0x2b30,
+        "bytes_hex": "f080998f0000000009f8200300000000",
+    }
+    can_tramp = build_patch_trampoline(
+        canonical_site, "redirect_passthrough", 0x3c00, byte_order="<")
+    # lw $t9, -32528($gp) (f080998f), jr $ra (0800e003), nop (00000000)
+    assert can_tramp["code_hex"] == "f080998f0800e00300000000"
+    assert can_tramp["original_call_recovery"] == "lw $t9, off($gp); jr $ra; nop"
+
+    with ElfAnalysis(runner) as analysis:
+        site = next((c for c in analysis.indirect_calls("")
+                     if c.get("redirectable")), None)
+    if site is None:
+        pytest.skip("fixture has no redirectable indirect call")
+    orig_indirect_call_at = ElfAnalysis.indirect_call_at
+    monkeypatch.setattr(
+        ElfAnalysis, "indirect_call_at",
+        lambda self, addr: {**orig_indirect_call_at(self, addr),
+                            "position_independent": True})
+    edit = {
+        "site": site["vaddr"],
+        "expected_hex": site["bytes_hex"],
+        "evidence": ["e1"],
+        "mode": "wrapper",
+        "contract": {"abi": "o32", "bounds": "16", "preserve": "valid",
+                     "invalid": "overflow"},
+        "effect": {
+            "kind": "bounded_normalization",
+            "argument": 0,
+            "max_offset": 16,
+            "termination": 0,
+            "fallback": "clamp",
+            "evidence": ["e1"],
+        },
+    }
+    with pytest.raises(RepairError, match="non-PIC"):
+        build_candidate(runner, [edit], tmp_path / "pic-structured-reject")

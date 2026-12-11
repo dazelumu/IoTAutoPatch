@@ -1,0 +1,59 @@
+--- a/linux-user/syscall.c
++++ b/linux-user/syscall.c
+@@ -8507,6 +8507,56 @@
+         goto execve_efault;
+     }
+ 
++    /*
++     * A guest execve of /proc/self/exe re-executes this QEMU with the guest
++     * argv/envp.  Vendor daemons commonly clear the environment before
++     * spawning helper programs (per-request CGI), which would drop the
++     * diagnostic logging the controller asked QEMU_SET_ENV to apply to the
++     * guest environment.  Re-apply the QEMU_LOG* entries recorded in
++     * QEMU_SET_ENV so logging follows guest children exactly as it follows
++     * the resident daemon.  Entries the guest already provides win.
++     */
++    if (is_proc_myself(p, "exe")) {
++        static const char *const log_prefixes[] = {
++            "QEMU_LOG=", "QEMU_DFILTER=", "QEMU_LOG_FILENAME=", "QEMU_GDB=",
++        };
++        const char *set_env = getenv("QEMU_SET_ENV");
++        char *copy, *cursor, *token;
++        size_t added = 0, index, name_length;
++
++        if (set_env) {
++            copy = g_strdup(set_env);
++            cursor = copy;
++            while ((token = strsep(&cursor, ",")) != NULL) {
++                int is_log = 0;
++
++                for (index = 0; index < G_N_ELEMENTS(log_prefixes); index++) {
++                    if (g_str_has_prefix(token, log_prefixes[index])) {
++                        is_log = 1;
++                        break;
++                    }
++                }
++                if (!is_log) {
++                    continue;
++                }
++                name_length = strcspn(token, "=") + 1;
++                for (index = 0; envp[index] != NULL; index++) {
++                    if (strncmp(envp[index], token, name_length) == 0) {
++                        break;
++                    }
++                }
++                if (envp[index] != NULL) {
++                    continue;
++                }
++                envp = g_renew(char *, envp, envc + added + 2);
++                envp[envc + added] = g_strdup(token);
++                envp[envc + added + 1] = NULL;
++                added++;
++            }
++            g_free(copy);
++        }
++    }
++
+     const char *exe = p;
+     if (is_proc_myself(p, "exe")) {
+         exe = exec_path;

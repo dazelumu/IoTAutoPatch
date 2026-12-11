@@ -420,6 +420,14 @@ def test_intake_rejects_nonempty_output_root(tmp_path, monkeypatch):
         run_firmae_intake(cfg, run_dir, output)
 
 
+def test_rejected_intake_output_does_not_create_directories_in_input(tmp_path):
+    protected = tmp_path / "input"
+    protected.mkdir()
+    with pytest.raises(RepairError, match="triage/work inputs"):
+        intake._prepare_output_root(protected / "new" / "out", (protected,))
+    assert list(protected.iterdir()) == []
+
+
 def test_seven_zip_listing_parses_sizes_and_rejects_duplicate_paths():
     text = "\n".join([
         "Path = sbin",

@@ -1,36 +1,37 @@
 # Project Vuln Repair
 
-Project Vuln Repair 是一个面向 IoT 固件的大模型自动漏洞修复系统。控制器负责固件输入、隔离重托管、证据采集、请求编码、候选部署、回归验收和回滚；大模型只负责调查和提出受约束的修复提案。任何候选都必须先通过控制器的运行时证据，再进入最终报告。
+Project Vuln Repair 是面向无源码 IoT 固件的漏洞修复控制器。控制器负责固件接入与物化、隔离重托管、PoC 复现、只读 ELF 调查、补丁交叉编译与植入、多维正确性验证和事务回滚；大模型只在受限只读会话中分析二进制证据并提交结构化修复提案，不直接执行系统命令、修改文件系统或判定修复是否成立。
 
-项目长期目标是让“固件包 + 可复现 PoC + 验收条件”逐步成为常规输入，自动完成提取、启动、复现、定位、修复和独立验证。当前版本 **0.3.3** 已完成十一个受控真实闭环：D-Link DIR-825 Rev. B 2.03 的 CVE-2025-6291 栈溢出与 CVE-2024-57595 命令注入、DIR-825 Rev. B1 2.09EU 的 CVE-2025-10666 长值状态污染/渲染栈溢出、GO-RT-AC750 A1 1.01b03 的 CVE-2024-27683 长 `SOAPAction` 栈溢出、DAP-1620 A1 1.03b08 的 CVE-2025-2621 `/storage?uid=` 栈溢出与 CVE-2025-2620 重复 URI 路径 DSO 边界溢出、DCS-5020L A1 1.15b12 的 CVE-2019-10999 认证 GET `WEPEncryption` 查询参数栈溢出、DCS-960L A1 1.09b02 的 CVE-2024-44589 未认证 HNAP `Login` 请求 `<Action>` 栈溢出与同一固件的 CVE-2024-48168 未认证 HNAP `soap:Body` 子元素元素名栈溢出，DIR-865L A1 1.00B24 的 CVE-2018-6530 `soap.cgi` `?service=` OS 命令注入，以及 DCS-935L A1 1.10B01 的 CVE-2026-13545 `setconf.cgi` `UID` 参数 OS 命令注入。当前结论限于这些受控样本。
+当前发布版本为 **0.3.4**，已完成 **11 个**受控真实端到端修复与独立验证闭环（覆盖 8 个 D-Link 固件镜像、11 条 CVE），包含栈溢出（含调用者栈槽跨函数回溯与状态污染）和 OS 命令注入。已验证范围仅代表这批受控样本，不构成任意固件的通用支持承诺。
 
-## 当前能力
+## 当前能力与边界
 
-| 能力 | 当前状态 |
+| 维度 | 当前状态 |
 |---|---|
-| 权威固件运行时 | `native-proot-mips32be`、`native-proot-mips32le`：隔离 namespace + PRoot/QEMU |
-| 架构后端 | `mips32be`、`mips32le`：ELF32 big/little-endian MIPS32 / o32 |
-| 协议驱动 | 受限 ASCII GET/HEAD、表单 POST、Cookie/字段捕获、多步 HTTP、HNAP `SOAPAction`、HNAP challenge-response session 与显式声明的多端口 SOAP |
-| 已验证设备 | D-Link DIR-825 Rev. B 2.03、DIR-825 Rev. B1 2.09EU `/sbin/httpd`；D-Link GO-RT-AC750 A1 1.01b03 `/htdocs/cgibin`；D-Link DAP-1620 A1 1.03b08 `/sbin/lighttpd` 及其加载的 `lib/mod_graph_auth.so`；D-Link DCS-5020L A1 1.15b12 `bin/alphapd`；D-Link DCS-960L A1 1.09b02 `web/cgi-bin/hnap/hnap_service`；D-Link DIR-865L A1 1.00B24 `htdocs/cgibin`；D-Link DCS-935L A1 1.10B01 `web/cgi-bin/localrecording/setconf.cgi` |
-| 漏洞类型 | 栈溢出致命退出、命令注入空文件 marker 差异、长表单值状态污染与渲染崩溃 |
-| 固件输入路线 | FirmAE → Greenhouse → Firmwell diagnostic-only rehost 级联；成功后端统一物化权威 case |
-| 设备接入 | 通用 session/runtime 层 + 封闭 profile 注册表 + 只读 BootPlan 推断 |
-| 模型接口 | OpenAI 兼容 Chat Completions；真实证据使用智谱 GLM-5.3 |
+| 权威运行时 | `native-proot-mips32be`、`native-proot-mips32le`（独立 Linux namespace + PRoot + QEMU user） |
+| 架构后端 | `mips32be`、`mips32le`（ELF32 MIPS32 / o32；clang `-O0 -ffreestanding` 交叉编译，支持规范间接调用与 PIC `split_t9_jalr` 重定向、追加 `PT_LOAD` 及 `ET_DYN` 尾段植入） |
+| 协议驱动 | `http-ascii-get-head-port80`、`http-ascii-auth-form-multi-step-port80`、`http-ascii-hnap-soapaction-port80`、`http-ascii-hnap-session-port80`、`http-ascii-soap-multi-port` |
+| 已验证目标形态 | 常驻 httpd（`sbin/httpd`、`sbin/lighttpd`、`bin/alphapd`）、加载 DSO（`lib/mod_graph_auth.so`）、per-request CGI（`cgibin`、`hnap_service`、`setconf.cgi`） |
+| 固件接入路线 | 内置 `shrs` 提取，及 FirmAE → Greenhouse → Firmwell diagnostic-only 级联接入，统一物化私有 rootfs |
+| 设备接入 | 封闭 profile 注册表 + `boot-plan` 只读推断 + 受控 `boot-trial` 自动 profile（`auto-device-profile-v1`） |
+| 候选验证门禁 | 固定检查 → PoC 重放 → 模型生成测试（Public + Holdout）→ ELF/植入结构不变量 → 等价类/共现参数探测/有界变异 → 无重启连续稳定性检查 → 基线回滚复现与重部署 |
+| 模型接口 | OpenAI 兼容 Chat Completions；真实闭环验证使用 GLM-5.3 / GLM-5.4 |
 
-未注册的 runtime、架构、协议、品牌或 profile 会被 doctor 显式拒绝，不会静默降级到近似方案。MIPS32LE 已在 DAP-1620 A1 1.03b08 和 DCS-5020L A1 1.15b12 上完成自动接入、doctor、真实 GLM-5.3 修复和独立 verify；CVE-2025-2621 覆盖 `sbin/lighttpd` 的声明 GET 输入，CVE-2025-2620 覆盖 lighttpd 加载的 `lib/mod_graph_auth.so` 和重复 URI GET 输入，CVE-2019-10999 覆盖 `bin/alphapd` 的认证 GET `WEPEncryption` 查询参数输入。这些结论不代表任意 MIPS32LE 固件、任意 DSO、任意 web daemon 或任意输入兼容。Greenhouse/Firmwell 已在 DIR-825 B 2.03 样本上完成 diagnostic-only rehost 冒烟，也不代表任意固件兼容。
+未注册的 runtime、架构、协议、品牌或 profile 会被 `repair doctor` 显式拒绝，不会静默降级。
 
 ## 系统要求
 
-- Ubuntu 24.04 或兼容 Linux 发行版；
-- Python 3.11+、`python3-venv`、`pip`；
-- 固件路线需要 PRoot、QEMU user、clang/LLVM MIPS 交叉目标、`iproute2`、`util-linux`；
-- FirmAE 路线 A 由受控 wrapper 调用，不要求把 FirmAE 作为权威修复运行时。
+- **Ubuntu 24.04** 或兼容 Linux 环境（WSL 2 或独立实验虚拟机）
+- Python 3.11+、`python3-venv`、`pip`
+- 固件运行时与交叉编译依赖：`proot`、`qemu-user`、`clang`、`llvm`、`cmake`、`build-essential`、`strace`、`unzip`、`util-linux`、`iproute2`
 
-Windows 可以运行部分纯单元测试。POSIX 锁、Unix socket、PRoot/QEMU、交叉编译和固件集成测试必须在 Linux 环境执行。
+Windows 仅可用于运行不依赖 POSIX 进程隔离与 Unix socket 的纯单元测试；真实固件运行、交叉编译与架构/重托管测试必须在 Linux 中执行。
 
 ## Ubuntu 快速开始
 
-### 安装
+### 1. 安装
+
+固定安装目录为 `~/tools/project-vuln-repair/`，升级时沿用该目录，不要在目录名中加入版本号。
 
 ```bash
 sudo apt update
@@ -38,8 +39,8 @@ sudo apt install -y python3 python3-venv python3-pip build-essential cmake clang
 
 mkdir -p ~/tools
 cd /path/to/release-download
-sha256sum -c project-vuln-repair-0.3.3.zip.sha256
-unzip project-vuln-repair-0.3.3.zip -d ~/tools
+sha256sum -c project-vuln-repair-0.3.4.zip.sha256
+unzip project-vuln-repair-0.3.4.zip -d ~/tools
 
 cd ~/tools/project-vuln-repair
 python3 -m venv .venv
@@ -47,10 +48,10 @@ source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -e '.[dev]'
 python -m pip check
-python -c 'import repair_tool; print(repair_tool.__version__)'
+python -c "import repair_tool; print(repair_tool.__version__)"
 ```
 
-版本命令必须输出 `0.3.3`。发布包固定只有一个顶层 `project-vuln-repair/` 目录，不要把版本号写进安装路径。
+版本检查应输出 `0.3.4`。
 
 ### 检查就绪状态
 
@@ -58,11 +59,11 @@ python -c 'import repair_tool; print(repair_tool.__version__)'
 repair doctor --config /path/to/case.yaml
 ```
 
-只有 doctor 输出 `ready` 后才执行 `repair run`。doctor 会同时检查模型配置、runtime、namespace、目标 ELF、架构、协议、profile 和 fixed checks 能力。
+仅当 `repair doctor` 返回 `ready` 后，才可执行 `repair run`。
 
-## 模型配置
+### 2. 配置模型凭据
 
-推荐把密钥放在环境变量中，并在安装目录使用被 Git 忽略的 `config.yaml`：
+工具不内置模型端点或 API key。在安装目录创建被 Git 忽略的 `config.yaml`，并通过环境变量提供密钥：
 
 ```yaml
 model:
@@ -73,44 +74,24 @@ model:
 ```
 
 ```bash
-read -s REPAIR_API_KEY
+read -r -s REPAIR_API_KEY
 export REPAIR_API_KEY
 ```
 
-控制器不内置模型密钥或端点。真实 `repair run` 会向配置的模型服务商外发目标证据、PoC、诊断和分析数据；路线 A 向导在第 5 步要求输入大写 `YES`，且该确认只对当次任务有效。
+控制器通过 `repair_tool.credentials.model_secret()` 解析凭据：优先读取非空 `model.api_key`，否则读取 `model.api_key_env` 指定的环境变量名。
 
-## 最小工作流
+### 3. 运行流程
 
-### 路线 A：从原始固件进入修复
-
-如果已有路线 A intake 模板，可使用交互式向导：
-
-```bash
-cd ~/tools/project-vuln-repair
-source .venv/bin/activate
-python scripts/firmae_route_a_wizard.py \
-  --config /path/to/route-a-intake.yaml \
-  --firmware /path/to/firmware.bin \
-  --brand dlink \
-  --output-root /path/to/new-case
-```
-
-向导会依次执行输入检查、FirmAE analysis、intake/rootfs 物化、doctor、真实修复、报告查看和可选独立验证。每一步都有状态、产物路径和失败诊断；真实模型步骤必须显式确认。
-
-也可以按 [操作手册](docs/OPERATIONS.md) 使用 `repair triage`、`repair intake`、`repair doctor` 和 `repair run` 的显式命令。
-
-### 已有 rootfs 的固件案例
+**已有 rootfs 的案例：**
 
 ```bash
 repair doctor --config /path/to/case.yaml
 repair run --config /path/to/case.yaml
-repair inspect --run /path/to/repair-results/run-id
-repair verify --run /path/to/repair-results/run-id
+repair inspect --run /path/to/repair-results/<run-id>
+repair verify --run /path/to/repair-results/<run-id>
 ```
 
-`repair run` 总是创建新任务，不会从旧任务的中断模型轮次恢复。`validated_candidate` 表示控制器在已支持运行时上观察到固定检查、稳定 PoC 重放身份、生成测试、回滚和候选重部署证据；它不表示物理硬件验收。
-
-### 自动 rehost 准备链
+**从原始固件自动接入：**
 
 ```bash
 repair rehost \
@@ -119,82 +100,94 @@ repair rehost \
   --brand <firmware-brand> \
   --output-root /path/to/new-case
 
+repair doctor --config /path/to/new-case/case.generated.yaml
 repair run --config /path/to/new-case/case.generated.yaml
 ```
 
-`repair rehost` 依次尝试 FirmAE、Greenhouse 和 Firmwell；只有后端明确确认 rehost 成功才停止。选中的导出会被复制成私有 rootfs。若 intake 模板声明 `firmware.adapter: auto`，工具会推断常驻 HTTP daemon 候选、最多尝试 3 个受控 boot trial，成功后生成案例本地的 verified auto profile；内置 DIR-825/GO-RT profile 模板继续使用原配置。随后 doctor 通过才输出 `ready_for_repair_run`。后端执行配置默认来自软件级 `config.yaml` 的 `triage` 段；案例可以按字段覆盖，未写的字段继续继承全局配置。模型修复始终需要显式 `repair run`。
+**交互式路线 A 向导：**
 
-## 命令参考
+```bash
+python scripts/firmae_route_a_wizard.py \
+  --config /path/to/route-a-intake.yaml \
+  --firmware /path/to/firmware.bin \
+  --brand dlink \
+  --output-root /path/to/new-case
+```
 
-| 命令 | 用途 |
+运行约定：
+- 必须先经 `repair doctor` 确认为 `ready`，再启动 `repair run`；
+- `repair run` 始终创建新的独立 run 目录，不从旧 run 中断轮次恢复；
+- `validated_candidate` 仅表示在受控重托管环境中通过全部验证门禁与回滚复验，不代表物理硬件验收。
+
+## 常用命令
+
+| 命令 / 工具 | 用途 |
 |---|---|
-| `repair doctor` | 校验模型配置、runtime、namespace、目标、架构、协议、profile 和能力 |
-| `repair triage` | 导入或执行 diagnostic-only FirmAE/Greenhouse/Firmwell 诊断；`--backend auto` 按固定顺序选择 |
-| `repair intake` | 校验成功的 rehost triage run，物化 rootfs 并生成案例 |
-| `repair rehost` | 自动执行固定级联、选中后端 intake、生成案例并运行 doctor；模型修复仍需显式 `repair run` |
-| `repair boot-plan` | 只读扫描 rootfs，输出候选目标、init 线索和架构，不授权运行 |
-| `repair boot-trial` | 对一个自动 profile draft/verified artifact 执行受控启动和 HTTP readiness 复验 |
-| `repair probe-source` | 不调用模型，复用同 run 历史证据和已确认 PoC 计划执行 source boundary 容量/归属诊断 |
-| `repair run` | 创建新的源码或固件修复任务 |
-| `repair inspect` | 只读查看已完成 run 并汇总证据 |
-| `repair verify` | 不调用模型，独立验证已接受 run |
-| `scripts/firmae_route_a_wizard.py` | 交互式路线 A 向导 |
-| `scripts/package.py` | 构建并校验版本化发布包 |
+| `repair doctor` | 校验模型配置、Linux namespace、runtime、目标 ELF、架构、协议与 profile 就绪状态 |
+| `repair triage` | 执行或导入诊断提取（`--backend auto` 按 SHRS → FirmAE → Greenhouse → Firmwell 级联） |
+| `repair intake` | 安全物化私有 rootfs 并生成 `case.generated.yaml` |
+| `repair rehost` | 串联 `triage` → `intake` → 自动 profile `boot-trial` → `doctor` |
+| `repair boot-plan` | 只读扫描 rootfs，输出候选目标、init 线索与 ELF 架构（`candidate-only`，不授权运行） |
+| `repair boot-trial` | 对自动 profile 执行受控启动与 HTTP readiness 验证 |
+| `repair probe-source` | 不调用模型，复用指定 run 证据执行源边界容量与归属诊断 |
+| `repair run` | 启动一次新的漏洞修复任务 |
+| `repair inspect` | 只读汇总指定 run 的状态、验证结论与关键工件身份 |
+| `repair verify` | 脱离模型离线校验产物、回滚基线复现漏洞并重部署复验 |
+| `scripts/audit_package.py` | 全包规模审计、docstring 覆盖校验（`--check-docs`）与架构门禁校验（`--check-arch`） |
+| `scripts/package.py` | 构建并校验版本化发布包与 `.zip.sha256`（支持 `--check`） |
 
-## 文档
+## 仓库结构
+
+```text
+repair_tool/                 控制器核心包（CLI、基础设施、架构后端、固件闭环）
+  arch/                      架构注册表、交叉编译入口、MIPS32 指令编码与数据流分析
+  firmware/                  FirmwareWorkflow 门面、9 个无环阶段 Mixin、协议、植入与验证
+    profiles/                设备 profile 注册表、通用 daemon 运行时、BootPlan 与 auto profile
+    runtimes/                native-proot-mips32be / native-proot-mips32le 装载器与日志适配
+    session/                 进程/listener 身份锁定、目录清理与私有 HTTP Unix socket 隧道
+    triage_adapters/         SHRS、FirmAE、Greenhouse、Firmwell 受控适配器
+scripts/                     打包、静态审计、QEMU 未对齐构建配方、路线 A 向导与受控 wrapper
+tests/                       单元、架构门禁、打包契约、文档一致性与 Linux 集成测试
+docs/                        架构、设计、模块接口、操作手册、已验证清单、审计与发布记录
+cases/                       可公开分享的案例卡、声明式 PoC、示例配置、补丁源码与脱敏摘要
+```
+
+## 已验证闭环摘要
+
+以下 11 个固件/CVE 闭环已在 0.3.4 版本下全部通过 `validated_candidate` 与强化版独立 `repair verify`（含结构不变量与连续 3 轮稳定性校验）：
+
+| 设备与版本 | CVE | 目标二进制 | 漏洞类型与载体 |
+|---|---|---|---|
+| D-Link DIR-825 Rev. B 2.03 NA | CVE-2025-6291 | `sbin/httpd` | 长 URI 路径栈溢出（`path_segment:PATH`） |
+| D-Link DIR-825 Rev. B 2.03 NA | CVE-2024-57595 | `sbin/httpd` | 多步认证表单 `wps_pin` 命令注入 |
+| D-Link DIR-825 Rev. B1 2.09EU | CVE-2025-10666 | `sbin/httpd` | 状态污染 `countdown_time` 栈溢出 |
+| D-Link GO-RT-AC750 A1 1.01b03 | CVE-2024-27683 | `htdocs/cgibin` | HNAP `SOAPAction` 栈溢出 |
+| D-Link DAP-1620 A1 1.03b08 | CVE-2025-2621 | `sbin/lighttpd` | `?uid=` 查询参数栈溢出 |
+| D-Link DAP-1620 A1 1.03b08 | CVE-2025-2620 | `lib/mod_graph_auth.so` | 重复 URI DSO 栈溢出（`path_segment:PATH`） |
+| D-Link DCS-5020L A1 1.15b12 | CVE-2019-10999 | `bin/alphapd` | Basic Auth `WEPEncryption` 栈溢出 |
+| D-Link DCS-960L A1 1.09b02 | CVE-2024-44589 | `web/cgi-bin/hnap/hnap_service` | 未认证 HNAP `<Action>` 栈溢出 |
+| D-Link DCS-960L A1 1.09b02 | CVE-2024-48168 | `web/cgi-bin/hnap/hnap_service` | `soap:Body` 子元素名栈溢出（`xml_tag_name`） |
+| D-Link DIR-865L A1 1.00B24 | CVE-2018-6530 | `htdocs/cgibin` | 49152 端口 SOAP `?service=` 命令注入 |
+| D-Link DCS-935L A1 1.10B01 | CVE-2026-13545 | `web/cgi-bin/localrecording/setconf.cgi` | `UID` 表单参数 `popen` 命令注入 |
+
+详细 SHA256、run ID、等价类覆盖情况与边界说明见 [已验证固件清单](docs/SUPPORTED_FIRMWARE.md) 与 [验证账本](VALIDATION.md)。
+
+## 文档导航
 
 | 文档 | 内容 |
 |---|---|
-| [操作手册](docs/OPERATIONS.md) | 安装、配置、路线 A、更新、结果解释和故障处理 |
-| [架构说明](docs/ARCHITECTURE.md) | 控制流、信任边界、session/runtime/profile 分层和扩展点 |
-| [修复规划设计](docs/REPAIR_PLANNING.md) | Source–Copy–Sink–Capacity 图、Repair IR、性质探测和策略搜索 |
-| [已验证固件清单](docs/SUPPORTED_FIRMWARE.md) | 真实闭环证据的唯一入口 |
-| [路线图](docs/ROADMAP.md) | 通用化阶段、完成标准和成功指标 |
-| [案例规范](cases/README.md) | PoC、补丁和脱敏结果的团队归档契约 |
-| [贡献指南](docs/CONTRIBUTING.md) | 开发环境、测试策略、PR 检查单和案例贡献 |
-| [安全策略](docs/SECURITY.md) | 信任边界、模型数据外发、隔离和漏洞报告 |
-| [变更记录](docs/CHANGELOG.md) | 面向使用者的版本变化 |
-| [验证账本](VALIDATION.md) | 历史测试、真实 run 和独立 verify 记录 |
-
-完整文档索引见 [docs/README.md](docs/README.md)。
-
-## 仓库布局
-
-```text
-repair_tool/                控制器、源码/固件工作流、模型契约和 CLI
-  firmware/session/         通用进程身份、清理和会话私有 HTTP 隧道
-  firmware/runtimes/        权威 runtime 的装载与运行事实
-  firmware/profiles/        封闭设备 profile、DIR-825 profile 和 BootPlan
-  firmware/protocol.py      封闭协议注册表
-  arch/                     架构后端注册表与 MIPS32BE/MIPS32LE 后端
-scripts/                    打包、路线 A 向导、受控 FirmAE wrapper
-tests/                      单元、契约、夹具和 Linux 集成测试
-docs/                       操作、架构、支持矩阵、路线图和发布记录
-cases/                      可分享案例卡、PoC、配置模板和脱敏证据
-dist/                       本地生成的发布包；不进入 Git
-config.yaml                 本地被忽略的模型与 rehost 级联配置；不进入 Git
-tmp/、local-archive/        本地工作目录和历史资料；不进入 Git
-```
-
-## 验证状态
-
-- 0.3.0 已在 Ubuntu 24.04 WSL 固定安装路径完成一次部署后全量回归：`728 passed, 1 skipped`。
-- CVE-2025-6291 真实 run `20261021-024629-b18f2722`：`validated_candidate`；独立 verify：`verified_with_cleanup_warnings`。
-- CVE-2024-57595 真实 run `20261023-015556-7ca0e8ea`：`validated_candidate`；最终测试 4/4；独立 verify：`verified_with_cleanup_warnings`。
-- 0.3.2 开发过程中最近一次全量回归为 `825 passed, 1 skipped`；一次真实 DIR-825 rehost readiness 抖动单独复跑通过。最终定位门禁修改后执行了定向测试，并完成真实修复闭环。
-- CVE-2025-10666 真实 run `20261030-013716-09ee0fad`：定位 `0x00410618` 的 `nvram_set` wrapper 候选，首轮测试 4/4，独立重部署测试 6/6；独立 verify：`verified_with_cleanup_warnings`。原始报告保留当时的开发版本号，当前发布将这些改动归入 0.3.2。
-- CVE-2024-27683 真实 run `20261110-222246-ef8b1acd`：第 1 轮下游候选被 runtime 反证，第 2 轮在 `0x00411f8c` 的 `getenv("HTTP_SOAPACTION")` 返回边界生成 `return_normalization`；最终 3/3 测试通过，独立 verify：`verified`。
-- CVE-2025-2621 真实 run `20261113-021732-6494d4c1`：自动接入 MIPS32LE `sbin/lighttpd`，修复 `0x00412814` 的 `strcpy`；3/3 独立测试通过，独立 verify：`verified`。
-- CVE-2025-2620 真实 run `20261113-192239-03921eec`：FirmAE 自动接入后修复 lighttpd 加载的 `lib/mod_graph_auth.so` 中 `0x00002364` 的重复 URI source 边界；3/3 独立测试通过，独立 verify：`verified`。
-- CVE-2019-10999 真实 run `20261118-212916-c82bbbec`：FirmAE 自动接入后修复 `bin/alphapd` 中 `0x00444538` 的 `WEPEncryption` 栈复制；容量收敛到 16 字节栈槽，3/3 独立测试通过，独立 verify：`verified`。
-- CVE-2024-44589 真实 run `20261125-151724-a6329abc`：FirmAE 自动接入后修复 `hnap_service` 中 `0x00404154` 的 HNAP `<Action>` 栈复制；请求字段来源按数据形状识别，容量 32,596 字节，触发长度 84,600 字节，3/3 独立测试通过，独立 verify：`verified`。
-- CVE-2024-48168 真实 run `20261125-174230-05fbc870`：同一 `hnap_service` 中修复认证前分发器 `0x00402324` 对 `soap:Body` 子元素元素名的栈复制；目的地址是调用者栈槽，沿唯一调用者解析出 716 字节容量，触发长度 800 字节，3/3 独立测试通过，独立 verify：`verified`。
-- CVE-2018-6530 真实 run `20261128-143723-28f8bbce`：FirmAE 自动接入 DIR-865L 的 `htdocs/cgibin`，修复 `soapcgi_main` 中 `0x00416208` 的 `system` 调用；wrapper 检查 `sprintf` 拼好的完整命令串，阻断 `?service=` 注入；3/3 独立测试通过，独立 verify：`verified`。
-- CVE-2026-13545 真实 run `20261128-184612-f2a6ebc3`：FirmAE 接入 DCS-935L 的 per-request CGI `setconf.cgi`（靠 httpd 内置的 `runcgi` 前缀表，无设备专属 profile），修复 `0x00400f10` 的 `popen` 调用；wrapper 检查 `sprintf` 拼好的完整命令串，阻断 `UID` 注入；3/3 独立测试通过，独立 verify：`verified`。
-- CVE-2026-13545 真实 run `20261128-184612-f2a6ebc3`：FirmAE 接入 DCS-935L 的 per-request CGI `setconf.cgi`（靠 httpd 内置的 `runcgi` 前缀表，无设备专属 profile），修复 `0x00400f10` 的 `popen` 调用；wrapper 检查 `sprintf` 拼好的完整命令串，阻断 `UID` 注入；3/3 独立测试通过，独立 verify：`verified`。
-
-证据边界和逐项记录见 [VALIDATION.md](VALIDATION.md) 与 [docs/SUPPORTED_FIRMWARE.md](docs/SUPPORTED_FIRMWARE.md)。
-
-## 参与贡献
-
-代码、测试、文档和案例贡献都欢迎。贡献必须说明验证环境、定向测试结果和未验证边界；不要提交密钥、原始固件、rootfs、完整模型响应或私有路径。开始前请阅读 [贡献指南](docs/CONTRIBUTING.md) 与 [安全策略](docs/SECURITY.md)。
+| [文档索引](docs/README.md) | 文档阅读路径与各文档职责分工 |
+| [操作手册](docs/OPERATIONS.md) | 依赖安装、配置示例、接入工作流、结果判读、原路径升级与排障 |
+| [技术设计](docs/DESIGN.md) | 重托管、受控调查、编译植入与多维补丁正确性验证的工程设计 |
+| [架构说明](docs/ARCHITECTURE.md) | 控制流、分层边界、能力注册表与安全拓展条件 |
+| [模块说明与接口](docs/MODULES.md) | 全包分层地图、公共接口、静态架构门禁与 CLI 退出码表 |
+| [自动设备接入](docs/AUTO_PROFILE_ONBOARDING.md) | BootPlan、Boot Trial 与 `auto-device-profile-v1` 契约 |
+| [修复规划设计](docs/REPAIR_PLANNING.md) | Source–Copy–Sink–Capacity 证据图、Repair IR 与性质探针 |
+| [已验证固件清单](docs/SUPPORTED_FIRMWARE.md) | 11 个真实闭环矩阵、0.3.4 强化验证明细与能力边界 |
+| [数据集测试跟踪](docs/DATASET_TEST_PLAN.md) | 60 固件参考数据集筛选状态与能力缺口 |
+| [路线图](docs/ROADMAP.md) | 通用化演进阶段与准出标准 |
+| [案例规范](cases/README.md) | 团队案例卡、PoC 与脱敏结果目录约定 |
+| [重构质量与债务审计](docs/audit/iteration-debt.md) | 0.3.4 架构解耦验收数据、已清理缺陷与剩余结构权衡 |
+| [贡献指南](docs/CONTRIBUTING.md) | 开发环境、定向测试策略、静态门禁与提交检查清单 |
+| [安全策略](docs/SECURITY.md) | 不可信输入隔离、外发授权边界与关键不变量 |
+| [变更记录](docs/CHANGELOG.md) | 各发布版本变更摘要及 [0.3.4 发布说明](docs/releases/0.3.4.md) |

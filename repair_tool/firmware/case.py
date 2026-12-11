@@ -5,28 +5,21 @@ checks (tools, rehost support) belong to firmware_doctor, never here.
 """
 from __future__ import annotations
 
-import hashlib
-
 from pathlib import Path
 
 from ..arch.names import (MIPS32BE, MIPS32LE, MIPS32BE_E_FLAGS_ABI_MASK,
                           MIPS32BE_E_FLAGS_ABI_O32,
                           MIPS32BE_E_FLAGS_MICROMIPS)
-from ..config import RepairError
+from ..credentials import model_secret
+from ..errors import RepairError
+from ..storage import sha as _file_sha256
 from .protocol import (HTTP_ASCII_GET_HEAD_PORT80,
                        HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80, protocol_names)
 from .profiles.registry import resolve_profile
+from .reporting import software_lineage
 
 CHECK_LIMIT = 100
 CURRENT_PROTOCOL = HTTP_ASCII_GET_HEAD_PORT80
-
-
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def validate_firmware_config(cfg: dict, config_path: Path) -> None:
@@ -86,8 +79,8 @@ def validate_firmware_config(cfg: dict, config_path: Path) -> None:
             "protocol_unsupported",
             f"The {profile.name} profile does not support protocol "
             f"{configured_protocol}")
-    _validate_checks(fw.get("checks"), configured_protocol,
-                     supported_protocols=profile.supported_protocols())
+    validate_checks(fw.get("checks"), configured_protocol,
+                    supported_protocols=profile.supported_protocols())
     runtime_state = fw.get("runtime_state", [])
     if not isinstance(runtime_state, list) or not all(
             isinstance(item, dict) and set(item) == {"path", "content"}
@@ -112,8 +105,8 @@ def validate_firmware_config(cfg: dict, config_path: Path) -> None:
                           f"firmware.mode poc.path must be an existing file: {poc}")
 
 
-def _validate_checks(checks, protocol: str = CURRENT_PROTOCOL,
-                     supported_protocols: tuple[str, ...] | None = None) -> None:
+def validate_checks(checks, protocol: str = CURRENT_PROTOCOL,
+                    supported_protocols: tuple[str, ...] | None = None) -> None:
     """Fixed functional acceptance checks; authored by the operator, never by the model."""
     from .protocol import protocol_driver
 
@@ -158,7 +151,10 @@ def _validate_checks(checks, protocol: str = CURRENT_PROTOCOL,
             raise RepairError("preparation_failed", "Fixed check contains must be text")
 
 
-def _architecture_facts(target: Path) -> dict:
+_validate_checks = validate_checks
+
+
+def architecture_facts(target: Path) -> dict:
     """Read only the neutral ELF identity needed by the capability gate."""
     try:
         with target.open("rb") as stream:
@@ -205,6 +201,9 @@ def _architecture_facts(target: Path) -> dict:
             "reason": None if candidate is not None else (
                 reason if reason is not None else
                 f"unregistered ELF identity {elf_class}/{endianness}/{machine}")}
+
+
+_architecture_facts = architecture_facts
 
 
 def _protocol_support(fw: dict,
@@ -273,7 +272,7 @@ def _capability_diagnosis(fw: dict, target: Path, *,
 
     profile = resolve_profile(fw["adapter"])
     selected_runtime = profile.runtime
-    architecture = _architecture_facts(target)
+    architecture = architecture_facts(target)
     selected_architecture = (architecture["candidate"]
                              if target_elf_valid
                              and architecture["candidate"] is not None else None)
@@ -363,38 +362,16 @@ def firmware_doctor(cfg: dict) -> dict:
     import shutil
     import subprocess
     import sys
-    import inspect
 
-    import os as _os
-
-    def child_env(_secret_name: str, extra: dict | None = None) -> dict:
-        allowed = {"PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR"}
-        env = {key: value for key, value in _os.environ.items()
-               if key in allowed}
-        env.update({"LC_ALL": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"})
-        if extra:
-            env.update(extra)
-        return env
+    from ..execution import child_env
 
     checks: dict = {"platform": platform.platform(),
                     "linux": sys.platform.startswith("linux"),
                     "model": cfg["model"]["name"],
                     "firmware": {}}
     status = "ready"
-    from .. import __version__
-    package_root = Path(inspect.getfile(inspect.currentframe())).resolve(
-        ).parents[2]
-    working_root = Path.cwd().resolve()
-    loaded_outside_install = package_root != working_root
-    checks["software_lineage"] = {
-        "version": __version__,
-        "module_path": str(package_root / "repair_tool" / "__init__.py"),
-        "install_path": str(package_root),
-        "working_path": str(working_root),
-        "source_mode": ("installed" if not loaded_outside_install
-                        else "outside_current_install_directory"),
-    }
-    if loaded_outside_install:
+    checks["software_lineage"] = software_lineage()
+    if checks["software_lineage"]["source_mode"] != "installed":
         checks["loaded_module_outside_install_directory"] = True
         status = "not_ready"
     if not checks["linux"]:
@@ -427,12 +404,12 @@ def firmware_doctor(cfg: dict) -> dict:
             if artifact["target"] != fw["target"] or \
                     artifact["target_sha256"] != _file_sha256(rootfs / fw["target"]):
                 raise ValueError("automatic profile target mismatch")
-            if artifact.get("process_target", artifact["target"]) != fw.get(
-                    "process_target", fw["target"]):
+            if (artifact.get("process_target") or artifact["target"]) != (
+                    fw.get("process_target") or fw["target"]):
                 raise ValueError("automatic profile process-target mismatch")
             if "process_target_sha256" in artifact and artifact[
                     "process_target_sha256"] != _file_sha256(
-                        rootfs / fw.get("process_target", fw["target"])):
+                        rootfs / (fw.get("process_target") or fw["target"])):
                 raise ValueError("automatic profile process-target identity mismatch")
         importlib.import_module(profile.supervisor_module)
         checks["firmware"]["supervisor_import"] = True
@@ -469,7 +446,7 @@ def firmware_doctor(cfg: dict) -> dict:
     if tools["clang"]:
         try:
             probe = subprocess.run([tools["clang"], "--print-targets"], capture_output=True,
-                                   text=True, timeout=10, env=child_env(""))
+                                   text=True, timeout=10, env=child_env(cfg["model"]["api_key_env"], sanitizer=False))
             checks["mips_backend"] = probe.returncode == 0 and "mips" in probe.stdout.lower()
         except (OSError, subprocess.TimeoutExpired):
             checks["mips_backend"] = False
@@ -481,7 +458,7 @@ def firmware_doctor(cfg: dict) -> dict:
                 tools["unshare"], "--user", "--map-root-user", "--net",
                 "--pid", "--fork", "--mount-proc", "true"],
                 capture_output=True, text=True, timeout=10,
-                env=child_env(""))
+                env=child_env(cfg["model"]["api_key_env"], sanitizer=False))
             checks["unshare_namespaces"] = probe.returncode == 0
             if probe.returncode != 0:
                 checks["unshare_error"] = (probe.stderr or probe.stdout)[-500:]
@@ -490,7 +467,6 @@ def firmware_doctor(cfg: dict) -> dict:
             checks["unshare_error"] = str(exc)[:500]
         if not checks["unshare_namespaces"]:
             status = "not_ready"
-    from ..config import model_secret
     key_present = bool(model_secret(cfg))
     checks["api_key_present"] = key_present
     if not key_present:
