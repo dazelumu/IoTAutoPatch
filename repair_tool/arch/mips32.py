@@ -450,6 +450,47 @@ class ElfAnalysis(ElfDataflowMixin):
                 cursor = found + 1
         return matches
 
+    def enclosing_ascii_string(self, address: int, *,
+                               max_scan: int = 256) -> dict | None:
+        """Return enclosing ASCII string bounds/preview for a mapped address."""
+        if type(address) is not int or address <= 0:
+            return None
+
+        def _is_ascii(byte: int) -> bool:
+            return 0x20 <= byte <= 0x7E or byte in (0x09, 0x0A, 0x0D)
+
+        for segment in self.load_segments():
+            seg_vaddr = segment["vaddr"]
+            seg_offset = segment["offset"]
+            seg_end = min(seg_offset + segment["filesz"], len(self.data))
+            seg_limit_vaddr = seg_vaddr + max(0, seg_end - seg_offset)
+            if not (seg_vaddr <= address < seg_limit_vaddr):
+                continue
+            found_offset = seg_offset + (address - seg_vaddr)
+            if not _is_ascii(self.data[found_offset]):
+                return None
+            floor_offset = max(seg_offset, found_offset - max_scan)
+            start_offset = found_offset
+            while start_offset > floor_offset and _is_ascii(
+                    self.data[start_offset - 1]):
+                start_offset -= 1
+            ceil_offset = min(seg_end, found_offset + max_scan)
+            end_offset = found_offset
+            while end_offset < ceil_offset and _is_ascii(
+                    self.data[end_offset]):
+                end_offset += 1
+            string_start = seg_vaddr + (start_offset - seg_offset)
+            preview = self.data[start_offset:end_offset][:96].decode(
+                "ascii", errors="ignore")
+            return {
+                "string_start": string_start,
+                "offset_in_string": found_offset - start_offset,
+                "terminated_by_nul": (
+                    end_offset < seg_end and self.data[end_offset] == 0),
+                "preview": preview,
+            }
+        return None
+
     def relocations(self) -> list[dict]:
         """Return relocation entries for the loaded ELF."""
         result = []
@@ -733,7 +774,10 @@ class ElfAnalysis(ElfDataflowMixin):
 
     def _scan_indirect_calls(self) -> list[dict]:
         """Index canonical and conservative split PLT call sequences."""
-        gp = self._gp_value()
+        try:
+            gp = self._gp_value()
+        except ValueError:
+            return []
         reloc_map = self._relocation_got_map()
         value_map = self._dynsym_by_value()
         sites: list[dict] = []
@@ -1386,6 +1430,39 @@ class ElfAnalysis(ElfDataflowMixin):
         segment = home[0]
         segment_start = segment["vaddr"]
         segment_end = segment["vaddr"] + segment["filesz"]
+        non_exec_alloc_sections = [
+            sec.header for sec in self.sections.values()
+            if (sec.header.get("sh_flags", 0) & 0x2)
+            and not (sec.header.get("sh_flags", 0) & 0x4)
+            and sec.header.get("sh_size", 0) > 0
+        ]
+        if any(hdr["sh_addr"] <= address < hdr["sh_addr"] + hdr["sh_size"]
+               for hdr in non_exec_alloc_sections):
+            return None
+        exec_sections = [
+            sec.header for sec in self.sections.values()
+            if (sec.header.get("sh_flags", 0) & 0x4)
+            and sec.header.get("sh_size", 0) > 0
+        ]
+        in_section = [
+            hdr for hdr in exec_sections
+            if hdr["sh_addr"] <= address < hdr["sh_addr"] + hdr["sh_size"]
+        ]
+        if in_section:
+            sec_hdr = in_section[0]
+            segment_start = max(segment_start, sec_hdr["sh_addr"])
+            segment_end = min(
+                segment_end, sec_hdr["sh_addr"] + sec_hdr["sh_size"])
+        elif exec_sections or non_exec_alloc_sections:
+            alloc_sections = exec_sections + non_exec_alloc_sections
+            segment_start = max(
+                [segment_start]
+                + [hdr["sh_addr"] + hdr["sh_size"] for hdr in alloc_sections
+                   if hdr["sh_addr"] + hdr["sh_size"] <= address])
+            segment_end = min(
+                [segment_end]
+                + [hdr["sh_addr"] for hdr in alloc_sections
+                   if hdr["sh_addr"] > address])
         starts = [candidate for candidate in self._function_start_candidates()
                   if segment_start <= candidate <= address]
         start = max(starts, default=segment_start)

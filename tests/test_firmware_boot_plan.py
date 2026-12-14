@@ -123,8 +123,9 @@ def test_lighttpd_vendor_config_with_fastcgi_is_launched_as_shipped(
     assert launch["readiness_path"] == "/app.js"
     assert launch["runtime_config"] == {
         "vendor_config": "/etc_ro/lighttpd/lighttpd.conf"}
-    # pid-file / socket / error-log / upload parents are vendor runtime dirs.
-    assert launch["runtime_dirs"] == ["/var", "/var/log/lighttpd", "/var/run"]
+    # pid-file / socket / error-log / upload parents + /tmp/log are vendor runtime dirs.
+    assert launch["runtime_dirs"] == [
+        "/tmp/log", "/var", "/var/log/lighttpd", "/var/run"]
     assert any("mod_fastcgi" in line for line in daemon["launch_evidence"])
     assert any("prog.fcgi" in line for line in daemon["launch_evidence"])
     assert any("TLS" in line for line in daemon["launch_evidence"])
@@ -226,7 +227,10 @@ def test_lighttpd_static_vendor_config_keeps_controlled_minimal_config(
 
 def test_lighttpd_fastcgi_config_without_module_dir_falls_back(
         tmp_path: Path) -> None:
+    import shutil
+
     rootfs = write_fastcgi_rootfs(tmp_path)
+    shutil.rmtree(rootfs / "etc_ro/lighttpd/lib")
     (rootfs / "etc/init.d/lighttpd").write_text("#!/bin/sh\nlighttpd -D\n",
                                                 encoding="utf-8")
     plan = infer_boot_plan(rootfs, (), {})
@@ -294,12 +298,12 @@ def test_boot_plan_accepts_future_architecture_as_unauthorized_candidate(
         tmp_path: Path) -> None:
     rootfs = tmp_path / "rootfs"
     (rootfs / "usr/sbin").mkdir(parents=True)
-    (rootfs / "usr/sbin/mini_httpd").write_bytes(elf32(machine=40, big_endian=False))
+    (rootfs / "usr/sbin/future_httpd").write_bytes(elf32(machine=40, big_endian=False))
 
-    plan = infer_boot_plan(rootfs, ["usr/sbin/mini_httpd"])
+    plan = infer_boot_plan(rootfs, ["usr/sbin/future_httpd"])
 
     assert len(plan["targets"]) == 1
-    assert plan["targets"][0]["path"] == "usr/sbin/mini_httpd"
+    assert plan["targets"][0]["path"] == "usr/sbin/future_httpd"
     assert plan["targets"][0]["source"] == "explicit-hint"
     assert plan["targets"][0]["protocol"] is None
     assert plan["targets"][0]["architecture"]["candidate"] == "arm32"

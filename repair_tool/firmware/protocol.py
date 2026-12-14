@@ -14,6 +14,10 @@ from xml.etree import ElementTree
 
 from ..errors import RepairError
 from .capabilities import validate_any_capability_declaration
+from .udp_protocol import (
+    UDP_ASCII_SSDP_MSEARCH_PORT1900,
+    UDP_ASCII_SSDP_MSEARCH_PORT1900_DRIVER,
+)
 
 
 PROTOCOL_CAPABILITY_SCHEMA = "protocol-capability-v1"
@@ -756,6 +760,8 @@ PROTOCOL_DRIVERS: MappingProxyType[str, ProtocolDriver] = MappingProxyType({
     HTTP_ASCII_HNAP_SESSION_PORT80_DRIVER.name:
         HTTP_ASCII_HNAP_SESSION_PORT80_DRIVER,
     HTTP_ASCII_SOAP_MULTI_PORT_DRIVER.name: HTTP_ASCII_SOAP_MULTI_PORT_DRIVER,
+    UDP_ASCII_SSDP_MSEARCH_PORT1900_DRIVER.name:
+        UDP_ASCII_SSDP_MSEARCH_PORT1900_DRIVER,
 })
 
 

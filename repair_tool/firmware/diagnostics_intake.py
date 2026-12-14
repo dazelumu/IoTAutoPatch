@@ -23,10 +23,12 @@ FIRMAE_REPORT_SCHEMA = "firmae-report-v1"
 GREENHOUSE_REPORT_SCHEMA = "greenhouse-report-v1"
 FIRMWELL_REPORT_SCHEMA = "firmwell-report-v1"
 SHRS_REPORT_SCHEMA = "shrs-report-v1"
+SQUASHFS_REPORT_SCHEMA = "squashfs-report-v1"
 
-BACKENDS = {"shrs", "firmae", "greenhouse", "firmwell"}
+BACKENDS = {"shrs", "squashfs", "firmae", "greenhouse", "firmwell"}
 REPORT_SCHEMAS = {FIRMAE_REPORT_SCHEMA, GREENHOUSE_REPORT_SCHEMA,
-                  FIRMWELL_REPORT_SCHEMA, SHRS_REPORT_SCHEMA}
+                  FIRMWELL_REPORT_SCHEMA, SHRS_REPORT_SCHEMA,
+                  SQUASHFS_REPORT_SCHEMA}
 MAX_REPORT_BYTES = 10 * 1024 * 1024
 MAX_FACTS_DEPTH = 16
 DIAGNOSTIC_KINDS = {
@@ -544,6 +546,33 @@ def normalize_shrs_report(report: Any, source: Path, *,
     return records
 
 
+def normalize_squashfs_report(report: Any, source: Path, *,
+                              source_sha256: str | None = None) -> list[dict]:
+    """Convert a bounded ``squashfs-report-v1`` extraction report to records."""
+    report = _report_object(report, SQUASHFS_REPORT_SCHEMA, "SquashFS report")
+    version = _version(report)
+    source_input = _object(report.get("input"), "SquashFS report input")
+    firmware = _optional_hash(source_input.get("firmware_sha256"),
+                              "SquashFS firmware_sha256")
+    rootfs = _optional_hash(source_input.get("rootfs_sha256"),
+                            "SquashFS rootfs_sha256")
+    observed_at = _text(report.get("observed_at"), "SquashFS observed_at", maximum=64)
+    records: list[dict] = []
+    steps = report.get("steps", [])
+    if not isinstance(steps, list):
+        raise RepairError("preparation_failed", "SquashFS steps must be a list")
+    for index, step in enumerate(steps):
+        if not isinstance(step, dict):
+            continue
+        records.append(_record(
+            "extraction_evidence", observed_at,
+            _binding(firmware=firmware, rootfs=rootfs),
+            dict(step), "observed",
+            _raw(source, f"steps[{index}]", source_sha256=source_sha256),
+            "squashfs", version))
+    return records
+
+
 def normalize_report(report: Any, source: Path, *,
                      source_sha256: str | None = None,
                      verified_target_sha256: str | None = None) -> list[dict]:
@@ -563,6 +592,8 @@ def normalize_report(report: Any, source: Path, *,
                                          verified_target_sha256=verified_target_sha256)
     if schema == SHRS_REPORT_SCHEMA:
         return normalize_shrs_report(report, source, source_sha256=source_sha256)
+    if schema == SQUASHFS_REPORT_SCHEMA:
+        return normalize_squashfs_report(report, source, source_sha256=source_sha256)
     raise RepairError("preparation_failed", f"Unsupported diagnostic report schema: {schema}")
 
 

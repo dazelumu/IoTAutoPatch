@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "project-vuln-repair"
-version = "0.3.4"
+version = "0.3.5"
 description = "Model-assisted automatic vulnerability repair for rehosted IoT firmware"
 requires-python = ">=3.11"
 dependencies = ["PyYAML>=6,<7", "pyelftools>=0.32,<1", "tree-sitter>=0.24,<0.26", "tree-sitter-c>=0.23,<0.25", "tree-sitter-cpp>=0.23,<0.24", "pycryptodome>=3.10,<4"]

@@ -18,6 +18,7 @@ from .localization_helpers import (
     selected_observed_sites,
 )
 from .query import EvidenceSession
+from .semantic_oracle import SEMANTIC_RESPONSE_VIOLATION
 
 MAX_LOCALIZE_EXTRA_TURNS = 4
 
@@ -77,7 +78,8 @@ class LocalizeStageMixin:
                         and coverage.get("uncovered_addresses")):
                     return
                 if fault.get("outcome") not in {
-                        "command_injection_marker", "fatal_exit"}:
+                        "command_injection_marker",
+                        "fatal_exit"}:
                     return
                 if fault.get("outcome") == "fatal_exit":
                     # Only a handler the model has actually inspected makes
@@ -430,7 +432,9 @@ class LocalizeStageMixin:
 
             def note_no_progress() -> None:
                 nonlocal no_progress_turns
-                if (fault.get("outcome") == "command_injection_marker"
+                if (fault.get("outcome") in {
+                        "command_injection_marker",
+                        SEMANTIC_RESPONSE_VIOLATION}
                         and not initial_runtime_probe_done
                         and no_progress_turns + 1 >= no_progress_limit):
                     run_initial_runtime_probe_if_ready(force_late_budget=True)
@@ -1435,8 +1439,9 @@ class LocalizeStageMixin:
                             run_initial_runtime_probe_if_ready(
                                 force_late_budget=(
                                     queries >= max(4, budget - 4)
-                                    and fault.get("outcome")
-                                    == "command_injection_marker"))
+                                    and fault.get("outcome") in {
+                                        "command_injection_marker",
+                                        SEMANTIC_RESPONSE_VIOLATION}))
                         if answer.get("cached") is not True:
                             turn_progress = True
                         if answer.get("op") == "register_patch_site":
@@ -1680,8 +1685,9 @@ class LocalizeStageMixin:
                     }
                 if (not initial_runtime_probe_done
                         and queries >= max(4, budget - 4)
-                        and fault.get("outcome")
-                        == "command_injection_marker"):
+                        and fault.get("outcome") in {
+                            "command_injection_marker",
+                            SEMANTIC_RESPONSE_VIOLATION}):
                     run_initial_runtime_probe_if_ready(force_late_budget=True)
                 payload["query_history"] = history
             raise RepairError("localization_failed",

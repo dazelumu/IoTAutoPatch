@@ -11,7 +11,9 @@ from repair_tool.firmware.protocol import (HTTP_ASCII_GET_HEAD_PORT80,
                                            HTTP_ASCII_HNAP_SESSION_PORT80,
                                            HTTP_ASCII_HNAP_SOAPACTION_PORT80,
                                            capability_report as protocol_capability,
-                                           HTTP_ASCII_SOAP_MULTI_PORT, protocol_names)
+                                           HTTP_ASCII_SOAP_MULTI_PORT,
+                                           UDP_ASCII_SSDP_MSEARCH_PORT1900,
+                                           protocol_names)
 from repair_tool.firmware.runtime import (RUNTIME_CAPABILITY_SCHEMA,
                                           RUNTIME_CAPABILITIES,
                                           RUNTIME_ARCHITECTURE_BINDINGS,
@@ -44,7 +46,8 @@ def test_native_dir825_runtime_is_the_current_authority() -> None:
         "http-ascii-auth-form-multi-step-port80",
         "http-ascii-hnap-soapaction-port80",
         "http-ascii-hnap-session-port80",
-        "http-ascii-soap-multi-port"]
+        "http-ascii-soap-multi-port",
+        "udp-ascii-ssdp-msearch-port1900"]
     assert report["limits"] == {
         "http_port": 80, "http_ports_vendor_declared": True,
         "request_ascii_only": True,
@@ -97,6 +100,7 @@ def test_native_runtime_supports_both_registered_http_protocols() -> None:
         runtime, HTTP_ASCII_HNAP_SOAPACTION_PORT80)
     assert supports_protocol(runtime, HTTP_ASCII_HNAP_SESSION_PORT80)
     assert supports_protocol(runtime, HTTP_ASCII_SOAP_MULTI_PORT)
+    assert supports_protocol(runtime, UDP_ASCII_SSDP_MSEARCH_PORT1900)
     assert not supports_protocol(runtime, "http-with-body")
 
 
@@ -122,7 +126,7 @@ def test_native_runtime_limits_match_protocol_driver_capability() -> None:
     assert report["supported_protocols"] == [
         HTTP_ASCII_GET_HEAD_PORT80, HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
         HTTP_ASCII_HNAP_SOAPACTION_PORT80, HTTP_ASCII_HNAP_SESSION_PORT80,
-        HTTP_ASCII_SOAP_MULTI_PORT]
+        HTTP_ASCII_SOAP_MULTI_PORT, UDP_ASCII_SSDP_MSEARCH_PORT1900]
     for protocol_name in report["supported_protocols"]:
         protocol = protocol_capability(protocol_name)
         ports = protocol["ports"]
@@ -152,7 +156,7 @@ def test_runtime_registries_are_closed_and_reports_detached() -> None:
         assert capability_report("native-proot-mips32be")["supported_protocols"] == [
             HTTP_ASCII_GET_HEAD_PORT80, HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
             HTTP_ASCII_HNAP_SOAPACTION_PORT80, HTTP_ASCII_HNAP_SESSION_PORT80,
-            HTTP_ASCII_SOAP_MULTI_PORT
+            HTTP_ASCII_SOAP_MULTI_PORT, UDP_ASCII_SSDP_MSEARCH_PORT1900
         ]
         assert capability_report("native-proot-mips32be")["supported_architectures"] == [
             "mips32be"
@@ -167,7 +171,7 @@ def test_runtime_registries_are_closed_and_reports_detached() -> None:
     assert capability_report("native-proot-mips32be")["supported_protocols"] == [
         HTTP_ASCII_GET_HEAD_PORT80, HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
         HTTP_ASCII_HNAP_SOAPACTION_PORT80, HTTP_ASCII_HNAP_SESSION_PORT80,
-        HTTP_ASCII_SOAP_MULTI_PORT]
+        HTTP_ASCII_SOAP_MULTI_PORT, UDP_ASCII_SSDP_MSEARCH_PORT1900]
     assert capability_report("native-proot-mips32be")["limits"]["http_port"] == 80
 
 

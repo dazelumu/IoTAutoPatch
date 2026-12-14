@@ -22,6 +22,8 @@ import time
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
+from .boot_plan_extensions import filter_writable_target_read_only_paths, stage_init_mnt_copy
+from .csman_shim import compile_csman_shim
 from .daemon_config import (fastcgi_subpath_routing, lighttpd_config,
                             lighttpd_vendor_config, mathopd_server_blocks,
                             resolve_guest_file)
@@ -133,6 +135,8 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
     cgi_lifecycle = False
     cgi_target = ""
     cgi_aliases: tuple[str, ...] = ()
+    prestart_args: dict[str, list[str]] = {}
+    vendor_service = None
     _RPC = {
         "status": "_rpc_status",
         "restart": "_rpc_restart",
@@ -178,13 +182,24 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
         self.readiness_statuses = set(config.get("readiness_statuses", (200,)))
         self.prestart, self.prestart_skipped_for_shim = (
             self._effective_prestarts(config))
-        self.read_only_paths = [
-            str(item) for item in config.get("read_only_paths", ())]
+        raw_prestart_args = config.get("prestart_args") or {}
+        self.prestart_args = (
+            {str(k): [str(x) for x in v]
+             for k, v in raw_prestart_args.items()
+             if isinstance(k, str) and isinstance(v, list)}
+            if isinstance(raw_prestart_args, dict) else {})
+        self.read_only_paths = filter_writable_target_read_only_paths(
+            [str(item) for item in config.get("read_only_paths", ())],
+            self.target_rel,
+            self.process_rel,
+            str(config.get("cgi_target") or ""),
+        )
         self.vendor_service = self._parse_vendor_service(
             config.get("vendor_service"))
         self.root = self.out / "rootfs"
         self.runtime = self.out / "runtime"
         copy_tree(Path(rootfs), self.root)
+        stage_init_mnt_copy(self.root)
         # The vendor image ships ``tmp -> var/tmp``.  proot resolves a
         # binding target through the rootfs, so ``-b runtime:/tmp`` would
         # land on ``/var/tmp`` and then be shadowed by the ``/var``
@@ -196,6 +211,9 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
 
         for name in ("etc", "run", "log", "tmp"):
             (self.runtime / name).mkdir(parents=True, exist_ok=True)
+        if (self.root / "tmp").is_dir() and not (self.root / "tmp").is_symlink():
+            shutil.copytree(self.root / "tmp", self.runtime,
+                            symlinks=True, dirs_exist_ok=True)
         if config.get("runtime_config") is not None:
             (self.runtime / "lighttpd.conf").write_text(
                 self._lighttpd_config(config.get("runtime_config")),
@@ -282,6 +300,7 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
             "profile": self.profile.get("profile_name"),
             "target_rel": self.target_rel,
             "process_target_rel": self.process_rel,
+            "guest_path_bindings": {"/tmp": str(self.runtime)},
             "events": [],
         }
         if self.runtime_adaptations:
@@ -351,6 +370,23 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
             nvramd_pid = self.root / "var/run/nvramd.pid"
             nvramd_pid.parent.mkdir(parents=True, exist_ok=True)
             nvramd_pid.write_text("1\n", encoding="utf-8")
+        if config.get("csman_shim"):
+            c_shim = self.runtime / "librepair-csman.so"
+            if not compile_csman_shim(
+                    self.profile.get("architecture"), self.root, c_shim):
+                raise RuntimeError("Cannot compile the guest CSMan shim")
+            guest_lib_dir = self.root / "lib"
+            guest_lib_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(c_shim, guest_lib_dir / "librepair-csman.so")
+            existing = self.env.get("QEMU_SET_ENV", "")
+            if "LD_PRELOAD=" in existing:
+                self.env["QEMU_SET_ENV"] = existing.replace(
+                    "LD_PRELOAD=", "LD_PRELOAD=/lib/librepair-csman.so:", 1)
+            else:
+                self.env["QEMU_SET_ENV"] = (
+                    (existing + "," if existing else "")
+                    + "LD_PRELOAD=/lib/librepair-csman.so"
+                )
 
     def event(self, name: str, **details) -> None:
         """Append a timestamped event to the session report."""
@@ -698,6 +734,11 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
         self._cgi_exit_offset = 0
         self._start_prestart_daemons()
         self._run_vendor_service_chain()
+        if (getattr(self, "vendor_service", None) is None
+                and os.getpid() == 1
+                and any(arg in ("-f", "--config")
+                        for arg in getattr(self, "argv", ()))):
+            self._bind_vendor_interfaces(self.argv)
         target_path = self.root / self.process_rel
         digest = sha(self.root / self.target_rel)
         process_digest = sha(target_path)
@@ -792,7 +833,7 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
                 != self.target.get("process_start_id")
                 or sha(self.root / self.process_rel) != self.target["process_sha256"]
                 or sha(self.root / self.target_rel) != self.target["sha256"]
-                or self.port not in {80}):
+                or not 1 <= int(self.port) <= 65535):
             return None
         result = dict(self.target)
         result.pop("fault_log", None)
@@ -829,7 +870,7 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
             "process_start_id_matches": start_id_matches,
             "process_sha_matches": False,
             "patch_target_sha_matches": False,
-            "port_valid": self.port in {80},
+            "port_valid": 1 <= int(self.port) <= 65535,
         }
         if self.target is not None:
             checks["process_sha_matches"] = (
@@ -1034,6 +1075,10 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
     def start(self) -> None:
         """Initialize the session and publish its readiness state."""
         subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
+        if self.profile.get("supervisor_config", {}).get("csman_shim"):
+            subprocess.run(["ip", "addr", "add", "192.168.0.1/24", "dev", "lo"],
+                           check=False, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
         self.start_target()
         self.event("session_ready", target_pid=self.target["pid"],
                    transport_protocol="raw", port=self.port)

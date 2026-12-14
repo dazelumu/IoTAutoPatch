@@ -13,6 +13,47 @@ from .coverage import CONTROLLER_SEED_MAX_REFERENCES
 from .evidence import localization_view
 from .localization_helpers import finalize_fatal_probe_dominance
 from .query import EvidenceSession
+from .semantic_oracle import SEMANTIC_RESPONSE_VIOLATION
+from .template_seed import seed_rootfs_template_context
+
+
+def _semantic_literal_seeds(fault: dict | None) -> list[str]:
+    """Extract concise printable ASCII anchor literals from a semantic fault."""
+    if not isinstance(fault, dict) or fault.get("outcome") != SEMANTIC_RESPONSE_VIOLATION:
+        return []
+    plan = fault.get("plan")
+    if not isinstance(plan, dict):
+        return []
+    seeds: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: object) -> None:
+        if not isinstance(raw, str):
+            return
+        tok = raw.strip()
+        if not (2 <= len(tok) <= 48) or any(ord(ch) < 32 or ord(ch) >= 127 for ch in tok):
+            return
+        if tok not in seen:
+            seen.add(tok)
+            seeds.append(tok)
+
+    for item in plan.get("requests") or ():
+        if not isinstance(item, dict):
+            continue
+        for lit in item.get("violation_contains") or ():
+            _add(lit)
+        path = item.get("path")
+        if isinstance(path, str) and path:
+            base = path.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+            _add(base)
+            if "?" in path:
+                for kv in path.split("?", 1)[1].split("&"):
+                    if "=" in kv:
+                        _add(kv.split("=", 1)[0])
+        if isinstance(item.get("form"), dict):
+            for key in item["form"]:
+                _add(key)
+    return seeds[:6]
 
 
 class LocalizeSeedMixin:
@@ -206,6 +247,9 @@ class LocalizeSeedMixin:
             },
             "query_history": prior_history,
         }
+        sem_seeds = _semantic_literal_seeds(fault)
+        if sem_seeds:
+            payload["semantic_seed_literals"] = sem_seeds
         if crash_contexts:
             payload["crash_localization_strategy"] = {
                 "purpose": (
@@ -406,7 +450,8 @@ class LocalizeSeedMixin:
         runtime_probe_eligible = (
             stage == "relocalize"
             or (stage == "localize"
-                and fault.get("outcome") == "command_injection_marker"
+                and fault.get("outcome") in {
+                    "command_injection_marker", SEMANTIC_RESPONSE_VIOLATION}
                 and len(runtime_probe_candidates) >= 2))
         # A fatal-exit probe in the first localize round would run before
         # the model has inspected any handler, so the only ranking left
@@ -783,6 +828,19 @@ class LocalizeSeedMixin:
                     [*session.answers, *crash_route_seed_answers],
                     fallback_request=fault.get("request"),
                     crash_contexts=crash_contexts))
+        if (stage in {"localize", "relocalize"}
+                and "controller_template_seed" not in payload):
+            template_seed = seed_rootfs_template_context(
+                session, cfg=self.cfg, fault=fault, plan=self.plan,
+                reproduction=self.reproduction)
+            if template_seed is not None:
+                payload["controller_template_seed"] = template_seed
+                marker_coverage = self._apply_marker_coverage(
+                    self._marker_handler_coverage(
+                        fault, self.reproduction, self.plan,
+                        [*session.answers, *crash_route_seed_answers],
+                        fallback_request=fault.get("request"),
+                        crash_contexts=crash_contexts))
         elf_obj = getattr(analysis, "elf", None)
         elf_header = getattr(elf_obj, "header", None)
         is_dso_target = (

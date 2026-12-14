@@ -5,6 +5,8 @@ import os
 import re
 from pathlib import Path
 
+from .boot_plan_extensions import expand_lighttpd_config_text
+
 
 def resolve_guest_file(root: Path, guest_path: str) -> Path | None:
     """Resolve a guest absolute path to a regular file inside ``root``.
@@ -102,7 +104,8 @@ def lighttpd_vendor_config(root: Path, runtime_config: dict, *, route) -> str:
     source = Path(root).joinpath(*parts)
     if source.is_symlink() or not source.is_file():
         raise RuntimeError("Vendor lighttpd configuration is missing")
-    text = source.read_text(encoding="utf-8", errors="replace")
+    text = expand_lighttpd_config_text(
+        Path(root), relative, source.read_text(encoding="utf-8", errors="replace"))
     output: list[str] = []
     index = 0
     pattern = re.compile(r'\$SERVER\[\s*"socket"\s*\]\s*==')
@@ -135,9 +138,14 @@ def lighttpd_vendor_config(root: Path, runtime_config: dict, *, route) -> str:
         index = end + 1
     result = "".join(output)
     # Point the vendor's own runtime paths at the session's /tmp.
-    result = re.sub(r'(?m)^(\s*server\.pid-file\s*=\s*)"[^"]*"', r'\1"/tmp/lighttpd.pid"', result)
-    result = re.sub(r'(?m)^(\s*server\.errorlog\s*=\s*)"[^"]*"', r'\1"/tmp/error.log"', result)
+    result = re.sub(r'(?m)^(\s*server\.pid-file\s*=\s*).*$', r'\1"/tmp/lighttpd.pid"', result)
+    result = re.sub(r'(?m)^(\s*server\.errorlog\s*=\s*).*$', r'\1"/tmp/error.log"', result)
+    result = re.sub(r'(?m)^(\s*accesslog\.filename\s*=\s*).*$', r'\1"/tmp/access.log"', result)
     result = re.sub(r'(?m)^(\s*server\.upload-dirs\s*=\s*)\([^)]*\)', r'\1("/tmp")', result)
+    result = re.sub(r'(?m)^(\s*var\.log_root\s*=\s*)"[^"]*"', r'\1"/tmp/log"', result)
+    result = re.sub(r'(?m)^(\s*var\.cache_dir\s*=\s*)"[^"]*"', r'\1"/tmp"', result)
+    result = re.sub(r'(?m)^(\s*var\.state_dir\s*=\s*)"[^"]*"', r'\1"/tmp"', result)
+    result = re.sub(r'(?m)^\s*include_shell\s+.*$', "", result)
     # Rehost serves IPv4 only; the vendor's dual-stack wildcard is not
     # needed and is not reachable inside the isolated namespace.
     result = re.sub(r'(?m)^(\s*server\.use-ipv6\s*=\s*)"enable"',

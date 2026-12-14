@@ -1659,8 +1659,9 @@ class CoverageGatesMixin:
         if not allowed_sites:
             return None
         op = query.get("op")
-        if op == "disassemble":
-            address = cls._query_address(query.get("address") or query.get("site"))
+        if op in {"disassemble", "call_arguments"}:
+            address = cls._query_address(
+                query.get("address") or query.get("site") or query.get("call"))
             if address in allowed_sites:
                 return None
         elif op == "function_calls":
@@ -1669,6 +1670,17 @@ class CoverageGatesMixin:
                 or query.get("site"))
             if address in allowed_handlers:
                 return None
+        elif op in {"ascii_search", "data_references", "data_table_context",
+                    "containing_function"} and (
+            set(missing) & {
+                "confirmed_request_string",
+                "request_data_reference",
+                "handler_table_context",
+                "recovered_handler",
+                "request_string",
+            }
+        ):
+            return None
         return {
             "stage_category": "registration_recovery_required",
             "error": ("A deferred patch-site nomination still needs its "
@@ -1721,27 +1733,32 @@ class CoverageGatesMixin:
                     continue
                 if query.get("op") != "call_arguments":
                     continue
-                if cls._query_address(query.get("address")) != site_address:
+                target_addr = cls._query_address(
+                    answer.get("site") or query.get("address")
+                    or query.get("site") or query.get("call"))
+                if target_addr != site_address:
                     continue
                 arguments = answer.get("arguments")
                 def request_owned(binding: object) -> bool:
                     if not isinstance(binding, dict):
                         return False
-                    if binding.get("kind") == "memory_load":
+                    kind = binding.get("kind")
+                    if kind in {"memory_load", "callee_return", "call_result"}:
                         return True
-                    if binding.get("kind") == "clobbered_by_call":
+                    if kind == "register_offset":
+                        return (request_owned(binding.get("base_binding"))
+                                or binding.get("base_register") in {29, 30})
+                    if kind == "conditional":
+                        return any(request_owned(alt) for alt in (
+                            binding.get("alternatives") or ()))
+                    if kind == "clobbered_by_call":
                         return request_owned(binding.get("previous"))
-                    if binding.get("kind") == "call_output_buffer":
+                    if kind == "call_output_buffer":
                         producer = binding.get("produced_by") or {}
                         arguments = producer.get("arguments", [])
-                        # Inside a producer's argument list a caller_argument
-                        # is the value the handler was invoked with (the CGI
-                        # entry passes parsed request fields that way), so a
-                        # formatted sink consuming it is request-owned.  At
-                        # the top level a bare caller_argument proves nothing.
                         return any(request_owned(item) for item in arguments) \
                             or any(isinstance(item, dict) and item.get(
-                                "kind") == "caller_argument"
+                                "kind") in {"caller_argument", "register_offset", "call_result"}
                                 for item in arguments[1:])
                     return False
                 if isinstance(arguments, list) and any(
@@ -1780,15 +1797,25 @@ class CoverageGatesMixin:
                         len(text) >= 4 and text.lower() in signature
                         for signature in signatures):
                     for match in answer.get("matches", []):
-                        if isinstance(match, dict):
-                            found = cls._query_address(match.get("address"))
-                            if found is not None:
+                        if not isinstance(match, dict):
+                            continue
+                        for key in ("address", "string_start"):
+                            found = match.get(key)
+                            if type(found) is int and found > 0:
                                 ascii_addresses[found] = text
-            elif op == "data_references" and address is not None:
+            elif op == "data_references":
+                raw_addr = (answer.get("address")
+                            if type(answer.get("address")) is int
+                            else cls._query_address(
+                                query.get("address") or query.get("site")
+                                or query.get("function")))
                 visible = answer.get("references")
-                if isinstance(visible, list):
-                    references[address] = [item for item in visible
-                                           if isinstance(item, dict)]
+                if type(raw_addr) is int and raw_addr > 0 and isinstance(visible, list):
+                    cleaned = [item for item in visible if isinstance(item, dict)]
+                    references[raw_addr] = cleaned
+                    rstart = answer.get("resolved_string_start")
+                    if type(rstart) is int and rstart > 0:
+                        references[rstart] = cleaned
             elif op == "data_table_context" and address is not None:
                 visible = answer.get("words")
                 if isinstance(visible, list):
@@ -1845,9 +1872,9 @@ class CoverageGatesMixin:
         candidate_handlers: list[dict] = []
         for string_address, text in ascii_addresses.items():
             for reference in references.get(string_address, []):
-                if reference.get("kind") == "literal_pair":
+                if reference.get("kind") in {"literal_pair", "gp_base_offset", "gp_base_addend"}:
                     reference_address = cls._query_address(
-                        reference.get("vaddr"))
+                        reference.get("offset_vaddr") or reference.get("vaddr"))
                     if reference_address is None:
                         continue
                     function = functions.get(reference_address)

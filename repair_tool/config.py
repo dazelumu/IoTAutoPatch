@@ -13,16 +13,17 @@ from .credentials import model_secret
 from .errors import RepairError
 
 
-# Every configured triage backend, in cascade order.  ``shrs`` is the
-# built-in local extractor for SHRS-encrypted images and runs first because
-# it is deterministic, needs no installation and finishes in seconds.
-TRIAGE_BACKENDS = ("shrs", "firmae", "greenhouse", "firmwell")
+# Every configured triage backend, in cascade order.  ``shrs`` and
+# ``squashfs`` are built-in local extractors that run first because they are
+# deterministic and finish in seconds without full-system emulation.
+TRIAGE_BACKENDS = ("shrs", "squashfs", "firmae", "greenhouse", "firmwell")
 
 DEFAULTS = {
     "project": {"path": None},
     "poc": {"path": None, "args": [], "command": None},
     "tests": {"external_path": None, "external_command": None, "project_command": None},
     "firmware": {"mode": False, "rootfs": None, "adapter": "dir825", "target": "sbin/httpd",
+                 "target_kind": "elf", "text_policy": None,
                  "process_target": None, "runtime_state": [],
                  "protocol": "http-ascii-get-head-port80",
                  "poc_request_timeout": 10, "total_timeout_seconds": 1800,
@@ -41,8 +42,9 @@ DEFAULTS = {
                  "diagnostics": {"expose_to_model": False, "max_record_bytes": 32768,
                                  "max_page_size": 20, "imports": []}},
     "triage": {"output_root": None,
-               # Built-in local extractor: no executable, always available.
+               # Built-in local extractors: always available in Ubuntu/host.
                "shrs": {"enabled": True, "work_root": None, "required": False},
+               "squashfs": {"enabled": True, "work_root": None, "required": False},
                "firmae": {"enabled": False, "executable": None,
                                                 "work_root": None, "timeout_seconds": 3600,
                                                 "required": False},
@@ -227,6 +229,8 @@ def _validate_schema(value: Any, default: Any, label: str) -> None:
                 raise RepairError("preparation_failed",
                                   f"{label} must be a positive integer or null")
             return
+        if label == "firmware.text_policy" and isinstance(value, dict):
+            return
         if value is not None and not isinstance(value, str):
             raise RepairError("preparation_failed", f"{label} must be text or null")
 
@@ -359,6 +363,10 @@ def load_config(path: str | Path) -> dict:
     for section, key in path_keys:
         value = cfg[section][key]
         if value is None and section == "tests":
+            continue
+        if (value is None and section == "poc" and cfg["firmware"]["mode"]
+                and cfg["firmware"].get("target_kind", "elf") == "text_file"
+                and cfg["firmware"].get("adapter") == "text-policy"):
             continue
         if not isinstance(value, str) or not value:
             raise RepairError("preparation_failed", f"{section}.{key} must be a path")

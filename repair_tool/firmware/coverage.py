@@ -101,9 +101,10 @@ class CoverageMixin:
             return confirmed
         marker = fault.get("marker")
         request = fault.get("request")
-        if (fault.get("outcome") == "command_injection_marker"
-                and isinstance(marker, dict) and marker.get("created") is True
-                and isinstance(request, dict)):
+        if (fault.get("outcome") in {"command_injection_marker", "semantic_response_violation"}
+                and isinstance(request, dict)
+                and (isinstance(marker, dict) and marker.get("created") is True
+                     or fault.get("outcome") == "semantic_response_violation")):
             return [request]
         return []
 
@@ -115,6 +116,13 @@ class CoverageMixin:
             # Attacker-controlled values are too large and unstable to search;
             # only the field name is a safe binary signature component.
             parts.extend(("SOAPAction", "HTTP_SOAPACTION", "SOAPACTION"))
+        if "st" in request:
+            parts.extend(("HTTP_ST", "ST"))
+        headers = request.get("headers")
+        if isinstance(headers, dict):
+            for key in headers:
+                if isinstance(key, str) and key.strip():
+                    parts.extend((key, f"HTTP_{key.strip().upper().replace('-', '_')}"))
         if isinstance(form, dict):
             parts.extend(form.keys())
         values = [str(item).lower() for item in parts
@@ -627,7 +635,7 @@ class CoverageMixin:
                       (cls._marker_request_signature(item)
                        for item in requests) if signature]
         if (fault.get("outcome") not in
-                {"command_injection_marker", "fatal_exit"}
+                {"command_injection_marker", "semantic_response_violation", "fatal_exit"}
                 or not isinstance(answers, list)):
             return {"active": False, "handlers": []}
 
@@ -1889,7 +1897,7 @@ class CoverageMixin:
         data flow even when the model registered without querying it.
         """
         if not isinstance(entry, dict) \
-                or fault.get("outcome") != "command_injection_marker" \
+                or fault.get("outcome") not in {"command_injection_marker", "semantic_response_violation"} \
                 or not (cls._callee_tokens(entry.get("callee"))
                         & COMMAND_EXECUTION_CALLEE_TOKENS):
             return

@@ -17,6 +17,20 @@ from ...arch.names import (MIPS32BE_E_FLAGS_ABI_MASK,
                            MIPS32BE_E_FLAGS_ABI_O32,
                            MIPS32BE_E_FLAGS_MICROMIPS)
 from ...storage import sha as _sha256
+from .boot_plan_extensions import (
+    csman_httpd_launch_evidence,
+    expand_lighttpd_config_text,
+    filter_writable_target_read_only_paths,
+    find_lighttpd_module_dir,
+    lighttpd_extra_runtime_dirs,
+    lighttpd_static_readiness_path,
+    mini_httpd_cgi_map,
+    mini_httpd_launch_evidence,
+    missing_lighttpd_cgi_symlinks,
+    resolve_lighttpd_cgi_paths,
+    rgdb_mathopd_cgi_map,
+    rgdb_mathopd_launch_evidence,
+)
 BOOT_PLAN_SCHEMA = "candidate-boot-plan-v1"
 MAX_HINTS = 16
 MAX_INIT_FILES = 256
@@ -39,14 +53,19 @@ class TargetRule:
 _TARGET_RULES = (
     TargetRule("sbin/httpd", "httpd", "http-ascii-get-head-port80", 0.72),
     TargetRule("usr/sbin/httpd", "httpd", "http-ascii-get-head-port80", 0.68),
+    TargetRule("bin/httpd", "httpd", "http-ascii-get-head-port80", 0.66),
     TargetRule("bin/alphapd", "alphapd",
                "http-ascii-auth-form-multi-step-port80", 0.66),
     TargetRule("sbin/lighttpd", "lighttpd", "http-ascii-get-head-port80", 0.68),
     TargetRule("usr/sbin/lighttpd", "lighttpd", "http-ascii-get-head-port80", 0.64),
     TargetRule("bin/lighttpd", "lighttpd", "http-ascii-get-head-port80", 0.66),
+    TargetRule("usr/bin/lighttpd", "lighttpd", "http-ascii-get-head-port80", 0.65),
+    TargetRule("usr/sbin/mini_httpd", "mini_httpd", "http-ascii-get-head-port80", 0.66),
     TargetRule("usr/sbin/nginx", "nginx", "http-ascii-get-head-port80", 0.64),
     TargetRule("usr/sbin/uhttpd", "uhttpd", "http-ascii-get-head-port80", 0.64),
     TargetRule("web/httpd", "httpd", "http-ascii-get-head-port80", 0.60),
+    TargetRule("userfs/bin/boa", "boa", "http-ascii-get-head-port80", 0.62),
+    TargetRule("bin/boa", "boa", "http-ascii-get-head-port80", 0.62),
 )
 _INIT_CANDIDATES = ("sbin/rc", "etc/init.d/rcS", "etc/init.d/rc", "etc/rc.d/rcS",
                     "etc/init.d/boot", "etc/rc.d/boot")
@@ -55,6 +74,7 @@ _CONFIG_RULES = {
     "lighttpd": (
         ("etc_ro/lighttpd/lighttpd.conf", "etc_ro/lighttpd/lighttpd.conf"),
         ("etc/lighttpd_base.conf", "etc/lighttpd_base.conf"),
+        ("mnt/lighttpd/lighttpd.conf", "mnt/lighttpd/lighttpd.conf"),
         ("etc/lighttpd/lighttpd.conf", "etc/lighttpd/lighttpd.conf"),
         ("etc/lighttpd.conf", "tmp/lighttpd/lighttpd.conf"),
         ("etc/lighttpd.conf", "etc/lighttpd.conf"),
@@ -363,6 +383,8 @@ def _httpd_cgi_map(rootfs: Path) -> dict[str, str]:
                     break
     mapping.update(_thttpd_external_cgi_map(rootfs))
     mapping.update(_lighttpd_cgi_map(rootfs))
+    mapping.update(mini_httpd_cgi_map(rootfs))
+    mapping.update(rgdb_mathopd_cgi_map(rootfs))
     for httpd in _resident_httpd_binaries(rootfs):
         mapping.update(_builtin_prefix_cgi_map(rootfs, httpd))
     for cgi, daemon, _link in _runtime_link_cgi_edges(rootfs):
@@ -370,7 +392,9 @@ def _httpd_cgi_map(rootfs: Path) -> dict[str, str]:
     return mapping
 
 
-_LIGHTTPD_BINARIES = ("bin/lighttpd", "sbin/lighttpd", "usr/sbin/lighttpd")
+_LIGHTTPD_BINARIES = (
+    "bin/lighttpd", "sbin/lighttpd", "usr/sbin/lighttpd", "usr/bin/lighttpd",
+)
 _LIGHTTPD_BIN_PATH = re.compile(r'"bin-path"\s*=>\s*"([^"]+)"')
 _LIGHTTPD_CGI_ASSIGN = re.compile(
     r'"[^"]*"\s*=>\s*"(/[^"]+\.(?:cgi|fcgi|sh|php))"')
@@ -436,11 +460,13 @@ def _lighttpd_cgi_map(rootfs: Path) -> dict[str, str]:
         if config is None:
             continue
         try:
-            text = config.read_text(encoding="utf-8", errors="replace")
+            text = expand_lighttpd_config_text(
+                rootfs, rootfs_config, config.read_text(encoding="utf-8", errors="replace"))
         except OSError:
             continue
         for value in [*_LIGHTTPD_BIN_PATH.findall(text),
-                      *_LIGHTTPD_CGI_ASSIGN.findall(text)]:
+                      *_LIGHTTPD_CGI_ASSIGN.findall(text),
+                      *resolve_lighttpd_cgi_paths(rootfs, text)]:
             resolved = _resolve_guest_program(rootfs, value)
             if resolved is None:
                 continue
@@ -1492,7 +1518,7 @@ def _lighttpd_module_dir(rootfs: Path) -> str | None:
             directory_path = _directory(rootfs, Path(value.lstrip("/")))
             if directory_path is not None:
                 return value + "/"
-    return None
+    return find_lighttpd_module_dir(rootfs)
 
 
 def _lighttpd_vendor_config_launch(rootfs: Path, relative: Path) -> dict | None:
@@ -1510,12 +1536,16 @@ def _lighttpd_vendor_config_launch(rootfs: Path, relative: Path) -> dict | None:
         if path is None:
             continue
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")
+            text = expand_lighttpd_config_text(
+                rootfs, rootfs_config, path.read_text(encoding="utf-8", errors="replace"))
         except OSError:
             continue
-        modules = re.search(r"server\.modules\s*=\s*\(([^)]*)\)", text, re.DOTALL)
-        module_names = set(re.findall(r'"(mod_[A-Za-z0-9_]+)"',
-                                      modules.group(1))) if modules else set()
+        module_blocks = re.findall(r"server\.modules\s*\+?=\s*\(([^)]*)\)", text, re.DOTALL)
+        module_names = {
+            name
+            for block in module_blocks
+            for name in re.findall(r'"(mod_[A-Za-z0-9_]+)"', block)
+        }
         if not module_names & {"mod_fastcgi", "mod_cgi", "mod_scgi"}:
             continue
         module_dir = _lighttpd_module_dir(rootfs)
@@ -1544,12 +1574,22 @@ def _lighttpd_vendor_config_launch(rootfs: Path, relative: Path) -> dict | None:
         if upload_match:
             runtime_paths.extend(re.findall(r'"([^"]+)"', upload_match.group(1)))
         socket_dirs = sorted({
-            str(PurePosixPath(item).parent) for item in runtime_paths
-            if item.startswith("/") and item != "/"})
+            parent
+            for item in runtime_paths
+            if item.startswith("/") and item != "/"
+            for parent in [str(PurePosixPath(item).parent)]
+            if parent != "/"
+        })
         # The daemon only names its own sockets; CGI/FastCGI children
         # expect the directories vendor init creates (``/var/log``,
         # ``/var/lock``, ...).  Merge the init-script evidence here too.
-        socket_dirs = sorted(set(socket_dirs) | set(_init_runtime_dirs(rootfs)))
+        socket_dirs = sorted(
+            set(socket_dirs)
+            | set(_init_runtime_dirs(rootfs))
+            | set(lighttpd_extra_runtime_dirs(text))
+            | {"/tmp/log"}
+        )
+        symlinks = missing_lighttpd_cgi_symlinks(rootfs, text)
         return {
             "launch": {
                 "mode": "daemon-with-config",
@@ -1562,6 +1602,7 @@ def _lighttpd_vendor_config_launch(rootfs: Path, relative: Path) -> dict | None:
                 "port": port,
                 "readiness_path": readiness,
                 **({"runtime_dirs": socket_dirs} if socket_dirs else {}),
+                **({"runtime_symlinks": symlinks} if symlinks else {}),
                 "runtime_config": {"vendor_config": "/" + rootfs_config},
             },
             "launch_evidence": [
@@ -1584,39 +1625,8 @@ def _lighttpd_vendor_config_launch(rootfs: Path, relative: Path) -> dict | None:
 
 
 def _lighttpd_static_readiness_path(rootfs: Path, text: str) -> str:
-    """A path under the vendor document root served as a plain static file.
-
-    Vendor lighttpd configs commonly map ``.html``/``.htm`` to FastCGI, so
-    ``GET /`` lands in the CGI binary, whose answer is not a readiness
-    signal.  Readiness only needs proof that the daemon serves HTTP, so a
-    file whose extension is not taken over by ``fastcgi.map-extensions`` or
-    ``static-file.exclude-extensions`` is used instead.
-    """
-    root_match = re.search(r'^\s*server\.document-root\s*=\s*"([^"]+)"',
-                           text, re.MULTILINE)
-    if root_match is None:
-        return "/"
-    taken: set[str] = {".cgi", ".fcgi", ".php", ".pl", ".asp"}
-    map_match = re.search(r'^\s*fastcgi\.map-extensions\s*=\s*\(([^)]*)\)',
-                          text, re.MULTILINE)
-    if map_match:
-        taken.update(re.findall(r'"(\.[A-Za-z0-9]+)"\s*=>', map_match.group(1)))
-    exclude = re.search(
-        r'^\s*static-file\.exclude-extensions\s*=\s*\(([^)]*)\)',
-        text, re.MULTILINE)
-    if exclude:
-        taken.update(re.findall(r'"(\.[A-Za-z0-9]+)"', exclude.group(1)))
-    directory = _directory(rootfs, Path(root_match.group(1).strip().lstrip("/")))
-    if directory is None:
-        return "/"
-    for entry in sorted(directory.iterdir()):
-        if not entry.is_file() or entry.is_symlink():
-            continue
-        suffix = entry.suffix.lower()
-        if suffix in taken or not suffix:
-            continue
-        return "/" + entry.name
-    return "/"
+    """Resolve a static non-CGI readiness path under the lighttpd document root."""
+    return lighttpd_static_readiness_path(rootfs, text)
 
 
 def _launch_evidence(rootfs: Path, relative: Path,
@@ -1643,6 +1653,11 @@ def _launch_evidence(rootfs: Path, relative: Path,
             if read_only_paths:
                 scripted["launch"]["read_only_paths"] = read_only_paths
             return scripted
+        rgdb_launch = rgdb_mathopd_launch_evidence(rootfs, relative)
+        if rgdb_launch is not None:
+            if read_only_paths:
+                rgdb_launch["launch"]["read_only_paths"] = read_only_paths
+            return rgdb_launch
         vendor = _lighttpd_vendor_config_launch(rootfs, relative)
         if vendor is not None:
             if read_only_paths:
@@ -1662,12 +1677,27 @@ def _launch_evidence(rootfs: Path, relative: Path,
                 "vendor init scripts are not executed",
             ],
         }
+    if rule.service == "mini_httpd":
+        result = mini_httpd_launch_evidence(rootfs, relative)
+        if read_only_paths:
+            result["launch"]["read_only_paths"] = read_only_paths
+        return result
     if rule.service == "httpd" and relative.as_posix() != "web/httpd":
+        csman_launch = csman_httpd_launch_evidence(rootfs, relative)
+        if csman_launch is not None:
+            if read_only_paths:
+                csman_launch["launch"]["read_only_paths"] = read_only_paths
+            return csman_launch
         scripted = _scripted_config_launch(rootfs, relative, rule.service)
         if scripted is not None:
             if read_only_paths:
                 scripted["launch"]["read_only_paths"] = read_only_paths
             return scripted
+        rgdb_launch = rgdb_mathopd_launch_evidence(rootfs, relative)
+        if rgdb_launch is not None:
+            if read_only_paths:
+                rgdb_launch["launch"]["read_only_paths"] = read_only_paths
+            return rgdb_launch
     config_rule = _CONFIG_RULES.get(rule.service)
     if config_rule is None:
         launch = {
@@ -1706,7 +1736,8 @@ def _launch_evidence(rootfs: Path, relative: Path,
         if path is None:
             continue
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")
+            text = expand_lighttpd_config_text(
+                rootfs, rootfs_config, path.read_text(encoding="utf-8", errors="replace"))
         except OSError:
             continue
         port = 80

@@ -25,6 +25,7 @@ from .equivalence_cases import (
 from .http import http_status, parse_response
 from .http_multi_step import execute_steps
 from .protocol import HTTP_ASCII_GET_HEAD_PORT80
+from .semantic_oracle import SEMANTIC_RESPONSE_VIOLATION
 from .rehost import FATAL_SIGNALS, SessionControl, deliver_request, observe_exits, restore
 from .tests import delivery_complete
 
@@ -253,6 +254,10 @@ def _execute_case(
             and bool(item["marker_after"].get("exists"))
             for item in execution.get("results", [])
         )
+        violation_observed = any(
+            isinstance(item, dict) and item.get("violation_observed") is True
+            for item in execution.get("results", [])
+        )
         last_res = execution.get("results", [{}])[-1]
         raw_resp = (
             bytes.fromhex(last_res.get("response_hex", ""))
@@ -277,7 +282,11 @@ def _execute_case(
             "crashed": crashed,
             "target_exited": crashed,
             "marker_created": marker_hit,
-            "transport_error": not execution.get("passed") and not crashed and not marker_hit,
+            "violation_observed": violation_observed,
+            "transport_error": (
+                not execution.get("passed") and not crashed
+                and not marker_hit and not violation_observed
+            ),
             "stable_identity": execution.get("stable_identity", True),
             "signature": sig,
         }
@@ -323,6 +332,7 @@ def _execute_case(
         "crashed": attributable_crash,
         "target_exited": target_exited,
         "marker_created": False,
+        "violation_observed": False,
         "transport_error": transport_error,
         "stable_identity": (
             isinstance(after, dict)
@@ -530,6 +540,11 @@ def _extract_case_field_and_value(case: dict, info: TriggerInfo) -> tuple[str, s
         if isinstance(soap, str) and info.value_prefix and soap.startswith(info.value_prefix):
             return target_field, soap[len(info.value_prefix):]
         return target_field, str(soap)
+    if info.field_kind == "ssdp_st":
+        st_val = str(req.get("st", ""))
+        if info.value_prefix and st_val.startswith(info.value_prefix):
+            return target_field, st_val[len(info.value_prefix):]
+        return target_field, st_val
     if info.field_kind == "form_dict":
         form = req.get("form") or {}
         if target_field in form and isinstance(form[target_field], str):
@@ -755,7 +770,7 @@ def run_bounded_mutation(
             if protocol_allows_payload(info, candidate_mut):
                 mutated = candidate_mut
         elif op == "sibling_shift" and siblings and info.field_kind not in {
-            "xml_tag_name", "path_segment",
+            "xml_tag_name", "path_segment", "ssdp_st",
         }:
             target_field = rng.choice(siblings)
             if info.outcome == "command_injection_marker":
@@ -764,6 +779,8 @@ def run_bounded_mutation(
                 if protocol_allows_payload(info, candidate_mut):
                     mutated = candidate_mut
 
+        if not protocol_allows_payload(info, mutated):
+            mutated = "1"
         req = mutate_request_field(
             info,
             field_name=target_field,
@@ -789,9 +806,11 @@ def run_bounded_mutation(
                 effective_max = min(effective_max, 40)
             adaptive_applied = True
 
-        if res["marker_created"] or (
-            res["crashed"] and info.outcome != "command_injection_marker"
-        ):
+        if (res["marker_created"]
+                or (info.outcome == SEMANTIC_RESPONSE_VIOLATION
+                    and res.get("violation_observed"))
+                or (res["crashed"] and info.outcome not in {
+                    "command_injection_marker", SEMANTIC_RESPONSE_VIOLATION})):
             _triage_candidate_failure(
                 control,
                 info=info,
@@ -906,7 +925,7 @@ def _probe_co_occurring_fields(
     exit_timeout: float,
     deadline: float | None,
 ) -> tuple[list[dict], list[dict]]:
-    if info is None or info.field_kind in {"xml_tag_name", "path_segment"}:
+    if info is None or info.field_kind in {"xml_tag_name", "path_segment", "ssdp_st"}:
         return [], []
     co_fields = extract_co_occurring_fields(
         info,
@@ -1028,10 +1047,13 @@ def run_equivalence_validation(
         if res.get("invalid_request"):
             invalid_request_count += 1
         attack_results.append(res)
-        if res["marker_created"] or (
-            res["crashed"]
-            and (info is None or info.outcome != "command_injection_marker")
-        ):
+        if (res["marker_created"]
+                or (info is not None
+                    and info.outcome == SEMANTIC_RESPONSE_VIOLATION
+                    and res.get("violation_observed"))
+                or (res["crashed"]
+                    and (info is None or info.outcome not in {
+                        "command_injection_marker", SEMANTIC_RESPONSE_VIOLATION}))):
             assert info is not None
             failing_field, failing_value = _extract_case_field_and_value(case, info)
             _triage_candidate_failure(

@@ -69,12 +69,15 @@ def run_boot_trial(profile_artifact: Path | str, rootfs: Path | str,
         control = SessionControl(actual_session,
                                  timeout=max(5.0, timeout / 5))
         readiness_path = profile["supervisor_config"]["readiness_path"]
+        readiness_port = int(profile["supervisor_config"].get("port") or 80)
         # A vendor-chain session selects a path the daemon serves without
         # its CGI interpreter and records it in the session report.
         report_path = actual_session / "report.json"
         try:
             session_report = json.loads(report_path.read_text(encoding="utf-8"))
             readiness_path = session_report.get("readiness_path", readiness_path)
+            if isinstance(session_report.get("readiness_port"), int):
+                readiness_port = session_report["readiness_port"]
         except (OSError, json.JSONDecodeError):
             pass
         if readiness_request is not None:
@@ -84,7 +87,7 @@ def run_boot_trial(profile_artifact: Path | str, rootfs: Path | str,
             # and an XML body; readiness still only needs a complete HTTP
             # answer from the daemon's port.
             request = {
-                "method": "POST", "path": readiness_path, "port": 80,
+                "method": "POST", "path": readiness_path, "port": readiness_port,
                 "soap_action": '"urn:schemas-upnp-org:device:InternetGatewayDevice:1#Readiness"',
                 "xml_body": '<?xml version="1.0"?><readiness/>',
             }

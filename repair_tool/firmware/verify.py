@@ -27,11 +27,16 @@ from ..storage import save_json, sha
 from .deployment import append_deployment_audit
 from .http import http_status, parse_response
 from .equivalence import run_equivalence_validation
-from .http_multi_step import execute_steps, marker_scenario_passed
+from .http_multi_step import (execute_steps, marker_scenario_passed,
+                              retryable_transport_failure)
 from .protocol import (HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
                        HTTP_ASCII_GET_HEAD_PORT80,
+                       HTTP_ASCII_HNAP_SESSION_PORT80,
                        HTTP_ASCII_HNAP_SOAPACTION_PORT80,
-                       HTTP_ASCII_SOAP_MULTI_PORT)
+                       HTTP_ASCII_SOAP_MULTI_PORT,
+                       UDP_ASCII_SSDP_MSEARCH_PORT1900)
+from .semantic_oracle import (SEMANTIC_RESPONSE_VIOLATION,
+                              semantic_scenario_passed)
 from .rehost import (SessionControl, deliver_request, firmware_deadline_exceeded,
                      observe_exits, restore)
 from .reproduce import reproduce_and_report
@@ -93,21 +98,8 @@ def _same_candidate_restart(control: SessionControl, expected_sha: str,
 
 
 def _retryable_transport_failure(execution: dict) -> bool:
-    """Recognize a pure response-transport hiccup after candidate startup.
-
-    A candidate that changed response semantics, still created the marker, or
-    produced a process exit has a decisive behavioral verdict.  Only a stable
-    candidate whose sole failure is an incomplete HTTP response is eligible
-    for one controlled replay after an audited same-bytes restart.
-    """
-    if execution.get("passed") or not execution.get("stable_identity"):
-        return False
-    failures = [item for item in execution.get("results", [])
-                if isinstance(item, dict) and item.get("status") != "ok"]
-    return bool(failures) and all(
-        item.get("reason") == "incomplete_response" and not item.get("exits")
-        for item in failures
-    )
+    """Recognize a pure response-transport hiccup after candidate startup."""
+    return retryable_transport_failure(execution)
 
 
 def run_fixed_checks(control: SessionControl, checks: list[dict], logs: Path, *,
@@ -210,9 +202,12 @@ def replay_plan(control: SessionControl, plan: dict, logs: Path, *,
     target0 = control.current_target()
     plan_protocol = plan.get("protocol")
     if plan_protocol in {HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
-                         HTTP_ASCII_SOAP_MULTI_PORT}:
+                         HTTP_ASCII_HNAP_SESSION_PORT80,
+                         HTTP_ASCII_SOAP_MULTI_PORT,
+                         UDP_ASCII_SSDP_MSEARCH_PORT1900}:
         if plan.get("outcome") not in {
-                "command_injection_marker", "fatal_exit"}:
+                "command_injection_marker", "fatal_exit",
+                SEMANTIC_RESPONSE_VIOLATION}:
             raise RepairError("preparation_failed", "Unsupported multi-step replay")
         marker = plan.get("marker") if plan.get("outcome") == "command_injection_marker" else None
         execution = execute_steps(
@@ -265,7 +260,10 @@ def replay_plan(control: SessionControl, plan: dict, logs: Path, *,
         marker_passed = (
             marker_scenario_passed(execution, phase="candidate")
             if marker is not None else True)
-        if bad or not execution["passed"] or not marker_passed:
+        semantic_passed = (
+            semantic_scenario_passed(execution, phase="candidate")
+            if plan.get("outcome") == SEMANTIC_RESPONSE_VIOLATION else True)
+        if bad or not execution["passed"] or not marker_passed or not semantic_passed:
             reasons = [
                 f"{item['id']}: {item['reason'] or item['status']}"
                 for item in bad
@@ -273,7 +271,9 @@ def replay_plan(control: SessionControl, plan: dict, logs: Path, *,
             if not execution["passed"] and not reasons:
                 reasons.append(
                     "marker replay did not complete" if marker is not None
-                    else "stateful crash replay did not complete")
+                    else ("semantic violation replay did not complete"
+                          if plan.get("outcome") == SEMANTIC_RESPONSE_VIOLATION
+                          else "stateful crash replay did not complete"))
             failure = next(
                 (item for item in (
                     (diagnostic_execution or execution)["results"])
@@ -290,6 +290,8 @@ def replay_plan(control: SessionControl, plan: dict, logs: Path, *,
             verification_class = None
             if reason == "unexpected_marker":
                 verification_class = "marker_still_created"
+            elif reason == "violation_persisted":
+                verification_class = "semantic_violation_persisted"
             elif reason == "target_exited":
                 verification_class = "trigger_still_crashes"
             elif (trigger_index is not None

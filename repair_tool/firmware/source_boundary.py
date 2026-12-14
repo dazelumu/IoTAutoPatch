@@ -17,6 +17,7 @@ from .authorization import (
     transaction_action,
 )
 from .evidence import register_controller_code_site
+from .format_string import plan_has_format_string_trigger
 from .implant import build_candidate
 from .localization_helpers import INPLACE_NORMALIZATION_MAX_BOUND
 from .property_probe import classify_graph_property_probes
@@ -1646,7 +1647,10 @@ class SourceBoundaryMixin:
         """Run source probes and promote a controller plan without a model call."""
         if (not self.cfg["repair"].get(
                 "firmware_source_boundary_probe_enabled", True)
-                or self.fault_summary().get("outcome") != "fatal_exit"):
+                or self.fault_summary().get("outcome") != "fatal_exit"
+                or plan_has_format_string_trigger(
+                    getattr(self, "plan", None),
+                    getattr(self, "reproduction", None))):
             return None
         root = directory
         root.mkdir(parents=True, exist_ok=True)

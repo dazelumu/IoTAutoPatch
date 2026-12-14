@@ -2,6 +2,21 @@
 
 本文件保留压缩后的版本历史。详细历史证据和旧发布记录保存在被忽略的本机归档中，不进入团队源码树。
 
+## 0.3.5 - 2026-12-14
+
+- **Batch 1–2 通用协议、双 SquashFS 与引导运行时扩展**：
+  - `intake.py`（`_retarget_auto_profile`）与 `generic_daemon.py` 支持常驻守护进程绑定及 `/tmp` 到会话 `runtime/` 的 `guest_path_bindings`。
+  - 贯通 `http-ascii-hnap-session-port80` 端到端链路；新增 `format_string.py` 与 `template_seed.py` 支持格式串检测/短载荷等价攻击及网页模板字面量定位线索。
+  - 新增 `triage_adapters/squashfs.py`（双 SquashFS D-Section 与 `usr/mv2ram` 物化）、`profiles/csman_shim.py`、`profiles/boot_plan_extensions.py`（lighttpd 模块路径解析、RGDB `xmldb`/`prestart_args`/多播路由及 `httpd_upnp.php` CGI 映射）。
+- **Sprint 1–2 语义 Oracle、UDP SSDP、MIPS32 o32 栈传参转发与瞬态重连**：
+  - 新增 `semantic_oracle.py`（`semantic_response_violation`，支持反射 XSS / SQLi 等非崩溃 HTTP 语义违规裁决与独立重放/等价验证）。
+  - 新增 `udp_protocol.py`（`udp-ascii-ssdp-msearch-port1900`）及隔离命名空间 `SOCK_DGRAM` UDP 隧道与 `ssdp_st` 等价性约束过滤。
+  - 放宽 `direct_jal` 位点十六进制校验、支持非对齐 ASCII 内包回溯与 PIC `$gp` 偏移溯源、`containing_function` 排除非可执行段并兼容无 GOT 静态 ELF、支持 `mips32_dataflow.py` 第 5–8 栈参数识别及 `implant.py` 56 字节第 5–6 栈传参转发 Trampoline，同时在 `reproduce.py`/`tests.py` 加入瞬态 CGI EOF 重试与测试桩兼容保护。
+- **P0 + P1 句柄安全截断、语义种子与通用非 ELF 文本修复器**：
+  - 扩充 `propose.py`、`repair_stage.py` 与 `localize_seed.py`：引入 URL 编码 `%`/`%3c` 前置过滤引导、`semantic_seed_literals` 锚点种子，以及跳过非空句柄（如 `popen` 返回 `NULL`）引发调用方 `exit(1)` 时的同位点原地置空 `a0[0]='\0'; return 0` 重试策略。
+  - 新增 `text_patcher.py` 并接入 `config.py`/`firmware/case.py`/`cli.py`（`target_kind: text_file`），支持 `adapter: text-policy` 安全正则配置审计与 `SessionSupervisor` 运行时脚本补丁及独立 `repair verify` 闭环验证。
+  - 实测闭环验证扩展至 **22/22**（包含 D-Link 60 固件数据集 `20` 对已验证目标与 `2` 条 `DIR-825B` 基线，及 `8` 条 `absent` 阴性门禁零误修）。
+
 ## 0.3.4 - 2026-12-11
 
 完整说明见 [0.3.4 发布说明](releases/0.3.4.md)。

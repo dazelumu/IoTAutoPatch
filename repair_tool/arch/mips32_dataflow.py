@@ -480,14 +480,25 @@ class ElfDataflowMixin:
         pending_return: dict | None = None
         recent_calls: list[list[dict]] = []
         previous_word: int | None = None
+        stack_arg_slots: dict[int, dict] = {}
+        stack_arg_offsets = (16, 20, 24, 28)
 
         def call_arguments_snapshot() -> list[dict]:
-            return [
+            snapshot = [
                 {"register": register, **dict(binding)} for register in
                 ARGUMENT_REGISTERS
                 for binding in (bindings.get(register),)
                 if isinstance(binding, dict)
             ]
+            for stack_off in stack_arg_offsets:
+                s_binding = stack_arg_slots.get(stack_off)
+                if isinstance(s_binding, dict):
+                    snapshot.append({
+                        "register": None,
+                        "stack_offset": stack_off,
+                        **dict(s_binding),
+                    })
+            return snapshot
 
         def record_binding(register: int, value: dict, vaddr: int) -> None:
             bindings[register] = value
@@ -558,6 +569,19 @@ class ElfDataflowMixin:
             word = self.read_word(vaddr)
             if word is None:
                 continue
+            if (word >> 26) == 0x2B and ((word >> 21) & 0x1F) == REG_SP:
+                stack_off = sign_extend16(word & 0xFFFF)
+                src_reg = (word >> 16) & 0x1F
+                if stack_off in stack_arg_offsets and src_reg not in {28, 29, 31}:
+                    src_binding = (
+                        {"kind": "immediate", "value": 0, "source_vaddr": vaddr}
+                        if src_reg == 0 else bindings.get(src_reg))
+                    if isinstance(src_binding, dict):
+                        stack_arg_slots[stack_off] = {
+                            **dict(src_binding),
+                            "store_register": src_reg,
+                            "store_vaddr": vaddr,
+                        }
             target = destination(word)
             if target is not None and not (
                     previous_word == INSTRUCTION_JR_RA
@@ -648,6 +672,7 @@ class ElfDataflowMixin:
                     }, vaddr)
                 record_binding(2, completed, vaddr)
                 pending_return = None
+                stack_arg_slots.clear()
             previous_word = word
             current_callee = call_callee(word)
             if current_callee is not None:
@@ -713,6 +738,26 @@ class ElfDataflowMixin:
                 "register": register,
                 "name": names[register],
                 **(binding if isinstance(binding, dict)
+                   else {"kind": "unknown"}),
+            })
+        max_stack_off = max(stack_arg_slots, default=12)
+        for stack_off in range(16, max_stack_off + 1, 4):
+            arg_idx = 4 + (stack_off - 16) // 4
+            s_binding = stack_arg_slots.get(stack_off)
+            if isinstance(s_binding, dict) \
+                    and type(s_binding.get("moved_from_register")) is int:
+                source_register = s_binding["moved_from_register"]
+                merged = conditional_alternatives(source_register)
+                if merged is not None:
+                    s_binding = {
+                        **merged,
+                        "moved_from_register": source_register,
+                    }
+            arguments.append({
+                "register": None,
+                "stack_offset": stack_off,
+                "name": f"$a{arg_idx}_stack_{stack_off}",
+                **(dict(s_binding) if isinstance(s_binding, dict)
                    else {"kind": "unknown"}),
             })
         result = {

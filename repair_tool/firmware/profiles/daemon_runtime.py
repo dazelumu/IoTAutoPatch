@@ -1344,7 +1344,8 @@ int main(int argc, char **argv) {
         # /var is bound to self.runtime/"var" and /tmp to self.runtime.
         parts = PurePosixPath(conf).parts[1:]
         if parts and parts[0] == "var":
-            conf_host = (self.runtime / "var").joinpath(*parts[1:])
+            cand = (self.runtime / "var").joinpath(*parts[1:])
+            conf_host = cand if cand.is_file() else self.root.joinpath(*parts)
         elif parts and parts[0] == "tmp":
             conf_host = self.runtime.joinpath(*parts[1:])
         else:
@@ -1361,10 +1362,27 @@ int main(int argc, char **argv) {
                 if name and re.fullmatch(r"[A-Za-z0-9_.:-]+", name) \
                         and name not in names:
                     names.append(name)
+        has_udp_server = bool(
+            re.search(r"^\s*UDPServer\s+On\s*$", text, re.MULTILINE))
+        if has_udp_server and not names:
+            names.append("br0")
         ports: set[int] = set()
         for port in re.findall(r"^\s*Port\s+(\d{1,5})\s*$", text, re.MULTILINE):
             if 1 <= int(port) <= 65535:
                 ports.add(int(port))
+        if ports and self.port not in ports:
+            tcp_ports = [
+                int(m.group(1))
+                for block in mathopd_server_blocks(text)
+                if not re.search(
+                    r"^\s*(?:Datagrams|UDPServer)\s+On\s*$",
+                    block, re.MULTILINE)
+                for m in [re.search(r"^\s*Port\s+(\d{1,5})\s*$", block, re.MULTILINE)]
+                if m is not None and 1 <= int(m.group(1)) <= 65535
+            ]
+            if tcp_ports:
+                self.port = tcp_ports[0]
+                self.report["readiness_port"] = self.port
         # The tunnel relays to every port the vendor configuration binds
         # (80 for the web UI, 49152 for UPnP, 1900 for SSDP) so a plan
         # may address any of them by its ``port`` field.  Readiness stays
@@ -1404,6 +1422,11 @@ int main(int argc, char **argv) {
                     if addr and addr not in self.readiness_addresses:
                         self.readiness_addresses.append(addr)
         if names:
+            if has_udp_server:
+                subprocess.run(
+                    ["ip", "route", "replace", "224.0.0.0/4", "dev", names[0]],
+                    check=False, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL)
             self.event("vendor_interfaces_ready", interfaces=names,
                        config=conf)
         chosen = self._vendor_readiness_path(text)
@@ -1526,20 +1549,42 @@ int main(int argc, char **argv) {
                 raise TargetStartError("Prestart dependency missing", {
                     "kind": "dependency_start_failed",
                     "reason": f"prestart dependency is not a regular file: {relative}"})
+            extra_args = list(
+                getattr(self, "prestart_args", {}).get(relative, ()))
+            wait_for_xmldb_sock = "/tmp/xmldb_sock" in extra_args
+            if wait_for_xmldb_sock:
+                (self.runtime / "xmldb_sock").unlink(missing_ok=True)
+                var_run = self.root / "var" / "run"
+                var_run.mkdir(parents=True, exist_ok=True)
+                sock_link = var_run / "xmldb_sock"
+                if not (sock_link.is_symlink()
+                        and os.readlink(sock_link) == "/tmp/xmldb_sock"):
+                    sock_link.unlink(missing_ok=True)
+                    os.symlink("/tmp/xmldb_sock", sock_link)
+                xmldbc = self.root / "usr" / "sbin" / "xmldbc"
+                if xmldbc.is_symlink():
+                    self._install_xmldbc_wrapper()
             log = self.out / f"prestart-{index}.log"
             self.event("prestart_start", program=relative,
                        log=str(log), launch_id=f"launch-{self.launch_sequence}")
             with log.open("wb") as handle:
                 try:
                     process = self._daemon_attr("subprocess", subprocess).Popen(
-                        self.prefix + [relative], stdout=handle,
+                        self.prefix + [relative, *extra_args], stdout=handle,
                         stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                         start_new_session=True, env=self.env)
                 except OSError as exc:
                     raise TargetStartError("Cannot launch prestart dependency", {
                         "kind": "dependency_start_failed",
                         "reason": str(exc)}) from exc
-            time.sleep(2.0)
+            if wait_for_xmldb_sock:
+                sock_deadline = time.monotonic() + 5.0
+                while time.monotonic() < sock_deadline:
+                    if process.poll() is not None or (self.runtime / "xmldb_sock").exists():
+                        break
+                    time.sleep(0.1)
+            else:
+                time.sleep(2.0)
             if process.poll() not in (None, 0):
                 self._stop_prestart_daemons()
                 try:

@@ -16,7 +16,8 @@ TUNNEL_MAGIC = b"REPAIR-TUNNEL/1\n"
 MAX_RESPONSE = 65536
 
 
-def framed_delivery(client, connect_upstream, prefix, ports=None):
+def framed_delivery(client, connect_upstream, prefix, ports=None,
+                    target=("127.0.0.1", 80)):
     """Keep transport metadata off the firmware's unmodified HTTP wire."""
     request = bytearray(prefix)
     deadline = time.monotonic() + 30
@@ -30,6 +31,35 @@ def framed_delivery(client, connect_upstream, prefix, ports=None):
     raw = bytes.fromhex(envelope["request_hex"])
     deadline = min(deadline, float(envelope["deadline"]))
     port = int(envelope.get("port", 0)) if isinstance(envelope.get("port", 0), int) else 0
+    if envelope.get("transport") == "udp":
+        response = bytearray()
+        receive = "upstream_error"
+        dst_ip = target[0] if isinstance(target, (tuple, list)) and target else "127.0.0.1"
+        dst_port = port or 1900
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                udp.settimeout(min(0.8, max(0.05, deadline - time.monotonic())))
+                udp.sendto(raw, (dst_ip, dst_port))
+                try:
+                    datagram, _ = udp.recvfrom(MAX_RESPONSE)
+                    receive = "eof"
+                    if datagram.startswith(b"HTTP/"):
+                        response.extend(datagram)
+                    else:
+                        response.extend(
+                            f"HTTP/1.1 200 OK\r\nContent-Length: {len(datagram)}\r\n\r\n".encode("ascii")
+                            + datagram)
+                except socket.timeout:
+                    # Fire-and-forget UDP triggers such as SSDP M-SEARCH may
+                    # dispatch an external CGI without echoing a UDP reply.
+                    receive = "eof"
+                    response.extend(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        except OSError as exc:
+            receive = "timeout" if isinstance(exc, TimeoutError) else "upstream_error"
+        client.settimeout(1)
+        client.sendall(json.dumps({"receive": receive,
+                                   "response_hex": bytes(response[:MAX_RESPONSE]).hex()}).encode() + b"\n")
+        return
     connect = connect_upstream
     if port and ports:
         connect = ports.get(port, connect)
@@ -93,10 +123,12 @@ def relay(left, right, stopped):
 
 class RelayServer:
     """Own the listener and worker threads for a local session relay."""
-    def __init__(self, listener, connect_upstream, ports=None):
+    def __init__(self, listener, connect_upstream, ports=None,
+                 target=("127.0.0.1", 80)):
         self.listener = listener
         self.connect_upstream = connect_upstream
         self.ports = ports or {}
+        self.target = target
         self.stopped = threading.Event()
         self.connections = set()
         self.lock = threading.Lock()
@@ -133,7 +165,9 @@ class RelayServer:
                 if not TUNNEL_MAGIC.startswith(prefix):
                     break
             if bytes(prefix) == TUNNEL_MAGIC:
-                framed_delivery(client, self.connect_upstream, b"", self.ports)
+                framed_delivery(
+                    client, self.connect_upstream, b"", self.ports,
+                    target=self.target)
                 return
             upstream = self.connect_upstream()
             upstream.settimeout(30)
@@ -180,6 +214,7 @@ def isolated_http_tunnel(path, target=("127.0.0.1", 80), ports=None):
     server = RelayServer(
         listener, connector(target),
         {int(number): connector(address)
-         for number, address in (ports or {}).items()})
+         for number, address in (ports or {}).items()},
+        target=target)
     server.start()
     return server

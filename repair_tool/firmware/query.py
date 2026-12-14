@@ -509,6 +509,20 @@ class EvidenceSession:
         raise RepairError("model_output_invalid",
                           "Query needs a positive 4-byte-aligned address")
 
+    def _positive_address_from_query(self, query: dict) -> int:
+        for key in ("address", "site", "function"):
+            address = query.get(key)
+            value: object = None
+            if type(address) is int:
+                value = address
+            elif isinstance(address, str) and re.fullmatch(
+                    r"0x[0-9a-fA-F]+", address):
+                value = int(address, 16)
+            if type(value) is int and value > 0:
+                return value
+        raise RepairError("model_output_invalid",
+                          "Query needs a positive virtual address")
+
     def _call_address_from_query(self, query: dict) -> int:
         """Resolve a model-selected call and forgive off-by-one slot picks.
 
@@ -932,11 +946,26 @@ class EvidenceSession:
             raise RepairError("model_output_invalid", "ascii_search text must be ASCII") from exc
         offset, limit = self._page(query)
         matches = self.analysis.ascii_matches(text)
+        visible_matches = []
+        enclosing_fn = getattr(self.analysis, "enclosing_ascii_string", None)
+        for address in matches[offset:offset + limit]:
+            item = {
+                "address": address,
+                "address_hex": _hex_address(address),
+            }
+            if callable(enclosing_fn):
+                enclosing = enclosing_fn(address)
+                if isinstance(enclosing, dict):
+                    start_addr = enclosing.get("string_start")
+                    if type(start_addr) is int:
+                        item["string_start"] = start_addr
+                        item["string_start_hex"] = _hex_address(start_addr)
+                    if isinstance(enclosing.get("preview"), str):
+                        item["preview"] = enclosing["preview"]
+            visible_matches.append(item)
         answer = {"op": "ascii_search", "text": text,
                   "offset": offset, "total": len(matches),
-                  "matches": [{"address": address,
-                               "address_hex": _hex_address(address)}
-                              for address in matches[offset:offset + limit]]}
+                  "matches": visible_matches}
         self._log(query, answer)
         return answer
 
@@ -975,18 +1004,42 @@ class EvidenceSession:
                 "model_output_invalid",
                 "data_references accepts one address and optional "
                 "offset/limit")
-        target = self._address_from_query(query)
+        target = self._positive_address_from_query(query)
         offset, limit = self._page(query)
         references = self.analysis.data_references(target)
+        resolved_start: int | None = None
+        substring_offset: int | None = None
+        if not references:
+            enclosing_fn = getattr(self.analysis, "enclosing_ascii_string", None)
+            if callable(enclosing_fn):
+                enclosing = enclosing_fn(target)
+                if (isinstance(enclosing, dict)
+                        and type(enclosing.get("string_start")) is int
+                        and enclosing["string_start"] != target
+                        and int(enclosing.get("offset_in_string", 0)) > 0):
+                    alt_refs = self.analysis.data_references(
+                        enclosing["string_start"])
+                    if alt_refs:
+                        references = alt_refs
+                        resolved_start = enclosing["string_start"]
+                        substring_offset = int(enclosing["offset_in_string"])
         visible = []
         for item in references[offset:offset + limit]:
             entry = dict(item)
             for key in ("vaddr", "materialization_vaddr"):
                 if type(entry.get(key)) is int:
                     entry[f"{key}_hex"] = _hex_address(entry[key])
+            if resolved_start is not None:
+                entry["referenced_address"] = resolved_start
+                entry["referenced_address_hex"] = _hex_address(resolved_start)
+                entry["substring_offset"] = substring_offset
             visible.append(entry)
         answer = {"op": "data_references", "address": target,
                   "address_hex": _hex_address(target),
+                  **({
+                      "resolved_string_start": resolved_start,
+                      "resolved_string_start_hex": _hex_address(resolved_start),
+                  } if resolved_start is not None else {}),
                   "offset": offset, "total": len(references),
                   "references": visible}
         self._log(query, answer)

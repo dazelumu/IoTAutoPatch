@@ -16,14 +16,17 @@ from ..config import RepairError
 from ..storage import save_json
 from .http import http_status
 from .http_multi_step import (execute_steps, marker_scenario_passed,
-                              save_progress)
+                              retryable_transport_failure, save_progress)
 from .rehost import (FATAL_SIGNALS, SessionControl, crash_evidence,
                      deliver_request, observe_exits, request_bytes)
 from .protocol import (HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
                        HTTP_ASCII_GET_HEAD_PORT80,
                        HTTP_ASCII_HNAP_SESSION_PORT80,
                        HTTP_ASCII_HNAP_SOAPACTION_PORT80,
-                       HTTP_ASCII_SOAP_MULTI_PORT)
+                       HTTP_ASCII_SOAP_MULTI_PORT,
+                       UDP_ASCII_SSDP_MSEARCH_PORT1900)
+from .semantic_oracle import (SEMANTIC_RESPONSE_VIOLATION,
+                              semantic_scenario_passed)
 from .tests import delivery_complete
 
 MAX_RESPONSE_HEX = 4096  # stored per request
@@ -213,15 +216,24 @@ def execute_plan(control: SessionControl, plan: dict, *,
             deadline=deadline)
     if plan.get("protocol") in {HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
                                 HTTP_ASCII_SOAP_MULTI_PORT,
-                                HTTP_ASCII_HNAP_SESSION_PORT80}:
+                                HTTP_ASCII_HNAP_SESSION_PORT80,
+                                UDP_ASCII_SSDP_MSEARCH_PORT1900}:
+        if plan.get("outcome") == SEMANTIC_RESPONSE_VIOLATION:
+            return _execute_semantic_plan(
+                control, plan, stage_dir=stage_dir,
+                exit_timeout=exit_timeout, transaction=transaction,
+                deadline=deadline)
         if plan.get("outcome") != "command_injection_marker":
             if plan.get("outcome") == "fatal_exit":
                 return _execute_fatal_step_plan(
                     control, plan, stage_dir=stage_dir,
-                    exit_timeout=exit_timeout, deadline=deadline)
+                    exit_timeout=exit_timeout, transaction=transaction,
+                    deadline=deadline)
             raise RepairError("preparation_failed", "Unsupported marker plan")
         return _execute_marker_plan(control, plan, stage_dir=stage_dir,
-                                    exit_timeout=exit_timeout, deadline=deadline)
+                                    exit_timeout=exit_timeout,
+                                    transaction=transaction,
+                                    deadline=deadline)
     results = []
     confirmed = set()
     target0 = control.current_target()
@@ -601,15 +613,49 @@ _hnap_trigger_fault_record = hnap_trigger_fault_record
 _execute_hnap_fatal_plan = execute_hnap_fatal_plan
 
 
+def _execute_steps_with_transport_retry(
+        control: SessionControl, requests: list[dict], *,
+        protocol: str, phase: str, marker: str | None,
+        exit_timeout: float, transaction: str | None = None,
+        deadline: float | None = None) -> tuple[dict, dict | None]:
+    """Run multi-step requests and retry once on a pure transient CGI EOF."""
+    current_target_fn = getattr(control, "current_target", None)
+    baseline_sha = (
+        current_target_fn().get("sha256")
+        if callable(current_target_fn) else None
+    )
+    execution = execute_steps(
+        control, requests, protocol=protocol, phase=phase,
+        marker=marker, exit_timeout=exit_timeout, deadline=deadline)
+    restart_fn = getattr(control, "restart", None)
+    if (not retryable_transport_failure(execution)
+            or baseline_sha is None
+            or not callable(restart_fn)
+            or not callable(current_target_fn)):
+        return execution, None
+    restart_fn(transaction=transaction)
+    after = current_target_fn()
+    if after.get("sha256") != baseline_sha:
+        raise RepairError(
+            "integrity_failed",
+            "Target bytes changed during transport-retry restart")
+    second = execute_steps(
+        control, requests, protocol=protocol, phase=phase,
+        marker=marker, exit_timeout=exit_timeout, deadline=deadline)
+    return second, {"attempted": True, "first_attempt_failed": True}
+
+
 def _execute_marker_plan(control: SessionControl, plan: dict, *,
                          stage_dir: Path, exit_timeout: float,
+                         transaction: str | None = None,
                          deadline: float | None) -> dict:
     """Run a command-injection differential and judge its marker evidence."""
-    execution = execute_steps(
+    execution, transport_retry = _execute_steps_with_transport_retry(
         control, plan["requests"],
         protocol=plan["protocol"],
         phase="baseline", marker=plan["marker"],
-        exit_timeout=exit_timeout, deadline=deadline)
+        exit_timeout=exit_timeout, transaction=transaction,
+        deadline=deadline)
     confirmed_ids = [
         item["id"] for item in execution["results"]
         if item.get("status") == "ok"
@@ -648,6 +694,7 @@ def _execute_marker_plan(control: SessionControl, plan: dict, *,
         "target_start": execution["target_start"],
         "target_end": execution["target_end"],
         "stable_identity": execution["stable_identity"],
+        **({"transport_retry": transport_retry} if transport_retry else {}),
     }
     save_json(stage_dir / "reproduction.json", reproduction)
     save_progress(stage_dir / "reproduction-progress.json", execution)
@@ -658,22 +705,27 @@ def _marker_request_view(item: dict) -> dict:
     """Model-safe view: captured cookie values remain local evidence only."""
     request = item.get("request")
     source = request if isinstance(request, dict) else item
-    view = {key: source[key] for key in
-            ("method", "path", "form", "referer") if key in source}
-    view.update({key: item[key] for key in
-                 ("capture_cookies", "capture_fields") if key in item})
+    view = {key: source[key] for key in (
+        "method", "path", "port", "form", "referer",
+        "soap_action", "soap_action_quoted", "xml_body",
+        "st", "man", "mx") if key in source}
+    view.update({key: item[key] for key in (
+        "capture_cookies", "capture_fields", "capture_xml", "hmac_md5")
+        if key in item})
     return view
 
 
 def _execute_fatal_step_plan(control: SessionControl, plan: dict, *,
                              stage_dir: Path, exit_timeout: float,
+                             transaction: str | None = None,
                              deadline: float | None) -> dict:
     """Run a stateful crash scenario and require an attributable exit."""
-    execution = execute_steps(
+    execution, transport_retry = _execute_steps_with_transport_retry(
         control, plan["requests"],
         protocol=plan.get("protocol", HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80),
         phase="baseline", marker=None,
-        exit_timeout=exit_timeout, deadline=deadline)
+        exit_timeout=exit_timeout, transaction=transaction,
+        deadline=deadline)
     fault_records = [
         item for item in execution["results"]
         if item.get("status") == "fault_confirmed"
@@ -707,6 +759,60 @@ def _execute_fatal_step_plan(control: SessionControl, plan: dict, *,
         "target_start": execution["target_start"],
         "target_end": execution["target_end"],
         "stable_identity": execution["stable_identity"],
+        **({"transport_retry": transport_retry} if transport_retry else {}),
+    }
+    save_json(stage_dir / "reproduction.json", reproduction)
+    save_progress(stage_dir / "reproduction-progress.json", execution)
+    return reproduction
+
+
+def _execute_semantic_plan(control: SessionControl, plan: dict, *,
+                           stage_dir: Path, exit_timeout: float,
+                           transaction: str | None = None,
+                           deadline: float | None) -> dict:
+    """Run an opt-in non-crash HTTP semantic scenario and observe violations."""
+    execution, transport_retry = _execute_steps_with_transport_retry(
+        control, plan["requests"],
+        protocol=plan.get("protocol", HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80),
+        phase="baseline", marker=None,
+        exit_timeout=exit_timeout, transaction=transaction,
+        deadline=deadline)
+    confirmed_ids = [
+        item["id"] for item in execution["results"]
+        if item.get("expect") == "violation_observed"
+        and item.get("status") == "ok"
+        and item.get("violation_observed") is True
+        and item["id"] in plan["confirmations"]
+    ]
+    missing = [item for item in plan["confirmations"] if item not in confirmed_ids]
+    control_failures = [
+        item["id"] for item in execution["results"]
+        if item.get("expect") != "violation_observed" and item.get("status") != "ok"
+    ]
+    trigger_failures = [
+        item["id"] for item in execution["results"]
+        if item.get("expect") == "violation_observed" and item.get("status") != "ok"
+    ]
+    reproduction = {
+        "confirmed": (execution["passed"]
+                      and semantic_scenario_passed(execution, phase="baseline")
+                      and not missing),
+        "outcome": SEMANTIC_RESPONSE_VIOLATION,
+        "protocol": plan["protocol"],
+        "confirmations": plan["confirmations"],
+        "confirmed_ids": confirmed_ids,
+        "missing": missing,
+        "control_failures": control_failures,
+        "trigger_failures": trigger_failures,
+        "requests": [{**{key: item.get(key)
+                         for key in ("id", "expect", "status")},
+                      "request": _marker_request_view(item)}
+                     for item in execution["results"]],
+        "detail": execution["results"],
+        "target_start": execution["target_start"],
+        "target_end": execution["target_end"],
+        "stable_identity": execution["stable_identity"],
+        **({"transport_retry": transport_retry} if transport_retry else {}),
     }
     save_json(stage_dir / "reproduction.json", reproduction)
     save_progress(stage_dir / "reproduction-progress.json", execution)
@@ -735,6 +841,9 @@ def reproduce_and_report(control: SessionControl, plan: dict, stage_dir: Path,
         if reproduction["missing"] and reproduction.get("outcome") == "command_injection_marker":
             reasons.append(f"confirmed triggers did not create the declared marker: "
                            f"{reproduction['missing']}")
+        elif reproduction["missing"] and reproduction.get("outcome") == SEMANTIC_RESPONSE_VIOLATION:
+            reasons.append(f"confirmed triggers did not exhibit the declared semantic violation: "
+                           f"{reproduction['missing']}")
         elif reproduction["missing"]:
             reasons.append(f"confirmed triggers did not produce attributable "
                            f"fatal exits: {reproduction['missing']}")
@@ -757,10 +866,24 @@ def reproduce_and_report(control: SessionControl, plan: dict, stage_dir: Path,
         }
         save_json(stage_dir / "fault-summary.json", summary)
         return reproduction
+    if reproduction.get("outcome") == SEMANTIC_RESPONSE_VIOLATION:
+        trigger = next(item for item in reproduction["detail"]
+                       if item.get("id") in reproduction["confirmed_ids"])
+        summary = {
+            "request": _marker_request_view(trigger),
+            "violation": trigger.get("violation_detail"),
+            "outcome": SEMANTIC_RESPONSE_VIOLATION,
+            "protocol": reproduction["protocol"],
+        }
+        save_json(stage_dir / "fault-summary.json", summary)
+        return reproduction
     if (reproduction.get("outcome") == "fatal_exit"
             and reproduction.get("protocol") in {
                 HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
-                HTTP_ASCII_HNAP_SOAPACTION_PORT80}):
+                HTTP_ASCII_HNAP_SESSION_PORT80,
+                HTTP_ASCII_HNAP_SOAPACTION_PORT80,
+                HTTP_ASCII_SOAP_MULTI_PORT,
+                UDP_ASCII_SSDP_MSEARCH_PORT1900}):
         trigger = next(
             (item for item in reproduction["detail"]
              if item.get("id") in reproduction["confirmed_ids"]

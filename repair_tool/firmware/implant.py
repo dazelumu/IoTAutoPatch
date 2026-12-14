@@ -304,23 +304,28 @@ def _wrapper_source(source: str, replayed_gap_hex: str = "",
             f'        "j 0x{original_target:08x}\\n\\t"\n'
             '        "nop\\n\\t"\n'
         )
-        state = [("$ra", 0), ("$gp", 4), ("$v0", 8), ("$v1", 12),
-                 ("$a0", 16), ("$a1", 20), ("$a2", 24), ("$a3", 28)]
+        state = [("$ra", 24), ("$gp", 28), ("$v0", 32), ("$v1", 36),
+                 ("$a0", 40), ("$a1", 44), ("$a2", 48), ("$a3", 52)]
         # The original JAL delay slot stays inline at the call site and has
         # already executed when this trampoline is entered.  Replaying it here
-        # would execute it twice.
+        # would execute it twice.  Forward caller 5th/6th o32 stack args
+        # (caller $sp+16/$sp+20 -> 72($sp)/76($sp)) into repair_entry's 16/20($sp).
         direct_trampoline_asm = (
-            '        "addiu $sp, $sp, -40\\n\\t"\n'
+            '        "addiu $sp, $sp, -56\\n\\t"\n'
             + "".join(f'        "sw {reg}, {off}($sp)\\n\\t"\n'
                       for reg, off in state)
-            + '        "jal repair_entry\\n\\t"\n'
+            + '        "lw $t0, 72($sp)\\n\\t"\n'
+              '        "sw $t0, 16($sp)\\n\\t"\n'
+              '        "lw $t0, 76($sp)\\n\\t"\n'
+              '        "sw $t0, 20($sp)\\n\\t"\n'
+              '        "jal repair_entry\\n\\t"\n'
               '        "nop\\n\\t"\n'
-              '        "sw $v0, 32($sp)\\n\\t"\n'
+              '        "sw $v0, 0($sp)\\n\\t"\n'
             + "".join(f'        "lw {reg}, {off}($sp)\\n\\t"\n'
                       for reg, off in state)
-            + '        "lw $at, 32($sp)\\n\\t"\n'
+            + '        "lw $at, 0($sp)\\n\\t"\n'
               '        "bnez $at, 1f\\n\\t"\n'
-              '        "addiu $sp, $sp, 40\\n\\t"\n'  # branch delay: both exits
+              '        "addiu $sp, $sp, 56\\n\\t"\n'  # branch delay: both exits
             + direct_call_asm
             + '        "1:\\n\\t"\n'
               '        "move $v0, $zero\\n\\t"\n'
@@ -336,7 +341,7 @@ def _wrapper_source(source: str, replayed_gap_hex: str = "",
         )
     original_call_asm = (
         '        "lw $t9, %[got_offset]($gp)\\n\\t"\n'
-        '        "addiu $sp, $sp, 32\\n\\t"\n'
+        '        "addiu $sp, $sp, 56\\n\\t"\n'
         '        "jr $t9\\n\\t"\n'
         '        "nop\\n\\t"\n'
     )
@@ -351,28 +356,32 @@ def _wrapper_source(source: str, replayed_gap_hex: str = "",
 
 __attribute__((naked, used)) void repair_trampoline(void) {
     __asm__ volatile(
-""" + replay_asm + r"""        "addiu $sp, $sp, -32\n\t"
+""" + replay_asm + r"""        "addiu $sp, $sp, -56\n\t"
 """ + (f'        "addiu $ra, $ra, {return_skip}\\n\\t"\n'
-       if position_independent and return_skip else "") + r"""        "sw $ra, 0($sp)\n\t"
-        "sw $gp, 4($sp)\n\t"
-        "sw $v0, 8($sp)\n\t"
-        "sw $v1, 12($sp)\n\t"
-        "sw $a0, 16($sp)\n\t"
-        "sw $a1, 20($sp)\n\t"
-        "sw $a2, 24($sp)\n\t"
-        "sw $a3, 28($sp)\n\t"
-""" + internal_call_asm + r"""        "lw $ra, 0($sp)\n\t"
-        "lw $gp, 4($sp)\n\t"
-        "lw $a0, 16($sp)\n\t"
-        "lw $a1, 20($sp)\n\t"
-        "lw $a2, 24($sp)\n\t"
-        "lw $a3, 28($sp)\n\t"
+       if position_independent and return_skip else "") + r"""        "sw $ra, 24($sp)\n\t"
+        "sw $gp, 28($sp)\n\t"
+        "sw $v0, 32($sp)\n\t"
+        "sw $v1, 36($sp)\n\t"
+        "sw $a0, 40($sp)\n\t"
+        "sw $a1, 44($sp)\n\t"
+        "sw $a2, 48($sp)\n\t"
+        "sw $a3, 52($sp)\n\t"
+        "lw $t0, 72($sp)\n\t"
+        "sw $t0, 16($sp)\n\t"
+        "lw $t0, 76($sp)\n\t"
+        "sw $t0, 20($sp)\n\t"
+""" + internal_call_asm + r"""        "lw $ra, 24($sp)\n\t"
+        "lw $gp, 28($sp)\n\t"
+        "lw $a0, 40($sp)\n\t"
+        "lw $a1, 44($sp)\n\t"
+        "lw $a2, 48($sp)\n\t"
+        "lw $a3, 52($sp)\n\t"
         "bnez $v0, 1f\n\t"
         "nop\n\t"
 """ + original_call_asm + r"""        "1:\n\t"
         "move $v0, $zero\n\t"
         "move $v1, $zero\n\t"
-        "addiu $sp, $sp, 32\n\t"
+        "addiu $sp, $sp, 56\n\t"
         "jr $ra\n\t"
         "nop\n\t"
         : :""" + r'[got_offset] "i"(REPAIR_ORIGINAL_GOT_OFFSET)' + r""");

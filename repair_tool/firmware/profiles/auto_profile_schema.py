@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 from ...errors import RepairError
 from ...storage import sha as _sha256
 from ..protocol import protocol_names
+from .boot_plan_extensions import filter_writable_target_read_only_paths
 
 BOOT_PLAN_SCHEMA = "candidate-boot-plan-v1"
 AUTO_PROFILE_SCHEMA = "auto-device-profile-v1"
@@ -111,6 +112,11 @@ def build_auto_profile(rootfs: Path, boot_plan: dict, *,
             raise RepairError("adaptation_required",
                               "Serving daemon candidate is missing")
         launch = daemon["launch"]
+    ro_paths = filter_writable_target_read_only_paths(
+        [str(item) for item in launch.get("read_only_paths", ())],
+        target["path"],
+        served_by,
+    )
     profile = {
         "schema": AUTO_PROFILE_SCHEMA,
         "profile_name": f"auto/{brand}/{_sha256(target_path)[:12]}",
@@ -133,14 +139,18 @@ def build_auto_profile(rootfs: Path, boot_plan: dict, *,
             **({"cwd": str(launch["cwd"])} if launch.get("cwd") else {}),
             "port": int(launch.get("port", 80)),
             "readiness_path": str(launch.get("readiness_path", "/")),
-            "readiness_statuses": [200, 401, 403, 404],
+            "readiness_statuses": [200, 301, 302, 307, 401, 403, 404],
             "fault_debug": False,
             "fault_debug_port": 0,
             **({"prestart": [str(item) for item in launch["prestart"]]}
                if launch.get("prestart") else {}),
-            **({"read_only_paths": [str(item) for item in launch["read_only_paths"]]}
-               if launch.get("read_only_paths") else {}),
+            **({"prestart_args": {
+                str(k): [str(arg) for arg in v]
+                for k, v in launch["prestart_args"].items()}}
+               if launch.get("prestart_args") else {}),
+            **({"read_only_paths": ro_paths} if ro_paths else {}),
             **({"nvram_shim": True} if launch.get("nvram_shim") else {}),
+            **({"csman_shim": True} if launch.get("csman_shim") else {}),
             **({"runtime_config": launch["runtime_config"]}
                if launch.get("runtime_config") else {}),
             **({"runtime_state": [
@@ -296,10 +306,29 @@ def validate_auto_profile(value: Any, *, require_boot_trial: bool = True) -> dic
             for item in prestart):
         raise RepairError("preparation_failed",
                           "Invalid prestart dependency paths")
+    prestart_args = config.get("prestart_args", {})
+    if (not isinstance(prestart_args, dict)
+            or not set(prestart_args) <= set(prestart)):
+        raise RepairError("preparation_failed",
+                          "Invalid prestart_args configuration")
+    for arg_prog, arg_list in prestart_args.items():
+        if (not isinstance(arg_list, list) or not 1 <= len(arg_list) <= 16
+                or not all(isinstance(arg, str) and 1 <= len(arg) <= 128
+                           and "\x00" not in arg and "\r" not in arg
+                           and "\n" not in arg
+                           and (not arg.startswith("/") or safe_profile_path(arg[1:]))
+                           for arg in arg_list)):
+            raise RepairError(
+                "preparation_failed",
+                f"Invalid prestart_args entries for {arg_prog!r}")
     nvram_shim = config.get("nvram_shim", False)
     if not isinstance(nvram_shim, bool):
         raise RepairError("preparation_failed",
                           "Invalid nvram_shim configuration")
+    csman_shim = config.get("csman_shim", False)
+    if not isinstance(csman_shim, bool):
+        raise RepairError("preparation_failed",
+                          "Invalid csman_shim configuration")
     fault_debug = config.get("fault_debug", True)
     if not isinstance(fault_debug, bool):
         raise RepairError("preparation_failed",

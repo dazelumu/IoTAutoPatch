@@ -18,6 +18,7 @@ import re
 from ..arch.registry import architecture_backend
 from ..config import RepairError
 from .evidence import EvidenceLedger
+from .semantic_oracle import SEMANTIC_RESPONSE_VIOLATION
 
 MAX_SOURCE_BYTES = 8192
 MAX_EDITS = 4
@@ -47,7 +48,7 @@ STRUCTURED_EFFECT_KINDS_REQUIRING_AUTHORIZATION = {
 
 def _site_hex(text) -> bool:
     return (isinstance(text, str)
-            and re.fullmatch(r"[0-9a-fA-F]{24,}", text) is not None
+            and re.fullmatch(r"[0-9a-fA-F]{16,}", text) is not None
             and len(text) % 2 == 0)
 
 
@@ -382,9 +383,14 @@ def proposal_prompt(localization: dict, fault: dict, *, rounds_left: int,
         listing = "  (no model-selected code-site evidence supplied)"
     request = fault.get("request") if isinstance(fault.get("request"), dict) else {}
     if request.get("method") is not None and request.get("path") is not None:
+        outcome_label = (
+            "semantic response violation"
+            if fault.get("outcome") == SEMANTIC_RESPONSE_VIOLATION
+            else fault.get("signal", "fatal exit")
+        )
         fault_description = (
             f"request {request.get('method', 'GET')} {request['path']} causes "
-            f"{fault.get('signal', 'fatal exit')}")
+            f"{outcome_label}")
     else:
         marker = fault.get("marker") if isinstance(fault.get("marker"), dict) else {}
         marker_description = ""
@@ -571,6 +577,10 @@ bytes_hex exactly.
                         "avoid": item.get("avoid"),
                     }, separators=(",", ":"), ensure_ascii=False)
                     for item in records[:4]))
+    fmt_constraints = localization.get("format_string_constraints")
+    if isinstance(fmt_constraints, dict) and fmt_constraints.get("rule"):
+        localization_rules += (
+            "\n- Format-string constraint: " + str(fmt_constraints["rule"]))
     if len(candidates) > 1:
         localization_rules += (
             "\n- Multiple model_code_sites are registered above. When a "
@@ -580,6 +590,49 @@ bytes_hex exactly.
             "`expected_hex`). Respect any `downstream_callee_stack_buffer` or "
             "`callee_internal_stack_buffer` bounds alongside destination "
             "capacity.")
+    if isinstance(fault, dict) and fault.get("outcome") == SEMANTIC_RESPONSE_VIOLATION:
+        localization_rules += (
+            "\n- Non-crash HTTP semantic violation (`semantic_response_violation`): this "
+            "defect is NOT a buffer overflow. `safe_max_offset`, destination-buffer "
+            "capacity proofs, and `inplace_normalization.authorization` are NOT required "
+            "for a read-only `mode=\"wrapper\"` guard. Do NOT return semantic rejection "
+            "merely because `safe_max_offset` is null or `inplace_normalization` is absent.\n"
+            "- Prefer a read-only `mode=\"wrapper\"` at an execution/render/SQL/auth sink "
+            "(such as `exec_sql`, `sprintf`, `websParaRequest`, `websCheckRealm`, "
+            "`fputs`, `printf`, `b64_decode`, or `system`). Inspect the o32 request/query/"
+            "SQL/path pointer argument read-only via bounded byte loops and character/hex "
+            "comparisons (never C string literals), return nonzero ONLY to block/fail-closed "
+            "on the confirmed unauthorized path, SQL metacharacter (`'`, `\"`, `;`), XSS/CRLF "
+            "sequence (`<`, `>`, `\"`, `'`, `\\r`, `\\n`), or violation trigger, and return 0 "
+            "so all valid/normal control requests invoke the original callee unchanged.\n"
+            "- Wrapper return ABI (`repair_trampoline`): returning nonzero skips the original "
+            "callee and sets `$v0 = 0` (`NULL` / `0`) for the caller! Never wrap a pointer-"
+            "returning allocator/lookup (e.g. `strdup*`, `malloc`) if the caller dereferences "
+            "the result or wraps a comparator (`strcmp`/`webncasestrcmp`) where `$v0 == 0` means "
+            "equal/match unless skipping with `$v0 = 0` is what fails closed; prefer `void`/"
+            "output/dispatch/SQL/auth calls where skipping suppresses the unsafe action or returns "
+            "denied (`0`).\n"
+            "- Always verify the exact o32 register mapping (`$a0`..`$a3`) from the cited "
+            "disassembly/call_arguments evidence before inspecting an argument (for instance, "
+            "confirm which register holds `src` vs `dst` vs `sql` vs `path` vs `len`).\n"
+            "- URL-encoded and pre-decode carriers: when inspecting pre-decode URL/query/"
+            "form buffers (e.g. `strcat`/`sprintf`/`sobj_add_string`/`websWrite`), remember "
+            "equivalences test raw (`<`, `>`, `'`, `\"`) AND URL-encoded (`%3c`, `%3e`, `%22`, "
+            "`%27`, `%25`) metacharacters; reject `'%'` (`0x25`) too when the input before "
+            "decoding should be plain text/tokens and vendor code later decodes `%XX`.\n"
+            "- Vendor string/template sinks (such as `sobj_add_string`, `xmldbc_ephp`, "
+            "`websWrite`) are valid `mode=\"wrapper\"` sinks when one argument holds the "
+            "user-controlled fragment.")
+    if isinstance(fault, dict) and fault.get("outcome") == "command_injection_marker":
+        localization_rules += (
+            "\n- Command-injection non-NULL handle warning: some callers check `FILE *fp = "
+            "popen(cmd, \"r\")` (or similar non-NULL allocator/stream handle) and exit(1)/"
+            "abort if skipping the call returns `$v0 == 0` (`NULL`). If disassembly shows the "
+            "caller exits on `$v0 == 0` at a formatted command call where `a0` points into a "
+            "writable caller buffer (such as a stack array built by `snprintf`/`sprintf`), you "
+            "may safely inspect `a0`, NUL-terminate `a0[0] = '\\0'` (when an attacker shell "
+            "metacharacter outside legitimate tokens appears), and return `0` so the original "
+            "callee executes an empty harmless command and still returns a valid non-NULL handle.")
     return f"""{target_description}
 Confirmed fault: {fault_description}{pid_description}.
 {trigger_sizes_description}
@@ -627,15 +680,21 @@ Rules:
   nonzero to block the original call. Do not call or reimplement the original
   callee. The controller generates the trampoline and derives the original
   callee from the verified call site; never hard-code an address in C.
-  Normally do not modify argument memory. The only exception is explicit
-  feedback with inplace_normalization.authorized=true for this site: you may
-  perform one bounded terminating write to the cited request-owned pointer.
-  Decide the write offset/value from the evidence, keep it within the stated
-  maximum, explain normal-control preservation, and return 0.
+  Normally do not modify argument memory. Two controlled exceptions exist:
+  (1) explicit feedback with inplace_normalization.authorized=true for this site:
+  you may perform one bounded terminating write to the cited request-owned pointer
+  (decide offset/value from evidence, keep within max, explain preservation,
+  return 0); or (2) command-injection non-NULL stream handle feedback when
+  skipping the call caused the caller to exit on `$v0 == 0` and `a0` points to
+  a writable caller command buffer: you may set `a0[0] = '\0'` on invalid input
+  and return 0 so the original callee returns a valid non-NULL handle.
   Never write through a destination pointer, format pointer, or unrelated
   argument.
 - At an exact call site, wrapper `repair_entry` receives the o32 argument
-  registers after the original delay-slot argument setup. `runtime_probe`
+  registers after the original delay-slot argument setup, and when
+  `call_arguments` includes `stack_offset: 16` / `20` (`$a4_stack_16` /
+  `$a5_stack_20`), those 5th/6th o32 stack arguments are forwarded as parameters
+  `a4` / `a5` of `repair_entry`. `runtime_probe`
   with outcome=hit only proves that this call executes during the confirmed
   trigger replay; it is not evidence that a predicate is correct. If
   `call_arguments_evidence` is attached to a candidate, its exact-site

@@ -111,7 +111,8 @@ def test_doctor_lists_registries_and_supports_current_dir825_case(
         "http-ascii-auth-form-multi-step-port80",
         "http-ascii-hnap-soapaction-port80",
         "http-ascii-hnap-session-port80",
-        "http-ascii-soap-multi-port"]
+        "http-ascii-soap-multi-port",
+        "udp-ascii-ssdp-msearch-port1900"]
     assert capabilities["case"]["status"] == "supported"
     assert capabilities["case"]["runtime"] == {
         "selected": "native-proot-mips32be", "registered": True,

@@ -24,8 +24,15 @@ from .protocol import (
     HNAP_PATH,
     HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
     HTTP_ASCII_GET_HEAD_PORT80,
+    HTTP_ASCII_HNAP_SESSION_PORT80,
     HTTP_ASCII_HNAP_SOAPACTION_PORT80,
     HTTP_ASCII_SOAP_MULTI_PORT,
+    UDP_ASCII_SSDP_MSEARCH_PORT1900,
+)
+from .semantic_oracle import (
+    SEMANTIC_RESPONSE_VIOLATION,
+    SEMANTIC_STEP_EXPECTATION,
+    semantic_scenario_passed,
 )
 from .rehost import deliver_request, observe_exits, restore
 from .reproduce import execute_hnap_fatal_plan, execute_plan, hnap_trigger_fault_record
@@ -1449,8 +1456,11 @@ class SiteProbesMixin:
                 or derived_simple_http_fatal):
             return [trigger] if isinstance(trigger, dict) else None
         if (plan.get("protocol") not in {HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
-                                       HTTP_ASCII_SOAP_MULTI_PORT}
-                or plan.get("outcome") != "command_injection_marker"):
+                                       HTTP_ASCII_HNAP_SESSION_PORT80,
+                                       HTTP_ASCII_SOAP_MULTI_PORT,
+                                       UDP_ASCII_SSDP_MSEARCH_PORT1900}
+                or plan.get("outcome") not in {
+                    "command_injection_marker", SEMANTIC_RESPONSE_VIOLATION}):
             if not (isinstance(plan, dict) and isinstance(reproduction, dict)
                     and plan.get("protocol")
                     == HTTP_ASCII_HNAP_SOAPACTION_PORT80
@@ -1474,7 +1484,8 @@ class SiteProbesMixin:
         trigger_index = None
         for index, item in enumerate(plan.get("requests", [])):
             if (isinstance(item, dict) and item.get("id") in confirmed
-                    and item.get("expect") == "marker_created"):
+                    and item.get("expect") in {
+                        "marker_created", SEMANTIC_STEP_EXPECTATION}):
                 trigger_index = index
         if trigger_index is None:
             return None
@@ -1604,6 +1615,22 @@ class SiteProbesMixin:
         if self is not None and self.fault_summary().get("outcome") == "fatal_exit":
             return self._fatal_exit_probe_observation(
                 execution, getattr(self, "_last_sink_probe_scenario", None))
+        if self is not None and self.fault_summary().get("outcome") == SEMANTIC_RESPONSE_VIOLATION:
+            sem_ok = semantic_scenario_passed(execution, phase="candidate")
+            failed_steps = [
+                {"id": item.get("id"), "reason": item.get("reason"),
+                 "status": item.get("status")}
+                for item in execution.get("results", [])
+                if isinstance(item, dict) and item.get("status") != "ok"
+            ]
+            return {
+                "status": "completed" if sem_ok else "inconclusive",
+                "passed": sem_ok,
+                "dominance": "dominating" if sem_ok else None,
+                "stable_identity": bool(execution.get("stable_identity")),
+                "failure_kind": None if sem_ok else "semantic_violation_not_blocked",
+                "failed_steps": failed_steps,
+            }
         trigger = next((item for item in execution.get("results", [])
                         if isinstance(item, dict)
                         and item.get("expect") == "marker_created"), None)
@@ -1735,11 +1762,17 @@ class SiteProbesMixin:
                         transaction=transaction,
                         allow_fault_absent=True)
                 else:
+                    marker_path = (
+                        fault["marker"]["guest_path"]
+                        if fault.get("outcome") == "command_injection_marker"
+                        and isinstance(fault.get("marker"), dict)
+                        else None
+                    )
                     execution = self._loop_attr("execute_steps", execute_steps)(
                         self.control, scenario,
                         protocol=self.plan.get("protocol"),
                         phase="candidate",
-                        marker=fault["marker"]["guest_path"],
+                        marker=marker_path,
                         exit_timeout=float(fw["poc_request_timeout"]),
                         deadline=self.deadline)
                 observation = self._runtime_sink_probe_observation(execution)

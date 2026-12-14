@@ -328,7 +328,8 @@ def test_fastcgi_vendor_config_survives_profile_build_and_load(
         "-m", "/etc_ro/lighttpd/lib/", "-D"]
     assert launch["runtime_config"] == {
         "vendor_config": "/etc_ro/lighttpd/lighttpd.conf"}
-    assert launch["runtime_dirs"] == ["/var", "/var/log/lighttpd", "/var/run"]
+    assert launch["runtime_dirs"] == [
+        "/tmp/log", "/var", "/var/log/lighttpd", "/var/run"]
 
     profile = mark_boot_trial(profile, {
         "schema": "boot-trial-v1", "status": "booted"})

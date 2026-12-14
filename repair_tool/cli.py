@@ -201,6 +201,12 @@ def main(argv=None) -> int:
                 print(json.dumps(checks, ensure_ascii=False, indent=2))
                 return 2
             if cfg["firmware"]["mode"]:
+                if cfg["firmware"].get("target_kind", "elf") == "text_file":
+                    print("Firmware text repair: model API receives target text/config and evidence. "
+                          "Original rootfs is preserved.", flush=True)
+                    from .firmware.text_patcher import run_text_firmware_repair
+                    report = run_text_firmware_repair(cfg)
+                    return exit_code(report["status"])
                 print("Firmware repair: model API receives target evidence, PoC source and logs. "
                       "Original rootfs is preserved; the session runs on a private copy.", flush=True)
                 from .firmware.loop import FirmwareWorkflow
@@ -246,7 +252,7 @@ def main(argv=None) -> int:
                     "status": status,
                     "error": (str(exc) if isinstance(exc, RepairError)
                               else f"{type(exc).__name__}: {exc}"),
-                    "order": ["firmae", "greenhouse", "firmwell"],
+                    "order": ["shrs", "squashfs", "firmae", "greenhouse", "firmwell"],
                     "attempts": [],
                     "selected_backend": None,
                     "generated_case": None,
@@ -327,7 +333,13 @@ def main(argv=None) -> int:
             print((root / "report.json").read_text(encoding="utf-8"))
             return 0
         report = json.loads((root / "report.json").read_text(encoding="utf-8"))
-        if report.get("kind") == "firmware":
+        if report.get("kind") == "firmware_text":
+            from .firmware.text_patcher import verify_text_firmware_run
+            def text_verification_event(stage: str) -> None:
+                print(f"[{root.name}] {stage}", flush=True)
+
+            result = verify_text_firmware_run(root, event=text_verification_event)
+        elif report.get("kind") == "firmware":
             from .firmware.loop import verify_firmware_run
             def verification_event(stage: str) -> None:
                 print(f"[{root.name}] {stage}", flush=True)

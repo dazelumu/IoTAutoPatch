@@ -1,12 +1,12 @@
 [
  {
   "path": "repair_tool/firmware/coverage.py",
-  "lines": 1981,
+  "lines": 1989,
   "classes": [
    {
     "name": "CoverageMixin",
     "line": 41,
-    "len": 1941,
+    "len": 1949,
     "nodoc": false,
     "methods": 22,
     "biggest": [
@@ -46,12 +46,12 @@
  },
  {
   "path": "repair_tool/firmware/coverage_gates.py",
-  "lines": 1958,
+  "lines": 1985,
   "classes": [
    {
     "name": "CoverageGatesMixin",
     "line": 20,
-    "len": 1939,
+    "len": 1966,
     "nodoc": false,
     "methods": 14,
     "biggest": [
@@ -60,7 +60,7 @@
       "_marker_handler_gate"
      ],
      [
-      268,
+      283,
       "_marker_site_evidence_eligibility"
      ],
      [
@@ -90,11 +90,11 @@
  },
  {
   "path": "repair_tool/firmware/profiles/boot_plan.py",
-  "lines": 1931,
+  "lines": 1962,
   "classes": [
    {
     "name": "TargetRule",
-    "line": 31,
+    "line": 45,
     "len": 6,
     "nodoc": false,
     "methods": 0,
@@ -107,232 +107,232 @@
   "functions": [
    {
     "name": "_safe_relative",
-    "line": 87,
+    "line": 107,
     "len": 9
    },
    {
     "name": "_regular_file",
-    "line": 98,
+    "line": 118,
     "len": 15
    },
    {
     "name": "_directory",
-    "line": 115,
+    "line": 135,
     "len": 9
    },
    {
     "name": "_owned_directory",
-    "line": 126,
+    "line": 146,
     "len": 9
    },
    {
     "name": "_elf_identity",
-    "line": 137,
+    "line": 157,
     "len": 39
    },
    {
     "name": "_init_evidence",
-    "line": 178,
+    "line": 198,
     "len": 44
    },
    {
     "name": "_target_candidate",
-    "line": 224,
+    "line": 244,
     "len": 55
    },
    {
     "name": "_cgi_exec_aliases",
-    "line": 281,
+    "line": 301,
     "len": 37
    },
    {
     "name": "_httpd_cgi_map",
-    "line": 320,
-    "len": 51
+    "line": 340,
+    "len": 53
    },
    {
     "name": "_resolve_guest_program",
-    "line": 380,
+    "line": 404,
     "len": 33
    },
    {
     "name": "_lighttpd_cgi_map",
-    "line": 415,
-    "len": 35
+    "line": 439,
+    "len": 37
    },
    {
     "name": "_resident_httpd_binaries",
-    "line": 455,
+    "line": 481,
     "len": 9
    },
    {
     "name": "_builtin_prefix_cgi_map",
-    "line": 466,
+    "line": 492,
     "len": 29
    },
    {
     "name": "_rootfs_regular_or_link",
-    "line": 506,
+    "line": 532,
     "len": 12
    },
    {
     "name": "_vendor_service_for_daemon",
-    "line": 520,
+    "line": 546,
     "len": 27
    },
    {
     "name": "_vendor_service_chain",
-    "line": 549,
+    "line": 575,
     "len": 100
    },
    {
     "name": "_vendor_prerequisites",
-    "line": 651,
+    "line": 677,
     "len": 62
    },
    {
     "name": "_links_cgi",
-    "line": 715,
+    "line": 741,
     "len": 10
    },
    {
     "name": "_linked_cgi_targets",
-    "line": 727,
+    "line": 753,
     "len": 23
    },
    {
     "name": "_service_script_launches_daemon",
-    "line": 752,
+    "line": 778,
     "len": 11
    },
    {
     "name": "_vendor_runtime_seed",
-    "line": 765,
+    "line": 791,
     "len": 75
    },
    {
     "name": "_init_runtime_dirs",
-    "line": 845,
+    "line": 871,
     "len": 49
    },
    {
     "name": "_runtime_link_cgi_edges",
-    "line": 904,
+    "line": 930,
     "len": 68
    },
    {
     "name": "_thttpd_external_cgi_map",
-    "line": 974,
+    "line": 1000,
     "len": 25
    },
    {
     "name": "_httpd_for_config",
-    "line": 1002,
+    "line": 1028,
     "len": 15
    },
    {
     "name": "_httpd_launch_evidence",
-    "line": 1019,
+    "line": 1045,
     "len": 27
    },
    {
     "name": "_flatten_php_string",
-    "line": 1048,
+    "line": 1074,
     "len": 22
    },
    {
     "name": "_substitute_placeholders",
-    "line": 1072,
+    "line": 1098,
     "len": 11
    },
    {
     "name": "_render_php_text",
-    "line": 1085,
+    "line": 1111,
     "len": 25
    },
    {
     "name": "_shell_word_value",
-    "line": 1112,
+    "line": 1138,
     "len": 6
    },
    {
     "name": "_php_string_assignments",
-    "line": 1120,
+    "line": 1146,
     "len": 6
    },
    {
     "name": "_service_script_launches",
-    "line": 1128,
+    "line": 1154,
     "len": 78
    },
    {
     "name": "_daemon_config_template",
-    "line": 1208,
+    "line": 1234,
     "len": 35
    },
    {
     "name": "_called_server_function",
-    "line": 1245,
+    "line": 1271,
     "len": 24
    },
    {
     "name": "_function_source",
-    "line": 1271,
+    "line": 1297,
     "len": 14
    },
    {
     "name": "_config_directives",
-    "line": 1287,
+    "line": 1313,
     "len": 42
    },
    {
     "name": "_first_external_handler",
-    "line": 1331,
+    "line": 1357,
     "len": 19
    },
    {
     "name": "_brace_block",
-    "line": 1352,
+    "line": 1378,
     "len": 17
    },
    {
     "name": "_global_control_block",
-    "line": 1371,
+    "line": 1397,
     "len": 21
    },
    {
     "name": "_thttpd_config_from_template",
-    "line": 1394,
+    "line": 1420,
     "len": 70
    },
    {
     "name": "_lighttpd_module_dir",
-    "line": 1466,
+    "line": 1492,
     "len": 30
    },
    {
     "name": "_lighttpd_vendor_config_launch",
-    "line": 1498,
-    "len": 86
+    "line": 1524,
+    "len": 101
    },
    {
     "name": "_lighttpd_static_readiness_path",
-    "line": 1586,
-    "len": 34
+    "line": 1627,
+    "len": 3
    },
    {
     "name": "_launch_evidence",
-    "line": 1622,
-    "len": 128
+    "line": 1632,
+    "len": 149
    },
    {
     "name": "_scripted_config_launch",
-    "line": 1752,
+    "line": 1783,
     "len": 106
    },
    {
     "name": "infer_boot_plan",
-    "line": 1860,
+    "line": 1891,
     "len": 72,
     "signature": "infer_boot_plan(rootfs: str | Path, target_hints: tuple[str, ...] | list[str]=(), declared_protocols: dict[str, str] | None=None) -> dict",
     "doc": "Infer bounded, static boot evidence from a materialized rootfs.",
@@ -347,7 +347,8 @@
    "...arch.names",
    "...arch.registry",
    "...storage",
-   "..protocol"
+   "..protocol",
+   ".boot_plan_extensions"
   ],
   "broad_except": 0,
   "hnap_literals": 0,
@@ -355,12 +356,12 @@
  },
  {
   "path": "repair_tool/firmware/source_boundary.py",
-  "lines": 1896,
+  "lines": 1900,
   "classes": [
    {
     "name": "SourceBoundaryMixin",
-    "line": 45,
-    "len": 1852,
+    "line": 46,
+    "len": 1855,
     "nodoc": false,
     "methods": 30,
     "biggest": [
@@ -390,6 +391,7 @@
    "..storage",
    ".authorization",
    ".evidence",
+   ".format_string",
    ".implant",
    ".localization_helpers",
    ".property_probe",
@@ -404,6 +406,91 @@
   "broad_except": 2,
   "hnap_literals": 0,
   "cve_or_device_mentions": 4
+ },
+ {
+  "path": "repair_tool/firmware/repair_stage.py",
+  "lines": 1879,
+  "classes": [
+   {
+    "name": "RepairStageMixin",
+    "line": 29,
+    "len": 1851,
+    "nodoc": false,
+    "methods": 14,
+    "biggest": [
+     [
+      1052,
+      "repair_rounds"
+     ],
+     [
+      366,
+      "propose"
+     ],
+     [
+      63,
+      "deploy_and_verify"
+     ]
+    ],
+    "public_methods": [
+     "repair_rounds(self) -> None",
+     "propose(self, round_dir: Path, feedback: dict | None, *, deadline: float | None=None) -> dict",
+     "implant(self, proposal: dict, round_dir: Path, *, deadline: float | None=None) -> dict",
+     "deploy_and_verify(self, built: dict, round_dir: Path) -> dict",
+     "rollback(self, round_dir: Path) -> None"
+    ],
+    "method_docs": {
+     "repair_rounds": {
+      "len": 1052,
+      "doc": "Run the configured repair rounds and record each candidate's disposition.",
+      "nodoc": false
+     },
+     "propose": {
+      "len": 366,
+      "doc": "Return a validated proposal for the current round and archive its review inputs.",
+      "nodoc": false
+     },
+     "implant": {
+      "len": 42,
+      "doc": "Build the candidate and archive its patch record under round_dir.\n\nRaises:\n    RepairError: The deadline expires or the target no longer matches the baseline.",
+      "nodoc": false
+     },
+     "deploy_and_verify": {
+      "len": 63,
+      "doc": "Deploy the built candidate to the session and record verification in round_dir.",
+      "nodoc": false
+     },
+     "rollback": {
+      "len": 23,
+      "doc": "Restore the baseline bytes whenever a round ends without an\naccepted candidate; every failure path passes through here.",
+      "nodoc": false
+     }
+    },
+    "class_attrs": []
+   }
+  ],
+  "functions": [],
+  "undocumented_public": [],
+  "public_functions": [],
+  "imports": [
+   "..errors",
+   "..storage",
+   ".capacity",
+   ".equivalence_cases",
+   ".evidence",
+   ".format_string",
+   ".implant",
+   ".propose",
+   ".protocol",
+   ".query",
+   ".rehost",
+   ".repair_analogy",
+   ".repair_strategies",
+   ".semantic_oracle",
+   ".verify"
+  ],
+  "broad_except": 0,
+  "hnap_literals": 0,
+  "cve_or_device_mentions": 3
  },
  {
   "path": "repair_tool/firmware/capacity_planner.py",
@@ -710,96 +797,13 @@
   "cve_or_device_mentions": 0
  },
  {
-  "path": "repair_tool/firmware/repair_stage.py",
-  "lines": 1833,
-  "classes": [
-   {
-    "name": "RepairStageMixin",
-    "line": 27,
-    "len": 1807,
-    "nodoc": false,
-    "methods": 14,
-    "biggest": [
-     [
-      1016,
-      "repair_rounds"
-     ],
-     [
-      358,
-      "propose"
-     ],
-     [
-      63,
-      "deploy_and_verify"
-     ]
-    ],
-    "public_methods": [
-     "repair_rounds(self) -> None",
-     "propose(self, round_dir: Path, feedback: dict | None, *, deadline: float | None=None) -> dict",
-     "implant(self, proposal: dict, round_dir: Path, *, deadline: float | None=None) -> dict",
-     "deploy_and_verify(self, built: dict, round_dir: Path) -> dict",
-     "rollback(self, round_dir: Path) -> None"
-    ],
-    "method_docs": {
-     "repair_rounds": {
-      "len": 1016,
-      "doc": "Run the configured repair rounds and record each candidate's disposition.",
-      "nodoc": false
-     },
-     "propose": {
-      "len": 358,
-      "doc": "Return a validated proposal for the current round and archive its review inputs.",
-      "nodoc": false
-     },
-     "implant": {
-      "len": 42,
-      "doc": "Build the candidate and archive its patch record under round_dir.\n\nRaises:\n    RepairError: The deadline expires or the target no longer matches the baseline.",
-      "nodoc": false
-     },
-     "deploy_and_verify": {
-      "len": 63,
-      "doc": "Deploy the built candidate to the session and record verification in round_dir.",
-      "nodoc": false
-     },
-     "rollback": {
-      "len": 23,
-      "doc": "Restore the baseline bytes whenever a round ends without an\naccepted candidate; every failure path passes through here.",
-      "nodoc": false
-     }
-    },
-    "class_attrs": []
-   }
-  ],
-  "functions": [],
-  "undocumented_public": [],
-  "public_functions": [],
-  "imports": [
-   "..errors",
-   "..storage",
-   ".capacity",
-   ".equivalence_cases",
-   ".evidence",
-   ".implant",
-   ".propose",
-   ".protocol",
-   ".query",
-   ".rehost",
-   ".repair_analogy",
-   ".repair_strategies",
-   ".verify"
-  ],
-  "broad_except": 0,
-  "hnap_literals": 0,
-  "cve_or_device_mentions": 3
- },
- {
   "path": "repair_tool/firmware/site_probes.py",
-  "lines": 1815,
+  "lines": 1848,
   "classes": [
    {
     "name": "SiteProbesMixin",
-    "line": 39,
-    "len": 1777,
+    "line": 46,
+    "len": 1803,
     "nodoc": false,
     "methods": 26,
     "biggest": [
@@ -835,6 +839,7 @@
    ".protocol",
    ".rehost",
    ".reproduce",
+   ".semantic_oracle",
    ".tests"
   ],
   "broad_except": 1,
@@ -843,17 +848,17 @@
  },
  {
   "path": "repair_tool/arch/mips32_dataflow.py",
-  "lines": 1797,
+  "lines": 1842,
   "classes": [
    {
     "name": "ElfDataflowMixin",
     "line": 46,
-    "len": 1752,
+    "len": 1797,
     "nodoc": false,
     "methods": 27,
     "biggest": [
      [
-      505,
+      550,
       "call_arguments"
      ],
      [
@@ -883,7 +888,7 @@
       "nodoc": false
      },
      "call_arguments": {
-      "len": 505,
+      "len": 550,
       "doc": "Recover bounded o32 argument facts at one model-selected call.\n\nThis is a conservative local backward slice, not a disassembler or a\nvulnerability ranking.  It recognizes literal pairs, GP-relative\npointer loads, register moves, and simple register+offset forms.\nAnything else is returned as an explicit unknown origin.",
       "nodoc": false
      },
@@ -937,70 +942,8 @@
   "cve_or_device_mentions": 0
  },
  {
-  "path": "repair_tool/firmware/localize_stage.py",
-  "lines": 1780,
-  "classes": [
-   {
-    "name": "LocalizeStageMixin",
-    "line": 25,
-    "len": 1756,
-    "nodoc": false,
-    "methods": 5,
-    "biggest": [
-     [
-      1661,
-      "_localize_round"
-     ],
-     [
-      64,
-      "_pre_relocalize_source_probes"
-     ],
-     [
-      10,
-      "relocalize"
-     ]
-    ],
-    "public_methods": [
-     "localize(self) -> None",
-     "relocalize(self, feedback: dict | None, *, candidate: Path | None=None, candidate_sha256: str | None=None) -> None",
-     "localization_queries(self) -> list[dict]"
-    ],
-    "method_docs": {
-     "localize": {
-      "len": 6,
-      "doc": "Initial model-driven localization.",
-      "nodoc": false
-     },
-     "relocalize": {
-      "len": 10,
-      "doc": "Let the model re-investigate after a failed candidate.",
-      "nodoc": false
-     },
-     "localization_queries": {
-      "len": 8,
-      "doc": "Read archived query history, returning an empty list when no history is available.",
-      "nodoc": false
-     }
-    },
-    "class_attrs": []
-   }
-  ],
-  "functions": [],
-  "undocumented_public": [],
-  "public_functions": [],
-  "imports": [
-   "..errors",
-   "..storage",
-   ".localization_helpers",
-   ".query"
-  ],
-  "broad_except": 0,
-  "hnap_literals": 0,
-  "cve_or_device_mentions": 0
- },
- {
   "path": "repair_tool/firmware/profiles/daemon_runtime.py",
-  "lines": 1780,
+  "lines": 1825,
   "classes": [
    {
     "name": "TargetStartError",
@@ -1074,7 +1017,7 @@
    {
     "name": "DaemonRuntimeMixin",
     "line": 442,
-    "len": 1339,
+    "len": 1384,
     "nodoc": false,
     "methods": 36,
     "biggest": [
@@ -1083,7 +1026,7 @@
       "_qemu_wrapper_source"
      ],
      [
-      90,
+      113,
       "_bind_vendor_interfaces"
      ],
      [
@@ -1206,8 +1149,71 @@
   "cve_or_device_mentions": 1
  },
  {
+  "path": "repair_tool/firmware/localize_stage.py",
+  "lines": 1786,
+  "classes": [
+   {
+    "name": "LocalizeStageMixin",
+    "line": 26,
+    "len": 1761,
+    "nodoc": false,
+    "methods": 5,
+    "biggest": [
+     [
+      1666,
+      "_localize_round"
+     ],
+     [
+      64,
+      "_pre_relocalize_source_probes"
+     ],
+     [
+      10,
+      "relocalize"
+     ]
+    ],
+    "public_methods": [
+     "localize(self) -> None",
+     "relocalize(self, feedback: dict | None, *, candidate: Path | None=None, candidate_sha256: str | None=None) -> None",
+     "localization_queries(self) -> list[dict]"
+    ],
+    "method_docs": {
+     "localize": {
+      "len": 6,
+      "doc": "Initial model-driven localization.",
+      "nodoc": false
+     },
+     "relocalize": {
+      "len": 10,
+      "doc": "Let the model re-investigate after a failed candidate.",
+      "nodoc": false
+     },
+     "localization_queries": {
+      "len": 8,
+      "doc": "Read archived query history, returning an empty list when no history is available.",
+      "nodoc": false
+     }
+    },
+    "class_attrs": []
+   }
+  ],
+  "functions": [],
+  "undocumented_public": [],
+  "public_functions": [],
+  "imports": [
+   "..errors",
+   "..storage",
+   ".localization_helpers",
+   ".query",
+   ".semantic_oracle"
+  ],
+  "broad_except": 0,
+  "hnap_literals": 0,
+  "cve_or_device_mentions": 0
+ },
+ {
   "path": "repair_tool/firmware/query.py",
-  "lines": 1716,
+  "lines": 1769,
   "classes": [
    {
     "name": "DiagnosticAccess",
@@ -1223,9 +1229,9 @@
    {
     "name": "EvidenceSession",
     "line": 249,
-    "len": 1468,
+    "len": 1521,
     "nodoc": false,
-    "methods": 39,
+    "methods": 40,
     "biggest": [
      [
       216,
@@ -1337,7 +1343,7 @@
  },
  {
   "path": "repair_tool/arch/mips32.py",
-  "lines": 1540,
+  "lines": 1617,
   "classes": [
    {
     "name": "Mips32Backend",
@@ -1452,12 +1458,12 @@
    {
     "name": "ElfAnalysis",
     "line": 298,
-    "len": 1243,
+    "len": 1320,
     "nodoc": false,
-    "methods": 42,
+    "methods": 43,
     "biggest": [
      [
-      184,
+      187,
       "_scan_indirect_calls"
      ],
      [
@@ -1480,6 +1486,7 @@
      "symbol(self, name: str) -> int | None",
      "matching_symbols(self, contains: str='') -> list[dict]",
      "ascii_matches(self, text: str) -> list[int]",
+     "enclosing_ascii_string(self, address: int, *, max_scan: int=256) -> dict | None",
      "relocations(self) -> list[dict]",
      "direct_call_at(self, vaddr: int) -> dict",
      "indirect_calls(self, contains: str) -> list[dict]",
@@ -1536,6 +1543,11 @@
       "doc": "Virtual addresses of exact ASCII text in file-backed LOAD segments.",
       "nodoc": false
      },
+     "enclosing_ascii_string": {
+      "len": 40,
+      "doc": "Return enclosing ASCII string bounds/preview for a mapped address.",
+      "nodoc": false
+     },
      "relocations": {
       "len": 9,
       "doc": "Return relocation entries for the loaded ELF.",
@@ -1572,7 +1584,7 @@
       "nodoc": false
      },
      "containing_function": {
-      "len": 62,
+      "len": 95,
       "doc": "Return a bounded function interval containing an address.\n\nFUNC symbols are preferred.  Stripped firmware gets a conservative\nreturn-boundary estimate; the result explicitly marks that method so\ndownstream evidence cannot pretend symbols existed.",
       "nodoc": false
      },
@@ -2011,11 +2023,11 @@
  },
  {
   "path": "repair_tool/firmware/equivalence_cases.py",
-  "lines": 1362,
+  "lines": 1437,
   "classes": [
    {
     "name": "TriggerInfo",
-    "line": 45,
+    "line": 51,
     "len": 14,
     "nodoc": false,
     "methods": 0,
@@ -2028,78 +2040,78 @@
   "functions": [
    {
     "name": "_shell_injection_score",
-    "line": 61,
+    "line": 67,
     "len": 10
    },
    {
     "name": "_pick_best_pair",
-    "line": 73,
+    "line": 79,
     "len": 14
    },
    {
     "name": "_pick_query_field",
-    "line": 89,
+    "line": 95,
     "len": 16
    },
    {
     "name": "_pick_xml_field",
-    "line": 107,
+    "line": 113,
     "len": 17
    },
    {
     "name": "_pick_xml_tag_name",
-    "line": 126,
+    "line": 132,
     "len": 16
    },
    {
     "name": "_pick_form_string_field",
-    "line": 144,
+    "line": 150,
     "len": 15
    },
    {
     "name": "_resolved_form_value",
-    "line": 161,
+    "line": 167,
     "len": 9
    },
    {
     "name": "_pick_form_dict_field",
-    "line": 172,
+    "line": 178,
     "len": 30
    },
    {
     "name": "_soap_action_parts",
-    "line": 204,
+    "line": 210,
     "len": 9
    },
    {
     "name": "_step_field_probe",
-    "line": 215,
+    "line": 221,
     "len": 52
    },
    {
     "name": "extract_trigger_info",
-    "line": 269,
-    "len": 186,
+    "line": 275,
+    "len": 217,
     "signature": "extract_trigger_info(plan: dict, *, trigger_field: str | None=None) -> TriggerInfo | None",
     "doc": "Extract the trigger request, preceding steps, and mutable field from a plan.",
     "nodoc": false
    },
    {
     "name": "_sanitize_xml_tag",
-    "line": 457,
+    "line": 494,
     "len": 5
    },
    {
     "name": "mutate_request_field",
-    "line": 464,
-    "len": 143,
+    "line": 501,
+    "len": 152,
     "signature": "mutate_request_field(info: TriggerInfo, *, field_name: str | None=None, value: str='', omit: bool=False, replace_original_with_sibling: bool=False) -> dict",
     "doc": "Build a modified copy of the trigger request with field-level substitution.",
     "nodoc": false
    },
    {
     "name": "build_equivalence_case",
-    "line": 609,
+    "line": 655,
     "len": 55,
     "signature": "build_equivalence_case(case_id: str, category: str, eq_class: str, info: TriggerInfo, request: dict) -> dict",
     "doc": "Wrap a mutated request into a standalone or multi-step execution entry.",
@@ -2107,33 +2119,33 @@
    },
    {
     "name": "protocol_field_cap",
-    "line": 666,
-    "len": 11,
+    "line": 712,
+    "len": 13,
     "signature": "protocol_field_cap(info: TriggerInfo) -> int",
     "doc": "Return the protocol driver ceiling for the extracted field kind.",
     "nodoc": false
    },
    {
     "name": "protocol_allows_payload",
-    "line": 679,
-    "len": 46,
+    "line": 727,
+    "len": 55,
     "signature": "protocol_allows_payload(info: TriggerInfo, payload: str) -> bool",
     "doc": "Check whether a payload can be encoded by the target carrier and driver.",
     "nodoc": false
    },
    {
     "name": "_command_injection_variants",
-    "line": 727,
+    "line": 784,
     "len": 18
    },
    {
     "name": "_extract_control_field_value",
-    "line": 747,
-    "len": 46
+    "line": 804,
+    "len": 54
    },
    {
     "name": "extract_co_occurring_fields",
-    "line": 795,
+    "line": 860,
     "len": 31,
     "signature": "extract_co_occurring_fields(info: TriggerInfo, *, exclude: set[str] | None=None, limit: int=3) -> list[str]",
     "doc": "Extract non-trigger sibling parameters from the trigger request itself.",
@@ -2141,15 +2153,15 @@
    },
    {
     "name": "generate_equivalence_cases",
-    "line": 828,
-    "len": 247,
+    "line": 893,
+    "len": 257,
     "signature": "generate_equivalence_cases(plan: dict, *, capacity: int | None=None, capacity_status: str | None=None, sibling_fields: list[str] | tuple[str, ...] | None=None, trigger_field: str | None=None) -> dict",
     "doc": "Derive attack and normal equivalence classes from plan, capacity, and siblings.",
     "nodoc": false
    },
    {
     "name": "equivalence_evidence_from_run",
-    "line": 1077,
+    "line": 1152,
     "len": 231,
     "signature": "equivalence_evidence_from_run(root: Path, fw: dict, patch_record: dict | None=None) -> dict | None",
     "doc": "Reconstruct equivalence-validation evidence from an archived firmware run.",
@@ -2157,7 +2169,7 @@
    },
    {
     "name": "enrich_equivalence_evidence",
-    "line": 1310,
+    "line": 1385,
     "len": 53,
     "signature": "enrich_equivalence_evidence(evidence: dict, *, plan: dict | None=None, edits: list[dict] | None=None, artifacts: list[dict] | None=None, length_differential: dict | None=None) -> dict",
     "doc": "Backfill capacity (from effect bounds / length differential) and PATH triggers.",
@@ -2177,7 +2189,9 @@
    "enrich_equivalence_evidence"
   ],
   "imports": [
-   ".protocol"
+   ".format_string",
+   ".protocol",
+   ".udp_protocol"
   ],
   "broad_except": 0,
   "hnap_literals": 0,
@@ -2185,17 +2199,17 @@
  },
  {
   "path": "repair_tool/firmware/equivalence.py",
-  "lines": 1298,
+  "lines": 1320,
   "classes": [],
   "functions": [
    {
     "name": "_cookie_signature",
-    "line": 60,
+    "line": 61,
     "len": 21
    },
    {
     "name": "extract_response_signature",
-    "line": 83,
+    "line": 84,
     "len": 24,
     "signature": "extract_response_signature(raw_response: bytes, method: str='GET') -> dict",
     "doc": "Extract status code, body length, and denoised key headers from raw HTTP bytes.",
@@ -2203,7 +2217,7 @@
    },
    {
     "name": "compare_normal_responses",
-    "line": 109,
+    "line": 110,
     "len": 75,
     "signature": "compare_normal_responses(baseline_signatures: list[dict], candidate_signature: dict, *, length_tolerance: float=DEFAULT_LENGTH_TOLERANCE) -> dict",
     "doc": "Compare candidate response against repeated baseline samples with denoising.",
@@ -2211,42 +2225,42 @@
    },
    {
     "name": "_stable_json",
-    "line": 186,
+    "line": 187,
     "len": 2
    },
    {
     "name": "_wire_request",
-    "line": 190,
+    "line": 191,
     "len": 6
    },
    {
     "name": "_invalid_request_result",
-    "line": 198,
+    "line": 199,
     "len": 18
    },
    {
     "name": "_execute_case",
-    "line": 218,
-    "len": 116
+    "line": 219,
+    "len": 125
    },
    {
     "name": "_restart_and_verify_sha",
-    "line": 336,
+    "line": 346,
     "len": 13
    },
    {
     "name": "_baseline_phase",
-    "line": 352,
+    "line": 362,
     "len": 22
    },
    {
     "name": "_split_chunks",
-    "line": 376,
+    "line": 386,
     "len": 5
    },
    {
     "name": "minimize_trigger_request",
-    "line": 383,
+    "line": 393,
     "len": 83,
     "signature": "minimize_trigger_request(control: SessionControl, info: TriggerInfo, failing_field: str, failing_value: str, *, expected_sha: str, transaction: str | None=None, exit_timeout: float=10.0, deadline: float | None=None, max_probes: int=32, budget_seconds: float=60.0) -> tuple[str, dict]",
     "doc": "Delta-debug shrink the crashing payload while preserving the failure.",
@@ -2254,51 +2268,51 @@
    },
    {
     "name": "_check_command_injection_crash",
-    "line": 468,
+    "line": 478,
     "len": 39
    },
    {
     "name": "_raise_validation_error",
-    "line": 509,
+    "line": 519,
     "len": 10
    },
    {
     "name": "_extract_case_field_and_value",
-    "line": 521,
-    "len": 32
+    "line": 531,
+    "len": 37
    },
    {
     "name": "_triage_candidate_failure",
-    "line": 555,
+    "line": 570,
     "len": 86
    },
    {
     "name": "_longest_survived_seed",
-    "line": 643,
+    "line": 658,
     "len": 19
    },
    {
     "name": "run_bounded_mutation",
-    "line": 664,
-    "len": 199,
+    "line": 679,
+    "len": 203,
     "signature": "run_bounded_mutation(control: SessionControl, *, plan: dict, equivalence_bundle: dict, attack_results: list[dict], logs: Path, baseline: Path | None=None, candidate: Path | None=None, target_rel: str | None=None, transaction: str | None=None, exit_timeout: float=10.0, deadline: float | None=None, budget_seconds: float=DEFAULT_MUTATION_BUDGET_SECONDS, max_requests: int=DEFAULT_MUTATION_MAX_REQUESTS, batch_size: int=DEFAULT_MUTATION_BATCH_SIZE, sibling_fields: list[str] | tuple[str, ...] | None=None, seed: int | None=None) -> dict",
     "doc": "Run time/request-bounded mutation testing with batched restarts and triage.",
     "nodoc": false
    },
    {
     "name": "_normal_oracle_quality",
-    "line": 865,
+    "line": 884,
     "len": 27
    },
    {
     "name": "_probe_co_occurring_fields",
-    "line": 894,
+    "line": 913,
     "len": 89
    },
    {
     "name": "run_equivalence_validation",
-    "line": 985,
-    "len": 314,
+    "line": 1004,
+    "len": 317,
     "signature": "run_equivalence_validation(control: SessionControl, *, plan: dict, logs: Path, capacity: int | None=None, capacity_status: str | None=None, sibling_fields: list[str] | tuple[str, ...] | None=None, trigger_field: str | None=None, baseline: Path | None=None, candidate: Path | None=None, target_rel: str | None=None, transaction: str | None=None, exit_timeout: float=10.0, deadline: float | None=None, length_tolerance: float=DEFAULT_LENGTH_TOLERANCE, baseline_repeats: int=DEFAULT_BASELINE_REPEATS, mutation_budget_seconds: float=DEFAULT_MUTATION_BUDGET_SECONDS, mutation_max_requests: int=DEFAULT_MUTATION_MAX_REQUESTS, mutation_batch_size: int=DEFAULT_MUTATION_BATCH_SIZE, baseline_normal_signatures: dict[str, list[dict]] | None=None, skip_mutation: bool=False) -> dict",
     "doc": "Execute equivalence generation, normal differential denoising, and bounded mutation.",
     "nodoc": false
@@ -2320,6 +2334,7 @@
    ".http_multi_step",
    ".protocol",
    ".rehost",
+   ".semantic_oracle",
    ".tests"
   ],
   "broad_except": 0,
@@ -2328,7 +2343,7 @@
  },
  {
   "path": "repair_tool/firmware/implant.py",
-  "lines": 1286,
+  "lines": 1295,
   "classes": [],
   "functions": [
    {
@@ -2350,36 +2365,36 @@
    {
     "name": "_wrapper_source",
     "line": 264,
-    "len": 117
+    "len": 126
    },
    {
     "name": "_unused_pt_null_index",
-    "line": 382,
+    "line": 391,
     "len": 19
    },
    {
     "name": "_architecture_for_target",
-    "line": 403,
+    "line": 412,
     "len": 6
    },
    {
     "name": "_plan_dynamic_tail_placement",
-    "line": 411,
+    "line": 420,
     "len": 36
    },
    {
     "name": "_plan_appended_placement",
-    "line": 449,
+    "line": 458,
     "len": 97
    },
    {
     "name": "_write_appended_load_phdr",
-    "line": 548,
+    "line": 557,
     "len": 35
    },
    {
     "name": "build_candidate",
-    "line": 585,
+    "line": 594,
     "len": 677,
     "signature": "build_candidate(target: Path, edits: list[dict], out_dir: Path, *, code_hex_by_site: dict[int, str] | None=None, deadline: float | None=None) -> dict",
     "doc": "Produce the patched candidate binary from validated edits.\n\nMulti-edit correctness: each edit's compiled code goes into its OWN\npadding region and each call site redirects to ITS implant -- edits are\nnever silently merged. Placement is sequential: implant i+1 starts after\nimplant i within the same padding block, moving to the next block when\nthe current one is exhausted. code_hex_by_site lets tests inject the\ncompiled code without invoking clang.",
@@ -2387,7 +2402,7 @@
    },
    {
     "name": "patch_phdr",
-    "line": 1264,
+    "line": 1273,
     "len": 23,
     "signature": "patch_phdr(data: bytearray, analysis: ElfAnalysis, segment: dict, *, filesz_delta: int, memsz_delta: int) -> None",
     "doc": "Extend one PT_LOAD header in place. Program headers live right after\nthe ELF header; each entry is 32 bytes (ELF32). The patched values must\nstay within the containing page block (checked by the caller's bounds).",
@@ -2414,17 +2429,17 @@
  },
  {
   "path": "repair_tool/firmware/repair_proposals.py",
-  "lines": 1229,
+  "lines": 1234,
   "classes": [
    {
     "name": "RepairProposalsMixin",
     "line": 28,
-    "len": 1202,
+    "len": 1207,
     "nodoc": false,
     "methods": 19,
     "biggest": [
      [
-      261,
+      265,
       "_request_owned_inplace_refinement"
      ],
      [
@@ -2432,7 +2447,7 @@
       "_controller_repeated_uri_normalizer"
      ],
      [
-      121,
+      122,
       "_authorize_capacity_aware_sink_if_proven"
      ]
     ],
@@ -2463,21 +2478,21 @@
  },
  {
   "path": "repair_tool/firmware/profiles/generic_daemon.py",
-  "lines": 1187,
+  "lines": 1232,
   "classes": [
    {
     "name": "GenericDaemonSupervisor",
-    "line": 126,
-    "len": 1035,
+    "line": 128,
+    "len": 1078,
     "nodoc": false,
     "methods": 37,
     "biggest": [
      [
-      204,
+      236,
       "__init__"
      ],
      [
-      103,
+      108,
       "start_target"
      ],
      [
@@ -2507,7 +2522,7 @@
       "nodoc": false
      },
      "start_target": {
-      "len": 103,
+      "len": 108,
       "doc": "Stop the previous target and start the configured service for this session.",
       "nodoc": false
      },
@@ -2542,7 +2557,7 @@
       "nodoc": false
      },
      "start": {
-      "len": 6,
+      "len": 10,
       "doc": "Initialize the session and publish its readiness state.",
       "nodoc": false
      },
@@ -2568,6 +2583,7 @@
      "working_directory",
      "cgi_lifecycle",
      "cgi_target",
+     "vendor_service",
      "_RPC"
     ]
    }
@@ -2575,7 +2591,7 @@
   "functions": [
    {
     "name": "resolve_fault_debug_settings",
-    "line": 90,
+    "line": 92,
     "len": 26,
     "signature": "resolve_fault_debug_settings(config: dict, *, fault_debug: bool=False, fault_debug_port: int | None=None) -> tuple[bool, int]",
     "doc": "Resolve fault diagnostics while preserving explicit profile choices.\n\nCPU tracing and gdbstub are diagnostic modes, not default boot modes: both\ncan materially change timing or output volume.  A confirmed crash is the\ntrigger for the controller to request one bounded diagnostic replay.",
@@ -2583,7 +2599,7 @@
    },
    {
     "name": "compile_nvram_shim",
-    "line": 118,
+    "line": 120,
     "len": 3,
     "signature": "compile_nvram_shim(architecture: str | None, output: Path) -> bool",
     "doc": "Compile a memory-backed NVRAM shim for the guest architecture.",
@@ -2591,7 +2607,7 @@
    },
    {
     "name": "main",
-    "line": 1163,
+    "line": 1208,
     "len": 21,
     "signature": "main() -> None",
     "doc": "Run the supervisor from its command-line configuration.",
@@ -2605,6 +2621,8 @@
    "main"
   ],
   "imports": [
+   ".boot_plan_extensions",
+   ".csman_shim",
    ".daemon_config",
    ".daemon_runtime",
    ".daemon_toolchain",
@@ -2619,32 +2637,32 @@
  },
  {
   "path": "repair_tool/firmware/intake.py",
-  "lines": 1172,
+  "lines": 1209,
   "classes": [],
   "functions": [
    {
     "name": "_read_json",
-    "line": 72,
+    "line": 76,
     "len": 9
    },
    {
     "name": "_safe_archive_path",
-    "line": 83,
+    "line": 87,
     "len": 13
    },
    {
     "name": "_run_seven_zip",
-    "line": 98,
+    "line": 102,
     "len": 25
    },
    {
     "name": "_run_seven_zip_extract",
-    "line": 125,
+    "line": 129,
     "len": 38
    },
    {
     "name": "parse_seven_zip_listing",
-    "line": 165,
+    "line": 169,
     "len": 17,
     "signature": "parse_seven_zip_listing(text: str) -> dict[str, dict]",
     "doc": "Parse `7z l -ba -slt` records without trusting paths.",
@@ -2652,37 +2670,37 @@
    },
    {
     "name": "_add_listing_record",
-    "line": 184,
+    "line": 188,
     "len": 18
    },
    {
     "name": "_validate_archive_limits",
-    "line": 204,
+    "line": 208,
     "len": 9
    },
    {
     "name": "_file_list_paths",
-    "line": 215,
+    "line": 219,
     "len": 17
    },
    {
     "name": "_scan_materialized",
-    "line": 234,
+    "line": 238,
     "len": 59
    },
    {
     "name": "_recreate_declared_symlinks",
-    "line": 295,
+    "line": 299,
     "len": 49
    },
    {
     "name": "_validate_target",
-    "line": 346,
+    "line": 350,
     "len": 13
    },
    {
     "name": "materialize_rootfs",
-    "line": 361,
+    "line": 365,
     "len": 49,
     "signature": "materialize_rootfs(image: Path, file_list: Path, target: str | None, output_root: Path) -> tuple[Path, dict]",
     "doc": "Validate the archive and extract it into a newly owned directory.\n\nReturns:\n    The materialized path and its inventory.\n\nRaises:\n    RepairError: Archive entries or the requested target fail validation.",
@@ -2690,62 +2708,62 @@
    },
    {
     "name": "_validate_triage_run",
-    "line": 412,
+    "line": 416,
     "len": 42
    },
    {
     "name": "_validate_artifacts",
-    "line": 456,
+    "line": 460,
     "len": 49
    },
    {
     "name": "_text_artifact",
-    "line": 507,
+    "line": 511,
     "len": 9
    },
    {
     "name": "_validate_generated_case",
-    "line": 518,
+    "line": 522,
     "len": 8
    },
    {
     "name": "_write_generated_case",
-    "line": 528,
+    "line": 532,
     "len": 33
    },
    {
     "name": "_prepare_output_root",
-    "line": 563,
+    "line": 567,
     "len": 16
    },
    {
     "name": "_retarget_auto_profile",
-    "line": 581,
-    "len": 85
+    "line": 585,
+    "len": 112
    },
    {
     "name": "_merge_runtime_state",
-    "line": 668,
+    "line": 699,
     "len": 9
    },
    {
     "name": "_cgi_binding",
-    "line": 679,
+    "line": 710,
     "len": 29
    },
    {
     "name": "_boot_target_hints",
-    "line": 710,
+    "line": 741,
     "len": 11
    },
    {
     "name": "_boot_declared_protocols",
-    "line": 723,
+    "line": 754,
     "len": 17
    },
    {
     "name": "run_firmae_intake",
-    "line": 742,
+    "line": 773,
     "len": 132,
     "signature": "run_firmae_intake(cfg: dict, triage_run: Path | str, output_root: Path | str) -> dict",
     "doc": "Materialize one successful FirmAE analysis run and generate a case.",
@@ -2753,35 +2771,35 @@
    },
    {
     "name": "_validate_rehost_run",
-    "line": 876,
-    "len": 65
+    "line": 907,
+    "len": 68
    },
    {
     "name": "_rehost_runtime_paths",
-    "line": 943,
+    "line": 977,
     "len": 20
    },
    {
     "name": "_normalize_export_symlinks",
-    "line": 965,
+    "line": 999,
     "len": 32
    },
    {
     "name": "_materialize_rehost_rootfs",
-    "line": 999,
+    "line": 1033,
     "len": 27
    },
    {
     "name": "run_rehost_intake",
-    "line": 1028,
-    "len": 131,
+    "line": 1062,
+    "len": 134,
     "signature": "run_rehost_intake(cfg: dict, triage_run: Path | str, output_root: Path | str) -> dict",
     "doc": "Materialize one successful Greenhouse/Firmwell rehost and generate a case.",
     "nodoc": false
    },
    {
     "name": "run_intake",
-    "line": 1161,
+    "line": 1198,
     "len": 12,
     "signature": "run_intake(cfg: dict, triage_run: Path | str, output_root: Path | str) -> dict",
     "doc": "Dispatch intake by the successful triage report backend.",
@@ -2805,9 +2823,11 @@
    ".diagnostics_intake",
    ".profiles.auto_profile",
    ".profiles.boot_plan",
+   ".profiles.boot_plan_extensions",
    ".profiles.registry",
    ".runtime",
-   ".triage_adapters.shrs"
+   ".triage_adapters.shrs",
+   ".triage_adapters.squashfs"
   ],
   "broad_except": 0,
   "hnap_literals": 0,
@@ -2815,12 +2835,12 @@
  },
  {
   "path": "repair_tool/firmware/tests.py",
-  "lines": 1114,
+  "lines": 1178,
   "classes": [],
   "functions": [
    {
     "name": "delivery_complete",
-    "line": 40,
+    "line": 45,
     "len": 12,
     "signature": "delivery_complete(delivery: dict) -> bool",
     "doc": "Whether the HTTP tunnel observed a complete response.\n\nA close-delimited response received on a socket timeout is incomplete, but\n``timeout`` can be accepted when ``http_complete`` proves complete\nContent-Length, chunked, HEAD, 204, or 304 framing.",
@@ -2828,102 +2848,102 @@
    },
    {
     "name": "_is_marker_absent_pass_control",
-    "line": 58,
+    "line": 63,
     "len": 14
    },
    {
     "name": "_step_identity",
-    "line": 74,
+    "line": 79,
     "len": 12
    },
    {
     "name": "required_trigger_scenarios",
-    "line": 88,
-    "len": 63,
+    "line": 93,
+    "len": 66,
     "signature": "required_trigger_scenarios(reproduction: dict, plan: dict | None) -> list[dict]",
     "doc": "Build controller-owned scenarios that generated tests must preserve.\n\nModel calls are stateless.  The reproduction summary is useful feedback,\nbut a marker vulnerability test must replay the exact authenticated plan\nprefix through the confirmed trigger, including dynamic capture fields.",
     "nodoc": false
    },
    {
     "name": "_validate_hnap_request",
-    "line": 153,
+    "line": 161,
     "len": 27
    },
    {
     "name": "_inherit_confirmed_step_timing",
-    "line": 182,
+    "line": 190,
     "len": 48
    },
    {
     "name": "_reject_collapsed_framed_step",
-    "line": 232,
+    "line": 240,
     "len": 18
    },
    {
     "name": "_normalize_step_aliases",
-    "line": 252,
+    "line": 260,
     "len": 22
    },
    {
     "name": "_canonical_confirmed_trigger",
-    "line": 276,
-    "len": 28
+    "line": 284,
+    "len": 29
    },
    {
     "name": "_reuses_confirmed_trigger",
-    "line": 306,
+    "line": 315,
     "len": 25
    },
    {
     "name": "validate_tests",
-    "line": 333,
-    "len": 232,
+    "line": 342,
+    "len": 234,
     "signature": "validate_tests(data, *, stage: str='generate-tests', required_trigger_scenarios: list[dict] | None=None) -> list[dict]",
     "doc": "Structural validation of a model test batch. Returns sanitized tests.",
     "nodoc": false
    },
    {
     "name": "_compact_long_prompt_request",
-    "line": 567,
+    "line": 578,
     "len": 13
    },
    {
     "name": "tests_prompt",
-    "line": 582,
-    "len": 188,
+    "line": 593,
+    "len": 218,
     "signature": "tests_prompt(reproduction: dict, checks_note: str, plan: dict | None=None) -> dict",
     "doc": "Prompt for the generate-tests stage; reproduction facts only.",
     "nodoc": false
    },
    {
     "name": "run_one_test",
-    "line": 772,
-    "len": 118,
+    "line": 813,
+    "len": 128,
     "signature": "run_one_test(control: SessionControl, test: dict, *, phase: str='baseline', exit_timeout: float=10.0, deadline: float | None=None) -> dict",
     "doc": "Execute one test through the session channel; observe facts only.\n\nphase=\"baseline\": the verdict compares against the DECLARED expectation\n(pass-kind must pass, crash-kind must produce an attributable fatal exit\non the original firmware).\nphase=\"candidate\": every test must SURVIVE -- pass-kind still responds,\ncrash-kind no longer kills the service (the fix must hold).",
     "nodoc": false
    },
    {
     "name": "_probe_alive",
-    "line": 895,
+    "line": 946,
     "len": 15
    },
    {
     "name": "_reproduction_baseline_fact",
-    "line": 912,
+    "line": 963,
     "len": 88
    },
    {
     "name": "run_tests",
-    "line": 1002,
-    "len": 56,
+    "line": 1053,
+    "len": 69,
     "signature": "run_tests(control: SessionControl, tests: list[dict], logs: Path, *, phase: str='baseline', exit_timeout: float=10.0, restart_between: bool=False, baseline_sha: str | None=None, transaction: str | None=None, deadline: float | None=None) -> list[dict]",
     "doc": "Run tests in order. A dead target is restarted between tests so one\ncrash does not cascade into bogus failures for later pass-tests.\n\nLiveness is decided by OBSERVED EXIT COUNT plus an HTTP probe, not by\nstatus queries: the supervisor legitimately retains a dead instance's\nidentity, and a hung-but-not-crashed service (overflow-induced hang)\nproduces neither an exit record nor responses. Either condition means\nthe target must be restarted before the next test.",
     "nodoc": false
    },
    {
     "name": "baseline_oracle",
-    "line": 1060,
+    "line": 1124,
     "len": 40,
     "signature": "baseline_oracle(control: SessionControl, tests: list[dict], logs: Path, *, exit_timeout: float=10.0, baseline_sha: str | None=None, transaction: str | None=None, deadline: float | None=None, reproduction: dict | None=None) -> list[dict]",
     "doc": "Pre-repair gate: every test must behave exactly as declared on the\nORIGINAL firmware. A test that cannot establish its baseline is rejected\nand never becomes a judge.",
@@ -2931,7 +2951,7 @@
    },
    {
     "name": "split_holdouts",
-    "line": 1102,
+    "line": 1166,
     "len": 5,
     "signature": "split_holdouts(tests: list[dict]) -> tuple[list[dict], list[dict]]",
     "doc": "Independent tests are held out of every repair prompt.",
@@ -2939,7 +2959,7 @@
    },
    {
     "name": "verdict",
-    "line": 1109,
+    "line": 1173,
     "len": 6,
     "signature": "verdict(results: list[dict]) -> dict",
     "doc": "Summarize test identifiers, failures and the aggregate pass result.",
@@ -2964,10 +2984,11 @@
    ".http",
    ".http_multi_step",
    ".protocol",
-   ".rehost"
+   ".rehost",
+   ".semantic_oracle"
   ],
   "broad_except": 0,
-  "hnap_literals": 1,
+  "hnap_literals": 2,
   "cve_or_device_mentions": 0
  },
  {
@@ -3502,68 +3523,28 @@
   "cve_or_device_mentions": 0
  },
  {
-  "path": "repair_tool/firmware/localize_seed.py",
-  "lines": 864,
-  "classes": [
-   {
-    "name": "LocalizeSeedMixin",
-    "line": 18,
-    "len": 847,
-    "nodoc": false,
-    "methods": 2,
-    "biggest": [
-     [
-      824,
-      "_prepare_localize_round_context"
-     ],
-     [
-      19,
-      "_runtime_dominating_sites"
-     ]
-    ],
-    "public_methods": [],
-    "method_docs": {},
-    "class_attrs": []
-   }
-  ],
-  "functions": [],
-  "undocumented_public": [],
-  "public_functions": [],
-  "imports": [
-   "..errors",
-   "..storage",
-   ".coverage",
-   ".evidence",
-   ".localization_helpers",
-   ".query"
-  ],
-  "broad_except": 0,
-  "hnap_literals": 0,
-  "cve_or_device_mentions": 0
- },
- {
   "path": "repair_tool/firmware/reproduce.py",
-  "lines": 804,
+  "lines": 927,
   "classes": [],
   "functions": [
    {
     "name": "_run_shape",
-    "line": 33,
+    "line": 36,
     "len": 15
    },
    {
     "name": "_compatible_run_shape",
-    "line": 50,
+    "line": 53,
     "len": 5
    },
    {
     "name": "_length_probe",
-    "line": 57,
+    "line": 60,
     "len": 22
    },
    {
     "name": "measure_length_differential",
-    "line": 81,
+    "line": 84,
     "len": 118,
     "signature": "measure_length_differential(control: SessionControl, reproduction: dict, plan: dict, stage_dir: Path, *, exit_timeout: float=10.0, transaction: str | None=None, probe_limit: int=8, deadline: float | None=None) -> dict",
     "doc": "Bound or measure the first crashing homogeneous path-run length.\n\nThis is a controller diagnostic, not a repair oracle.  It requires a\nmodel-supplied safe control and confirmed trigger with the same prefix,\nrun character, and suffix.  A fatal probe restarts the baseline; a safe\nprobe leaves it running.  Infrastructure and integrity failures propagate.",
@@ -3571,35 +3552,35 @@
    },
    {
     "name": "execute_plan",
-    "line": 201,
-    "len": 145,
+    "line": 204,
+    "len": 154,
     "signature": "execute_plan(control: SessionControl, plan: dict, *, stage_dir: Path, exit_timeout: float=10.0, transaction: str | None=None, deadline: float | None=None, allow_fault_absent: bool=False, marker_size_fn=None) -> dict",
     "doc": "Run requests in plan order; every confirmation must yield a fatal exit.",
     "nodoc": false
    },
    {
     "name": "_hnap_request_view",
-    "line": 348,
+    "line": 360,
     "len": 5
    },
    {
     "name": "_hnap_trigger_delivery_reached_upstream",
-    "line": 355,
+    "line": 367,
     "len": 11
    },
    {
     "name": "_deliver_trigger_fault_record",
-    "line": 368,
+    "line": 380,
     "len": 83
    },
    {
     "name": "_simple_http_trigger_fault_record",
-    "line": 453,
+    "line": 465,
     "len": 8
    },
    {
     "name": "hnap_trigger_fault_record",
-    "line": 463,
+    "line": 475,
     "len": 22,
     "signature": "hnap_trigger_fault_record(control: SessionControl, item: dict, *, request: dict, exit_timeout: float, deadline: float | None, response_timeout: float | None) -> dict",
     "doc": "Deliver an HNAP fault trigger and classify absent fault conservatively.\n\nBaseline reproduction keeps the strict ``crash_evidence`` path.  Candidate\ndiagnostics use this path: only a request that reached the session target\nfollowed by a complete no-exit observation may be called a delivered\nno-fault result.  Delivery and observation failures stay diagnostic\nfailures rather than being interpreted as a successful patch.",
@@ -3607,31 +3588,41 @@
    },
    {
     "name": "execute_hnap_fatal_plan",
-    "line": 487,
+    "line": 499,
     "len": 111,
     "signature": "execute_hnap_fatal_plan(control: SessionControl, plan: dict, *, stage_dir: Path, exit_timeout: float, deadline: float | None, response_timeout: float | None=None, allow_fault_absent: bool=False) -> dict",
     "doc": "Execute a bounded HNAP control/trigger pair for a per-request CGI.",
     "nodoc": false
    },
    {
+    "name": "_execute_steps_with_transport_retry",
+    "line": 616,
+    "len": 30
+   },
+   {
     "name": "_execute_marker_plan",
-    "line": 604,
-    "len": 51
+    "line": 648,
+    "len": 54
    },
    {
     "name": "_marker_request_view",
-    "line": 657,
-    "len": 9
+    "line": 704,
+    "len": 12
    },
    {
     "name": "_execute_fatal_step_plan",
-    "line": 668,
-    "len": 46
+    "line": 718,
+    "len": 49
+   },
+   {
+    "name": "_execute_semantic_plan",
+    "line": 769,
+    "len": 51
    },
    {
     "name": "reproduce_and_report",
-    "line": 716,
-    "len": 89,
+    "line": 822,
+    "len": 106,
     "signature": "reproduce_and_report(control: SessionControl, plan: dict, stage_dir: Path, *, exit_timeout: float=10.0, transaction: str | None=None, deadline: float | None=None, length_differential: bool=False, length_probe_limit: int=8) -> dict",
     "doc": "Execute the plan; on success keep one canonical fault summary for later\nstages. The service is left running (post-fault restart is the adapter's\njob during repair deployment, not here).",
     "nodoc": false
@@ -3652,6 +3643,7 @@
    ".http_multi_step",
    ".protocol",
    ".rehost",
+   ".semantic_oracle",
    ".tests"
   ],
   "broad_except": 0,
@@ -3659,12 +3651,458 @@
   "cve_or_device_mentions": 0
  },
  {
+  "path": "repair_tool/firmware/localize_seed.py",
+  "lines": 922,
+  "classes": [
+   {
+    "name": "LocalizeSeedMixin",
+    "line": 59,
+    "len": 864,
+    "nodoc": false,
+    "methods": 2,
+    "biggest": [
+     [
+      841,
+      "_prepare_localize_round_context"
+     ],
+     [
+      19,
+      "_runtime_dominating_sites"
+     ]
+    ],
+    "public_methods": [],
+    "method_docs": {},
+    "class_attrs": []
+   }
+  ],
+  "functions": [
+   {
+    "name": "_semantic_literal_seeds",
+    "line": 20,
+    "len": 37
+   }
+  ],
+  "undocumented_public": [],
+  "public_functions": [],
+  "imports": [
+   "..errors",
+   "..storage",
+   ".coverage",
+   ".evidence",
+   ".localization_helpers",
+   ".query",
+   ".semantic_oracle",
+   ".template_seed"
+  ],
+  "broad_except": 0,
+  "hnap_literals": 0,
+  "cve_or_device_mentions": 0
+ },
+ {
+  "path": "repair_tool/firmware/profiles/dlink/go_rt_ac750_1_01b03/device_supervisor.py",
+  "lines": 876,
+  "classes": [
+   {
+    "name": "GoRtAc750Supervisor",
+    "line": 246,
+    "len": 610,
+    "nodoc": false,
+    "methods": 16,
+    "biggest": [
+     [
+      95,
+      "start"
+     ],
+     [
+      80,
+      "run_cgi"
+     ],
+     [
+      75,
+      "run_web_cgi"
+     ]
+    ],
+    "public_methods": [
+     "__init__(self, rootfs: Path, session: Path | None=None, trace: bool=False)",
+     "event(self, name: str, **details) -> None",
+     "public_target(self) -> dict | None",
+     "parse_fault_context(self, fault_log: Path) -> dict | None",
+     "run_cgi(self, request_method: str, soap_action: str, *, body: bytes=b'', http_host: str='192.168.0.1') -> tuple[bytes, int]",
+     "resolve_web_cgi_script(self, raw_path: str) -> str | None",
+     "run_web_cgi(self, request_method: str, raw_path: str, *, body: bytes=b'', content_type: str='', http_host: str='192.168.0.1', http_cookie: str='', http_referer: str='') -> tuple[bytes, int]",
+     "replace(self, source: Path) -> None",
+     "restart(self) -> None",
+     "authorize_mutation(self, transaction: str | None)",
+     "start(self) -> None",
+     "serve(self) -> None",
+     "close(self) -> None"
+    ],
+    "method_docs": {
+     "event": {
+      "len": 8,
+      "doc": "Append a timestamped event to the session report.",
+      "nodoc": false
+     },
+     "public_target": {
+      "len": 14,
+      "doc": "Return the externally visible target identity when it is available.",
+      "nodoc": false
+     },
+     "parse_fault_context": {
+      "len": 35,
+      "doc": "Extract a bounded QEMU MIPS snapshot for one fatal CGI request.",
+      "nodoc": false
+     },
+     "run_cgi": {
+      "len": 80,
+      "doc": "Execute exactly one target invocation and return CGI output.",
+      "nodoc": false
+     },
+     "resolve_web_cgi_script": {
+      "len": 26,
+      "doc": "Resolve a `/<name>.cgi` URI to `/htdocs/web/<name>.cgi` when backed by cgibin.",
+      "nodoc": false
+     },
+     "run_web_cgi": {
+      "len": 75,
+      "doc": "Execute a symlinked `/htdocs/web/*.cgi` handler invoking `htdocs/cgibin`.",
+      "nodoc": false
+     },
+     "replace": {
+      "len": 21,
+      "doc": "Replace the managed target from the supplied source file.",
+      "nodoc": false
+     },
+     "restart": {
+      "len": 6,
+      "doc": "A per-request CGI has no resident service; mutation clears state.",
+      "nodoc": false
+     },
+     "authorize_mutation": {
+      "len": 20,
+      "doc": "Check transaction ownership before changing session state.",
+      "nodoc": false
+     },
+     "start": {
+      "len": 95,
+      "doc": "Initialize the session and publish its readiness state.",
+      "nodoc": false
+     },
+     "serve": {
+      "len": 19,
+      "doc": "Handle control requests until the session shuts down.",
+      "nodoc": false
+     },
+     "close": {
+      "len": 33,
+      "doc": "Release the supervisor’s session resources.",
+      "nodoc": false
+     }
+    },
+    "class_attrs": []
+   }
+  ],
+  "functions": [
+   {
+    "name": "_signal_name",
+    "line": 54,
+    "len": 12
+   },
+   {
+    "name": "_target_signal",
+    "line": 68,
+    "len": 32
+   },
+   {
+    "name": "cgi_environment",
+    "line": 102,
+    "len": 25,
+    "signature": "cgi_environment(request_method: str, soap_action: str, *, content_type: str='text/xml', content_length: int=0, http_host: str='192.168.0.1') -> dict[str, str]",
+    "doc": "Build the narrow CGI environment consumed by hnap_main.",
+    "nodoc": false
+   },
+   {
+    "name": "web_cgi_environment",
+    "line": 129,
+    "len": 33,
+    "signature": "web_cgi_environment(request_method: str, script_name: str, *, query_string: str='', content_type: str='', content_length: int=0, http_host: str='192.168.0.1', http_cookie: str='', http_referer: str='') -> dict[str, str]",
+    "doc": "Build standard CGI/1.1 environment for ``/htdocs/web/*.cgi`` handlers.",
+    "nodoc": false
+   },
+   {
+    "name": "response_from_cgi",
+    "line": 164,
+    "len": 56,
+    "signature": "response_from_cgi(output: bytes, *, method: str='GET') -> bytes",
+    "doc": "Wrap CGI headers in an HTTP response without altering target bytes.",
+    "nodoc": false
+   },
+   {
+    "name": "complete_cgi_response",
+    "line": 222,
+    "len": 4,
+    "signature": "complete_cgi_response(output: bytes) -> bool",
+    "doc": "Recognize a complete CGI response even if a post-action shell fails.",
+    "nodoc": false
+   },
+   {
+    "name": "validated_xml_body",
+    "line": 228,
+    "len": 16,
+    "signature": "validated_xml_body(body: bytes) -> bytes",
+    "doc": "Enforce the closed XML body contract before the target sees it.",
+    "nodoc": false
+   },
+   {
+    "name": "main",
+    "line": 858,
+    "len": 15,
+    "signature": "main() -> None",
+    "doc": "Run the supervisor from its command-line configuration.",
+    "nodoc": false
+   }
+  ],
+  "undocumented_public": [],
+  "public_functions": [
+   "cgi_environment",
+   "web_cgi_environment",
+   "response_from_cgi",
+   "complete_cgi_response",
+   "validated_xml_body",
+   "main"
+  ],
+  "imports": [
+   "repair_tool.firmware.protocol",
+   "repair_tool.firmware.runtimes.native_proot_mips32be.loader",
+   "repair_tool.firmware.session.http_tunnel",
+   "repair_tool.firmware.session.processes"
+  ],
+  "broad_except": 1,
+  "hnap_literals": 1,
+  "cve_or_device_mentions": 3
+ },
+ {
+  "path": "repair_tool/firmware/http_multi_step.py",
+  "lines": 809,
+  "classes": [
+   {
+    "name": "StepState",
+    "line": 48,
+    "len": 4,
+    "nodoc": false,
+    "methods": 0,
+    "biggest": [],
+    "public_methods": [],
+    "method_docs": {},
+    "class_attrs": []
+   },
+   {
+    "name": "_InputCaptureParser",
+    "line": 54,
+    "len": 13,
+    "nodoc": true,
+    "methods": 2,
+    "biggest": [
+     [
+      7,
+      "handle_starttag"
+     ],
+     [
+      4,
+      "__init__"
+     ]
+    ],
+    "public_methods": [
+     "__init__(self, names: set[str])",
+     "handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None"
+    ],
+    "method_docs": {
+     "handle_starttag": {
+      "len": 7,
+      "doc": null,
+      "nodoc": true
+     }
+    },
+    "class_attrs": []
+   }
+  ],
+  "functions": [
+   {
+    "name": "_field_name",
+    "line": 69,
+    "len": 8
+   },
+   {
+    "name": "_statuses",
+    "line": 79,
+    "len": 9
+   },
+   {
+    "name": "_contains",
+    "line": 90,
+    "len": 5
+   },
+   {
+    "name": "_form_value",
+    "line": 97,
+    "len": 30
+   },
+   {
+    "name": "_expanded_form_value",
+    "line": 129,
+    "len": 6
+   },
+   {
+    "name": "_capture_name",
+    "line": 140,
+    "len": 7
+   },
+   {
+    "name": "_hnap_derivations",
+    "line": 149,
+    "len": 48
+   },
+   {
+    "name": "_expand_captures",
+    "line": 199,
+    "len": 8
+   },
+   {
+    "name": "_hmac_md5_hex",
+    "line": 209,
+    "len": 5
+   },
+   {
+    "name": "_capture_xml_values",
+    "line": 216,
+    "len": 11
+   },
+   {
+    "name": "validate_marker",
+    "line": 229,
+    "len": 10,
+    "signature": "validate_marker(marker: object) -> str",
+    "doc": "Check a marker path against the guest path constraints or raise RepairError.",
+    "nodoc": false
+   },
+   {
+    "name": "validate_steps",
+    "line": 241,
+    "len": 123,
+    "signature": "validate_steps(steps: object, *, protocol: str) -> list[dict]",
+    "doc": "Normalize scenario steps for the declared protocol. Invalid input raises RepairError.",
+    "nodoc": false
+   },
+   {
+    "name": "_marker_path",
+    "line": 366,
+    "len": 37
+   },
+   {
+    "name": "_guest_path_bindings",
+    "line": 405,
+    "len": 14
+   },
+   {
+    "name": "observe_marker",
+    "line": 421,
+    "len": 20,
+    "signature": "observe_marker(session: Path, marker: str) -> dict",
+    "doc": "Read existence and size from the session marker. An invalid file raises RepairError.",
+    "nodoc": false
+   },
+   {
+    "name": "_clean_marker",
+    "line": 443,
+    "len": 18
+   },
+   {
+    "name": "_cookie_values",
+    "line": 463,
+    "len": 14
+   },
+   {
+    "name": "_capture_inputs",
+    "line": 479,
+    "len": 10
+   },
+   {
+    "name": "_resolve_form",
+    "line": 491,
+    "len": 15
+   },
+   {
+    "name": "_delivery_complete",
+    "line": 508,
+    "len": 6
+   },
+   {
+    "name": "_step_failed",
+    "line": 516,
+    "len": 3
+   },
+   {
+    "name": "execute_steps",
+    "line": 521,
+    "len": 248,
+    "signature": "execute_steps(control, steps: object, *, protocol: str, phase: str='baseline', marker: str | None=None, exit_timeout: float=10.0, deadline: float | None=None, allow_fatal_exit: bool=False, final_statuses: list | None=None, post_response_exit_timeout: float | None=None, marker_size_fn=None) -> dict",
+    "doc": "Execute a bounded scenario and return observation records.\n\nIn ``baseline`` phase, a step may expect ``marker_created`` or an\nattributable ``fatal_exit``.  In ``candidate`` and ``fixed`` phases every\nstep must respond; both former side effects must disappear.  Diagnostic\nprobes are the only candidate-phase caller that may opt into an\nattributable fatal exit when replaying the already-confirmed trigger.",
+    "nodoc": false
+   },
+   {
+    "name": "marker_scenario_passed",
+    "line": 771,
+    "len": 14,
+    "signature": "marker_scenario_passed(report: dict, *, phase: str) -> bool",
+    "doc": "Check recorded marker results against the expectations for the given phase.",
+    "nodoc": false
+   },
+   {
+    "name": "retryable_transport_failure",
+    "line": 787,
+    "len": 17,
+    "signature": "retryable_transport_failure(execution: dict) -> bool",
+    "doc": "Return True when an incomplete HTTP response reflects a transient transport hiccup.\n\nA candidate or baseline step that returned an unexpected HTTP status,\nmatched a violation, created a marker, or produced a target exit has a\ndecisive behavioral verdict and must NOT be retried.",
+    "nodoc": false
+   },
+   {
+    "name": "save_progress",
+    "line": 806,
+    "len": 4,
+    "signature": "save_progress(path: Path, report: dict) -> None",
+    "doc": "Write a JSON-compatible snapshot of the progress report.",
+    "nodoc": false
+   }
+  ],
+  "undocumented_public": [],
+  "public_functions": [
+   "validate_marker",
+   "validate_steps",
+   "observe_marker",
+   "execute_steps",
+   "marker_scenario_passed",
+   "retryable_transport_failure",
+   "save_progress"
+  ],
+  "imports": [
+   "..errors",
+   "..storage",
+   ".http",
+   ".protocol",
+   ".rehost",
+   ".semantic_oracle"
+  ],
+  "broad_except": 1,
+  "hnap_literals": 0,
+  "cve_or_device_mentions": 0
+ },
+ {
   "path": "repair_tool/firmware/protocol.py",
-  "lines": 801,
+  "lines": 807,
   "classes": [
    {
     "name": "ProtocolDriver",
-    "line": 46,
+    "line": 50,
     "len": 20,
     "nodoc": false,
     "methods": 4,
@@ -3714,7 +4152,7 @@
    },
    {
     "name": "HttpAsciiGetHeadPort80Driver",
-    "line": 68,
+    "line": 72,
     "len": 58,
     "nodoc": false,
     "methods": 4,
@@ -3766,7 +4204,7 @@
    },
    {
     "name": "HttpAsciiAuthFormMultiStepPort80Driver",
-    "line": 131,
+    "line": 135,
     "len": 191,
     "nodoc": false,
     "methods": 7,
@@ -3818,7 +4256,7 @@
    },
    {
     "name": "HttpAsciiHnapSoapActionPort80Driver",
-    "line": 328,
+    "line": 332,
     "len": 166,
     "nodoc": false,
     "methods": 8,
@@ -3870,7 +4308,7 @@
    },
    {
     "name": "HttpAsciiHnapSessionPort80Driver",
-    "line": 500,
+    "line": 504,
     "len": 101,
     "nodoc": false,
     "methods": 3,
@@ -3916,7 +4354,7 @@
    },
    {
     "name": "HttpAsciiSoapMultiPortDriver",
-    "line": 606,
+    "line": 610,
     "len": 139,
     "nodoc": false,
     "methods": 7,
@@ -3971,7 +4409,7 @@
   "functions": [
    {
     "name": "protocol_names",
-    "line": 762,
+    "line": 768,
     "len": 3,
     "signature": "protocol_names() -> tuple[str, ...]",
     "doc": "List the registered driver identifiers in declaration order.",
@@ -3979,7 +4417,7 @@
    },
    {
     "name": "protocol_driver",
-    "line": 767,
+    "line": 773,
     "len": 10,
     "signature": "protocol_driver(protocol: str) -> ProtocolDriver",
     "doc": "Look up a driver by identifier or raise RepairError for an unknown value.",
@@ -3987,7 +4425,7 @@
    },
    {
     "name": "capability_report",
-    "line": 779,
+    "line": 785,
     "len": 3,
     "signature": "capability_report(protocol: str) -> dict",
     "doc": "Return the named driver’s published request contract.",
@@ -3995,7 +4433,7 @@
    },
    {
     "name": "supports_protocol",
-    "line": 784,
+    "line": 790,
     "len": 6,
     "signature": "supports_protocol(protocol: str) -> bool",
     "doc": "Return whether the value names a registered driver.",
@@ -4003,7 +4441,7 @@
    },
    {
     "name": "validate_capability_report",
-    "line": 792,
+    "line": 798,
     "len": 10,
     "signature": "validate_capability_report(report: dict) -> dict",
     "doc": "Return the report if its full contract matches a registered driver.",
@@ -4021,7 +4459,8 @@
   "imports": [
    "..errors",
    ".capabilities",
-   ".http"
+   ".http",
+   ".udp_protocol"
   ],
   "broad_except": 0,
   "hnap_literals": 2,
@@ -4110,233 +4549,94 @@
   "cve_or_device_mentions": 0
  },
  {
-  "path": "repair_tool/firmware/http_multi_step.py",
-  "lines": 758,
-  "classes": [
-   {
-    "name": "StepState",
-    "line": 44,
-    "len": 4,
-    "nodoc": false,
-    "methods": 0,
-    "biggest": [],
-    "public_methods": [],
-    "method_docs": {},
-    "class_attrs": []
-   },
-   {
-    "name": "_InputCaptureParser",
-    "line": 50,
-    "len": 13,
-    "nodoc": true,
-    "methods": 2,
-    "biggest": [
-     [
-      7,
-      "handle_starttag"
-     ],
-     [
-      4,
-      "__init__"
-     ]
-    ],
-    "public_methods": [
-     "__init__(self, names: set[str])",
-     "handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None"
-    ],
-    "method_docs": {
-     "handle_starttag": {
-      "len": 7,
-      "doc": null,
-      "nodoc": true
-     }
-    },
-    "class_attrs": []
-   }
-  ],
+  "path": "repair_tool/firmware/propose.py",
+  "lines": 746,
+  "classes": [],
   "functions": [
    {
-    "name": "_field_name",
-    "line": 65,
-    "len": 8
+    "name": "_site_hex",
+    "line": 49,
+    "len": 4
    },
    {
-    "name": "_statuses",
-    "line": 75,
-    "len": 9
-   },
-   {
-    "name": "_contains",
-    "line": 86,
+    "name": "_contains_local_path",
+    "line": 55,
     "len": 5
    },
    {
-    "name": "_form_value",
-    "line": 93,
-    "len": 30
+    "name": "_validate_semantic_rejection",
+    "line": 62,
+    "len": 32
    },
    {
-    "name": "_expanded_form_value",
-    "line": 125,
+    "name": "_runtime_hit_for_site",
+    "line": 96,
     "len": 6
    },
    {
-    "name": "_capture_name",
-    "line": 136,
-    "len": 7
-   },
-   {
-    "name": "_hnap_derivations",
-    "line": 145,
-    "len": 48
-   },
-   {
-    "name": "_expand_captures",
-    "line": 195,
-    "len": 8
-   },
-   {
-    "name": "_hmac_md5_hex",
-    "line": 205,
-    "len": 5
-   },
-   {
-    "name": "_capture_xml_values",
-    "line": 212,
-    "len": 11
-   },
-   {
-    "name": "validate_marker",
-    "line": 225,
-    "len": 10,
-    "signature": "validate_marker(marker: object) -> str",
-    "doc": "Check a marker path against the guest path constraints or raise RepairError.",
+    "name": "validate_proposal",
+    "line": 104,
+    "len": 228,
+    "signature": "validate_proposal(proposal, ledger: EvidenceLedger, *, target_sha: str | None=None, require_runtime_hit: bool=False, authorized_effects: set[str] | None=None) -> dict",
+    "doc": "Validate one model proposal against the ledger. Returns the sanitized\nproposal or raises with a machine-readable reason. Explanatory keys the\nmodel sometimes adds (analysis/notes/explanation) are tolerated -- they\nare dropped from the sanitized result.",
     "nodoc": false
    },
    {
-    "name": "validate_steps",
-    "line": 237,
-    "len": 111,
-    "signature": "validate_steps(steps: object, *, protocol: str) -> list[dict]",
-    "doc": "Normalize scenario steps for the declared protocol. Invalid input raises RepairError.",
+    "name": "candidate_payload",
+    "line": 334,
+    "len": 29,
+    "signature": "candidate_payload(entry: dict) -> dict",
+    "doc": "Return only fields needed to cite one model-selected code site.",
     "nodoc": false
    },
    {
-    "name": "_marker_path",
-    "line": 350,
-    "len": 37
-   },
-   {
-    "name": "_guest_path_bindings",
-    "line": 389,
-    "len": 14
-   },
-   {
-    "name": "observe_marker",
-    "line": 405,
-    "len": 20,
-    "signature": "observe_marker(session: Path, marker: str) -> dict",
-    "doc": "Read existence and size from the session marker. An invalid file raises RepairError.",
-    "nodoc": false
-   },
-   {
-    "name": "_clean_marker",
-    "line": 427,
-    "len": 18
-   },
-   {
-    "name": "_cookie_values",
-    "line": 447,
-    "len": 14
-   },
-   {
-    "name": "_capture_inputs",
-    "line": 463,
-    "len": 10
-   },
-   {
-    "name": "_resolve_form",
-    "line": 475,
-    "len": 15
-   },
-   {
-    "name": "_delivery_complete",
-    "line": 492,
-    "len": 6
-   },
-   {
-    "name": "_step_failed",
-    "line": 500,
-    "len": 3
-   },
-   {
-    "name": "execute_steps",
-    "line": 505,
-    "len": 232,
-    "signature": "execute_steps(control, steps: object, *, protocol: str, phase: str='baseline', marker: str | None=None, exit_timeout: float=10.0, deadline: float | None=None, allow_fatal_exit: bool=False, final_statuses: list | None=None, post_response_exit_timeout: float | None=None, marker_size_fn=None) -> dict",
-    "doc": "Execute a bounded scenario and return observation records.\n\nIn ``baseline`` phase, a step may expect ``marker_created`` or an\nattributable ``fatal_exit``.  In ``candidate`` and ``fixed`` phases every\nstep must respond; both former side effects must disappear.  Diagnostic\nprobes are the only candidate-phase caller that may opt into an\nattributable fatal exit when replaying the already-confirmed trigger.",
-    "nodoc": false
-   },
-   {
-    "name": "marker_scenario_passed",
-    "line": 739,
-    "len": 14,
-    "signature": "marker_scenario_passed(report: dict, *, phase: str) -> bool",
-    "doc": "Check recorded marker results against the expectations for the given phase.",
-    "nodoc": false
-   },
-   {
-    "name": "save_progress",
-    "line": 755,
-    "len": 4,
-    "signature": "save_progress(path: Path, report: dict) -> None",
-    "doc": "Write a JSON-compatible snapshot of the progress report.",
+    "name": "proposal_prompt",
+    "line": 365,
+    "len": 382,
+    "signature": "proposal_prompt(localization: dict, fault: dict, *, rounds_left: int, feedback: dict | None=None, architecture: str='mips32be') -> str",
+    "doc": "Prompt for one repair round using only model-selected code sites.",
     "nodoc": false
    }
   ],
   "undocumented_public": [],
   "public_functions": [
-   "validate_marker",
-   "validate_steps",
-   "observe_marker",
-   "execute_steps",
-   "marker_scenario_passed",
-   "save_progress"
+   "validate_proposal",
+   "candidate_payload",
+   "proposal_prompt"
   ],
   "imports": [
-   "..errors",
-   "..storage",
-   ".http",
-   ".protocol",
-   ".rehost"
+   "..arch.registry",
+   "..config",
+   ".evidence",
+   ".semantic_oracle"
   ],
-  "broad_except": 1,
+  "broad_except": 0,
   "hnap_literals": 0,
   "cve_or_device_mentions": 0
  },
  {
   "path": "repair_tool/firmware/verify.py",
-  "lines": 744,
+  "lines": 746,
   "classes": [],
   "functions": [
    {
     "name": "_append_phase_restart",
-    "line": 47,
+    "line": 52,
     "len": 13
    },
    {
     "name": "_same_candidate_restart",
-    "line": 62,
+    "line": 67,
     "len": 31
    },
    {
     "name": "_retryable_transport_failure",
-    "line": 95,
-    "len": 16
+    "line": 100,
+    "len": 3
    },
    {
     "name": "run_fixed_checks",
-    "line": 113,
+    "line": 105,
     "len": 85,
     "signature": "run_fixed_checks(control: SessionControl, checks: list[dict], logs: Path, *, exit_timeout: float=1.0, deadline: float | None=None, default_protocol: str=HTTP_ASCII_GET_HEAD_PORT80) -> dict",
     "doc": "Operator checks: request -> expected statuses (+optional contains).",
@@ -4344,15 +4644,15 @@
    },
    {
     "name": "replay_plan",
-    "line": 200,
-    "len": 237,
+    "line": 192,
+    "len": 247,
     "signature": "replay_plan(control: SessionControl, plan: dict, logs: Path, *, exit_timeout: float=10.0, transaction: str | None=None, deadline: float | None=None) -> dict",
     "doc": "Post-repair replay of the reproduction plan.\n\nSuccess = every control request still gets a response, no request\nproduces a NEW fatal exit, and the target identity is unchanged after\nthe replay. This is the mirror of the reproduction gate: what crashed\nbefore must now survive.",
     "nodoc": false
    },
    {
     "name": "verify_patch_invariants",
-    "line": 439,
+    "line": 441,
     "len": 48,
     "signature": "verify_patch_invariants(baseline: Path, candidate: Path, patch_record: dict | None=None) -> dict",
     "doc": "Validate structural integrity of candidate bytes and patch metadata against baseline.",
@@ -4360,7 +4660,7 @@
    },
    {
     "name": "run_stability_check",
-    "line": 489,
+    "line": 491,
     "len": 38,
     "signature": "run_stability_check(control: SessionControl, checks: list[dict], logs: Path, *, repeats: int=3, exit_timeout: float=1.0, deadline: float | None=None, default_protocol: str=HTTP_ASCII_GET_HEAD_PORT80) -> dict",
     "doc": "Run repeated consecutive health checks without restarts to catch stateful or leak regressions.",
@@ -4368,7 +4668,7 @@
    },
    {
     "name": "verify_candidate",
-    "line": 529,
+    "line": 531,
     "len": 116,
     "signature": "verify_candidate(control: SessionControl, *, checks: list[dict], plan: dict, tests: list[dict], logs: Path, exit_timeout: float=10.0, transaction: str | None=None, deadline: float | None=None, default_protocol: str=HTTP_ASCII_GET_HEAD_PORT80, equivalence_evidence: dict | None=None, baseline: Path | None=None, candidate: Path | None=None, target_rel: str | None=None, patch_record: dict | None=None, stability_repeats: int=0) -> dict",
     "doc": "Full verification of a DEPLOYED candidate (already replaced+restarted):\nfixed checks, plan replay and the model-generated test set. Tests run in\ncandidate phase: every one must survive (crash tests must no longer kill\nthe service).",
@@ -4376,7 +4676,7 @@
    },
    {
     "name": "redeploy_and_verify",
-    "line": 647,
+    "line": 649,
     "len": 98,
     "signature": "redeploy_and_verify(control: SessionControl, *, baseline: Path, candidate: Path, checks: list[dict], plan: dict, tests: list[dict], logs: Path, target_rel: str, transaction: str | None=None, exit_timeout: float=10.0, deadline: float | None=None, progress: Callable[[str], None] | None=None, default_protocol: str=HTTP_ASCII_GET_HEAD_PORT80, equivalence_evidence: dict | None=None, patch_record: dict | None=None) -> dict",
     "doc": "Acceptance-grade re-verification: roll back to the baseline bytes,\nre-verify the baseline still works (and the fault is still gone only\nafter redeploying the candidate), then redeploy the candidate and run\nthe full verification once more in the same session.",
@@ -4402,6 +4702,7 @@
    ".protocol",
    ".rehost",
    ".reproduce",
+   ".semantic_oracle",
    ".tests"
   ],
   "broad_except": 0,
@@ -4554,11 +4855,11 @@
  },
  {
   "path": "repair_tool/firmware/rehost.py",
-  "lines": 709,
+  "lines": 715,
   "classes": [
    {
     "name": "SessionLock",
-    "line": 132,
+    "line": 133,
     "len": 31,
     "nodoc": false,
     "methods": 3,
@@ -4597,13 +4898,13 @@
    },
    {
     "name": "SessionControl",
-    "line": 165,
-    "len": 230,
+    "line": 166,
+    "len": 235,
     "nodoc": false,
     "methods": 14,
     "biggest": [
      [
-      75,
+      80,
       "deliver"
      ],
      [
@@ -4676,7 +4977,7 @@
       "nodoc": false
      },
      "deliver": {
-      "len": 75,
+      "len": 80,
       "doc": "Deliver raw HTTP bytes through THIS session's private tunnel.",
       "nodoc": false
      },
@@ -4692,7 +4993,7 @@
    },
    {
     "name": "SessionSupervisor",
-    "line": 397,
+    "line": 403,
     "len": 212,
     "nodoc": false,
     "methods": 9,
@@ -4745,12 +5046,12 @@
   "functions": [
    {
     "name": "_self_delimited",
-    "line": 37,
+    "line": 38,
     "len": 11
    },
    {
     "name": "firmware_deadline_exceeded",
-    "line": 50,
+    "line": 51,
     "len": 4,
     "signature": "firmware_deadline_exceeded(exc: Exception) -> bool",
     "doc": "Whether an exception is the controller-wide firmware deadline.",
@@ -4758,7 +5059,7 @@
    },
    {
     "name": "timeout_within_deadline",
-    "line": 56,
+    "line": 57,
     "len": 10,
     "signature": "timeout_within_deadline(timeout: float, deadline: float | None) -> float",
     "doc": "Bound a local wait duration by an optional absolute firmware deadline.",
@@ -4766,7 +5067,7 @@
    },
    {
     "name": "observe_exits",
-    "line": 68,
+    "line": 69,
     "len": 24,
     "signature": "observe_exits(control: SessionControl, before: int, timeout: float, *, deadline: float | None=None) -> list[dict]",
     "doc": "Observe the requested window and return target exits recorded after *before*.",
@@ -4774,7 +5075,7 @@
    },
    {
     "name": "request_bytes",
-    "line": 94,
+    "line": 95,
     "len": 8,
     "signature": "request_bytes(request: dict, protocol: str | None=None) -> bytes",
     "doc": "Single wire representation for reproduction AND verification requests.\n\n``protocol=None`` deliberately retains the original GET/HEAD driver.  The\nnewer form/auth protocol must be selected explicitly.",
@@ -4782,7 +5083,7 @@
    },
    {
     "name": "deliver_request",
-    "line": 104,
+    "line": 105,
     "len": 26,
     "signature": "deliver_request(control: SessionControl, request: dict, *, protocol: str | None=None, **kwargs) -> dict",
     "doc": "Deliver a request while retaining the pre-protocol adapter contract.\n\nOlder test adapters and closed profiles expose ``deliver(request)`` and\nonly support the original GET/HEAD wire form.  Keep that path intact for\nthe default protocol, and require explicit ``protocol`` support before\nsending a newer form or HNAP request.  Never silently downgrade a\nrequested protocol: that would turn an adapter limitation into a bogus\nfunctional result.",
@@ -4790,7 +5091,7 @@
    },
    {
     "name": "wait_target_exit",
-    "line": 611,
+    "line": 617,
     "len": 13,
     "signature": "wait_target_exit(control: SessionControl, baseline_count: int, *, timeout: float=10.0, deadline: float | None=None) -> dict | None",
     "doc": "Wait for one NEW target exit record after baseline_count.",
@@ -4798,7 +5099,7 @@
    },
    {
     "name": "crash_evidence",
-    "line": 626,
+    "line": 632,
     "len": 73,
     "signature": "crash_evidence(control: SessionControl, request: dict, *, exit_timeout: float=10.0, deadline: float | None=None, protocol: str | None=None, response_timeout: float | None=None) -> dict",
     "doc": "Deliver one request and require a PoC-attributable fatal exit.\n\nAttribution: unintentional AND fatal signal AND matching pid/sha256 of\nthe live target. Service-management stops (intentional SIGTERM/SIGKILL)\nand clean exits are never fault evidence.",
@@ -4806,7 +5107,7 @@
    },
    {
     "name": "restore",
-    "line": 701,
+    "line": 707,
     "len": 9,
     "signature": "restore(control: SessionControl, baseline: Path, target_rel: str, transaction: str | None=None) -> dict",
     "doc": "Rollback: replace with baseline bytes, verify hashes and health.",
@@ -4831,7 +5132,8 @@
    ".http",
    ".profiles.generic_daemon",
    ".profiles.registry",
-   ".protocol"
+   ".protocol",
+   ".udp_protocol"
   ],
   "broad_except": 0,
   "hnap_literals": 0,
@@ -4944,65 +5246,181 @@
   "cve_or_device_mentions": 0
  },
  {
-  "path": "repair_tool/firmware/propose.py",
-  "lines": 687,
+  "path": "repair_tool/firmware/diagnostics_intake.py",
+  "lines": 699,
   "classes": [],
   "functions": [
    {
-    "name": "_site_hex",
-    "line": 48,
-    "len": 4
+    "name": "_object",
+    "line": 70,
+    "len": 8
    },
    {
-    "name": "_contains_local_path",
-    "line": 54,
+    "name": "_text",
+    "line": 80,
     "len": 5
    },
    {
-    "name": "_validate_semantic_rejection",
-    "line": 61,
-    "len": 32
-   },
-   {
-    "name": "_runtime_hit_for_site",
-    "line": 95,
+    "name": "_optional_hash",
+    "line": 87,
     "len": 6
    },
    {
-    "name": "validate_proposal",
-    "line": 103,
-    "len": 228,
-    "signature": "validate_proposal(proposal, ledger: EvidenceLedger, *, target_sha: str | None=None, require_runtime_hit: bool=False, authorized_effects: set[str] | None=None) -> dict",
-    "doc": "Validate one model proposal against the ledger. Returns the sanitized\nproposal or raises with a machine-readable reason. Explanatory keys the\nmodel sometimes adds (analysis/notes/explanation) are tolerated -- they\nare dropped from the sanitized result.",
+    "name": "is_sha256",
+    "line": 95,
+    "len": 3,
+    "signature": "is_sha256(value: Any) -> bool",
+    "doc": "Check whether a value is a hexadecimal SHA-256 digest.",
     "nodoc": false
    },
    {
-    "name": "candidate_payload",
-    "line": 333,
-    "len": 29,
-    "signature": "candidate_payload(entry: dict) -> dict",
-    "doc": "Return only fields needed to cite one model-selected code site.",
+    "name": "_safe_raw_file",
+    "line": 100,
+    "len": 6
+   },
+   {
+    "name": "_safe_raw_pointer",
+    "line": 108,
+    "len": 6
+   },
+   {
+    "name": "_field_path",
+    "line": 116,
+    "len": 2
+   },
+   {
+    "name": "_redact_string",
+    "line": 120,
+    "len": 8
+   },
+   {
+    "name": "sanitize_facts",
+    "line": 130,
+    "len": 38,
+    "signature": "sanitize_facts(value: Any, *, prefix: str='facts', depth: int=0) -> tuple[Any, list[dict]]",
+    "doc": "Remove common secret/host-path strings while preserving diagnostic facts.",
     "nodoc": false
    },
    {
-    "name": "proposal_prompt",
-    "line": 364,
-    "len": 324,
-    "signature": "proposal_prompt(localization: dict, fault: dict, *, rounds_left: int, feedback: dict | None=None, architecture: str='mips32be') -> str",
-    "doc": "Prompt for one repair round using only model-selected code sites.",
+    "name": "validate_diagnostic_record",
+    "line": 170,
+    "len": 101,
+    "signature": "validate_diagnostic_record(record: Any) -> dict",
+    "doc": "Validate and conservatively sanitize one diagnostic record.",
+    "nodoc": false
+   },
+   {
+    "name": "_binding",
+    "line": 273,
+    "len": 22
+   },
+   {
+    "name": "_report_object",
+    "line": 297,
+    "len": 5
+   },
+   {
+    "name": "_version",
+    "line": 304,
+    "len": 4
+   },
+   {
+    "name": "_raw",
+    "line": 310,
+    "len": 5
+   },
+   {
+    "name": "_record",
+    "line": 317,
+    "len": 18
+   },
+   {
+    "name": "normalize_firmae_report",
+    "line": 337,
+    "len": 68,
+    "signature": "normalize_firmae_report(report: Any, source: Path, *, source_sha256: str | None=None, verified_target_sha256: str | None=None) -> list[dict]",
+    "doc": "Convert a bounded ``firmae-report-v1`` object to diagnostic records.",
+    "nodoc": false
+   },
+   {
+    "name": "normalize_greenhouse_report",
+    "line": 407,
+    "len": 69,
+    "signature": "normalize_greenhouse_report(report: Any, source: Path, *, source_sha256: str | None=None, verified_target_sha256: str | None=None) -> list[dict]",
+    "doc": "Convert a bounded ``greenhouse-report-v1`` object to diagnostic records.",
+    "nodoc": false
+   },
+   {
+    "name": "normalize_firmwell_report",
+    "line": 478,
+    "len": 35,
+    "signature": "normalize_firmwell_report(report: Any, source: Path, *, source_sha256: str | None=None, verified_target_sha256: str | None=None) -> list[dict]",
+    "doc": "Convert a controller-generated ``firmwell-report-v1`` to records.",
+    "nodoc": false
+   },
+   {
+    "name": "normalize_shrs_report",
+    "line": 515,
+    "len": 32,
+    "signature": "normalize_shrs_report(report: Any, source: Path, *, source_sha256: str | None=None) -> list[dict]",
+    "doc": "Convert a bounded ``shrs-report-v1`` extraction report to records.\n\nThe local extractor produces no crashes or patch suggestions.  Each unwrap\nstep that carries an integrity check becomes one observed record so the\nledger keeps the provenance of the materialized rootfs.",
+    "nodoc": false
+   },
+   {
+    "name": "normalize_squashfs_report",
+    "line": 549,
+    "len": 25,
+    "signature": "normalize_squashfs_report(report: Any, source: Path, *, source_sha256: str | None=None) -> list[dict]",
+    "doc": "Convert a bounded ``squashfs-report-v1`` extraction report to records.",
+    "nodoc": false
+   },
+   {
+    "name": "normalize_report",
+    "line": 576,
+    "len": 22,
+    "signature": "normalize_report(report: Any, source: Path, *, source_sha256: str | None=None, verified_target_sha256: str | None=None) -> list[dict]",
+    "doc": "Select the normalizer by report schema and return its diagnostic records.",
+    "nodoc": false
+   },
+   {
+    "name": "_reject_json_constant",
+    "line": 600,
+    "len": 2
+   },
+   {
+    "name": "load_report",
+    "line": 604,
+    "len": 52,
+    "signature": "load_report(path: Path, *, required: bool=False, verified_target_sha256: str | None=None) -> tuple[dict | None, list[dict], dict]",
+    "doc": "Load one report and return ``(raw, records, import_metadata)``.\n\nA missing optional report yields no records; a missing required report is a\npreparation error.  Callers must add returned records to a ledger before\ntreating normalized hashes as persisted evidence.\n``verified_target_sha256`` must come from controller-side target bytes, not\nfrom the report.  Binding downgrades therefore happen before the lineage\nhash is calculated.",
+    "nodoc": false
+   },
+   {
+    "name": "copy_report_snapshot",
+    "line": 658,
+    "len": 42,
+    "signature": "copy_report_snapshot(source: Path, destination: Path, *, source_sha256: str, source_size: int) -> None",
+    "doc": "Copy the exact bounded byte snapshot that ``load_report`` validated.\n\nRe-copying by path would allow a concurrently growing report to replace\nthe raw bytes after normalization.  This helper bounds the copy and binds\nit to the already recorded size and digest before making it visible.",
     "nodoc": false
    }
   ],
   "undocumented_public": [],
   "public_functions": [
-   "validate_proposal",
-   "candidate_payload",
-   "proposal_prompt"
+   "is_sha256",
+   "sanitize_facts",
+   "validate_diagnostic_record",
+   "normalize_firmae_report",
+   "normalize_greenhouse_report",
+   "normalize_firmwell_report",
+   "normalize_shrs_report",
+   "normalize_squashfs_report",
+   "normalize_report",
+   "load_report",
+   "copy_report_snapshot"
   ],
   "imports": [
-   "..arch.registry",
    "..config",
-   ".evidence"
+   "..storage"
   ],
   "broad_except": 0,
   "hnap_literals": 0,
@@ -5155,392 +5573,58 @@
   "cve_or_device_mentions": 1
  },
  {
-  "path": "repair_tool/firmware/diagnostics_intake.py",
-  "lines": 668,
-  "classes": [],
-  "functions": [
-   {
-    "name": "_object",
-    "line": 68,
-    "len": 8
-   },
-   {
-    "name": "_text",
-    "line": 78,
-    "len": 5
-   },
-   {
-    "name": "_optional_hash",
-    "line": 85,
-    "len": 6
-   },
-   {
-    "name": "is_sha256",
-    "line": 93,
-    "len": 3,
-    "signature": "is_sha256(value: Any) -> bool",
-    "doc": "Check whether a value is a hexadecimal SHA-256 digest.",
-    "nodoc": false
-   },
-   {
-    "name": "_safe_raw_file",
-    "line": 98,
-    "len": 6
-   },
-   {
-    "name": "_safe_raw_pointer",
-    "line": 106,
-    "len": 6
-   },
-   {
-    "name": "_field_path",
-    "line": 114,
-    "len": 2
-   },
-   {
-    "name": "_redact_string",
-    "line": 118,
-    "len": 8
-   },
-   {
-    "name": "sanitize_facts",
-    "line": 128,
-    "len": 38,
-    "signature": "sanitize_facts(value: Any, *, prefix: str='facts', depth: int=0) -> tuple[Any, list[dict]]",
-    "doc": "Remove common secret/host-path strings while preserving diagnostic facts.",
-    "nodoc": false
-   },
-   {
-    "name": "validate_diagnostic_record",
-    "line": 168,
-    "len": 101,
-    "signature": "validate_diagnostic_record(record: Any) -> dict",
-    "doc": "Validate and conservatively sanitize one diagnostic record.",
-    "nodoc": false
-   },
-   {
-    "name": "_binding",
-    "line": 271,
-    "len": 22
-   },
-   {
-    "name": "_report_object",
-    "line": 295,
-    "len": 5
-   },
-   {
-    "name": "_version",
-    "line": 302,
-    "len": 4
-   },
-   {
-    "name": "_raw",
-    "line": 308,
-    "len": 5
-   },
-   {
-    "name": "_record",
-    "line": 315,
-    "len": 18
-   },
-   {
-    "name": "normalize_firmae_report",
-    "line": 335,
-    "len": 68,
-    "signature": "normalize_firmae_report(report: Any, source: Path, *, source_sha256: str | None=None, verified_target_sha256: str | None=None) -> list[dict]",
-    "doc": "Convert a bounded ``firmae-report-v1`` object to diagnostic records.",
-    "nodoc": false
-   },
-   {
-    "name": "normalize_greenhouse_report",
-    "line": 405,
-    "len": 69,
-    "signature": "normalize_greenhouse_report(report: Any, source: Path, *, source_sha256: str | None=None, verified_target_sha256: str | None=None) -> list[dict]",
-    "doc": "Convert a bounded ``greenhouse-report-v1`` object to diagnostic records.",
-    "nodoc": false
-   },
-   {
-    "name": "normalize_firmwell_report",
-    "line": 476,
-    "len": 35,
-    "signature": "normalize_firmwell_report(report: Any, source: Path, *, source_sha256: str | None=None, verified_target_sha256: str | None=None) -> list[dict]",
-    "doc": "Convert a controller-generated ``firmwell-report-v1`` to records.",
-    "nodoc": false
-   },
-   {
-    "name": "normalize_shrs_report",
-    "line": 513,
-    "len": 32,
-    "signature": "normalize_shrs_report(report: Any, source: Path, *, source_sha256: str | None=None) -> list[dict]",
-    "doc": "Convert a bounded ``shrs-report-v1`` extraction report to records.\n\nThe local extractor produces no crashes or patch suggestions.  Each unwrap\nstep that carries an integrity check becomes one observed record so the\nledger keeps the provenance of the materialized rootfs.",
-    "nodoc": false
-   },
-   {
-    "name": "normalize_report",
-    "line": 547,
-    "len": 20,
-    "signature": "normalize_report(report: Any, source: Path, *, source_sha256: str | None=None, verified_target_sha256: str | None=None) -> list[dict]",
-    "doc": "Select the normalizer by report schema and return its diagnostic records.",
-    "nodoc": false
-   },
-   {
-    "name": "_reject_json_constant",
-    "line": 569,
-    "len": 2
-   },
-   {
-    "name": "load_report",
-    "line": 573,
-    "len": 52,
-    "signature": "load_report(path: Path, *, required: bool=False, verified_target_sha256: str | None=None) -> tuple[dict | None, list[dict], dict]",
-    "doc": "Load one report and return ``(raw, records, import_metadata)``.\n\nA missing optional report yields no records; a missing required report is a\npreparation error.  Callers must add returned records to a ledger before\ntreating normalized hashes as persisted evidence.\n``verified_target_sha256`` must come from controller-side target bytes, not\nfrom the report.  Binding downgrades therefore happen before the lineage\nhash is calculated.",
-    "nodoc": false
-   },
-   {
-    "name": "copy_report_snapshot",
-    "line": 627,
-    "len": 42,
-    "signature": "copy_report_snapshot(source: Path, destination: Path, *, source_sha256: str, source_size: int) -> None",
-    "doc": "Copy the exact bounded byte snapshot that ``load_report`` validated.\n\nRe-copying by path would allow a concurrently growing report to replace\nthe raw bytes after normalization.  This helper bounds the copy and binds\nit to the already recorded size and digest before making it visible.",
-    "nodoc": false
-   }
-  ],
-  "undocumented_public": [],
-  "public_functions": [
-   "is_sha256",
-   "sanitize_facts",
-   "validate_diagnostic_record",
-   "normalize_firmae_report",
-   "normalize_greenhouse_report",
-   "normalize_firmwell_report",
-   "normalize_shrs_report",
-   "normalize_report",
-   "load_report",
-   "copy_report_snapshot"
-  ],
-  "imports": [
-   "..config",
-   "..storage"
-  ],
-  "broad_except": 0,
-  "hnap_literals": 0,
-  "cve_or_device_mentions": 0
- },
- {
-  "path": "repair_tool/firmware/profiles/dlink/go_rt_ac750_1_01b03/device_supervisor.py",
-  "lines": 658,
-  "classes": [
-   {
-    "name": "GoRtAc750Supervisor",
-    "line": 177,
-    "len": 461,
-    "nodoc": false,
-    "methods": 14,
-    "biggest": [
-     [
-      80,
-      "run_cgi"
-     ],
-     [
-      49,
-      "start"
-     ],
-     [
-      45,
-      "_start_runtime_services"
-     ]
-    ],
-    "public_methods": [
-     "__init__(self, rootfs: Path, session: Path | None=None, trace: bool=False)",
-     "event(self, name: str, **details) -> None",
-     "public_target(self) -> dict | None",
-     "parse_fault_context(self, fault_log: Path) -> dict | None",
-     "run_cgi(self, request_method: str, soap_action: str, *, body: bytes=b'', http_host: str='192.168.0.1') -> tuple[bytes, int]",
-     "replace(self, source: Path) -> None",
-     "restart(self) -> None",
-     "authorize_mutation(self, transaction: str | None)",
-     "start(self) -> None",
-     "serve(self) -> None",
-     "close(self) -> None"
-    ],
-    "method_docs": {
-     "event": {
-      "len": 8,
-      "doc": "Append a timestamped event to the session report.",
-      "nodoc": false
-     },
-     "public_target": {
-      "len": 14,
-      "doc": "Return the externally visible target identity when it is available.",
-      "nodoc": false
-     },
-     "parse_fault_context": {
-      "len": 35,
-      "doc": "Extract a bounded QEMU MIPS snapshot for one fatal CGI request.",
-      "nodoc": false
-     },
-     "run_cgi": {
-      "len": 80,
-      "doc": "Execute exactly one target invocation and return CGI output.",
-      "nodoc": false
-     },
-     "replace": {
-      "len": 21,
-      "doc": "Replace the managed target from the supplied source file.",
-      "nodoc": false
-     },
-     "restart": {
-      "len": 6,
-      "doc": "A per-request CGI has no resident service; mutation clears state.",
-      "nodoc": false
-     },
-     "authorize_mutation": {
-      "len": 20,
-      "doc": "Check transaction ownership before changing session state.",
-      "nodoc": false
-     },
-     "start": {
-      "len": 49,
-      "doc": "Initialize the session and publish its readiness state.",
-      "nodoc": false
-     },
-     "serve": {
-      "len": 19,
-      "doc": "Handle control requests until the session shuts down.",
-      "nodoc": false
-     },
-     "close": {
-      "len": 33,
-      "doc": "Release the supervisor’s session resources.",
-      "nodoc": false
-     }
-    },
-    "class_attrs": []
-   }
-  ],
-  "functions": [
-   {
-    "name": "_signal_name",
-    "line": 54,
-    "len": 12
-   },
-   {
-    "name": "_target_signal",
-    "line": 68,
-    "len": 32
-   },
-   {
-    "name": "cgi_environment",
-    "line": 102,
-    "len": 25,
-    "signature": "cgi_environment(request_method: str, soap_action: str, *, content_type: str='text/xml', content_length: int=0, http_host: str='192.168.0.1') -> dict[str, str]",
-    "doc": "Build the narrow CGI environment consumed by hnap_main.",
-    "nodoc": false
-   },
-   {
-    "name": "response_from_cgi",
-    "line": 129,
-    "len": 22,
-    "signature": "response_from_cgi(output: bytes) -> bytes",
-    "doc": "Wrap CGI headers in an HTTP response without altering target bytes.",
-    "nodoc": false
-   },
-   {
-    "name": "complete_cgi_response",
-    "line": 153,
-    "len": 4,
-    "signature": "complete_cgi_response(output: bytes) -> bool",
-    "doc": "Recognize a complete CGI response even if a post-action shell fails.",
-    "nodoc": false
-   },
-   {
-    "name": "validated_xml_body",
-    "line": 159,
-    "len": 16,
-    "signature": "validated_xml_body(body: bytes) -> bytes",
-    "doc": "Enforce the closed XML body contract before the target sees it.",
-    "nodoc": false
-   },
-   {
-    "name": "main",
-    "line": 640,
-    "len": 15,
-    "signature": "main() -> None",
-    "doc": "Run the supervisor from its command-line configuration.",
-    "nodoc": false
-   }
-  ],
-  "undocumented_public": [],
-  "public_functions": [
-   "cgi_environment",
-   "response_from_cgi",
-   "complete_cgi_response",
-   "validated_xml_body",
-   "main"
-  ],
-  "imports": [
-   "repair_tool.firmware.protocol",
-   "repair_tool.firmware.runtimes.native_proot_mips32be.loader",
-   "repair_tool.firmware.session.http_tunnel",
-   "repair_tool.firmware.session.processes"
-  ],
-  "broad_except": 1,
-  "hnap_literals": 1,
-  "cve_or_device_mentions": 3
- },
- {
   "path": "repair_tool/config.py",
-  "lines": 650,
+  "lines": 658,
   "classes": [],
   "functions": [
    {
     "name": "_software_config_path",
-    "line": 118,
+    "line": 120,
     "len": 18
    },
    {
     "name": "_merge_layer",
-    "line": 138,
+    "line": 140,
     "len": 29
    },
    {
     "name": "_merge_triage_layer",
-    "line": 169,
+    "line": 171,
     "len": 12
    },
    {
     "name": "_validate_schema",
-    "line": 183,
-    "len": 49
+    "line": 185,
+    "len": 51
    },
    {
     "name": "_resolve_triage_paths",
-    "line": 234,
+    "line": 238,
     "len": 15
    },
    {
     "name": "_validate_writable_layout",
-    "line": 251,
+    "line": 255,
     "len": 39
    },
    {
     "name": "_load_yaml_mapping",
-    "line": 292,
+    "line": 296,
     "len": 11
    },
    {
     "name": "_merge_software_layer",
-    "line": 305,
+    "line": 309,
     "len": 9
    },
    {
     "name": "_changed_values",
-    "line": 316,
+    "line": 320,
     "len": 9
    },
    {
     "name": "case_triage_overrides",
-    "line": 327,
+    "line": 331,
     "len": 5,
     "signature": "case_triage_overrides(cfg: dict) -> dict",
     "doc": "Return only case-defined triage values, not installation defaults.",
@@ -5548,20 +5632,20 @@
    },
    {
     "name": "_merged_config",
-    "line": 334,
+    "line": 338,
     "len": 8
    },
    {
     "name": "load_config",
-    "line": 344,
-    "len": 53,
+    "line": 348,
+    "len": 57,
     "signature": "load_config(path: str | Path) -> dict",
     "doc": "Merge software defaults and case overrides, resolve relative paths and validate the result.\n\nRaises:\n    RepairError: The configuration cannot be loaded or violates the case schema.",
     "nodoc": false
    },
    {
     "name": "load_triage_config",
-    "line": 399,
+    "line": 407,
     "len": 41,
     "signature": "load_triage_config(path: str | Path) -> dict",
     "doc": "Load only the case schema needed by import-only firmware triage.\n\nThis path does not require model credentials, a PoC, fixed HTTP checks, or\nthe Linux rehost toolchain.  It still validates the nested configuration\nschema and the rootfs/triage writable-layout boundary before triage can\ncreate an output directory.",
@@ -5569,7 +5653,7 @@
    },
    {
     "name": "load_firmae_execute_config",
-    "line": 442,
+    "line": 450,
     "len": 17,
     "signature": "load_firmae_execute_config(path: str | Path) -> dict",
     "doc": "Load either a normal triage case or a Route-A intake template.\n\nA normal triage case already has a rootfs and uses ``load_triage_config``.\nA Route-A template intentionally leaves ``firmware.rootfs`` unset until\n``repair intake`` materializes it; for FirmAE execute it is loaded with the\nstricter intake rules.  This keeps one template usable by both triage and\nintake without inventing a temporary rootfs.",
@@ -5577,7 +5661,7 @@
    },
    {
     "name": "load_rehost_execute_config",
-    "line": 461,
+    "line": 469,
     "len": 19,
     "signature": "load_rehost_execute_config(path: str | Path) -> dict",
     "doc": "Load a generic external-rehost configuration before or after extraction.",
@@ -5585,7 +5669,7 @@
    },
    {
     "name": "load_intake_config",
-    "line": 482,
+    "line": 490,
     "len": 71,
     "signature": "load_intake_config(path: str | Path) -> dict",
     "doc": "Load a generic intake template before a rootfs exists.\n\nRoute A deliberately separates intake from triage.  The template describes\nthe future firmware case (target, PoC, checks, model policy and triage\nlocations), but ``firmware.rootfs`` must remain unset until ``repair\nintake`` materializes it.  Model credentials may be inherited from the\nsoftware layer; this loader does not require the key to exist.",
@@ -5593,7 +5677,7 @@
    },
    {
     "name": "validate_model_config",
-    "line": 555,
+    "line": 563,
     "len": 50,
     "signature": "validate_model_config(cfg: dict) -> None",
     "doc": "Shared model validation; retain the source-mode configuration rules.",
@@ -5601,7 +5685,7 @@
    },
    {
     "name": "public_config",
-    "line": 607,
+    "line": 615,
     "len": 44,
     "signature": "public_config(cfg: dict, *, mode: Literal['clear', 'placeholder']='clear') -> dict",
     "doc": "Copy configuration for storage, masking sensitive paths in triage reports.\n\nClear mode keeps the credential variable name for reloading saved runs.\nPlaceholder mode also conceals the variable name and configured triage paths.",
@@ -5631,8 +5715,180 @@
   "cve_or_device_mentions": 0
  },
  {
+  "path": "repair_tool/firmware/profiles/boot_plan_extensions.py",
+  "lines": 658,
+  "classes": [],
+  "functions": [
+   {
+    "name": "_resolve_include_file",
+    "line": 31,
+    "len": 17
+   },
+   {
+    "name": "expand_lighttpd_config_text",
+    "line": 50,
+    "len": 24,
+    "signature": "expand_lighttpd_config_text(rootfs: Path, config_rel: str, text: str, *, _seen: set[Path] | None=None) -> str",
+    "doc": "Inline static ``include`` directives so modules and CGI maps are visible.",
+    "nodoc": false
+   },
+   {
+    "name": "find_lighttpd_module_dir",
+    "line": 76,
+    "len": 12,
+    "signature": "find_lighttpd_module_dir(rootfs: Path) -> str | None",
+    "doc": "Locate lighttpd's module directory directly when init scripts omit it.",
+    "nodoc": false
+   },
+   {
+    "name": "lighttpd_vars",
+    "line": 90,
+    "len": 10,
+    "signature": "lighttpd_vars(text: str) -> dict[str, str]",
+    "doc": "Extract simple string variable definitions from a lighttpd config.",
+    "nodoc": false
+   },
+   {
+    "name": "resolve_lighttpd_cgi_paths",
+    "line": 102,
+    "len": 35,
+    "signature": "resolve_lighttpd_cgi_paths(rootfs: Path, text: str) -> list[str]",
+    "doc": "Resolve CGI handler ELF paths including ``var + 'file.cgi'`` expressions.",
+    "nodoc": false
+   },
+   {
+    "name": "missing_lighttpd_cgi_symlinks",
+    "line": 139,
+    "len": 39,
+    "signature": "missing_lighttpd_cgi_symlinks(rootfs: Path, text: str) -> list[dict]",
+    "doc": "Return missing CGI symlink specs (e.g. ``/www/my_cgi.cgi -> /usr/bin/my_cgi.cgi``).",
+    "nodoc": false
+   },
+   {
+    "name": "lighttpd_extra_runtime_dirs",
+    "line": 180,
+    "len": 10,
+    "signature": "lighttpd_extra_runtime_dirs(text: str) -> list[str]",
+    "doc": "Return additional runtime directories referenced by a lighttpd config.",
+    "nodoc": false
+   },
+   {
+    "name": "lighttpd_static_readiness_path",
+    "line": 192,
+    "len": 59,
+    "signature": "lighttpd_static_readiness_path(rootfs: Path, text: str) -> str",
+    "doc": "Return a plain static HTTP path under the lighttpd document root.",
+    "nodoc": false
+   },
+   {
+    "name": "filter_writable_target_read_only_paths",
+    "line": 253,
+    "len": 19,
+    "signature": "filter_writable_target_read_only_paths(read_only_paths: list[str] | tuple[str, ...], *writable_rels: str | None) -> list[str]",
+    "doc": "Exclude read-only mounts that enclose a writable patch or CGI target.",
+    "nodoc": false
+   },
+   {
+    "name": "stage_init_mnt_copy",
+    "line": 274,
+    "len": 41,
+    "signature": "stage_init_mnt_copy(rootfs: Path) -> bool",
+    "doc": "Copy initial `/mnt/*` seed files into `/etc` when init scripts do `cp ... /mnt/* /etc`.",
+    "nodoc": false
+   },
+   {
+    "name": "csman_httpd_launch_evidence",
+    "line": 317,
+    "len": 20,
+    "signature": "csman_httpd_launch_evidence(rootfs: Path, relative: Path) -> dict | None",
+    "doc": "Build launch metadata for Accton/AMIT ``httpd`` linked to ``libcsman.so``.",
+    "nodoc": false
+   },
+   {
+    "name": "_mini_httpd_docroot",
+    "line": 339,
+    "len": 6
+   },
+   {
+    "name": "mini_httpd_launch_evidence",
+    "line": 347,
+    "len": 31,
+    "signature": "mini_httpd_launch_evidence(rootfs: Path, relative: Path) -> dict",
+    "doc": "Build launch metadata for standalone ``mini_httpd`` daemons.",
+    "nodoc": false
+   },
+   {
+    "name": "mini_httpd_cgi_map",
+    "line": 380,
+    "len": 24,
+    "signature": "mini_httpd_cgi_map(rootfs: Path) -> dict[str, str]",
+    "doc": "Map ``*/cgi-bin/*`` ELF handlers to ``mini_httpd`` when present.",
+    "nodoc": false
+   },
+   {
+    "name": "_resolve_in_rootfs_file",
+    "line": 410,
+    "len": 13
+   },
+   {
+    "name": "_is_elf_file",
+    "line": 425,
+    "len": 6
+   },
+   {
+    "name": "_rgdb_external_pairs",
+    "line": 433,
+    "len": 21
+   },
+   {
+    "name": "_rgdb_readiness_path",
+    "line": 456,
+    "len": 14
+   },
+   {
+    "name": "rgdb_mathopd_cgi_map",
+    "line": 472,
+    "len": 31,
+    "signature": "rgdb_mathopd_cgi_map(rootfs: Path) -> dict[str, str]",
+    "doc": "Map Alpha ``rgdb`` Mathopd External/CGI ELF handlers to ``httpd``.",
+    "nodoc": false
+   },
+   {
+    "name": "rgdb_mathopd_launch_evidence",
+    "line": 505,
+    "len": 154,
+    "signature": "rgdb_mathopd_launch_evidence(rootfs: Path, relative: Path) -> dict | None",
+    "doc": "Build static Mathopd config and launch metadata from ``etc/templates/httpd/``.",
+    "nodoc": false
+   }
+  ],
+  "undocumented_public": [],
+  "public_functions": [
+   "expand_lighttpd_config_text",
+   "find_lighttpd_module_dir",
+   "lighttpd_vars",
+   "resolve_lighttpd_cgi_paths",
+   "missing_lighttpd_cgi_symlinks",
+   "lighttpd_extra_runtime_dirs",
+   "lighttpd_static_readiness_path",
+   "filter_writable_target_read_only_paths",
+   "stage_init_mnt_copy",
+   "csman_httpd_launch_evidence",
+   "mini_httpd_launch_evidence",
+   "mini_httpd_cgi_map",
+   "rgdb_mathopd_cgi_map",
+   "rgdb_mathopd_launch_evidence"
+  ],
+  "imports": [
+   ".csman_shim"
+  ],
+  "broad_except": 0,
+  "hnap_literals": 1,
+  "cve_or_device_mentions": 0
+ },
+ {
   "path": "repair_tool/firmware/triage.py",
-  "lines": 577,
+  "lines": 619,
   "classes": [],
   "functions": [
    {
@@ -5693,8 +5949,16 @@
     "nodoc": false
    },
    {
-    "name": "run_firmwell_triage",
+    "name": "run_squashfs_triage",
     "line": 340,
+    "len": 26,
+    "signature": "run_squashfs_triage(cfg: dict, firmware: Path | str, *, brand: str) -> dict",
+    "doc": "Run the built-in local SquashFS extractor and persist its report.",
+    "nodoc": false
+   },
+   {
+    "name": "run_firmwell_triage",
+    "line": 368,
     "len": 23,
     "signature": "run_firmwell_triage(cfg: dict, firmware: Path | str, *, brand: str, service: str) -> dict",
     "doc": "Execute the controlled diagnostic-only Firmwell rehost adapter.",
@@ -5702,25 +5966,25 @@
    },
    {
     "name": "_failure_reason",
-    "line": 368,
+    "line": 396,
     "len": 12
    },
    {
     "name": "run_rehost_cascade",
-    "line": 382,
-    "len": 55,
+    "line": 410,
+    "len": 62,
     "signature": "run_rehost_cascade(cfg: dict, firmware: Path | str, *, brand: str, service: str) -> dict",
     "doc": "Try configured rehost backends in the project's fixed order.",
     "nodoc": false
    },
    {
     "name": "_exception_detail",
-    "line": 439,
+    "line": 474,
     "len": 11
    },
    {
     "name": "run_auto_rehost_workflow",
-    "line": 452,
+    "line": 487,
     "len": 34,
     "signature": "run_auto_rehost_workflow(cfg: dict, firmware: Path | str, *, brand: str, service: str, output_root: Path | str) -> dict",
     "doc": "Run the fixed rehost cascade and dispatch intake for its result.\n\n``service`` is the fallback hint passed to rehost tools.  Automatic\nonboarding does not trust it as the final target; intake selects a target\nfrom the materialized rootfs and records its own boot-plan evidence.",
@@ -5728,7 +5992,7 @@
    },
    {
     "name": "write_auto_rehost_report",
-    "line": 488,
+    "line": 523,
     "len": 3,
     "signature": "write_auto_rehost_report(output_root: Path | str, result: dict) -> None",
     "doc": "Persist the final workflow report atomically under the chosen output root.",
@@ -5736,8 +6000,8 @@
    },
    {
     "name": "_run_auto_rehost_workflow",
-    "line": 493,
-    "len": 85
+    "line": 528,
+    "len": 92
    }
   ],
   "undocumented_public": [],
@@ -5746,6 +6010,7 @@
    "run_firmae_triage",
    "run_greenhouse_triage",
    "run_shrs_triage",
+   "run_squashfs_triage",
    "run_firmwell_triage",
    "run_rehost_cascade",
    "run_auto_rehost_workflow",
@@ -5762,9 +6027,189 @@
    ".triage_adapters.firmae",
    ".triage_adapters.firmwell",
    ".triage_adapters.greenhouse",
-   ".triage_adapters.shrs"
+   ".triage_adapters.shrs",
+   ".triage_adapters.squashfs"
   ],
   "broad_except": 1,
+  "hnap_literals": 0,
+  "cve_or_device_mentions": 0
+ },
+ {
+  "path": "repair_tool/firmware/case.py",
+  "lines": 561,
+  "classes": [],
+  "functions": [
+   {
+    "name": "_validate_text_policy",
+    "line": 25,
+    "len": 25
+   },
+   {
+    "name": "validate_firmware_config",
+    "line": 52,
+    "len": 104,
+    "signature": "validate_firmware_config(cfg: dict, config_path: Path) -> None",
+    "doc": "Validate the firmware section after generic defaults are merged.",
+    "nodoc": false
+   },
+   {
+    "name": "validate_checks",
+    "line": 158,
+    "len": 44,
+    "signature": "validate_checks(checks, protocol: str=CURRENT_PROTOCOL, supported_protocols: tuple[str, ...] | None=None) -> None",
+    "doc": "Fixed functional acceptance checks; authored by the operator, never by the model.",
+    "nodoc": false
+   },
+   {
+    "name": "architecture_facts",
+    "line": 207,
+    "len": 47,
+    "signature": "architecture_facts(target: Path) -> dict",
+    "doc": "Read only the neutral ELF identity needed by the capability gate.",
+    "nodoc": false
+   },
+   {
+    "name": "_protocol_support",
+    "line": 259,
+    "len": 40
+   },
+   {
+    "name": "_capability_diagnosis",
+    "line": 301,
+    "len": 103
+   },
+   {
+    "name": "firmware_doctor",
+    "line": 406,
+    "len": 156,
+    "signature": "firmware_doctor(cfg: dict) -> dict",
+    "doc": "Firmware-mode readiness: WSL tools, materials and adapter support.\n\nReports facts; never mutates state. A not_ready result must stop run.",
+    "nodoc": false
+   }
+  ],
+  "undocumented_public": [],
+  "public_functions": [
+   "validate_firmware_config",
+   "validate_checks",
+   "architecture_facts",
+   "firmware_doctor"
+  ],
+  "imports": [
+   "..arch.names",
+   "..arch.registry",
+   "..credentials",
+   "..errors",
+   "..execution",
+   "..storage",
+   ".http_multi_step",
+   ".profiles.auto_profile",
+   ".profiles.registry",
+   ".protocol",
+   ".reporting",
+   ".runtime",
+   ".runtimes.native_proot_mips32be.loader"
+  ],
+  "broad_except": 0,
+  "hnap_literals": 0,
+  "cve_or_device_mentions": 1
+ },
+ {
+  "path": "repair_tool/firmware/profiles/auto_profile_schema.py",
+  "lines": 487,
+  "classes": [],
+  "functions": [
+   {
+    "name": "by_path_target",
+    "line": 30,
+    "len": 6,
+    "signature": "by_path_target(boot_plan: dict, path: str) -> dict | None",
+    "doc": "Find a target entry by its path in a boot plan, or return None.",
+    "nodoc": false
+   },
+   {
+    "name": "auto_profile_candidates",
+    "line": 38,
+    "len": 39,
+    "signature": "auto_profile_candidates(boot_plan: dict) -> list[dict]",
+    "doc": "Return a bounded list of locally supported resident-daemon candidates.",
+    "nodoc": false
+   },
+   {
+    "name": "build_auto_profile",
+    "line": 79,
+    "len": 106,
+    "signature": "build_auto_profile(rootfs: Path, boot_plan: dict, *, firmware_sha256: str, rehost_run_id: str, brand: str, candidate: dict | None=None) -> dict",
+    "doc": "Turn one static candidate into a draft profile without executing it.",
+    "nodoc": false
+   },
+   {
+    "name": "safe_profile_path",
+    "line": 187,
+    "len": 9,
+    "signature": "safe_profile_path(value: str) -> str",
+    "doc": "Validate and normalize a relative POSIX path inside the firmware rootfs.",
+    "nodoc": false
+   },
+   {
+    "name": "safe_guest_paths",
+    "line": 198,
+    "len": 12,
+    "signature": "safe_guest_paths(value: Any) -> bool",
+    "doc": "Return whether *value* is a list of safe guest-absolute paths inside rootfs.",
+    "nodoc": false
+   },
+   {
+    "name": "validate_auto_profile",
+    "line": 216,
+    "len": 235,
+    "signature": "validate_auto_profile(value: Any, *, require_boot_trial: bool=True) -> dict",
+    "doc": "Check the profile schema and optionally require completed trial evidence.",
+    "nodoc": false
+   },
+   {
+    "name": "load_auto_profile",
+    "line": 453,
+    "len": 10,
+    "signature": "load_auto_profile(path: Path | str, *, require_boot_trial: bool=True) -> dict",
+    "doc": "Read and validate a saved profile, honoring the trial requirement.",
+    "nodoc": false
+   },
+   {
+    "name": "save_auto_profile",
+    "line": 465,
+    "len": 9,
+    "signature": "save_auto_profile(profile: dict, path: Path) -> Path",
+    "doc": "Persist the profile and return the destination path.",
+    "nodoc": false
+   },
+   {
+    "name": "mark_boot_trial",
+    "line": 476,
+    "len": 12,
+    "signature": "mark_boot_trial(profile: dict, trial: dict) -> dict",
+    "doc": "Attach the trial result and validate the resulting profile.",
+    "nodoc": false
+   }
+  ],
+  "undocumented_public": [],
+  "public_functions": [
+   "by_path_target",
+   "auto_profile_candidates",
+   "build_auto_profile",
+   "safe_profile_path",
+   "safe_guest_paths",
+   "validate_auto_profile",
+   "load_auto_profile",
+   "save_auto_profile",
+   "mark_boot_trial"
+  ],
+  "imports": [
+   "...errors",
+   "...storage",
+   "..protocol",
+   ".boot_plan_extensions"
+  ],
+  "broad_except": 0,
   "hnap_literals": 0,
   "cve_or_device_mentions": 0
  },
@@ -5951,78 +6396,125 @@
   "cve_or_device_mentions": 0
  },
  {
-  "path": "repair_tool/firmware/case.py",
-  "lines": 476,
-  "classes": [],
+  "path": "repair_tool/firmware/triage_adapters/squashfs.py",
+  "lines": 474,
+  "classes": [
+   {
+    "name": "SquashfsAdapter",
+    "line": 241,
+    "len": 234,
+    "nodoc": false,
+    "methods": 6,
+    "biggest": [
+     [
+      159,
+      "execute"
+     ],
+     [
+      23,
+      "from_config"
+     ],
+     [
+      17,
+      "validate_execution"
+     ]
+    ],
+    "public_methods": [
+     "__init__(self, work_root: Path, *, enabled: bool=True, expose_to_model: bool=False) -> None",
+     "from_config(cls, cfg: dict) -> 'SquashfsAdapter'",
+     "configuration_status(self) -> tuple[bool, str | None]",
+     "validate_execution(self, firmware: Path, *, brand: str) -> None",
+     "execute(self, firmware: Path, *, output: Path, run_id: str, brand: str) -> dict"
+    ],
+    "method_docs": {
+     "from_config": {
+      "len": 23,
+      "doc": "Resolve case settings and construct the local SquashFS adapter.",
+      "nodoc": false
+     },
+     "configuration_status": {
+      "len": 7,
+      "doc": "Return whether the adapter is enabled and an extractor binary exists.",
+      "nodoc": false
+     },
+     "validate_execution": {
+      "len": 17,
+      "doc": "Raise RepairError when *firmware* cannot be handled as raw SquashFS.",
+      "nodoc": false
+     },
+     "execute": {
+      "len": 159,
+      "doc": "Extract SquashFS rootfs locally into a rehost export and write report.json.",
+      "nodoc": false
+     }
+    },
+    "class_attrs": [
+     "backend"
+    ]
+   }
+  ],
   "functions": [
    {
-    "name": "validate_firmware_config",
-    "line": 25,
-    "len": 81,
-    "signature": "validate_firmware_config(cfg: dict, config_path: Path) -> None",
-    "doc": "Validate the firmware section after generic defaults are merged.",
+    "name": "_valid_squashfs_superblock",
+    "line": 46,
+    "len": 22
+   },
+   {
+    "name": "find_squashfs_offsets",
+    "line": 70,
+    "len": 10,
+    "signature": "find_squashfs_offsets(data: bytes) -> list[int]",
+    "doc": "Locate byte offsets of plausible SquashFS superblocks inside *data*.",
     "nodoc": false
    },
    {
-    "name": "validate_checks",
-    "line": 108,
-    "len": 44,
-    "signature": "validate_checks(checks, protocol: str=CURRENT_PROTOCOL, supported_protocols: tuple[str, ...] | None=None) -> None",
-    "doc": "Fixed functional acceptance checks; authored by the operator, never by the model.",
-    "nodoc": false
+    "name": "_is_primary_rootfs",
+    "line": 82,
+    "len": 9
    },
    {
-    "name": "architecture_facts",
-    "line": 157,
-    "len": 47,
-    "signature": "architecture_facts(target: Path) -> dict",
-    "doc": "Read only the neutral ELF identity needed by the capability gate.",
-    "nodoc": false
+    "name": "_extract_squashfs_slice",
+    "line": 93,
+    "len": 29
    },
    {
-    "name": "_protocol_support",
-    "line": 209,
-    "len": 40
+    "name": "_declared_secondary_mounts",
+    "line": 124,
+    "len": 13
    },
    {
-    "name": "_capability_diagnosis",
-    "line": 251,
-    "len": 103
+    "name": "_materialize_mv2ram",
+    "line": 139,
+    "len": 24
    },
    {
-    "name": "firmware_doctor",
-    "line": 356,
-    "len": 121,
-    "signature": "firmware_doctor(cfg: dict) -> dict",
-    "doc": "Firmware-mode readiness: WSL tools, materials and adapter support.\n\nReports facts; never mutates state. A not_ready result must stop run.",
-    "nodoc": false
+    "name": "_validate_symlink",
+    "line": 165,
+    "len": 11
+   },
+   {
+    "name": "_sanitize_rootfs",
+    "line": 178,
+    "len": 46
+   },
+   {
+    "name": "_tree_digest",
+    "line": 226,
+    "len": 13
    }
   ],
   "undocumented_public": [],
   "public_functions": [
-   "validate_firmware_config",
-   "validate_checks",
-   "architecture_facts",
-   "firmware_doctor"
+   "find_squashfs_offsets"
   ],
   "imports": [
-   "..arch.names",
-   "..arch.registry",
-   "..credentials",
-   "..errors",
-   "..execution",
-   "..storage",
-   ".http_multi_step",
-   ".profiles.auto_profile",
-   ".profiles.registry",
-   ".protocol",
-   ".reporting",
-   ".runtime",
-   ".runtimes.native_proot_mips32be.loader"
+   "...config",
+   "...paths",
+   "...storage"
   ],
   "broad_except": 0,
   "hnap_literals": 0,
-  "cve_or_device_mentions": 1
+  "cve_or_device_mentions": 0
  },
  {
   "path": "repair_tool/firmware/localization_helpers.py",
@@ -6128,105 +6620,6 @@
    ".query",
    ".trigger",
    "repair_tool.arch.mips32"
-  ],
-  "broad_except": 0,
-  "hnap_literals": 0,
-  "cve_or_device_mentions": 0
- },
- {
-  "path": "repair_tool/firmware/profiles/auto_profile_schema.py",
-  "lines": 458,
-  "classes": [],
-  "functions": [
-   {
-    "name": "by_path_target",
-    "line": 29,
-    "len": 6,
-    "signature": "by_path_target(boot_plan: dict, path: str) -> dict | None",
-    "doc": "Find a target entry by its path in a boot plan, or return None.",
-    "nodoc": false
-   },
-   {
-    "name": "auto_profile_candidates",
-    "line": 37,
-    "len": 39,
-    "signature": "auto_profile_candidates(boot_plan: dict) -> list[dict]",
-    "doc": "Return a bounded list of locally supported resident-daemon candidates.",
-    "nodoc": false
-   },
-   {
-    "name": "build_auto_profile",
-    "line": 78,
-    "len": 97,
-    "signature": "build_auto_profile(rootfs: Path, boot_plan: dict, *, firmware_sha256: str, rehost_run_id: str, brand: str, candidate: dict | None=None) -> dict",
-    "doc": "Turn one static candidate into a draft profile without executing it.",
-    "nodoc": false
-   },
-   {
-    "name": "safe_profile_path",
-    "line": 177,
-    "len": 9,
-    "signature": "safe_profile_path(value: str) -> str",
-    "doc": "Validate and normalize a relative POSIX path inside the firmware rootfs.",
-    "nodoc": false
-   },
-   {
-    "name": "safe_guest_paths",
-    "line": 188,
-    "len": 12,
-    "signature": "safe_guest_paths(value: Any) -> bool",
-    "doc": "Return whether *value* is a list of safe guest-absolute paths inside rootfs.",
-    "nodoc": false
-   },
-   {
-    "name": "validate_auto_profile",
-    "line": 206,
-    "len": 216,
-    "signature": "validate_auto_profile(value: Any, *, require_boot_trial: bool=True) -> dict",
-    "doc": "Check the profile schema and optionally require completed trial evidence.",
-    "nodoc": false
-   },
-   {
-    "name": "load_auto_profile",
-    "line": 424,
-    "len": 10,
-    "signature": "load_auto_profile(path: Path | str, *, require_boot_trial: bool=True) -> dict",
-    "doc": "Read and validate a saved profile, honoring the trial requirement.",
-    "nodoc": false
-   },
-   {
-    "name": "save_auto_profile",
-    "line": 436,
-    "len": 9,
-    "signature": "save_auto_profile(profile: dict, path: Path) -> Path",
-    "doc": "Persist the profile and return the destination path.",
-    "nodoc": false
-   },
-   {
-    "name": "mark_boot_trial",
-    "line": 447,
-    "len": 12,
-    "signature": "mark_boot_trial(profile: dict, trial: dict) -> dict",
-    "doc": "Attach the trial result and validate the resulting profile.",
-    "nodoc": false
-   }
-  ],
-  "undocumented_public": [],
-  "public_functions": [
-   "by_path_target",
-   "auto_profile_candidates",
-   "build_auto_profile",
-   "safe_profile_path",
-   "safe_guest_paths",
-   "validate_auto_profile",
-   "load_auto_profile",
-   "save_auto_profile",
-   "mark_boot_trial"
-  ],
-  "imports": [
-   "...errors",
-   "...storage",
-   "..protocol"
   ],
   "broad_except": 0,
   "hnap_literals": 0,
@@ -6397,6 +6790,178 @@
   "cve_or_device_mentions": 0
  },
  {
+  "path": "repair_tool/firmware/plan.py",
+  "lines": 449,
+  "classes": [],
+  "functions": [
+   {
+    "name": "plan_prompt",
+    "line": 49,
+    "len": 84,
+    "signature": "plan_prompt(poc_source: str, transport_note: str) -> dict",
+    "doc": "User payload for the poc-analysis stage. No device facts, no fixes.",
+    "nodoc": false
+   },
+   {
+    "name": "validate_plan",
+    "line": 135,
+    "len": 29,
+    "signature": "validate_plan(plan) -> dict",
+    "doc": "Structural validation; wire-level safety is enforced by request_bytes().",
+    "nodoc": false
+   },
+   {
+    "name": "_validate_crash_plan",
+    "line": 166,
+    "len": 48
+   },
+   {
+    "name": "_validate_marker_plan",
+    "line": 216,
+    "len": 52
+   },
+   {
+    "name": "_validate_hnap_fatal_plan",
+    "line": 270,
+    "len": 63
+   },
+   {
+    "name": "_validate_fatal_step_plan",
+    "line": 335,
+    "len": 46
+   },
+   {
+    "name": "_validate_semantic_plan",
+    "line": 383,
+    "len": 50
+   },
+   {
+    "name": "load_plan",
+    "line": 435,
+    "len": 3,
+    "signature": "load_plan(path: Path) -> dict",
+    "doc": "Read the plan from disk and apply the configured validation rules.",
+    "nodoc": false
+   },
+   {
+    "name": "transport_note",
+    "line": 440,
+    "len": 10,
+    "signature": "transport_note() -> str",
+    "doc": "Return the transport guidance associated with the selected protocol.",
+    "nodoc": false
+   }
+  ],
+  "undocumented_public": [],
+  "public_functions": [
+   "plan_prompt",
+   "validate_plan",
+   "load_plan",
+   "transport_note"
+  ],
+  "imports": [
+   "..config",
+   ".http_multi_step",
+   ".protocol",
+   ".semantic_oracle"
+  ],
+  "broad_except": 0,
+  "hnap_literals": 1,
+  "cve_or_device_mentions": 1
+ },
+ {
+  "path": "repair_tool/firmware/text_patcher.py",
+  "lines": 430,
+  "classes": [],
+  "functions": [
+   {
+    "name": "evaluate_text_policy",
+    "line": 37,
+    "len": 10,
+    "signature": "evaluate_text_policy(text: str, policy: dict) -> dict",
+    "doc": "Evaluate forbidden/required regex policy rules against text content.",
+    "nodoc": false
+   },
+   {
+    "name": "apply_text_edits",
+    "line": 49,
+    "len": 31,
+    "signature": "apply_text_edits(original: str, edits: object, *, max_changed_lines: int=200) -> str",
+    "doc": "Apply validated unique-match search/replace edits and bound line diff.",
+    "nodoc": false
+   },
+   {
+    "name": "_sha256_text",
+    "line": 82,
+    "len": 2
+   },
+   {
+    "name": "_resolve_plan",
+    "line": 86,
+    "len": 39
+   },
+   {
+    "name": "_managed_runtime_session",
+    "line": 128,
+    "len": 20
+   },
+   {
+    "name": "_verify_runtime_candidate",
+    "line": 150,
+    "len": 61
+   },
+   {
+    "name": "_text_prompt_payload",
+    "line": 213,
+    "len": 22
+   },
+   {
+    "name": "_finish_text_report",
+    "line": 237,
+    "len": 6
+   },
+   {
+    "name": "run_text_firmware_repair",
+    "line": 245,
+    "len": 143,
+    "signature": "run_text_firmware_repair(cfg: dict, *, model_factory=ModelClient) -> dict",
+    "doc": "Repair and closed-loop verify a non-ELF script/config target in firmware.",
+    "nodoc": false
+   },
+   {
+    "name": "verify_text_firmware_run",
+    "line": 390,
+    "len": 41,
+    "signature": "verify_text_firmware_run(root: Path, *, event=None) -> dict",
+    "doc": "Independently re-verify a completed firmware_text repair run.",
+    "nodoc": false
+   }
+  ],
+  "undocumented_public": [],
+  "public_functions": [
+   "evaluate_text_policy",
+   "apply_text_edits",
+   "run_text_firmware_repair",
+   "verify_text_firmware_run"
+  ],
+  "imports": [
+   "..config",
+   "..errors",
+   "..model",
+   "..storage",
+   ".equivalence",
+   ".plan",
+   ".rehost",
+   ".reporting",
+   ".reproduce",
+   ".session.filesystem",
+   ".verify"
+  ],
+  "broad_except": 0,
+  "hnap_literals": 0,
+  "cve_or_device_mentions": 0
+ },
+ {
   "path": "repair_tool/firmware/triage_adapters/shrs.py",
   "lines": 414,
   "classes": [
@@ -6546,82 +7111,8 @@
   "cve_or_device_mentions": 0
  },
  {
-  "path": "repair_tool/firmware/plan.py",
-  "lines": 375,
-  "classes": [],
-  "functions": [
-   {
-    "name": "plan_prompt",
-    "line": 43,
-    "len": 71,
-    "signature": "plan_prompt(poc_source: str, transport_note: str) -> dict",
-    "doc": "User payload for the poc-analysis stage. No device facts, no fixes.",
-    "nodoc": false
-   },
-   {
-    "name": "validate_plan",
-    "line": 116,
-    "len": 26,
-    "signature": "validate_plan(plan) -> dict",
-    "doc": "Structural validation; wire-level safety is enforced by request_bytes().",
-    "nodoc": false
-   },
-   {
-    "name": "_validate_crash_plan",
-    "line": 144,
-    "len": 48
-   },
-   {
-    "name": "_validate_marker_plan",
-    "line": 194,
-    "len": 52
-   },
-   {
-    "name": "_validate_hnap_fatal_plan",
-    "line": 248,
-    "len": 63
-   },
-   {
-    "name": "_validate_fatal_step_plan",
-    "line": 313,
-    "len": 46
-   },
-   {
-    "name": "load_plan",
-    "line": 361,
-    "len": 3,
-    "signature": "load_plan(path: Path) -> dict",
-    "doc": "Read the plan from disk and apply the configured validation rules.",
-    "nodoc": false
-   },
-   {
-    "name": "transport_note",
-    "line": 366,
-    "len": 10,
-    "signature": "transport_note() -> str",
-    "doc": "Return the transport guidance associated with the selected protocol.",
-    "nodoc": false
-   }
-  ],
-  "undocumented_public": [],
-  "public_functions": [
-   "plan_prompt",
-   "validate_plan",
-   "load_plan",
-   "transport_note"
-  ],
-  "imports": [
-   "..config",
-   ".http_multi_step",
-   ".protocol"
-  ],
-  "broad_except": 0,
-  "hnap_literals": 0,
-  "cve_or_device_mentions": 1
- },
- {
   "path": "repair_tool/cli.py",
-  "lines": 352,
+  "lines": 364,
   "classes": [],
   "functions": [
    {
@@ -6651,7 +7142,7 @@
    {
     "name": "main",
     "line": 59,
-    "len": 290,
+    "len": 302,
     "signature": "main(argv=None) -> int",
     "doc": "Dispatch a repair subcommand and return its process exit code.",
     "nodoc": false
@@ -6672,6 +7163,7 @@
    ".firmware.profiles.auto_profile",
    ".firmware.profiles.boot_plan",
    ".firmware.profiles.registry",
+   ".firmware.text_patcher",
    ".firmware.triage",
    ".workflow"
   ],
@@ -6681,22 +7173,22 @@
  },
  {
   "path": "repair_tool/firmware/runtime.py",
-  "lines": 327,
+  "lines": 330,
   "classes": [],
   "functions": [
    {
     "name": "_protocol_bindings",
-    "line": 174,
+    "line": 177,
     "len": 20
    },
    {
     "name": "_architecture_bindings",
-    "line": 196,
+    "line": 199,
     "len": 20
    },
    {
     "name": "runtime_names",
-    "line": 234,
+    "line": 237,
     "len": 3,
     "signature": "runtime_names() -> tuple[str, ...]",
     "doc": "Return the runtime identifiers registered in declaration order.",
@@ -6704,7 +7196,7 @@
    },
    {
     "name": "capability_report",
-    "line": 239,
+    "line": 242,
     "len": 10,
     "signature": "capability_report(runtime: str) -> dict",
     "doc": "Return an independent copy of a runtime declaration.\n\nRaises:\n    RepairError: The runtime identifier is unknown.",
@@ -6712,7 +7204,7 @@
    },
    {
     "name": "is_authoritative",
-    "line": 251,
+    "line": 254,
     "len": 3,
     "signature": "is_authoritative(runtime: str) -> bool",
     "doc": "Return whether this runtime can provide authoritative verification.",
@@ -6720,7 +7212,7 @@
    },
    {
     "name": "supports",
-    "line": 256,
+    "line": 259,
     "len": 15,
     "signature": "supports(runtime: str, capability: str) -> bool",
     "doc": "Read a named capability or raise RepairError for an unknown capability.",
@@ -6728,7 +7220,7 @@
    },
    {
     "name": "supports_architecture",
-    "line": 273,
+    "line": 276,
     "len": 3,
     "signature": "supports_architecture(runtime: str, architecture: str) -> bool",
     "doc": "Check whether the runtime declares the supplied architecture.",
@@ -6736,7 +7228,7 @@
    },
    {
     "name": "supports_protocol",
-    "line": 278,
+    "line": 281,
     "len": 3,
     "signature": "supports_protocol(runtime: str, protocol: str) -> bool",
     "doc": "Check whether the runtime declares the supplied protocol.",
@@ -6744,7 +7236,7 @@
    },
    {
     "name": "validate_registered_report",
-    "line": 286,
+    "line": 289,
     "len": 37,
     "signature": "validate_registered_report(report: dict, schema: str) -> dict",
     "doc": "Validate a capability report against declarations of the requested kind.\n\nProtocol drivers can share a protocol label, so the entire declaration\nidentifies a match. Architecture and runtime identifiers select a single\ndeclaration and retain their specific lookup errors.\n\nReturns:\n    The original report on an exact match.\n\nRaises:\n    RepairError: The schema, identifier or declared capability is invalid.",
@@ -6752,7 +7244,7 @@
    },
    {
     "name": "validate_capability_report",
-    "line": 325,
+    "line": 328,
     "len": 3,
     "signature": "validate_capability_report(report: dict) -> dict",
     "doc": "Return the original report after verifying its runtime declaration.",
@@ -7081,6 +7573,54 @@
   "cve_or_device_mentions": 0
  },
  {
+  "path": "repair_tool/firmware/template_seed.py",
+  "lines": 277,
+  "classes": [],
+  "functions": [
+   {
+    "name": "_resolve_rootfs_dir",
+    "line": 26,
+    "len": 14
+   },
+   {
+    "name": "_extract_route_context",
+    "line": 42,
+    "len": 39
+   },
+   {
+    "name": "_find_template_files",
+    "line": 83,
+    "len": 26
+   },
+   {
+    "name": "_extract_binary_template_tokens",
+    "line": 111,
+    "len": 34
+   },
+   {
+    "name": "_extract_template_tokens",
+    "line": 147,
+    "len": 19
+   },
+   {
+    "name": "seed_rootfs_template_context",
+    "line": 168,
+    "len": 110,
+    "signature": "seed_rootfs_template_context(session, *, cfg: dict, fault: dict, plan: dict | None, reproduction: dict | None) -> dict | None",
+    "doc": "Seed neutral ELF lookups from rootfs web templates when HTTP fields are absent from ELF.\n\nIf a web server dispatches ASP/SSI/HTML template handlers (for example\n``<% Uy(\"chk-gw\", \"Sip\"); %>``), the parameter name ``Sip`` may appear in\nthe template file on rootfs rather than as a literal in the binary.  When\n``ascii_search`` on the request parameter returns no ELF match, this helper\nsurfaces the neutral template directive and seeds ``ascii_search`` /\n``data_references`` / ``containing_function`` for its extracted handler\ntokens without suggesting any patch site.",
+    "nodoc": false
+   }
+  ],
+  "undocumented_public": [],
+  "public_functions": [
+   "seed_rootfs_template_context"
+  ],
+  "imports": [],
+  "broad_except": 0,
+  "hnap_literals": 0,
+  "cve_or_device_mentions": 0
+ },
+ {
   "path": "repair_tool/firmware/property_probe.py",
   "lines": 265,
   "classes": [],
@@ -7327,6 +7867,67 @@
   "cve_or_device_mentions": 0
  },
  {
+  "path": "repair_tool/firmware/profiles/daemon_config.py",
+  "lines": 225,
+  "classes": [],
+  "functions": [
+   {
+    "name": "resolve_guest_file",
+    "line": 11,
+    "len": 28,
+    "signature": "resolve_guest_file(root: Path, guest_path: str) -> Path | None",
+    "doc": "Resolve a guest absolute path to a regular file inside ``root``.\n\nFollows in-rootfs symlinks for a bounded number of hops; returns None\non escapes, loops, or non-files.",
+    "nodoc": false
+   },
+   {
+    "name": "mathopd_server_blocks",
+    "line": 41,
+    "len": 16,
+    "signature": "mathopd_server_blocks(conf_text: str) -> list[str]",
+    "doc": "Return the text of every top-level ``Server { ... }`` block.",
+    "nodoc": false
+   },
+   {
+    "name": "lighttpd_config",
+    "line": 59,
+    "len": 27,
+    "signature": "lighttpd_config(self, runtime_config) -> str",
+    "doc": "Build a minimal or vendor lighttpd configuration file for the session.",
+    "nodoc": false
+   },
+   {
+    "name": "lighttpd_vendor_config",
+    "line": 88,
+    "len": 81,
+    "signature": "lighttpd_vendor_config(root: Path, runtime_config: dict, *, route) -> str",
+    "doc": "Session copy of a vendor lighttpd config without TLS blocks.\n\nThe vendor config is kept verbatim so its CGI / FastCGI routing\nstill works.  ``$SERVER[\"socket\"]`` blocks that enable ``ssl.engine``\nare removed with brace balancing: an image carries no certificate\nmaterial, so lighttpd refuses to start while they are present.\nThe vendor pid-file, error log and upload dirs are pointed at the\nsession's private /tmp, which the runtime binding provides.",
+    "nodoc": false
+   },
+   {
+    "name": "fastcgi_subpath_routing",
+    "line": 171,
+    "len": 48,
+    "signature": "fastcgi_subpath_routing(root: Path, text: str, *, resolve_guest_file) -> str",
+    "doc": "Let a FastCGI binary dispatch sub-URIs it declares itself.\n\nA vendor ``fastcgi.server`` entry may be a prefix (``\"/HNAP1/\"``)\nwith ``check-local => enable``.  Some CGI binaries dispatch on\ndeeper URIs (``/HNAP1/Login``) that have no file in the docroot,\nso lighttpd answers 404 before the CGI sees them.  When the\nbinary itself contains such a literal, the session disables the\ndocroot existence check for that one prefix: routing is then\ndecided by the CGI, exactly as the binary expects.",
+    "nodoc": false
+   }
+  ],
+  "undocumented_public": [],
+  "public_functions": [
+   "resolve_guest_file",
+   "mathopd_server_blocks",
+   "lighttpd_config",
+   "lighttpd_vendor_config",
+   "fastcgi_subpath_routing"
+  ],
+  "imports": [
+   ".boot_plan_extensions"
+  ],
+  "broad_except": 0,
+  "hnap_literals": 1,
+  "cve_or_device_mentions": 0
+ },
+ {
   "path": "repair_tool/firmware/profiles/vendor_service.py",
   "lines": 223,
   "classes": [],
@@ -7352,62 +7953,96 @@
   "cve_or_device_mentions": 0
  },
  {
-  "path": "repair_tool/firmware/profiles/daemon_config.py",
-  "lines": 217,
-  "classes": [],
+  "path": "repair_tool/firmware/session/http_tunnel.py",
+  "lines": 220,
+  "classes": [
+   {
+    "name": "RelayServer",
+    "line": 124,
+    "len": 76,
+    "nodoc": false,
+    "methods": 5,
+    "biggest": [
+     [
+      34,
+      "handle"
+     ],
+     [
+      11,
+      "close"
+     ],
+     [
+      10,
+      "serve"
+     ]
+    ],
+    "public_methods": [
+     "__init__(self, listener, connect_upstream, ports=None, target=('127.0.0.1', 80))",
+     "start(self)",
+     "serve(self)",
+     "handle(self, client)",
+     "close(self)"
+    ],
+    "method_docs": {
+     "start": {
+      "len": 6,
+      "doc": "Start listening and launch the accept loop.",
+      "nodoc": false
+     },
+     "serve": {
+      "len": 10,
+      "doc": "Accept client sockets while the relay is running.",
+      "nodoc": false
+     },
+     "handle": {
+      "len": 34,
+      "doc": "Process a client connection and release its sockets on exit.",
+      "nodoc": false
+     },
+     "close": {
+      "len": 11,
+      "doc": "Signal shutdown, close the listener and join relay threads.",
+      "nodoc": false
+     }
+    },
+    "class_attrs": []
+   }
+  ],
   "functions": [
    {
-    "name": "resolve_guest_file",
-    "line": 9,
-    "len": 28,
-    "signature": "resolve_guest_file(root: Path, guest_path: str) -> Path | None",
-    "doc": "Resolve a guest absolute path to a regular file inside ``root``.\n\nFollows in-rootfs symlinks for a bounded number of hops; returns None\non escapes, loops, or non-files.",
+    "name": "framed_delivery",
+    "line": 19,
+    "len": 80,
+    "signature": "framed_delivery(client, connect_upstream, prefix, ports=None, target=('127.0.0.1', 80))",
+    "doc": "Keep transport metadata off the firmware's unmodified HTTP wire.",
     "nodoc": false
    },
    {
-    "name": "mathopd_server_blocks",
-    "line": 39,
-    "len": 16,
-    "signature": "mathopd_server_blocks(conf_text: str) -> list[str]",
-    "doc": "Return the text of every top-level ``Server { ... }`` block.",
+    "name": "relay",
+    "line": 101,
+    "len": 21,
+    "signature": "relay(left, right, stopped)",
+    "doc": "Copy bytes between connected sockets until shutdown or end of stream.",
     "nodoc": false
    },
    {
-    "name": "lighttpd_config",
-    "line": 57,
-    "len": 27,
-    "signature": "lighttpd_config(self, runtime_config) -> str",
-    "doc": "Build a minimal or vendor lighttpd configuration file for the session.",
-    "nodoc": false
-   },
-   {
-    "name": "lighttpd_vendor_config",
-    "line": 86,
-    "len": 75,
-    "signature": "lighttpd_vendor_config(root: Path, runtime_config: dict, *, route) -> str",
-    "doc": "Session copy of a vendor lighttpd config without TLS blocks.\n\nThe vendor config is kept verbatim so its CGI / FastCGI routing\nstill works.  ``$SERVER[\"socket\"]`` blocks that enable ``ssl.engine``\nare removed with brace balancing: an image carries no certificate\nmaterial, so lighttpd refuses to start while they are present.\nThe vendor pid-file, error log and upload dirs are pointed at the\nsession's private /tmp, which the runtime binding provides.",
-    "nodoc": false
-   },
-   {
-    "name": "fastcgi_subpath_routing",
-    "line": 163,
-    "len": 48,
-    "signature": "fastcgi_subpath_routing(root: Path, text: str, *, resolve_guest_file) -> str",
-    "doc": "Let a FastCGI binary dispatch sub-URIs it declares itself.\n\nA vendor ``fastcgi.server`` entry may be a prefix (``\"/HNAP1/\"``)\nwith ``check-local => enable``.  Some CGI binaries dispatch on\ndeeper URIs (``/HNAP1/Login``) that have no file in the docroot,\nso lighttpd answers 404 before the CGI sees them.  When the\nbinary itself contains such a literal, the session disables the\ndocroot existence check for that one prefix: routing is then\ndecided by the CGI, exactly as the binary expects.",
+    "name": "isolated_http_tunnel",
+    "line": 202,
+    "len": 19,
+    "signature": "isolated_http_tunnel(path, target=('127.0.0.1', 80), ports=None)",
+    "doc": "HTTP-over-Unix-socket server for this session.\n\n``target`` is the guest-side address the relay connects to.  A daemon\nbound with SO_BINDTODEVICE to a vendor interface is only reachable on\nthat interface's address, so the supervisor passes it explicitly.",
     "nodoc": false
    }
   ],
   "undocumented_public": [],
   "public_functions": [
-   "resolve_guest_file",
-   "mathopd_server_blocks",
-   "lighttpd_config",
-   "lighttpd_vendor_config",
-   "fastcgi_subpath_routing"
+   "framed_delivery",
+   "relay",
+   "isolated_http_tunnel"
   ],
   "imports": [],
   "broad_except": 0,
-  "hnap_literals": 1,
+  "hnap_literals": 0,
   "cve_or_device_mentions": 0
  },
  {
@@ -7523,31 +8158,86 @@
   "cve_or_device_mentions": 0
  },
  {
+  "path": "repair_tool/firmware/profiles/csman_shim.py",
+  "lines": 213,
+  "classes": [],
+  "functions": [
+   {
+    "name": "detect_csman_daemon",
+    "line": 20,
+    "len": 11,
+    "signature": "detect_csman_daemon(rootfs: Path, daemon_rel: str) -> bool",
+    "doc": "Return True when *daemon_rel* dynamically depends on ``lib/libcsman.so``.",
+    "nodoc": false
+   },
+   {
+    "name": "parse_csman_defaults",
+    "line": 33,
+    "len": 28,
+    "signature": "parse_csman_defaults(rootfs: Path) -> dict[int, bytes]",
+    "doc": "Decode default CSID records from compressed CSMan seed blobs in *rootfs*.",
+    "nodoc": false
+   },
+   {
+    "name": "uses_legacy_linuxthreads",
+    "line": 63,
+    "len": 18,
+    "signature": "uses_legacy_linuxthreads(rootfs: Path) -> bool",
+    "doc": "Return True when the rootfs ships old uClibc LinuxThreads (no NPTL).",
+    "nodoc": false
+   },
+   {
+    "name": "_render_csman_shim_c",
+    "line": 83,
+    "len": 96
+   },
+   {
+    "name": "compile_csman_shim",
+    "line": 181,
+    "len": 33,
+    "signature": "compile_csman_shim(architecture: str | None, rootfs: Path, output: Path) -> bool",
+    "doc": "Cross-compile a memory-backed CSMan + LinuxThreads preload library.",
+    "nodoc": false
+   }
+  ],
+  "undocumented_public": [],
+  "public_functions": [
+   "detect_csman_daemon",
+   "parse_csman_defaults",
+   "uses_legacy_linuxthreads",
+   "compile_csman_shim"
+  ],
+  "imports": [],
+  "broad_except": 0,
+  "hnap_literals": 0,
+  "cve_or_device_mentions": 0
+ },
+ {
   "path": "repair_tool/firmware/profiles/auto_profile.py",
-  "lines": 197,
+  "lines": 200,
   "classes": [],
   "functions": [
    {
     "name": "run_boot_trial",
     "line": 43,
-    "len": 74,
+    "len": 77,
     "signature": "run_boot_trial(profile_artifact: Path | str, rootfs: Path | str, output: Path | str, *, timeout: float=150.0, readiness_request: dict | None=None) -> dict",
     "doc": "Start a generic daemon session and record bounded readiness evidence.\n\nThe session is disposable and always stopped.  This function calls no\nmodel; a successful HTTP response promotes the profile from draft to\nverified and rewrites the artifact atomically.",
     "nodoc": false
    },
    {
     "name": "_session_launch_dir",
-    "line": 119,
+    "line": 122,
     "len": 5
    },
    {
     "name": "_restore_boot_trial_session",
-    "line": 126,
+    "line": 129,
     "len": 6
    },
    {
     "name": "run_boot_trial_candidates",
-    "line": 134,
+    "line": 137,
     "len": 64,
     "signature": "run_boot_trial_candidates(rootfs: Path | str, boot_plan: dict, *, firmware_sha256: str, rehost_run_id: str, brand: str, profile_artifact: Path | str, output: Path | str, timeout: float=150.0) -> dict",
     "doc": "Try up to three static candidates and keep evidence for each failure.",
@@ -7753,99 +8443,6 @@
   "cve_or_device_mentions": 0
  },
  {
-  "path": "repair_tool/firmware/session/http_tunnel.py",
-  "lines": 185,
-  "classes": [
-   {
-    "name": "RelayServer",
-    "line": 94,
-    "len": 72,
-    "nodoc": false,
-    "methods": 5,
-    "biggest": [
-     [
-      32,
-      "handle"
-     ],
-     [
-      11,
-      "close"
-     ],
-     [
-      10,
-      "serve"
-     ]
-    ],
-    "public_methods": [
-     "__init__(self, listener, connect_upstream, ports=None)",
-     "start(self)",
-     "serve(self)",
-     "handle(self, client)",
-     "close(self)"
-    ],
-    "method_docs": {
-     "start": {
-      "len": 6,
-      "doc": "Start listening and launch the accept loop.",
-      "nodoc": false
-     },
-     "serve": {
-      "len": 10,
-      "doc": "Accept client sockets while the relay is running.",
-      "nodoc": false
-     },
-     "handle": {
-      "len": 32,
-      "doc": "Process a client connection and release its sockets on exit.",
-      "nodoc": false
-     },
-     "close": {
-      "len": 11,
-      "doc": "Signal shutdown, close the listener and join relay threads.",
-      "nodoc": false
-     }
-    },
-    "class_attrs": []
-   }
-  ],
-  "functions": [
-   {
-    "name": "framed_delivery",
-    "line": 19,
-    "len": 50,
-    "signature": "framed_delivery(client, connect_upstream, prefix, ports=None)",
-    "doc": "Keep transport metadata off the firmware's unmodified HTTP wire.",
-    "nodoc": false
-   },
-   {
-    "name": "relay",
-    "line": 71,
-    "len": 21,
-    "signature": "relay(left, right, stopped)",
-    "doc": "Copy bytes between connected sockets until shutdown or end of stream.",
-    "nodoc": false
-   },
-   {
-    "name": "isolated_http_tunnel",
-    "line": 168,
-    "len": 18,
-    "signature": "isolated_http_tunnel(path, target=('127.0.0.1', 80), ports=None)",
-    "doc": "HTTP-over-Unix-socket server for this session.\n\n``target`` is the guest-side address the relay connects to.  A daemon\nbound with SO_BINDTODEVICE to a vendor interface is only reachable on\nthat interface's address, so the supervisor passes it explicitly.",
-    "nodoc": false
-   }
-  ],
-  "undocumented_public": [],
-  "public_functions": [
-   "framed_delivery",
-   "relay",
-   "isolated_http_tunnel"
-  ],
-  "imports": [],
-  "broad_except": 0,
-  "hnap_literals": 0,
-  "cve_or_device_mentions": 0
- },
- {
   "path": "repair_tool/contracts.py",
   "lines": 174,
   "classes": [],
@@ -7919,6 +8516,77 @@
   ],
   "imports": [
    ".errors"
+  ],
+  "broad_except": 0,
+  "hnap_literals": 0,
+  "cve_or_device_mentions": 0
+ },
+ {
+  "path": "repair_tool/firmware/semantic_oracle.py",
+  "lines": 162,
+  "classes": [],
+  "functions": [
+   {
+    "name": "_normalize_patterns",
+    "line": 18,
+    "len": 21
+   },
+   {
+    "name": "_normalize_status_list",
+    "line": 41,
+    "len": 10
+   },
+   {
+    "name": "validate_violation_step_fields",
+    "line": 53,
+    "len": 35,
+    "signature": "validate_violation_step_fields(step: dict) -> dict",
+    "doc": "Validate semantic violation expectations and return normalized matcher fields.",
+    "nodoc": false
+   },
+   {
+    "name": "evaluate_semantic_violation",
+    "line": 90,
+    "len": 31,
+    "signature": "evaluate_semantic_violation(raw_response: bytes, parsed, step: dict) -> dict",
+    "doc": "Evaluate whether an HTTP response exhibits the declared semantic violation.",
+    "nodoc": false
+   },
+   {
+    "name": "semantic_scenario_passed",
+    "line": 123,
+    "len": 13,
+    "signature": "semantic_scenario_passed(report: dict, *, phase: str) -> bool",
+    "doc": "Verify semantic violation behavior matches baseline (present) or candidate (absent).",
+    "nodoc": false
+   },
+   {
+    "name": "is_semantic_violation_outcome",
+    "line": 138,
+    "len": 3,
+    "signature": "is_semantic_violation_outcome(outcome: object) -> bool",
+    "doc": "Return True when the fault outcome represents a non-crash semantic violation.",
+    "nodoc": false
+   },
+   {
+    "name": "semantic_repair_guidance",
+    "line": 143,
+    "len": 20,
+    "signature": "semantic_repair_guidance(fault: dict | None) -> dict | None",
+    "doc": "Return bounded repair guidance when repairing a non-crash semantic HTTP defect.",
+    "nodoc": false
+   }
+  ],
+  "undocumented_public": [],
+  "public_functions": [
+   "validate_violation_step_fields",
+   "evaluate_semantic_violation",
+   "semantic_scenario_passed",
+   "is_semantic_violation_outcome",
+   "semantic_repair_guidance"
+  ],
+  "imports": [
+   "..errors"
   ],
   "broad_except": 0,
   "hnap_literals": 0,
@@ -8189,6 +8857,66 @@
   "cve_or_device_mentions": 0
  },
  {
+  "path": "repair_tool/firmware/format_string.py",
+  "lines": 138,
+  "classes": [],
+  "functions": [
+   {
+    "name": "is_format_string_payload",
+    "line": 22,
+    "len": 7,
+    "signature": "is_format_string_payload(value: object) -> bool",
+    "doc": "Return True when value carries format-string attack specifiers rather than URL escaping.",
+    "nodoc": false
+   },
+   {
+    "name": "_iter_request_strings",
+    "line": 31,
+    "len": 20
+   },
+   {
+    "name": "plan_has_format_string_trigger",
+    "line": 53,
+    "len": 36,
+    "signature": "plan_has_format_string_trigger(plan: dict | None, reproduction: dict | None=None) -> bool",
+    "doc": "Return True when the confirmed trigger request contains format specifiers.",
+    "nodoc": false
+   },
+   {
+    "name": "format_string_attack_variants",
+    "line": 91,
+    "len": 8,
+    "signature": "format_string_attack_variants() -> list[tuple[str, str]]",
+    "doc": "Return compact short-input format-string attack payloads for equivalence checks.",
+    "nodoc": false
+   },
+   {
+    "name": "_is_printf_callee",
+    "line": 101,
+    "len": 5
+   },
+   {
+    "name": "format_string_repair_guidance",
+    "line": 108,
+    "len": 31,
+    "signature": "format_string_repair_guidance(selected_sites: list[dict], plan: dict | None, reproduction: dict | None) -> dict | None",
+    "doc": "Return concise repair constraints when the confirmed fault is a *printf format bug.",
+    "nodoc": false
+   }
+  ],
+  "undocumented_public": [],
+  "public_functions": [
+   "is_format_string_payload",
+   "plan_has_format_string_trigger",
+   "format_string_attack_variants",
+   "format_string_repair_guidance"
+  ],
+  "imports": [],
+  "broad_except": 0,
+  "hnap_literals": 0,
+  "cve_or_device_mentions": 0
+ },
+ {
   "path": "repair_tool/storage.py",
   "lines": 135,
   "classes": [],
@@ -8347,17 +9075,17 @@
  },
  {
   "path": "repair_tool/firmware/profiles/registry.py",
-  "lines": 122,
+  "lines": 129,
   "classes": [
    {
     "name": "DeviceProfile",
     "line": 18,
-    "len": 22,
+    "len": 25,
     "nodoc": false,
     "methods": 1,
     "biggest": [
      [
-      3,
+      6,
       "supported_protocols"
      ]
     ],
@@ -8366,7 +9094,7 @@
     ],
     "method_docs": {
      "supported_protocols": {
-      "len": 3,
+      "len": 6,
       "doc": "Return the primary and additional protocols once each in declaration order.",
       "nodoc": false
      }
@@ -8377,7 +9105,7 @@
   "functions": [
    {
     "name": "profile_names",
-    "line": 78,
+    "line": 85,
     "len": 3,
     "signature": "profile_names() -> tuple[str, ...]",
     "doc": "Return canonical names of the installed profiles.",
@@ -8385,7 +9113,7 @@
    },
    {
     "name": "resolve_profile",
-    "line": 83,
+    "line": 90,
     "len": 12,
     "signature": "resolve_profile(value: str) -> DeviceProfile",
     "doc": "Resolve a builtin profile or a verified case-local automatic profile.",
@@ -8393,7 +9121,7 @@
    },
    {
     "name": "_resolve_auto_profile",
-    "line": 97,
+    "line": 104,
     "len": 26
    }
   ],
@@ -8405,6 +9133,74 @@
   "imports": [
    "...errors",
    ".auto_profile_schema"
+  ],
+  "broad_except": 0,
+  "hnap_literals": 0,
+  "cve_or_device_mentions": 0
+ },
+ {
+  "path": "repair_tool/firmware/udp_protocol.py",
+  "lines": 104,
+  "classes": [
+   {
+    "name": "UdpAsciiSsdpMsearchPort1900Driver",
+    "line": 20,
+    "len": 82,
+    "nodoc": false,
+    "methods": 5,
+    "biggest": [
+     [
+      26,
+      "validate_request"
+     ],
+     [
+      16,
+      "encode_request"
+     ],
+     [
+      15,
+      "capability_report"
+     ]
+    ],
+    "public_methods": [
+     "capability_report(self) -> dict",
+     "validate_request(self, request: dict) -> None",
+     "encode_request(self, request: dict) -> bytes",
+     "parse_response(self, raw: bytes, method: str='M-SEARCH')"
+    ],
+    "method_docs": {
+     "capability_report": {
+      "len": 15,
+      "doc": "Describe the request schema and limits accepted by this driver.",
+      "nodoc": false
+     },
+     "validate_request": {
+      "len": 26,
+      "doc": "Raise RepairError if a request contains unsupported SSDP fields.",
+      "nodoc": false
+     },
+     "encode_request": {
+      "len": 16,
+      "doc": "Validate the request and return its SSDP M-SEARCH UDP datagram bytes.",
+      "nodoc": false
+     },
+     "parse_response": {
+      "len": 4,
+      "doc": "Parse an HTTP-framed SSDP response datagram.",
+      "nodoc": false
+     }
+    },
+    "class_attrs": [
+     "name"
+    ]
+   }
+  ],
+  "functions": [],
+  "undocumented_public": [],
+  "public_functions": [],
+  "imports": [
+   "..errors",
+   ".http"
   ],
   "broad_except": 0,
   "hnap_literals": 0,

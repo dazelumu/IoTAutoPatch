@@ -25,14 +25,17 @@ from ..arch.registry import architecture_names
 from ..config import RepairError, case_triage_overrides, load_config
 from ..storage import save_json, sha as _sha256
 from .case import architecture_facts
-from .diagnostics_intake import FIRMAE_REPORT_SCHEMA, GREENHOUSE_REPORT_SCHEMA, \
-    FIRMWELL_REPORT_SCHEMA, SHRS_REPORT_SCHEMA
+from .diagnostics_intake import (
+    FIRMAE_REPORT_SCHEMA, GREENHOUSE_REPORT_SCHEMA,
+    FIRMWELL_REPORT_SCHEMA, SHRS_REPORT_SCHEMA, SQUASHFS_REPORT_SCHEMA,
+)
 from .profiles.registry import resolve_profile
 from .profiles.auto_profile import (load_auto_profile,
                                     run_boot_trial,
                                     save_auto_profile,
                                     run_boot_trial_candidates)
 from .profiles.boot_plan import infer_boot_plan
+from .profiles.boot_plan_extensions import filter_writable_target_read_only_paths
 from .runtime import capability_report as runtime_capability_report
 
 
@@ -54,6 +57,7 @@ REQUIRED_ARTIFACTS = (
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _REHOST_REPORT_SCHEMAS = {
     "shrs": SHRS_REPORT_SCHEMA,
+    "squashfs": SQUASHFS_REPORT_SCHEMA,
     "greenhouse": GREENHOUSE_REPORT_SCHEMA,
     "firmwell": FIRMWELL_REPORT_SCHEMA,
 }
@@ -602,6 +606,23 @@ def _retarget_auto_profile(rootfs: Path, artifact_path: Path, cfg: dict,
                           "Case patch target architecture differs from the "
                           "verified process target")
     process_sha256, _ = _validate_target(rootfs, _safe_archive_path(process_target))
+    if safe_patch_target == process_target:
+        profile["process_target"] = process_target
+        profile["process_target_sha256"] = process_sha256
+        profile["target"] = safe_patch_target
+        profile["target_sha256"] = module_sha256
+        declared = cfg["firmware"].get("protocol")
+        extra = tuple(
+            item for item in (declared,)
+            if item and item != profile["protocol"])
+        profile["protocols"] = tuple(
+            dict.fromkeys((*profile.get("protocols", ()), *extra)))
+        profile["supervisor_config"]["runtime_state"] = copy.deepcopy(
+            _merge_runtime_state(
+                profile["supervisor_config"].get("runtime_state", []),
+                cfg["firmware"].get("runtime_state", [])))
+        save_auto_profile(profile, artifact_path)
+        return load_auto_profile(artifact_path)
     cgi_binding = _cgi_binding(boot_plan, safe_patch_target, process_target)
     if cgi_binding is not None:
         profile["process_target"] = process_target
@@ -627,6 +648,16 @@ def _retarget_auto_profile(rootfs: Path, artifact_path: Path, cfg: dict,
         profile["supervisor_config"]["runtime_state"] = _merge_runtime_state(
             profile["supervisor_config"].get("runtime_state", []),
             cfg["firmware"].get("runtime_state", []))
+        if profile["supervisor_config"].get("read_only_paths"):
+            filtered_ro = filter_writable_target_read_only_paths(
+                profile["supervisor_config"]["read_only_paths"],
+                safe_patch_target,
+                process_target,
+            )
+            if filtered_ro:
+                profile["supervisor_config"]["read_only_paths"] = filtered_ro
+            else:
+                profile["supervisor_config"].pop("read_only_paths", None)
         save_auto_profile(profile, artifact_path)
         return load_auto_profile(artifact_path)
     module_name = PurePosixPath(safe_patch_target).name
@@ -915,6 +946,9 @@ def _validate_rehost_run(cfg: dict, triage_run: Path) -> tuple[dict, dict, Path,
         # installation), so ask it rather than requiring a configured path.
         from .triage_adapters.shrs import ShrsAdapter
         work_root = ShrsAdapter.from_config(cfg).work_root.resolve()
+    elif backend == "squashfs":
+        from .triage_adapters.squashfs import SquashfsAdapter
+        work_root = SquashfsAdapter.from_config(cfg).work_root.resolve()
     else:
         work_root = Path(cfg["triage"][backend]["work_root"]).resolve()
     expected_work_run = work_root / run_id
@@ -1044,6 +1078,9 @@ def run_rehost_intake(cfg: dict, triage_run: Path | str,
     if backend == "shrs":
         from .triage_adapters.shrs import ShrsAdapter
         work_root = ShrsAdapter.from_config(cfg).work_root.resolve()
+    elif backend == "squashfs":
+        from .triage_adapters.squashfs import SquashfsAdapter
+        work_root = SquashfsAdapter.from_config(cfg).work_root.resolve()
     else:
         work_root = Path(cfg["triage"][backend]["work_root"]).resolve()
     output_root = _prepare_output_root(

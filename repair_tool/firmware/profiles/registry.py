@@ -36,7 +36,10 @@ class DeviceProfile:
 
     def supported_protocols(self) -> tuple[str, ...]:
         """Return the primary and additional protocols once each in declaration order."""
-        return tuple(dict.fromkeys((self.protocol, *self.protocols)))
+        items = [self.protocol, *self.protocols]
+        if "http-ascii-hnap-soapaction-port80" in items:
+            items.append("http-ascii-hnap-session-port80")
+        return tuple(dict.fromkeys(items))
 
 
 DIR825_B_2_03 = DeviceProfile(
@@ -59,6 +62,10 @@ GO_RT_AC750_A1_1_01B03 = DeviceProfile(
     runtime="native-proot-mips32be",
     architecture="mips32be",
     protocol="http-ascii-hnap-soapaction-port80",
+    protocols=(
+        "http-ascii-auth-form-multi-step-port80",
+        "http-ascii-get-head-port80",
+    ),
     target="htdocs/cgibin",
     supervisor_module="repair_tool.firmware.profiles.dlink.go_rt_ac750_1_01b03.device_supervisor",
     brand="dlink",

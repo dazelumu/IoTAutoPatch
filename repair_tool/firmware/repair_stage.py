@@ -12,6 +12,8 @@ from ..storage import save_json, sha
 from .capacity import wrapper_source_memory_writes
 from .equivalence_cases import enrich_equivalence_evidence
 from .evidence import FATAL_COPY_CALLEE_NAMES, localization_view
+from .format_string import format_string_repair_guidance
+from .semantic_oracle import semantic_repair_guidance
 from .implant import build_candidate
 from .propose import proposal_prompt, validate_proposal
 from .protocol import HTTP_ASCII_GET_HEAD_PORT80
@@ -696,6 +698,41 @@ class RepairStageMixin:
                         **wrapper_refinement,
                         "retry_scope": "same_localization",
                     }
+                cmd_handle_rule: str | None = None
+                try:
+                    fault_info = (
+                        self.fault_summary()
+                        if triage.get("category") == "new_fault_introduced"
+                        else None
+                    )
+                except RepairError:
+                    fault_info = None
+                if ((fault_info.get("outcome") if isinstance(fault_info, dict) else None)
+                        == "command_injection_marker"
+                        and triage.get("category") == "new_fault_introduced"
+                        and isinstance(proposal, dict)
+                        and proposal.get("edits")
+                        and all(isinstance(ed, dict) and ed.get("mode", "wrapper") == "wrapper"
+                                for ed in proposal["edits"])):
+                    retried_handles = getattr(self, "_cmd_handle_retried_sites", None)
+                    if retried_handles is None:
+                        retried_handles = set()
+                        self._cmd_handle_retried_sites = retried_handles
+                    edit_sites = {
+                        self._query_address(ed.get("site"))
+                        for ed in proposal["edits"]
+                    }
+                    if None not in edit_sites and not (edit_sites <= retried_handles):
+                        retried_handles.update(edit_sites)
+                        triage = {**triage, "retry_scope": "same_localization"}
+                        cmd_handle_rule = (
+                            "Skipping the command call returned $v0 == 0 (NULL) and caused "
+                            "the caller to exit(1) (target_exited). Keep this site if a0 is "
+                            "a writable caller command buffer (e.g. stack buffer built by "
+                            "snprintf/sprintf), sanitize or NUL-terminate a0[0] = '\\0' when "
+                            "attacker shell metacharacters appear, and RETURN 0 so the "
+                            "original callee executes a harmless empty command and returns a "
+                            "non-NULL stream handle.")
                 record["failure_triage"] = triage
                 # Candidate failed verification: build feedback and persist
                 # the round before rollback mutates target/runtime evidence.
@@ -754,6 +791,7 @@ class RepairStageMixin:
                             "it reaches every copy; do not submit the same "
                             "block-only predicate"),
                         "new_fault_introduced": (
+                            cmd_handle_rule or
                             "Re-investigate from fresh baseline and candidate "
                             "evidence because the candidate introduced a new "
                             "fatal signature; do not reuse the previous "
@@ -1320,6 +1358,14 @@ class RepairStageMixin:
         anomalous_fields = self._anomalous_request_fields()
         if anomalous_fields:
             proposal_view["anomalous_request_fields"] = anomalous_fields
+        fmt_guidance = format_string_repair_guidance(
+            selected_sites, getattr(self, "plan", None),
+            getattr(self, "reproduction", None))
+        if fmt_guidance is not None:
+            proposal_view["format_string_constraints"] = fmt_guidance
+        sem_guidance = semantic_repair_guidance(fault)
+        if sem_guidance is not None:
+            proposal_view["semantic_repair_guidance"] = sem_guidance
         if isinstance(feedback, dict) and isinstance(
                 feedback.get("controller_authorized_effect"), dict):
             controller_plan_doc = copy.deepcopy(

@@ -337,6 +337,34 @@ def run_shrs_triage(cfg: dict, firmware: Path | str, *,
                            brand=brand)
 
 
+def run_squashfs_triage(cfg: dict, firmware: Path | str, *,
+                        brand: str) -> dict:
+    """Run the built-in local SquashFS extractor and persist its report."""
+    from .triage_adapters.squashfs import SquashfsAdapter
+
+    adapter = SquashfsAdapter.from_config(cfg)
+    configured, reason = adapter.configuration_status()
+    if not configured:
+        raise RepairError("backend_disabled", reason or "squashfs not configured")
+    config_path = Path(cfg.get("config_path", ".")).resolve()
+    firmware_path = Path(firmware)
+    if not firmware_path.is_absolute():
+        firmware_path = config_path.parent / firmware_path
+    firmware_path = firmware_path.resolve()
+    adapter.validate_execution(firmware_path, brand=brand)
+
+    output_root = _output_root(cfg, config_path)
+    _validate_output_layout(cfg, output_root)
+    run_id = f"triage-{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 10000:04d}"
+    output = output_root / run_id
+    if output.exists():
+        raise RepairError("preparation_failed", f"Triage output already exists: {output}")
+    output.mkdir(parents=True)
+    save_json(output / "config-redacted.json", _redact_config(cfg))
+    return adapter.execute(firmware_path, output=output, run_id=run_id,
+                           brand=brand)
+
+
 def run_firmwell_triage(cfg: dict, firmware: Path | str, *,
                         brand: str, service: str) -> dict:
     """Execute the controlled diagnostic-only Firmwell rehost adapter."""
@@ -388,6 +416,13 @@ def run_rehost_cascade(cfg: dict, firmware: Path | str, *,
         if backend == "shrs":
             try:
                 report = run_shrs_triage(cfg, firmware, brand=brand)
+            except RepairError as exc:
+                if exc.status != "backend_disabled":
+                    raise
+                continue
+        elif backend == "squashfs":
+            try:
+                report = run_squashfs_triage(cfg, firmware, brand=brand)
             except RepairError as exc:
                 if exc.status != "backend_disabled":
                     raise
@@ -501,6 +536,13 @@ def _run_auto_rehost_workflow(cfg: dict, firmware: Path | str, *,
             if backend == "shrs":
                 try:
                     triage_report = run_shrs_triage(cfg, firmware, brand=brand)
+                except RepairError as exc:
+                    if exc.status != "backend_disabled":
+                        raise
+                    continue
+            elif backend == "squashfs":
+                try:
+                    triage_report = run_squashfs_triage(cfg, firmware, brand=brand)
                 except RepairError as exc:
                     if exc.status != "backend_disabled":
                         raise

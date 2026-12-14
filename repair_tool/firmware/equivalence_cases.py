@@ -8,6 +8,10 @@ import re
 from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 from xml.etree import ElementTree
 
+from .format_string import (
+    format_string_attack_variants,
+    is_format_string_payload,
+)
 from .protocol import (
     HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
     HTTP_ASCII_GET_HEAD_PORT80,
@@ -18,7 +22,9 @@ from .protocol import (
     MAX_FORM_VALUE_BYTES,
     MAX_SOAP_ACTION_BYTES,
     MAX_XML_BODY_BYTES,
+    UDP_ASCII_SSDP_MSEARCH_PORT1900,
 )
+from .udp_protocol import MAX_SSDP_ST_BYTES
 
 MAX_EQUIVALENCE_PAYLOAD_BYTES = 32768
 _MAX_PATH_TRIGGER_BYTES = 8192
@@ -289,7 +295,7 @@ def extract_trigger_info(
     for index, item in enumerate(requests):
         if not isinstance(item, dict):
             continue
-        if (item.get("expect") in {"fatal_exit", "marker_created"}
+        if (item.get("expect") in {"fatal_exit", "marker_created", "violation_observed"}
                 or item.get("id") in confirmations):
             trigger_index = index
             break
@@ -303,6 +309,7 @@ def extract_trigger_info(
         HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
         HTTP_ASCII_SOAP_MULTI_PORT,
         HTTP_ASCII_HNAP_SESSION_PORT80,
+        UDP_ASCII_SSDP_MSEARCH_PORT1900,
     }:
         pre_steps = ()
     elif trigger_index > 0:
@@ -403,6 +410,21 @@ def extract_trigger_info(
                 post_steps=post_steps,
             )
 
+    st_val = trigger_req.get("st")
+    if isinstance(st_val, str) and st_val:
+        if ":" in st_val:
+            head, sep, rest = st_val.partition(":")
+            prefix, orig_val = head + sep, rest
+        else:
+            prefix, orig_val = "", st_val
+        return TriggerInfo(
+            protocol=protocol, outcome=outcome, marker=marker,
+            pre_steps=pre_steps, trigger_request=trigger_req,
+            field_name="st", field_kind="ssdp_st",
+            original_value=orig_val, value_prefix=prefix,
+            post_steps=post_steps,
+        )
+
     path = trigger_req.get("path", "")
     if shell_mode and isinstance(path, str):
         query_pick = _pick_query_field(
@@ -422,6 +444,21 @@ def extract_trigger_info(
             pre_steps=pre_steps, trigger_request=trigger_req,
             field_name="SOAPAction", field_kind="soap_action",
             original_value=soap_parts[1], value_prefix=soap_parts[0],
+            post_steps=post_steps,
+        )
+
+    st_val = trigger_req.get("st")
+    if isinstance(st_val, str) and st_val:
+        if ":" in st_val:
+            head, sep, rest = st_val.partition(":")
+            prefix, orig_val = head + sep, rest
+        else:
+            prefix, orig_val = "", st_val
+        return TriggerInfo(
+            protocol=protocol, outcome=outcome, marker=marker,
+            pre_steps=pre_steps, trigger_request=trigger_req,
+            field_name="st", field_kind="ssdp_st",
+            original_value=orig_val, value_prefix=prefix,
             post_steps=post_steps,
         )
 
@@ -478,6 +515,15 @@ def mutate_request_field(
             req.pop("soap_action", None)
         else:
             req["soap_action"] = info.value_prefix + value
+        return req
+
+    if info.field_kind == "ssdp_st":
+        combined = info.value_prefix + value
+        req["st"] = (
+            "urn:schemas-upnp-org:device:InternetGatewayDevice:1"
+            if omit or not combined
+            else combined
+        )
         return req
 
     if info.field_kind == "xml_tag_name":
@@ -667,6 +713,8 @@ def protocol_field_cap(info: TriggerInfo) -> int:
     """Return the protocol driver ceiling for the extracted field kind."""
     if info.field_kind == "soap_action":
         return max(1, MAX_SOAP_ACTION_BYTES - len(info.value_prefix))
+    if info.field_kind == "ssdp_st":
+        return max(1, MAX_SSDP_ST_BYTES - len(info.value_prefix))
     if info.field_kind == "form_dict":
         return min(MAX_FORM_VALUE_BYTES, MAX_FORM_BODY_BYTES) - len(info.value_prefix)
     if info.field_kind == "xml_tag_name":
@@ -686,6 +734,15 @@ def protocol_allows_payload(info: TriggerInfo, payload: str) -> bool:
         return (
             len(encoded) <= MAX_SOAP_ACTION_BYTES
             and all(0x21 <= byte < 0x7f for byte in encoded)
+        )
+    if info.field_kind == "ssdp_st":
+        try:
+            encoded = (info.value_prefix + payload).encode("ascii", "strict")
+        except UnicodeEncodeError:
+            return False
+        return (
+            0 < len(encoded) <= MAX_SSDP_ST_BYTES
+            and all(32 <= byte < 127 for byte in encoded)
         )
     if info.field_kind == "xml_tag_name":
         try:
@@ -763,6 +820,14 @@ def _extract_control_field_value(plan: dict, info: TriggerInfo) -> str | None:
             soap = req.get("soap_action")
             if isinstance(soap, str) and info.value_prefix and soap.startswith(info.value_prefix):
                 candidate = soap[len(info.value_prefix):]
+        elif info.field_kind == "ssdp_st":
+            st_val = req.get("st")
+            if isinstance(st_val, str):
+                candidate = (
+                    st_val[len(info.value_prefix):]
+                    if info.value_prefix and st_val.startswith(info.value_prefix)
+                    else st_val
+                )
         elif info.field_kind == "xml":
             body = req.get(info.body_key) or req.get("xml_body") or req.get("body") or ""
             if isinstance(body, str):
@@ -900,9 +965,14 @@ def generate_equivalence_cases(
             info,
             mutate_request_field(info, value="a" * max_valid_len),
         ))
-    elif info.outcome != "command_injection_marker":
-        uncovered.extend(["boundary_length", "normal_capacity_boundary"])
-        missing_reasons.append("capacity_not_established")
+    elif info.outcome not in {"command_injection_marker", "semantic_response_violation"}:
+        if is_format_string_payload(info.original_value):
+            inapplicable.extend(["boundary_length", "normal_capacity_boundary"])
+        else:
+            uncovered.extend(["boundary_length", "normal_capacity_boundary"])
+            missing_reasons.append("capacity_not_established")
+    else:
+        inapplicable.extend(["boundary_length", "normal_capacity_boundary"])
 
     attack_payload_len = min(
         field_cap,
@@ -917,6 +987,11 @@ def generate_equivalence_cases(
             + ("B" * max(1, attack_payload_len // 2)),
         ),
         ("format_str", ("%s%n%x" * max(1, attack_payload_len // 6))[:attack_payload_len]),
+        *(
+            format_string_attack_variants()
+            if is_format_string_payload(info.original_value)
+            else []
+        ),
         ("xml_special", ("<>&\"'" * max(1, attack_payload_len // 5))[:attack_payload_len]),
         ("utf8_multi", ("测试éàü" * max(1, attack_payload_len // 6))[:max(1, attack_payload_len // 2)]),
     ]
@@ -1002,7 +1077,7 @@ def generate_equivalence_cases(
         item for item in (sibling_fields or [])
         if isinstance(item, str) and item and item != info.field_name
     ]
-    if cleaned_siblings and info.field_kind not in {"xml_tag_name", "path_segment"}:
+    if cleaned_siblings and info.field_kind not in {"xml_tag_name", "path_segment", "ssdp_st"}:
         for sibling in cleaned_siblings:
             req = mutate_request_field(
                 info,
@@ -1017,7 +1092,7 @@ def generate_equivalence_cases(
                 info,
                 req,
             ))
-    elif info.field_kind in {"xml_tag_name", "path_segment"}:
+    elif info.field_kind in {"xml_tag_name", "path_segment", "ssdp_st"}:
         inapplicable.append("sibling_migration")
     else:
         uncovered.append("sibling_migration")
@@ -1338,7 +1413,7 @@ def enrich_equivalence_evidence(
                 break
     outcome = plan.get("outcome") if isinstance(plan, dict) else None
     if (capacity is None or capacity_status == "not_established") \
-            and outcome != "command_injection_marker" \
+            and outcome not in {"command_injection_marker", "semantic_response_violation"} \
             and isinstance(length_differential, dict):
         for key in ("lower_bound_run_length", "safe_run_length"):
             val = length_differential.get(key)

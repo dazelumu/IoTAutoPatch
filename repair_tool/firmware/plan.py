@@ -22,15 +22,21 @@ from .protocol import (HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
                        HTTP_ASCII_GET_HEAD_PORT80,
                        HTTP_ASCII_HNAP_SESSION_PORT80,
                        HTTP_ASCII_HNAP_SOAPACTION_PORT80,
-                       HTTP_ASCII_SOAP_MULTI_PORT, protocol_driver)
+                       HTTP_ASCII_SOAP_MULTI_PORT,
+                       UDP_ASCII_SSDP_MSEARCH_PORT1900,
+                       protocol_driver)
+from .semantic_oracle import (SEMANTIC_RESPONSE_VIOLATION,
+                              SEMANTIC_STEP_EXPECTATION)
 
 PLAN_KEYS = {"analysis", "requests", "confirmations", "confirmation",
              "protocol", "outcome", "marker"}
 NEW_STEP_KEYS = {
     "id", "method", "path", "host", "port", "referer", "form",
-    "content_type", "capture_cookies", "capture_fields", "expect",
-    "statuses", "contains", "accept_timeout", "basic_auth",
-    "user_agent", "soap_action", "soap_action_quoted", "xml_body",
+    "content_type", "capture_cookies", "capture_fields", "capture_xml",
+    "hmac_md5", "expect", "statuses", "contains", "accept_timeout",
+    "basic_auth", "user_agent", "soap_action", "soap_action_quoted",
+    "xml_body", "st", "man", "mx", "violation_statuses", "violation_contains",
+    "violation_headers_contains", "safe_statuses",
 }
 MAX_REQUESTS = 30
 MAX_ANALYSIS_CHARS = 4000
@@ -102,8 +108,21 @@ def plan_prompt(poc_source: str, transport_note: str) -> dict:
             "A long action must use compact repetition: "
             "{\"prefix\":\"http://purenetworks.com/HNAP1/GetDeviceSettings/\","
             "\"text\":\"A\",\"count\":4000}; prefix plus repeat must remain "
-            "within 4096 bytes. Include a normal control and a "
-            "long trigger with the same well-formed ASCII xml_body. "
+            "prefix plus repeat must remain within 4096 bytes. Include a normal "
+            "control and a long trigger with the same well-formed ASCII xml_body. "
+            "For multi-step HNAP sessions or HNAP command-injection/XML flows "
+            "(for example /HNAP1/Login challenge/HMAC auth or POST /HNAP1/ "
+            "Set* actions), use protocol \"http-ascii-hnap-session-port80\" "
+            "with \"requests\": [step objects] where each step uses POST "
+            "/HNAP1/ or /HNAP1/Login, soap_action, xml_body, and optional "
+            "capture_xml/hmac_md5. "
+            "For a stateful semantic HTTP defect (missing authentication, XSS, "
+            "SQL injection, CSRF), set protocol to one of the multi-step "
+            "protocols, outcome to \"semantic_response_violation\", include "
+            "a benign control with expect=\"response\" and an attack/trigger "
+            "step with expect=\"violation_observed\" plus explicit "
+            "violation_statuses / violation_contains / violation_headers_contains "
+            "(and optional safe_statuses); do not declare marker. "
             "Only for a known slow/streaming page, a step may set "
             "accept_timeout=true with explicit statuses and contains; the "
             "declared content must still be observed. "
@@ -132,11 +151,14 @@ def validate_plan(plan) -> dict:
         return _validate_hnap_fatal_plan(plan)
     if protocol not in {HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
                         HTTP_ASCII_SOAP_MULTI_PORT,
-                        HTTP_ASCII_HNAP_SESSION_PORT80}:
+                        HTTP_ASCII_HNAP_SESSION_PORT80,
+                        UDP_ASCII_SSDP_MSEARCH_PORT1900}:
         raise RepairError("model_output_invalid", "Unsupported reproduction protocol")
     if outcome != "command_injection_marker":
         if outcome == "fatal_exit":
             return _validate_fatal_step_plan(plan, protocol)
+        if outcome == SEMANTIC_RESPONSE_VIOLATION:
+            return _validate_semantic_plan(plan, protocol)
         raise RepairError("model_output_invalid", "Unsupported reproduction outcome")
     return _validate_marker_plan(plan, protocol)
 
@@ -353,6 +375,58 @@ def _validate_fatal_step_plan(plan: dict, protocol: str) -> dict:
         "analysis": analysis,
         "protocol": protocol,
         "outcome": "fatal_exit",
+        "requests": clean_steps,
+        "confirmations": confirmations,
+    }
+
+
+def _validate_semantic_plan(plan: dict, protocol: str) -> dict:
+    """Validate an opt-in non-crash HTTP semantic violation plan."""
+    allowed = PLAN_KEYS - {"marker"}
+    if set(plan) - allowed:
+        raise RepairError("model_output_invalid",
+                          f"Unknown plan fields: {sorted(set(plan) - allowed)}")
+    if plan.get("marker") is not None:
+        raise RepairError("model_output_invalid",
+                          "Semantic-violation plans cannot declare a marker")
+    analysis = plan.get("analysis")
+    if not isinstance(analysis, str) or not analysis.strip() \
+            or len(analysis) > MAX_ANALYSIS_CHARS:
+        raise RepairError("model_output_invalid",
+                          "Plan requires an analysis string up to 4000 chars")
+    requests = plan.get("requests")
+    if not isinstance(requests, list) or not 1 <= len(requests) <= MAX_REQUESTS:
+        raise RepairError("model_output_invalid",
+                          f"Plan requires 1..{MAX_REQUESTS} requests")
+    clean_steps = validate_steps(requests, protocol=protocol)
+    ids = [item["id"] for item in clean_steps]
+    confirmations = plan.get("confirmations")
+    if confirmations is None and "confirmation" in plan:
+        confirmations = [plan["confirmation"]]
+    if (not isinstance(confirmations, list) or not confirmations
+            or not all(isinstance(item, str) for item in confirmations)):
+        raise RepairError("model_output_invalid",
+                          "confirmations must be a nonempty id list")
+    unknown = [item for item in confirmations if item not in ids]
+    if unknown:
+        raise RepairError("model_output_invalid",
+                          f"confirmations reference unknown ids: {unknown}")
+    expectations = {item["id"]: item.get("expect", "response")
+                    for item in clean_steps}
+    invalid = [item for item in confirmations
+               if expectations[item] != SEMANTIC_STEP_EXPECTATION]
+    if invalid:
+        raise RepairError(
+            "model_output_invalid",
+            f"Semantic confirmations must reference {SEMANTIC_STEP_EXPECTATION} steps: {invalid}")
+    if not any(item.get("expect") == "response" for item in clean_steps):
+        raise RepairError(
+            "model_output_invalid",
+            "Semantic-violation plans require at least one benign response control step")
+    return {
+        "analysis": analysis,
+        "protocol": protocol,
+        "outcome": SEMANTIC_RESPONSE_VIOLATION,
         "requests": clean_steps,
         "confirmations": confirmations,
     }

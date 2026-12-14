@@ -467,7 +467,11 @@ class RepairProposalsMixin:
                  in enumerate(argument_record["answer"]["arguments"])
                  if isinstance(argument, dict)
                  and binding_from_confirmed_input(argument, terms))]
-        argument_index = authorized_argument.get("register", 4) - 4
+        argument_index = (
+            authorized_argument["register"] - 4
+            if isinstance(authorized_argument.get("register"), int)
+            else 4 + (int(authorized_argument.get("stack_offset", 16)) - 16) // 4
+        )
         capacity = self._runtime_capacity_probe(
             edit, argument_index,
             self.root / "normalization-capacity"
@@ -638,10 +642,11 @@ class RepairProposalsMixin:
             return None
         arguments = argument_record.get("answer", {}).get("arguments")
         argument_index = next((
-            argument.get("register", 4) - 4
+            argument["register"] - 4
             for argument in arguments if isinstance(argument, dict)
             and binding_from_confirmed_input(argument, terms)
-            and argument.get("register", 4) - 4 in range(4)), None)
+            and type(argument.get("register")) is int
+            and argument["register"] - 4 in range(4)), None)
         if argument_index is None:
             payload.setdefault("repair_planning_blockers", []).append({
                 "site": site, "site_hex": f"0x{site:08x}",

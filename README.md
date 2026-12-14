@@ -2,19 +2,19 @@
 
 Project Vuln Repair 是面向无源码 IoT 固件的漏洞修复控制器。控制器负责固件接入与物化、隔离重托管、PoC 复现、只读 ELF 调查、补丁交叉编译与植入、多维正确性验证和事务回滚；大模型只在受限只读会话中分析二进制证据并提交结构化修复提案，不直接执行系统命令、修改文件系统或判定修复是否成立。
 
-当前发布版本为 **0.3.4**，已完成 **11 个**受控真实端到端修复与独立验证闭环（覆盖 8 个 D-Link 固件镜像、11 条 CVE），包含栈溢出（含调用者栈槽跨函数回溯与状态污染）和 OS 命令注入。已验证范围仅代表这批受控样本，不构成任意固件的通用支持承诺。
+当前发布版本为 **0.3.5**，已完成 **22 个**受控真实端到端修复与独立验证闭环（包含 D-Link 60 固件数据集中的 **20 条**已确认漏洞及 `DIR-825B` 基线 **2 条**；另有 **8 条** `absent` 阴性门禁保持零误修），涵盖栈溢出（含调用者栈槽跨函数回溯、第 5–8 栈传参转发与状态污染）、格式串、OS 命令注入（HTTP/HNAP/SOAP/UDP SSDP 及 `popen` 非空句柄保护）、HTTP 语义违规（反射 XSS/SQL 注入）与非 ELF 配置文件策略修复（`text_file`/`text-policy`）。已验证范围仅代表这批受控样本，不构成任意固件的通用支持承诺。
 
 ## 当前能力与边界
 
 | 维度 | 当前状态 |
 |---|---|
-| 权威运行时 | `native-proot-mips32be`、`native-proot-mips32le`（独立 Linux namespace + PRoot + QEMU user） |
-| 架构后端 | `mips32be`、`mips32le`（ELF32 MIPS32 / o32；clang `-O0 -ffreestanding` 交叉编译，支持规范间接调用与 PIC `split_t9_jalr` 重定向、追加 `PT_LOAD` 及 `ET_DYN` 尾段植入） |
-| 协议驱动 | `http-ascii-get-head-port80`、`http-ascii-auth-form-multi-step-port80`、`http-ascii-hnap-soapaction-port80`、`http-ascii-hnap-session-port80`、`http-ascii-soap-multi-port` |
-| 已验证目标形态 | 常驻 httpd（`sbin/httpd`、`sbin/lighttpd`、`bin/alphapd`）、加载 DSO（`lib/mod_graph_auth.so`）、per-request CGI（`cgibin`、`hnap_service`、`setconf.cgi`） |
-| 固件接入路线 | 内置 `shrs` 提取，及 FirmAE → Greenhouse → Firmwell diagnostic-only 级联接入，统一物化私有 rootfs |
-| 设备接入 | 封闭 profile 注册表 + `boot-plan` 只读推断 + 受控 `boot-trial` 自动 profile（`auto-device-profile-v1`） |
-| 候选验证门禁 | 固定检查 → PoC 重放 → 模型生成测试（Public + Holdout）→ ELF/植入结构不变量 → 等价类/共现参数探测/有界变异 → 无重启连续稳定性检查 → 基线回滚复现与重部署 |
+| 权威运行时 | `native-proot-mips32be`、`native-proot-mips32le`（独立 Linux namespace + PRoot + QEMU user + UDP/TCP 隔离转发） |
+| 架构后端 | `mips32be`、`mips32le`（ELF32 MIPS32 / o32；clang `-O0 -ffreestanding` 交叉编译，支持规范间接调用、PIC `split_t9_jalr`、`direct_jal`、56 字节第 5–6 栈传参转发 Trampoline、追加 `PT_LOAD` 及 `ET_DYN` 尾段植入） |
+| 协议驱动 | `http-ascii-get-head-port80`、`http-ascii-auth-form-multi-step-port80`、`http-ascii-hnap-soapaction-port80`、`http-ascii-hnap-session-port80`、`http-ascii-soap-multi-port`、`udp-ascii-ssdp-msearch-port1900` |
+| 已验证目标形态 | 常驻 httpd（`sbin/httpd`、`sbin/lighttpd`、`bin/alphapd`）、加载 DSO（`lib/mod_graph_auth.so`）、per-request CGI（`cgibin`、`atp`、`hnap_service`、`setconf.cgi`、`my_cgi.cgi`、`upnpkits`）及非 ELF 文本配置/脚本（`text_file` / `text-policy`） |
+| 固件接入路线 | 内置 `shrs` 与 `squashfs` 提取（含双 SquashFS D-Section 与 `usr/mv2ram` 物化），及 FirmAE → Greenhouse → Firmwell diagnostic-only 级联接入 |
+| 设备接入 | 封闭 profile 注册表 + `boot-plan` 只读推断（含 RGDB `xmldb`/`prestart_args`/多播路由、`csman` shim）+ 受控 `boot-trial` 自动 profile（`auto-device-profile-v1`） |
+| 候选验证门禁 | 固定检查 → PoC 重放 → 模型生成测试（Public + Holdout）→ ELF/植入结构不变量 → 等价类/共现参数探测/有界变异（含 `semantic_response_violation`、`ssdp_st`）→ 无重启连续稳定性检查 → 基线回滚复现与重部署 |
 | 模型接口 | OpenAI 兼容 Chat Completions；真实闭环验证使用 GLM-5.3 / GLM-5.4 |
 
 未注册的 runtime、架构、协议、品牌或 profile 会被 `repair doctor` 显式拒绝，不会静默降级。
@@ -39,8 +39,8 @@ sudo apt install -y python3 python3-venv python3-pip build-essential cmake clang
 
 mkdir -p ~/tools
 cd /path/to/release-download
-sha256sum -c project-vuln-repair-0.3.4.zip.sha256
-unzip project-vuln-repair-0.3.4.zip -d ~/tools
+sha256sum -c project-vuln-repair-0.3.5.zip.sha256
+unzip project-vuln-repair-0.3.5.zip -d ~/tools
 
 cd ~/tools/project-vuln-repair
 python3 -m venv .venv
@@ -51,7 +51,7 @@ python -m pip check
 python -c "import repair_tool; print(repair_tool.__version__)"
 ```
 
-版本检查应输出 `0.3.4`。
+版本检查应输出 `0.3.5`。
 
 ### 检查就绪状态
 

@@ -126,8 +126,44 @@ def cgi_environment(request_method: str, soap_action: str, *,
     }
 
 
-def response_from_cgi(output: bytes) -> bytes:
+def web_cgi_environment(request_method: str, script_name: str, *,
+                        query_string: str = "",
+                        content_type: str = "",
+                        content_length: int = 0,
+                        http_host: str = "192.168.0.1",
+                        http_cookie: str = "",
+                        http_referer: str = "") -> dict[str, str]:
+    """Build standard CGI/1.1 environment for ``/htdocs/web/*.cgi`` handlers."""
+    request_uri = script_name + (f"?{query_string}" if query_string else "")
+    env = {
+        "GATEWAY_INTERFACE": "CGI/1.1",
+        "REQUEST_METHOD": request_method,
+        "SCRIPT_NAME": script_name,
+        "SCRIPT_FILENAME": "/htdocs/web" + script_name,
+        "PATH_INFO": "",
+        "QUERY_STRING": query_string,
+        "REQUEST_URI": request_uri,
+        "DOCUMENT_ROOT": "/htdocs/web",
+        "CONTENT_TYPE": content_type,
+        "CONTENT_LENGTH": str(content_length),
+        "HTTP_HOST": http_host,
+        "SERVER_PROTOCOL": "HTTP/1.1",
+        "SERVER_NAME": http_host,
+        "SERVER_ADDR": "192.168.0.1",
+        "SERVER_SOFTWARE": "repair-tool-gort-cgi/1",
+        "SERVER_PORT": "80",
+        "REMOTE_ADDR": "127.0.0.1",
+    }
+    if http_cookie:
+        env["HTTP_COOKIE"] = http_cookie
+    if http_referer:
+        env["HTTP_REFERER"] = http_referer
+    return env
+
+
+def response_from_cgi(output: bytes, *, method: str = "GET") -> bytes:
     """Wrap CGI headers in an HTTP response without altering target bytes."""
+    strip_body = method == "HEAD"
     if output.startswith(b"HTTP/"):
         for separator in (b"\r\n\r\n", b"\n\n"):
             if separator not in output:
@@ -135,19 +171,52 @@ def response_from_cgi(output: bytes) -> bytes:
             headers, body = output.split(separator, 1)
             headers = headers.replace(b"\r\n", b"\n").replace(
                 b"\n", b"\r\n")
+            effective_body = b"" if strip_body else body
             if b"content-length:" in headers.lower():
-                return headers + b"\r\n\r\n" + body
+                return headers + b"\r\n\r\n" + effective_body
             # The vendor CGI omits Content-Length; add transport framing only.
             return (
                 headers + b"\r\nContent-Length: " + str(len(body)).encode(
-                    "ascii") + b"\r\nConnection: close\r\n\r\n" + body)
+                    "ascii") + b"\r\nConnection: close\r\n\r\n" + effective_body)
         return output
-    if b"\r\n\r\n" in output:
-        return b"HTTP/1.1 200 OK\r\n" + output
+    for separator in (b"\r\n\r\n", b"\n\n"):
+        if separator not in output:
+            continue
+        raw_headers, body = output.split(separator, 1)
+        effective_body = b"" if strip_body else body
+        lines = [line for line in raw_headers.replace(b"\r\n", b"\n").split(b"\n") if line]
+        status_line = b"HTTP/1.1 200 OK"
+        kept_lines: list[bytes] = []
+        has_location = False
+        has_content_length = False
+        has_connection = False
+        for line in lines:
+            lower = line.lower()
+            if lower.startswith(b"status:"):
+                val = line.split(b":", 1)[1].strip()
+                if val:
+                    status_line = b"HTTP/1.1 " + val
+                continue
+            if lower.startswith(b"location:"):
+                has_location = True
+            elif lower.startswith(b"content-length:"):
+                has_content_length = True
+            elif lower.startswith(b"connection:"):
+                has_connection = True
+            kept_lines.append(line)
+        if has_location and status_line == b"HTTP/1.1 200 OK":
+            status_line = b"HTTP/1.1 302 Found"
+        out_lines = [status_line, *kept_lines]
+        if not has_content_length:
+            out_lines.append(b"Content-Length: " + str(len(body)).encode("ascii"))
+        if not has_connection:
+            out_lines.append(b"Connection: close")
+        return b"\r\n".join(out_lines) + b"\r\n\r\n" + effective_body
+    effective_body = b"" if strip_body else output
     return (b"HTTP/1.1 200 OK\r\n"
             b"Content-Type: text/xml\r\n"
             b"Content-Length: " + str(len(output)).encode("ascii") +
-            b"\r\nConnection: close\r\n\r\n" + output)
+            b"\r\nConnection: close\r\n\r\n" + effective_body)
 
 
 def complete_cgi_response(output: bytes) -> bool:
@@ -393,6 +462,109 @@ class GoRtAc750Supervisor:
             del expected_sha
             return response_from_cgi(output), process.returncode
 
+    def resolve_web_cgi_script(self, raw_path: str) -> str | None:
+        """Resolve a `/<name>.cgi` URI to `/htdocs/web/<name>.cgi` when backed by cgibin."""
+        script_path = raw_path.split("?", 1)[0]
+        if not re.fullmatch(r"/[A-Za-z0-9_.-]+\.cgi", script_path):
+            return None
+        name = script_path.lstrip("/")
+        if name in {".", ".."}:
+            return None
+        link_path = self.root / "htdocs" / "web" / name
+        target_path = self.root / TARGET_REL
+        try:
+            if not (link_path.exists() or link_path.is_symlink()):
+                return None
+            if link_path.is_symlink():
+                target_link = os.readlink(link_path)
+                if not target_link.startswith("/"):
+                    resolved = (link_path.parent / target_link).resolve()
+                else:
+                    resolved = (self.root / target_link.lstrip("/")).resolve()
+            else:
+                resolved = link_path.resolve()
+            if resolved != target_path.resolve():
+                return None
+        except OSError:
+            return None
+        return "/htdocs/web/" + name
+
+    def run_web_cgi(self, request_method: str, raw_path: str, *,
+                    body: bytes = b"",
+                    content_type: str = "",
+                    http_host: str = "192.168.0.1",
+                    http_cookie: str = "",
+                    http_referer: str = "") -> tuple[bytes, int]:
+        """Execute a symlinked `/htdocs/web/*.cgi` handler invoking `htdocs/cgibin`."""
+        import hashlib
+
+        dispatch_target = self.resolve_web_cgi_script(raw_path)
+        if dispatch_target is None:
+            raise ValueError("Unsupported CGI target path")
+        if request_method not in {"GET", "HEAD", "POST"}:
+            raise ValueError("Unsupported HTTP method for web CGI")
+        if len(body) > MAX_XML_BODY_BYTES:
+            raise ValueError("CGI request body exceeds the protocol bound")
+        script_name, _, query_string = raw_path.partition("?")
+        environment = self.env | web_cgi_environment(
+            request_method, script_name, query_string=query_string,
+            content_type=content_type, content_length=len(body),
+            http_host=http_host, http_cookie=http_cookie,
+            http_referer=http_referer)
+        action_digest = hashlib.sha256(raw_path.encode("ascii", "replace")).hexdigest()
+        with self.request_lock:
+            stderr_path = self.out / f"cgi-{len(self.processes):04d}.stderr"
+            log_handle = stderr_path.open("wb")
+            fault_descriptor, fault_name = tempfile.mkstemp(
+                prefix="cgibin-", suffix=".qemu.log", dir=self.runtime / "log")
+            os.close(fault_descriptor)
+            fault_log = Path(fault_name)
+            guest_fault_log = f"/tmp/log/{fault_log.name}"
+            ranges = ",".join(
+                f"0x{mapping['guest_vaddr']:x}.."
+                f"0x{mapping['guest_vaddr'] + mapping['filesz'] - 1:x}"
+                for mapping in self._mappings
+                if mapping["filesz"] and mapping["flags"] & 1)
+            prefix = list(self.prefix)
+            qemu_index = prefix.index("-q") + 1
+            prefix[qemu_index] += (
+                f" -d cpu -dfilter {ranges} -D {guest_fault_log}")
+            argv = prefix + [dispatch_target]
+            try:
+                process = subprocess.Popen(
+                    argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=log_handle, env=environment,
+                    start_new_session=True, cwd="/")
+            finally:
+                log_handle.close()
+            self.processes.append(process)
+            self.current_process = process
+            timed_out = False
+            try:
+                output, _ = process.communicate(
+                    input=body, timeout=CGI_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                process.kill()
+                output, _ = process.communicate()
+            finally:
+                self.current_process = None
+            exit_record = self._record_exit(
+                process, process.returncode,
+                soap_action_sha=action_digest,
+                stderr_path=stderr_path,
+                fault_log=fault_log)
+            if exit_record is None or exit_record.get("debug_context") is None:
+                fault_log.unlink(missing_ok=True)
+            if timed_out:
+                raise TimeoutError("Web CGI target timed out")
+            if process.returncode != 0 and not output:
+                raise RuntimeError(
+                    f"Web CGI target exited with {process.returncode}")
+            if len(output) > MAX_CGI_OUTPUT_BYTES:
+                raise RuntimeError("Web CGI output exceeded capability bound")
+            return response_from_cgi(output, method=request_method), process.returncode
+
     def replace(self, source: Path) -> None:
         """Replace the managed target from the supplied source file."""
         source = Path(source)
@@ -498,29 +670,75 @@ class GoRtAc750Supervisor:
         class HnapHandler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
-            def do_POST(self) -> None:  # noqa: N802 - stdlib API
+            def _handle_web_cgi(self, method: str, body: bytes) -> None:
+                output, _ = supervisor.run_web_cgi(
+                    method, self.path, body=body,
+                    content_type=self.headers.get("Content-Type", ""),
+                    http_host=self.headers.get("Host", "192.168.0.1"),
+                    http_cookie=self.headers.get("Cookie", ""),
+                    http_referer=self.headers.get("Referer", ""))
+                self.wfile.write(output)
+                self.close_connection = True
+
+            def do_GET(self) -> None:  # noqa: N802 - stdlib API
                 try:
-                    if self.path != HNAP_PATH:
+                    if supervisor.resolve_web_cgi_script(self.path) is None:
                         self.send_error(404)
                         return
-                    action = self.headers.get("SOAPAction", "")
-                    content_length = self.headers.get("Content-Length")
-                    if (self.headers.get("Content-Type", "").split(";", 1)[0]
-                            != "text/xml" or content_length is None
-                            or not content_length.isdigit()
+                    self._handle_web_cgi("GET", b"")
+                except (ValueError, RuntimeError, TimeoutError, OSError) as exc:
+                    supervisor.event(
+                        "http_request_failed",
+                        error_type=type(exc).__name__)
+                    self.close_connection = True
+
+            def do_HEAD(self) -> None:  # noqa: N802 - stdlib API
+                try:
+                    if supervisor.resolve_web_cgi_script(self.path) is None:
+                        self.send_error(404)
+                        return
+                    self._handle_web_cgi("HEAD", b"")
+                except (ValueError, RuntimeError, TimeoutError, OSError) as exc:
+                    supervisor.event(
+                        "http_request_failed",
+                        error_type=type(exc).__name__)
+                    self.close_connection = True
+
+            def do_POST(self) -> None:  # noqa: N802 - stdlib API
+                try:
+                    if self.path == HNAP_PATH:
+                        action = self.headers.get("SOAPAction", "")
+                        content_length = self.headers.get("Content-Length")
+                        if (self.headers.get("Content-Type", "").split(";", 1)[0]
+                                != "text/xml" or content_length is None
+                                or not content_length.isdigit()
+                                or int(content_length) > MAX_XML_BODY_BYTES):
+                            self.send_error(400)
+                            return
+                        body = self.rfile.read(int(content_length))
+                        if len(body) != int(content_length):
+                            self.send_error(400)
+                            return
+                        output, _ = supervisor.run_cgi(
+                            "POST", action, body=body,
+                            http_host=self.headers.get("Host", "192.168.0.1"))
+                        self.wfile.write(output)
+                        self.close_connection = True
+                        return
+                    if supervisor.resolve_web_cgi_script(self.path) is None:
+                        self.send_error(404)
+                        return
+                    content_length = self.headers.get("Content-Length", "0")
+                    if (not content_length.isdigit()
                             or int(content_length) > MAX_XML_BODY_BYTES):
                         self.send_error(400)
                         return
-                    body = self.rfile.read(int(content_length))
-                    if len(body) != int(content_length):
+                    length = int(content_length)
+                    body = self.rfile.read(length) if length else b""
+                    if len(body) != length:
                         self.send_error(400)
                         return
-                    output, _ = supervisor.run_cgi(
-                        "POST", action, body=body,
-                        http_host=self.headers.get("Host", "192.168.0.1"))
-                    response = output
-                    self.wfile.write(response)
-                    self.close_connection = True
+                    self._handle_web_cgi("POST", body)
                 except (ValueError, RuntimeError, TimeoutError, OSError) as exc:
                     supervisor.event(
                         "http_request_failed",

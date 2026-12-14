@@ -22,19 +22,52 @@ CHECK_LIMIT = 100
 CURRENT_PROTOCOL = HTTP_ASCII_GET_HEAD_PORT80
 
 
+def _validate_text_policy(policy: object) -> None:
+    import re
+    if not isinstance(policy, dict) or set(policy) - {"must_not_match", "must_match"}:
+        raise RepairError(
+            "preparation_failed",
+            "firmware.text_policy must be a mapping with must_not_match and optional must_match")
+    forbidden = policy.get("must_not_match")
+    required = policy.get("must_match", [])
+    if (not isinstance(forbidden, list) or not forbidden
+            or not all(isinstance(p, str) and p for p in forbidden)):
+        raise RepairError(
+            "preparation_failed",
+            "firmware.text_policy.must_not_match must be a nonempty list of regex strings")
+    if (not isinstance(required, list)
+            or not all(isinstance(p, str) and p for p in required)):
+        raise RepairError(
+            "preparation_failed",
+            "firmware.text_policy.must_match must be a list of regex strings")
+    for pat in [*forbidden, *required]:
+        try:
+            re.compile(pat)
+        except re.error as exc:
+            raise RepairError(
+                "preparation_failed",
+                f"Invalid regex in firmware.text_policy ({pat!r}): {exc}") from exc
+
+
 def validate_firmware_config(cfg: dict, config_path: Path) -> None:
     """Validate the firmware section after generic defaults are merged."""
     fw = cfg["firmware"]
     if not fw["mode"]:
         return
+    target_kind = fw.get("target_kind", "elf")
+    if target_kind not in {"elf", "text_file"}:
+        raise RepairError("preparation_failed", "firmware.target_kind must be 'elf' or 'text_file'")
     for key in ("rootfs", "adapter", "target"):
         value = fw[key]
         if not isinstance(value, str) or not value.strip():
             raise RepairError("preparation_failed", f"firmware.{key} is required in firmware mode")
-    try:
-        profile = resolve_profile(fw["adapter"])
-    except (ValueError, RepairError) as exc:
-        raise RepairError("preparation_failed", str(exc)) from exc
+    text_policy_mode = target_kind == "text_file" and fw["adapter"] == "text-policy"
+    profile = None
+    if not text_policy_mode:
+        try:
+            profile = resolve_profile(fw["adapter"])
+        except (ValueError, RepairError) as exc:
+            raise RepairError("preparation_failed", str(exc)) from exc
     rootfs = Path(fw["rootfs"])
     if not rootfs.is_dir():
         raise RepairError("preparation_failed", f"firmware.rootfs is not a directory: {rootfs}")
@@ -46,8 +79,8 @@ def validate_firmware_config(cfg: dict, config_path: Path) -> None:
     target = fw["target"]
     if target.startswith("/") or ".." in Path(target).parts or not (rootfs / target).is_file():
         raise RepairError("preparation_failed",
-                          f"firmware.target must be a rootfs-relative path to an existing file")
-    if target != profile.target:
+                          "firmware.target must be a rootfs-relative path to an existing file")
+    if target_kind == "elf" and profile is not None and target != profile.target:
         raise RepairError("preparation_failed",
                           f"The {profile.name} profile requires "
                           f"firmware.target={profile.target}")
@@ -58,6 +91,23 @@ def validate_firmware_config(cfg: dict, config_path: Path) -> None:
         raise RepairError("preparation_failed",
                           "firmware.target must be a regular file inside the rootfs, "
                           "not a symbolic link")
+    if target_kind == "text_file":
+        if target_path.stat().st_size > 512 * 1024:
+            raise RepairError("preparation_failed",
+                              "firmware.target text file exceeds 512 KiB limit")
+    if text_policy_mode:
+        _validate_text_policy(fw.get("text_policy"))
+        if cfg["project"]["path"] is not None:
+            raise RepairError("preparation_failed",
+                              "firmware.mode excludes project.path; the rehosted firmware is the target")
+        poc_raw = cfg["poc"]["path"]
+        if poc_raw is not None and not Path(poc_raw).is_file():
+            raise RepairError("preparation_failed",
+                              f"firmware.mode poc.path must be an existing file: {poc_raw}")
+        return
+    if fw.get("text_policy") is not None:
+        raise RepairError("preparation_failed",
+                          "firmware.text_policy requires target_kind=text_file and adapter=text-policy")
     process_target = fw.get("process_target")
     if process_target is not None:
         if (not isinstance(process_target, str) or process_target.startswith("/")
@@ -378,13 +428,44 @@ def firmware_doctor(cfg: dict) -> dict:
         checks["firmware"]["linux"] = False
         status = "not_ready"
     fw = cfg["firmware"]
+    target_kind = fw.get("target_kind", "elf")
     rootfs = Path(fw["rootfs"])
+    if target_kind == "text_file" and fw["adapter"] == "text-policy":
+        target_path = rootfs / fw["target"]
+        checks["firmware"].update({
+            "adapter": "text-policy",
+            "target_kind": "text_file",
+            "rootfs": str(rootfs),
+            "rootfs_present": rootfs.is_dir(),
+            "target": fw["target"],
+            "target_present": target_path.is_file(),
+            "target_text_valid": False,
+        })
+        if target_path.is_file():
+            try:
+                _validate_text_policy(fw.get("text_policy"))
+                target_path.read_text(encoding="utf-8", errors="strict")
+                checks["firmware"]["target_text_valid"] = True
+            except (OSError, UnicodeDecodeError, RepairError) as exc:
+                checks["firmware"]["target_text_error"] = str(exc)[:500]
+                status = "not_ready"
+        else:
+            status = "not_ready"
+        key_present = bool(model_secret(cfg))
+        checks["api_key_present"] = key_present
+        if not key_present:
+            checks["missing"] = checks.get("missing", []) + ["model credential (api_key or api_key_env)"]
+            status = "not_ready"
+        checks["status"] = status
+        return checks
     try:
         profile = resolve_profile(fw["adapter"])
     except (ValueError, RepairError) as exc:
         raise RepairError("preparation_failed", str(exc)) from exc
+    exec_rel = profile.target if target_kind == "text_file" else fw["target"]
     checks["firmware"].update({
         "adapter": fw["adapter"],
+        "target_kind": target_kind,
         "profile": profile.name,
         "profile_source": profile.source,
         "supervisor_module": profile.supervisor_module,
@@ -401,15 +482,15 @@ def firmware_doctor(cfg: dict) -> dict:
         if profile.source == "auto":
             from .profiles.auto_profile import load_auto_profile
             artifact = load_auto_profile(profile.profile_artifact)
-            if artifact["target"] != fw["target"] or \
-                    artifact["target_sha256"] != _file_sha256(rootfs / fw["target"]):
+            if artifact["target"] != exec_rel or \
+                    artifact["target_sha256"] != _file_sha256(rootfs / exec_rel):
                 raise ValueError("automatic profile target mismatch")
             if (artifact.get("process_target") or artifact["target"]) != (
-                    fw.get("process_target") or fw["target"]):
+                    fw.get("process_target") or exec_rel):
                 raise ValueError("automatic profile process-target mismatch")
             if "process_target_sha256" in artifact and artifact[
                     "process_target_sha256"] != _file_sha256(
-                        rootfs / (fw.get("process_target") or fw["target"])):
+                        rootfs / (fw.get("process_target") or exec_rel)):
                 raise ValueError("automatic profile process-target identity mismatch")
         importlib.import_module(profile.supervisor_module)
         checks["firmware"]["supervisor_import"] = True
@@ -421,7 +502,7 @@ def firmware_doctor(cfg: dict) -> dict:
     else:
         try:
             from .runtimes.native_proot_mips32be.loader import executable_mappings
-            executable_mappings(rootfs / fw["target"])
+            executable_mappings(rootfs / exec_rel)
             if fw.get("process_target"):
                 executable_mappings(rootfs / fw["process_target"])
             checks["firmware"]["target_elf_valid"] = True
@@ -430,20 +511,24 @@ def firmware_doctor(cfg: dict) -> dict:
             checks["firmware"]["target_elf_error"] = str(exc)[:500]
             status = "not_ready"
     checks["capabilities"] = _capability_diagnosis(
-        fw, rootfs / fw["target"],
+        fw, rootfs / exec_rel,
         target_elf_valid=checks["firmware"]["target_elf_valid"])
     if checks["capabilities"]["case"]["status"] != "supported":
         status = "not_ready"
     required_qemu = ("qemu-mipsel" if profile.architecture == MIPS32LE
                      else "qemu-mips")
-    tools = {name: shutil.which(name) for name in (
-        required_qemu, "proot", "unshare", "ip", "clang", "llvm-objdump")}
+    required_tools = (
+        (required_qemu, "proot", "unshare", "ip")
+        if target_kind == "text_file"
+        else (required_qemu, "proot", "unshare", "ip", "clang", "llvm-objdump")
+    )
+    tools = {name: shutil.which(name) for name in required_tools}
     checks["tools"] = tools
     if not all(tools.values()):
         checks["missing_tools"] = [name for name, path in tools.items() if not path]
         status = "not_ready"
-    # The MIPS cross target is required for candidate generation.
-    if tools["clang"]:
+    # The MIPS cross target is required for ELF binary candidate generation.
+    if target_kind == "elf" and tools.get("clang"):
         try:
             probe = subprocess.run([tools["clang"], "--print-targets"], capture_output=True,
                                    text=True, timeout=10, env=child_env(cfg["model"]["api_key_env"], sanitizer=False))

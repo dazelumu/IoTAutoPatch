@@ -136,7 +136,8 @@ def test_rehost_cascade_uses_fixed_order_and_stops_on_success(tmp_path, monkeypa
     cfg = {"config_path": str(tmp_path / "case.yaml"),
            "triage": {"output_root": str(tmp_path / "results"),
                       # these cases exercise the external-backend cascade
-                      "shrs": {"enabled": False}}}
+                      "shrs": {"enabled": False},
+                      "squashfs": {"enabled": False}}}
 
     def result(backend, status):
         calls.append(backend)
@@ -162,7 +163,8 @@ def test_rehost_cascade_requires_adaptation_only_after_all_fail(tmp_path, monkey
     cfg = {"config_path": str(tmp_path / "case.yaml"),
            "triage": {"output_root": str(tmp_path / "results"),
                       # these cases exercise the external-backend cascade
-                      "shrs": {"enabled": False}}}
+                      "shrs": {"enabled": False},
+                      "squashfs": {"enabled": False}}}
     for backend, name in (("firmae", "run_firmae_triage"),
                           ("greenhouse", "run_greenhouse_triage"),
                           ("firmwell", "run_firmwell_triage")):
@@ -192,7 +194,8 @@ def test_auto_rehost_workflow_continues_when_firmae_intake_boot_trial_fails(
     cfg = {"config_path": str(tmp_path / "case.yaml"),
            "triage": {"output_root": str(tmp_path / "results"),
                       # these cases exercise the external-backend cascade
-                      "shrs": {"enabled": False}}}
+                      "shrs": {"enabled": False},
+                      "squashfs": {"enabled": False}}}
 
     def firmae(*args, **kwargs):
         calls.append("firmae-triage")
@@ -243,7 +246,8 @@ def test_auto_rehost_workflow_writes_report_when_backend_raises(
     cfg = {"config_path": str(tmp_path / "case.yaml"),
            "triage": {"output_root": str(tmp_path / "results"),
                       # these cases exercise the external-backend cascade
-                      "shrs": {"enabled": False}}}
+                      "shrs": {"enabled": False},
+                      "squashfs": {"enabled": False}}}
     monkeypatch.setattr(
         triage, "run_firmae_triage",
         lambda *args, **kwargs: (_ for _ in ()).throw(
@@ -267,7 +271,8 @@ def test_auto_rehost_workflow_records_backend_exception_and_continues(
     cfg = {"config_path": str(tmp_path / "case.yaml"),
            "triage": {"output_root": str(tmp_path / "results"),
                       # these cases exercise the external-backend cascade
-                      "shrs": {"enabled": False}}}
+                      "shrs": {"enabled": False},
+                      "squashfs": {"enabled": False}}}
 
     monkeypatch.setattr(
         triage, "run_firmae_triage",
@@ -333,7 +338,7 @@ def test_rehost_cascade_runs_local_shrs_first_and_stops_on_success(
     assert calls == ["shrs-triage"]
     assert report["status"] == "intake_ready"
     assert report["selected_backend"] == "shrs"
-    assert report["order"] == ["shrs", "firmae", "greenhouse", "firmwell"]
+    assert report["order"] == ["shrs", "squashfs", "firmae", "greenhouse", "firmwell"]
     assert report["attempts"][0]["backend"] == "shrs"
     assert report["attempts"][0]["intake_output"].endswith("intake-shrs")
 

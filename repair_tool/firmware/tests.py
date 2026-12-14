@@ -26,8 +26,13 @@ from ..storage import save_json
 from .http import http_status, parse_response
 from .protocol import (HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
                        HTTP_ASCII_GET_HEAD_PORT80,
+                       HTTP_ASCII_HNAP_SESSION_PORT80,
                        HTTP_ASCII_HNAP_SOAPACTION_PORT80,
-                       HTTP_ASCII_SOAP_MULTI_PORT, HNAP_PATH, protocol_driver)
+                       HTTP_ASCII_SOAP_MULTI_PORT, HNAP_PATH,
+                       UDP_ASCII_SSDP_MSEARCH_PORT1900, protocol_driver)
+from .semantic_oracle import (SEMANTIC_RESPONSE_VIOLATION,
+                              SEMANTIC_STEP_EXPECTATION,
+                              semantic_scenario_passed)
 from .rehost import (FATAL_SIGNALS, SessionControl, deliver_request,
                      observe_exits, timeout_within_deadline)
 
@@ -75,7 +80,7 @@ def _step_identity(step: dict) -> dict:
     item = {key: step.get(key) for key in (
         "id", "method", "path", "host", "port", "referer", "form",
         "content_type", "capture_cookies", "capture_fields", "expect",
-        "accept_timeout")}
+        "accept_timeout", "st", "man", "mx")}
     # validate_steps supplies this default whenever a form is present.  A
     # model may either omit it or spell the exact default explicitly; both
     # produce identical wire bytes and must not fail verbatim matching.
@@ -95,11 +100,14 @@ def required_trigger_scenarios(reproduction: dict, plan: dict | None) -> list[di
     if not isinstance(plan, dict):
         return []
     marker_mode = reproduction.get("outcome") == "command_injection_marker"
+    semantic_mode = reproduction.get("outcome") == SEMANTIC_RESPONSE_VIOLATION
     plan_protocol = plan.get("protocol", HTTP_ASCII_GET_HEAD_PORT80)
     stateful_crash_mode = (
         reproduction.get("outcome") == "fatal_exit"
         and plan_protocol in {HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
-                                HTTP_ASCII_SOAP_MULTI_PORT})
+                                HTTP_ASCII_HNAP_SESSION_PORT80,
+                                HTTP_ASCII_SOAP_MULTI_PORT,
+                                UDP_ASCII_SSDP_MSEARCH_PORT1900})
     confirmed_ids = list(reproduction.get("confirmed_ids") or [])
     if not confirmed_ids:
         confirmed_ids = list(plan.get("confirmations") or [])
@@ -119,7 +127,7 @@ def required_trigger_scenarios(reproduction: dict, plan: dict | None) -> list[di
                 break
         if not found:
             continue
-        if marker_mode or stateful_crash_mode:
+        if marker_mode or stateful_crash_mode or semantic_mode:
             from .http_multi_step import validate_steps
             scenario = {
                 "protocol": plan_protocol,
@@ -294,11 +302,12 @@ def _canonical_confirmed_trigger(steps: list[dict] | None, entry: dict,
         actual_final = steps[-1] if steps else {}
         if not isinstance(final, dict) or not isinstance(actual_final, dict):
             continue
-        if (entry.get("expect") in {"marker", "fatal_exit"}
+        if (entry.get("expect") in {"marker", "fatal_exit", "violation_eliminated"}
                 and entry.get("marker") == required.get("marker")
                 and actual_final.get("method", "GET") == final.get("method", "GET")
                 and actual_final.get("path") == final.get("path")
-                and actual_final.get("form") == final.get("form")):
+                and actual_final.get("form") == final.get("form")
+                and actual_final.get("st") == final.get("st")):
             return list(expected_steps)
     return steps
 
@@ -370,15 +379,15 @@ def validate_tests(data, *, stage: str = "generate-tests",
             raise RepairError("model_output_invalid",
                               f"Test kind must be one of {list(TEST_KINDS)}")
         expect = entry.get("expect")
-        if expect not in ("pass", "fatal_exit", "marker"):
+        if expect not in ("pass", "fatal_exit", "marker", "violation_eliminated"):
             raise RepairError("model_output_invalid",
-                              "expect must be pass, fatal_exit or marker")
+                              "expect must be pass, fatal_exit, marker or violation_eliminated")
         if kind == "regression" and expect != "pass":
             raise RepairError("model_output_invalid",
                               "regression tests must expect pass")
-        if kind == "vulnerability" and expect not in ("fatal_exit", "marker"):
+        if kind == "vulnerability" and expect not in ("fatal_exit", "marker", "violation_eliminated"):
             raise RepairError("model_output_invalid",
-                              "vulnerability tests must expect fatal_exit or marker")
+                              "vulnerability tests must expect fatal_exit, marker or violation_eliminated")
         basis = entry.get("basis")
         if not isinstance(basis, str) or not 1 <= len(basis) <= 1000:
             raise RepairError("model_output_invalid",
@@ -428,9 +437,11 @@ def validate_tests(data, *, stage: str = "generate-tests",
         else:
             from .http_multi_step import validate_marker, validate_steps
             if protocol not in {HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
-                                HTTP_ASCII_SOAP_MULTI_PORT}:
+                                HTTP_ASCII_HNAP_SESSION_PORT80,
+                                HTTP_ASCII_SOAP_MULTI_PORT,
+                                UDP_ASCII_SSDP_MSEARCH_PORT1900}:
                 raise RepairError("model_output_invalid",
-                                  "Step tests require the form/auth or SOAP protocol")
+                                  "Step tests require the form/auth, SOAP, or SSDP protocol")
             steps = _normalize_step_aliases(steps)
             steps = _canonical_confirmed_trigger(
                 steps, entry, required_trigger_scenarios or [])
@@ -587,10 +598,14 @@ def tests_prompt(reproduction: dict, checks_note: str,
                       else reproduction.get("requests", []))
     hnap_mode = isinstance(plan, dict) and plan.get(
         "protocol") == HTTP_ASCII_HNAP_SOAPACTION_PORT80
+    hnap_session_mode = isinstance(plan, dict) and plan.get(
+        "protocol") == HTTP_ASCII_HNAP_SESSION_PORT80
     soap_mode = isinstance(plan, dict) and plan.get(
         "protocol") == HTTP_ASCII_SOAP_MULTI_PORT
+    ssdp_mode = isinstance(plan, dict) and plan.get(
+        "protocol") == UDP_ASCII_SSDP_MSEARCH_PORT1900
     simple_http_mode = (
-        not hnap_mode and not soap_mode
+        not hnap_mode and not hnap_session_mode and not soap_mode and not ssdp_mode
         and isinstance(plan, dict)
         and plan.get("protocol") in (None, HTTP_ASCII_GET_HEAD_PORT80)
     )
@@ -630,10 +645,17 @@ def tests_prompt(reproduction: dict, checks_note: str,
         if isinstance(r, dict) and r.get("status") == "fault_confirmed"
     ]
     marker_mode = reproduction.get("outcome") == "command_injection_marker"
+    semantic_mode = reproduction.get("outcome") == SEMANTIC_RESPONSE_VIOLATION
     if marker_mode:
         confirmed = [
             copy.deepcopy(r["request"]) for r in request_source
             if isinstance(r, dict) and r.get("expect") == "marker_created"
+            and r.get("status") == "ok"
+        ]
+    elif semantic_mode:
+        confirmed = [
+            copy.deepcopy(r["request"]) for r in request_source
+            if isinstance(r, dict) and r.get("expect") == SEMANTIC_STEP_EXPECTATION
             and r.get("status") == "ok"
         ]
     confirmed_scenarios = required_trigger_scenarios(reproduction, plan)
@@ -643,11 +665,20 @@ def tests_prompt(reproduction: dict, checks_note: str,
                 scenario["request"] = _compact_long_prompt_request(
                     scenario["request"])
     transport_example = (
+        '"steps": [{"id": "trigger", "method": "M-SEARCH", '
+        '"path": "*", "port": 1900, "st": "urn:schemas-upnp-org:device:InternetGatewayDevice:1", '
+        '"expect": "response"}]'
+        if ssdp_mode else
         '"steps": [{"id": "trigger", "method": "POST", '
         '"path": "/soap.cgi?service=...;", "port": 49152, '
         '"soap_action": "\\"urn:x#y\\"", "xml_body": "<a/>", '
         '"expect": "marker"}]'
         if soap_mode else
+        '"steps": [{"id": "trigger", "method": "POST", '
+        '"path": "/HNAP1/", '
+        '"soap_action": "http://purenetworks.com/HNAP1/GetDeviceSettings", '
+        '"xml_body": "<GetDeviceSettings/>", "expect": "response"}]'
+        if hnap_session_mode else
         '"request": {"method": "POST", "path": "/HNAP1", '
         '"soap_action": "http://purenetworks.com/HNAP1/GetDeviceSettings", '
         '"xml_body": "<GetDeviceSettings/>"}'
@@ -657,8 +688,12 @@ def tests_prompt(reproduction: dict, checks_note: str,
         '"steps": [{"id": "control", "method": "GET", "path": "/...", '
         '"expect": "response", "statuses": [200]}]'
     )
-    if soap_mode:
+    if ssdp_mode:
+        protocol_example = UDP_ASCII_SSDP_MSEARCH_PORT1900
+    elif soap_mode:
         protocol_example = HTTP_ASCII_SOAP_MULTI_PORT
+    elif hnap_session_mode:
+        protocol_example = HTTP_ASCII_HNAP_SESSION_PORT80
     elif simple_http_mode:
         protocol_example = HTTP_ASCII_GET_HEAD_PORT80
     else:
@@ -674,7 +709,9 @@ def tests_prompt(reproduction: dict, checks_note: str,
             "confirmed fault on the original), independent (holdout, judged "
             "only in final verification). Return one JSON object: "
             '{"tests": [{"id": "unique-id", "kind": "regression|'
-            'vulnerability|independent", "expect": "pass|fatal_exit|marker", '
+            'vulnerability|independent", "expect": "'
+            + ("violation_eliminated" if semantic_mode else "pass|fatal_exit|marker")
+            + ' (or pass for regression/independent)", '
             f'"basis": "why this expectation holds", {transport_example}, '
             f'"protocol": "{protocol_example}", "marker": "/Q", '
             '"response": {"statuses": [200], "contains": "expected content"}}], '
@@ -740,6 +777,10 @@ def tests_prompt(reproduction: dict, checks_note: str,
                 'path. Keep regression and independent test paths short '
                 '(under 128 characters). '
                 if simple_http_mode else
+                "For http-ascii-hnap-session-port80, every test MUST use "
+                '"steps" (POST /HNAP1/ or /HNAP1/Login with soap_action, '
+                "xml_body, and optional capture_xml/hmac_md5). "
+                if hnap_session_mode else
                 "For the form/auth multi-step protocol, every test MUST use "
                 '"steps"; the standalone "request" field is forbidden. Copy '
                 "authentication, referer, host and ordered prerequisites into "
@@ -790,7 +831,8 @@ def run_one_test(control: SessionControl, test: dict, *,
             request_timeout, (int, float)) or request_timeout <= 0:
         request_timeout = None
     if test.get("steps") is not None:
-        from .http_multi_step import execute_steps, marker_scenario_passed
+        from .http_multi_step import (execute_steps, marker_scenario_passed,
+                                      retryable_transport_failure)
         runner_phase = "baseline" if phase == "baseline" else "candidate"
         execution = execute_steps(
             control, test["steps"], protocol=test["protocol"],
@@ -813,11 +855,17 @@ def run_one_test(control: SessionControl, test: dict, *,
                 reason = ("marker was not created on baseline"
                           if phase == "baseline"
                           else "marker was still created on candidate")
+        elif passed and test["expect"] == "violation_eliminated":
+            passed = semantic_scenario_passed(execution, phase=runner_phase)
+            if not passed:
+                reason = ("semantic violation was not observed on baseline"
+                          if phase == "baseline"
+                          else "semantic violation persisted on candidate")
         elif not passed:
             failed_step = next((item for item in execution["results"]
                                 if item.get("status") != "ok"), None)
             reason = (failed_step or {}).get("reason") or "HTTP scenario failed"
-        return {
+        record = {
             "id": test["id"], "kind": test["kind"],
             "expect": test["expect"], "phase": phase,
             "protocol": test["protocol"],
@@ -831,6 +879,9 @@ def run_one_test(control: SessionControl, test: dict, *,
             "passed": passed, "reason": reason,
             "stable_identity": execution["stable_identity"],
         }
+        if not passed and retryable_transport_failure(execution):
+            record["retryable_transport_failure"] = True
+        return record
     target = control.current_target()
     before = len(control.target_exits())
     delivery_kwargs = ({} if request_timeout is None
@@ -1035,9 +1086,22 @@ def run_tests(control: SessionControl, tests: list[dict], logs: Path, *,
                                       "Service restarted with different bytes; "
                                       "candidate identity changed")
             exits_after_restart = len(control.target_exits())
-        results.append(run_one_test(control, test, phase=phase,
-                                    exit_timeout=exit_timeout,
-                                    deadline=deadline))
+        result = run_one_test(control, test, phase=phase,
+                              exit_timeout=exit_timeout,
+                              deadline=deadline)
+        if (not result["passed"]
+                and result.get("retryable_transport_failure") is True):
+            control.restart(transaction=transaction)
+            if baseline_sha is not None and control.target_sha() != baseline_sha:
+                raise RepairError("integrity_failed",
+                                  "Service restarted with different bytes; "
+                                  "candidate identity changed")
+            exits_after_restart = len(control.target_exits())
+            result = run_one_test(control, test, phase=phase,
+                                  exit_timeout=exit_timeout,
+                                  deadline=deadline)
+            result["transport_retry_attempted"] = True
+        results.append(result)
         save_json(logs / "test-progress.json", results)
         if not results[-1]["passed"]:
             # One failed test is already decisive in either phase.  In

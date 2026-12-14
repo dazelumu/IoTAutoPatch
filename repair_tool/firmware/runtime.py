@@ -21,7 +21,9 @@ from .protocol import (PROTOCOL_CAPABILITY_SCHEMA, PROTOCOL_DRIVERS, HTTP_ASCII_
                        HTTP_ASCII_GET_HEAD_PORT80,
                        HTTP_ASCII_HNAP_SESSION_PORT80,
                        HTTP_ASCII_HNAP_SOAPACTION_PORT80,
-                       HTTP_ASCII_SOAP_MULTI_PORT, protocol_names)
+                       HTTP_ASCII_SOAP_MULTI_PORT,
+                       UDP_ASCII_SSDP_MSEARCH_PORT1900,
+                       protocol_names)
 
 
 RUNTIME_CAPABILITY_SCHEMA = "runtime-capability-v1"
@@ -55,7 +57,8 @@ NATIVE_PROOT_MIPS32BE = {
                             HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
                             HTTP_ASCII_HNAP_SOAPACTION_PORT80,
                             HTTP_ASCII_HNAP_SESSION_PORT80,
-                            HTTP_ASCII_SOAP_MULTI_PORT],
+                            HTTP_ASCII_SOAP_MULTI_PORT,
+                            UDP_ASCII_SSDP_MSEARCH_PORT1900],
     "limits": {
         "http_port": 80,
         "http_ports_vendor_declared": True,

@@ -27,7 +27,11 @@ from .protocol import (FORM_CONTENT_TYPE,
                        HTTP_ASCII_HNAP_SESSION_PORT80,
                        HTTP_ASCII_SOAP_MULTI_PORT, HNAP_CONTENT_TYPE,
                        MAX_FORM_FIELDS, MAX_FORM_VALUE_BYTES,
+                       UDP_ASCII_SSDP_MSEARCH_PORT1900,
                        protocol_driver)
+from .semantic_oracle import (SEMANTIC_STEP_EXPECTATION, SEMANTIC_STEP_KEYS,
+                              evaluate_semantic_violation,
+                              validate_violation_step_fields)
 
 MAX_STEPS = 30
 MAX_CAPTURE_FIELDS = 16
@@ -238,10 +242,11 @@ def validate_steps(steps: object, *, protocol: str) -> list[dict]:
     """Normalize scenario steps for the declared protocol. Invalid input raises RepairError."""
     if protocol not in {HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
                         HTTP_ASCII_SOAP_MULTI_PORT,
-                        HTTP_ASCII_HNAP_SESSION_PORT80}:
+                        HTTP_ASCII_HNAP_SESSION_PORT80,
+                        UDP_ASCII_SSDP_MSEARCH_PORT1900}:
         raise RepairError(
             "protocol_unsupported",
-            "Multi-step scenarios require the registered form/auth or SOAP protocol")
+            "Multi-step scenarios require the registered form/auth, SOAP, or SSDP protocol")
     if not isinstance(steps, list) or not 1 <= len(steps) <= MAX_STEPS:
         raise RepairError("preparation_failed",
                           f"A scenario requires 1..{MAX_STEPS} steps")
@@ -254,12 +259,19 @@ def validate_steps(steps: object, *, protocol: str) -> list[dict]:
         "content_type", "capture_cookies", "capture_fields", "expect",
         "statuses", "contains", "accept_timeout", "basic_auth",
         "user_agent", "soap_action", "soap_action_quoted", "xml_body",
-        "capture_xml", "hmac_md5",
+        "st", "man", "mx",
+        "capture_xml", "hmac_md5", *SEMANTIC_STEP_KEYS,
     }
+    ssdp = protocol == UDP_ASCII_SSDP_MSEARCH_PORT1900
     for step in steps:
         if not isinstance(step, dict) or set(step) - allowed:
             raise RepairError("preparation_failed", "Invalid multi-step fields")
-        if not isinstance(step.get("path"), str) or not step["path"].startswith("/"):
+        if ssdp:
+            if step.get("path", "*") not in ("*", "/"):
+                raise RepairError(
+                    "preparation_failed",
+                    "SSDP M-SEARCH requests require path '*' or '/'")
+        elif not isinstance(step.get("path"), str) or not step["path"].startswith("/"):
             raise RepairError(
                 "preparation_failed",
                 "Each multi-step request requires an explicit absolute path")
@@ -284,7 +296,7 @@ def validate_steps(steps: object, *, protocol: str) -> list[dict]:
         request = {
             key: step[key] for key in
             ("method", "path", "host", "port", "referer", "cookies",
-             "basic_auth", "user_agent")
+             "basic_auth", "user_agent", "st", "man", "mx")
             if key in step
         }
         if form:
@@ -312,7 +324,8 @@ def validate_steps(steps: object, *, protocol: str) -> list[dict]:
                     "preparation_failed", "SOAP steps cannot carry a form body")
         driver.validate_request(request)
         if protocol not in {HTTP_ASCII_SOAP_MULTI_PORT,
-                            HTTP_ASCII_HNAP_SESSION_PORT80} and \
+                            HTTP_ASCII_HNAP_SESSION_PORT80,
+                            UDP_ASCII_SSDP_MSEARCH_PORT1900} and \
                 step.get("content_type", FORM_CONTENT_TYPE) != FORM_CONTENT_TYPE:
             raise RepairError("preparation_failed", "Unsupported form content type")
         if step.get("capture_cookies", False) not in (True, False):
@@ -326,12 +339,15 @@ def validate_steps(steps: object, *, protocol: str) -> list[dict]:
                 "preparation_failed",
                 "accept_timeout requires explicit statuses and contains")
         if step.get("expect", "response") not in {
-                "response", "fatal_exit", "marker_created", "marker_absent"}:
+                "response", "fatal_exit", "marker_created", "marker_absent",
+                SEMANTIC_STEP_EXPECTATION}:
             raise RepairError("preparation_failed", "Invalid step expectation")
+        violation_fields = validate_violation_step_fields(step)
         contains = step.get("contains", "")
         _contains(contains)
         clean.append({
             **step,
+            **violation_fields,
             "form": form,
             "capture_fields": sorted(captures),
             "statuses": _statuses(step.get("statuses")),
@@ -547,7 +563,7 @@ def execute_steps(control, steps: object, *, protocol: str,
             request = {key: item[key] for key in
                        ("method", "path", "host", "port", "referer",
                          "basic_auth", "user_agent", "soap_action",
-                         "soap_action_quoted", "xml_body")
+                         "soap_action_quoted", "xml_body", "st", "man", "mx")
                        if key in item}
             if hnap:
                 request.pop("referer", None)
@@ -691,7 +707,23 @@ def execute_steps(control, steps: object, *, protocol: str,
             if captured_xml:
                 record["captured_xml"] = sorted(captured_xml)
             expect = item.get("expect", "response")
-            if phase == "baseline" and expect == "marker_created":
+            if expect == SEMANTIC_STEP_EXPECTATION:
+                violation = evaluate_semantic_violation(response, parsed, item)
+                record["violation_observed"] = violation["observed"]
+                record["violation_detail"] = violation
+                if phase == "baseline":
+                    if not violation["observed"]:
+                        results.append(_step_failed(record, "violation_not_observed"))
+                        break
+                else:
+                    if violation["observed"]:
+                        results.append(_step_failed(record, "violation_persisted"))
+                        break
+                    safe_statuses = item.get("safe_statuses")
+                    if safe_statuses is not None and parsed.status not in safe_statuses:
+                        results.append(_step_failed(record, "candidate_status_mismatch"))
+                        break
+            elif phase == "baseline" and expect == "marker_created":
                 after = record.get("marker_after", {})
                 if not after.get("exists") or not after.get("empty"):
                     results.append(_step_failed(record, "marker_not_created"))
@@ -750,6 +782,25 @@ def marker_scenario_passed(report: dict, *, phase: str) -> bool:
         and step.get("marker_after", {}).get("empty")
     ]
     return bool(confirmed)
+
+
+def retryable_transport_failure(execution: dict) -> bool:
+    """Return True when an incomplete HTTP response reflects a transient transport hiccup.
+
+    A candidate or baseline step that returned an unexpected HTTP status,
+    matched a violation, created a marker, or produced a target exit has a
+    decisive behavioral verdict and must NOT be retried.
+    """
+    if execution.get("passed") or not execution.get("stable_identity"):
+        return False
+    failures = [item for item in execution.get("results", [])
+                if isinstance(item, dict) and item.get("status") != "ok"]
+    return bool(failures) and all(
+        item.get("reason") == "incomplete_response"
+        and (item.get("delivery") or {}).get("receive") != "timeout"
+        and not item.get("exits")
+        for item in failures
+    )
 
 
 def save_progress(path: Path, report: dict) -> None:
