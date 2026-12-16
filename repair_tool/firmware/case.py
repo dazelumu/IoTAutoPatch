@@ -7,9 +7,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..arch.names import (MIPS32BE, MIPS32LE, MIPS32BE_E_FLAGS_ABI_MASK,
-                          MIPS32BE_E_FLAGS_ABI_O32,
-                          MIPS32BE_E_FLAGS_MICROMIPS)
+from ..arch.platforms import (ARCHITECTURE_PLATFORMS, ELF_MACHINE_NAMES,
+                              classify_elf_identity,
+                              platform as architecture_platform)
 from ..credentials import model_secret
 from ..errors import RepairError
 from ..storage import sha as _file_sha256
@@ -223,8 +223,7 @@ def architecture_facts(target: Path) -> dict:
                 "reason": "target has an unsupported ELF identity encoding"}
     machine_code = int.from_bytes(data[18:20], "big" if endianness == "big"
                                   else "little")
-    machine = {8: "MIPS", 40: "ARM", 183: "AArch64"}.get(
-        machine_code, str(machine_code))
+    machine = ELF_MACHINE_NAMES.get(machine_code, str(machine_code))
     flags_offset = 36 if elf_class == "ELF32" else 48
     if len(data) < flags_offset + 4:
         return {"candidate": None,
@@ -233,17 +232,13 @@ def architecture_facts(target: Path) -> dict:
                 "reason": "target has a truncated ELF header"}
     e_flags = int.from_bytes(data[flags_offset:flags_offset + 4],
                              "big" if endianness == "big" else "little")
-    micromips = bool(e_flags & MIPS32BE_E_FLAGS_MICROMIPS)
-    o32 = e_flags & MIPS32BE_E_FLAGS_ABI_MASK == MIPS32BE_E_FLAGS_ABI_O32
-    candidate = None
-    if (elf_class == "ELF32" and machine_code == 8 and o32
-            and not micromips):
-        candidate = {"big": MIPS32BE, "little": MIPS32LE}.get(endianness)
-    abi = "o32" if machine_code == 8 and elf_class == "ELF32" and o32 else None
-    reason = None
-    if candidate is None and (elf_class, machine_code) == ("ELF32", 8):
-        reason = ("unsupported MIPS ABI or instruction encoding; "
-                  f"e_flags={e_flags:#x}; only MIPS32 o32 is registered")
+    classified = classify_elf_identity(
+        elf_class=elf_class, endianness=endianness,
+        machine_code=machine_code, e_flags=e_flags)
+    candidate = classified["candidate"]
+    abi = classified["abi"]
+    micromips = classified["micromips"]
+    reason = classified["family_reason"]
     return {"candidate": candidate,
             "elf": {"class": elf_class, "endianness": endianness,
                     "machine": machine, "machine_code": machine_code,
@@ -304,7 +299,7 @@ def _capability_diagnosis(fw: dict, target: Path, *,
     try:
         from ..arch.registry import architecture_names
     except (ImportError, OSError):
-        architecture_names = lambda: ("mips32be", "mips32le")
+        architecture_names = lambda: tuple(ARCHITECTURE_PLATFORMS)
     from .protocol import protocol_names
     from .runtime import (capability_report, is_authoritative,
                           runtime_names, supports_architecture,
@@ -515,8 +510,8 @@ def firmware_doctor(cfg: dict) -> dict:
         target_elf_valid=checks["firmware"]["target_elf_valid"])
     if checks["capabilities"]["case"]["status"] != "supported":
         status = "not_ready"
-    required_qemu = ("qemu-mipsel" if profile.architecture == MIPS32LE
-                     else "qemu-mips")
+    arch_platform = architecture_platform(profile.architecture)
+    required_qemu = arch_platform.qemu_user
     required_tools = (
         (required_qemu, "proot", "unshare", "ip")
         if target_kind == "text_file"
@@ -527,15 +522,20 @@ def firmware_doctor(cfg: dict) -> dict:
     if not all(tools.values()):
         checks["missing_tools"] = [name for name, path in tools.items() if not path]
         status = "not_ready"
-    # The MIPS cross target is required for ELF binary candidate generation.
+    # The architecture cross target is required for ELF binary candidate generation.
     if target_kind == "elf" and tools.get("clang"):
         try:
             probe = subprocess.run([tools["clang"], "--print-targets"], capture_output=True,
                                    text=True, timeout=10, env=child_env(cfg["model"]["api_key_env"], sanitizer=False))
-            checks["mips_backend"] = probe.returncode == 0 and "mips" in probe.stdout.lower()
+            checks["clang_backend"] = (
+                probe.returncode == 0
+                and arch_platform.clang_backend in probe.stdout.lower()
+            )
         except (OSError, subprocess.TimeoutExpired):
-            checks["mips_backend"] = False
-        if not checks.get("mips_backend"):
+            checks["clang_backend"] = False
+        if arch_platform.clang_backend == "mips":
+            checks["mips_backend"] = checks["clang_backend"]
+        if not checks.get("clang_backend"):
             status = "not_ready"
     if checks["linux"] and tools["unshare"]:
         try:

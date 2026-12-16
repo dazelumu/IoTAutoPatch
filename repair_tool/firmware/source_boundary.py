@@ -513,18 +513,28 @@ class SourceBoundaryMixin:
         for candidate in candidates:
             site = int(candidate["site"])
             probe = self._source_boundary_probe_state.get(f"0x{site:08x}", {})
+            rejected_lookup = (
+                site in getattr(self, "_semantically_rejected_sites", ())
+                or site in getattr(self, "_runtime_retired_sites", ())
+                or probe.get("outcome") in {"inconclusive", "not_observed", "failed"}
+                or (bool(probe) and probe.get("max_offset") is None)
+            )
             hypotheses.append({
                 "hypothesis": (
                     f"normalize {candidate.get('source_field')} at lookup "
                     f"return 0x{site:08x}"),
                 "status": (
-                    "controller_probed" if probe else "highest_priority_untested"),
+                    "rejected_or_inconclusive" if rejected_lookup
+                    else ("controller_probed" if probe else "highest_priority_untested")),
                 "runtime_state": probe.get("outcome", "not_probed"),
                 "probe_status": probe.get("status"),
                 "safe_max_offset": probe.get("max_offset"),
                 "evidence": probe.get("id") or candidate.get("source_evidence"),
-                "actionable": True,
+                "actionable": not rejected_lookup,
                 "meaning": (
+                    "the lookup probe or semantic check did not establish "
+                    "a safe actionable boundary at this site"
+                    if rejected_lookup else
                     "this is the earliest confirmed input lookup on the "
                     "recovered crash route; capacity and dominance still "
                     "require controller probes"),
@@ -544,6 +554,12 @@ class SourceBoundaryMixin:
                     "never been patched or probed, so the lookup boundary is "
                     "not the only remaining hypothesis"),
             })
+        has_actionable_lookup = any(
+            isinstance(item, dict)
+            and item.get("actionable") is True
+            and item.get("status") != "unprobed_crash_function_sink"
+            for item in hypotheses
+        )
         if unprobed_sinks:
             inference = (
                 "downstream copies that were runtime hit_but_unfixed are "
@@ -552,7 +568,7 @@ class SourceBoundaryMixin:
                 "that copy first with call_arguments; the lookup-return "
                 "boundary remains the fallback if the copy is not "
                 "request-owned or does not dominate the fault")
-        else:
+        elif has_actionable_lookup:
             inference = (
                 "downstream copies are non-dominating; the only actionable "
                 "hypotheses are the source lookup boundaries marked "
@@ -562,6 +578,11 @@ class SourceBoundaryMixin:
                 "call, keeps its return value, and bounds the returned "
                 "request-owned string in place at the controller-proven "
                 "capacity, so every later copy already sees a safe value")
+        else:
+            inference = (
+                "no source-lookup boundary hypothesis is established; "
+                "evaluate and guard the selected buffer-copy sink site(s) "
+                "directly with bounded length and NULL checks")
         return {
             "schema": "repair-shared-constraints-v1",
             "hypotheses": hypotheses,
@@ -723,9 +744,11 @@ class SourceBoundaryMixin:
                     "error": str(exc)[:500],
                 })
                 continue
-            if (span.get("position_independent")
+            if ((span.get("position_independent")
+                    and span.get("sequence") != "direct_bl")
                     or span.get("sequence") not in {
-                        "direct_jal", "split_t9_jalr", "canonical_16_byte"}):
+                        "direct_jal", "direct_bl", "split_t9_jalr",
+                        "canonical_16_byte"}):
                 continue
             callee = entry.get("callee") or span.get("callee")
             if isinstance(callee, str) and (
@@ -884,9 +907,10 @@ class SourceBoundaryMixin:
                         "error": str(exc)[:500],
                     })
                     continue
-                if (span.get("position_independent")
+                if ((span.get("position_independent")
+                        and span.get("sequence") != "direct_bl")
                         or span.get("sequence") not in {
-                            "direct_jal", "split_t9_jalr",
+                            "direct_jal", "direct_bl", "split_t9_jalr",
                             "canonical_16_byte"}):
                     continue
                 resolved_callee = consumer.get("callee") or span.get("callee")
@@ -1758,6 +1782,12 @@ class SourceBoundaryMixin:
                     triage.get("category") == "trigger_still_crashes"),
             },
         }
+        is_eq_failure = category == "validation_failed_equivalence"
+        if is_eq_failure:
+            for key in ("equivalence_feedback", "partially_effective_sites",
+                        "stacked_overflow_guidance"):
+                if key in feedback and feedback[key] is not None:
+                    safe[key] = copy.deepcopy(feedback[key])
         rejected_sites = {
             item for item in (
                 self._query_address(value)
@@ -1767,21 +1797,28 @@ class SourceBoundaryMixin:
                     else []))
             if item is not None
         } | getattr(self, "_semantically_rejected_sites", set())
-        rejected_sites |= getattr(self, "_runtime_retired_sites", set())
         rejected_sites |= getattr(
             self, "_runtime_not_observed_sites", set())
-        internal_context = feedback.get("internal_previous_patch_context")
-        if isinstance(internal_context, dict):
-            rejected_sites.add(
-                self._query_address(internal_context.get("site")))
+        if not is_eq_failure:
+            rejected_sites |= getattr(self, "_runtime_retired_sites", set())
+            internal_context = feedback.get("internal_previous_patch_context")
+            if isinstance(internal_context, dict):
+                rejected_sites.add(
+                    self._query_address(internal_context.get("site")))
         rejected_sites.discard(None)
         safe["rejected_sites"] = sorted(rejected_sites)
         safe["rejected_sites_hex"] = [
             f"0x{item:08x}" for item in sorted(rejected_sites)]
         safe["relocalization_rule"] = (
-            "Never register a rejected_sites address again; use a fresh "
-            "request-source lookup or another exact redirectable call "
-            "returned in this session")
+            "The current site fixed the primary trigger but equivalence/mutation "
+            "still crashed (see equivalence_feedback). You may register multiple "
+            "call sites together (e.g. an upstream buffer copy plus the current "
+            "downstream sink) so both bounds are enforced simultaneously; do not "
+            "resubmit the exact same single site unchanged."
+            if is_eq_failure
+            else "Never register a rejected_sites address again; use a fresh "
+                 "request-source lookup or another exact redirectable call "
+                 "returned in this session")
         safe["fault_context"] = copy.deepcopy(
             self._neutral_fault_context(safe["fault_context"]))
         if safe["fault_context"] is None:

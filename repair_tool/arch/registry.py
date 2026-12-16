@@ -1,28 +1,45 @@
 """Architecture backend registry and capability contracts.
 
-The registry is intentionally closed: only the verified MIPS32 big-endian and
-little-endian repair backends are registered.  Unknown names fail before they
-can reach architecture-specific analysis, compilation, or implant code.
+The registry is intentionally closed: only verified repair backends are
+registered.  Unknown names fail before they can reach architecture-specific
+analysis, compilation, or implant code.  Callers outside ``repair_tool.arch``
+resolve every instruction-level operation (analysis, object validation,
+trampoline generation, relocation, redirect encoding) through a backend.
 """
 from __future__ import annotations
 
+from pathlib import Path
 from types import MappingProxyType
 from typing import Protocol
 
 from ..errors import RepairError
 from ..firmware.capabilities import validate_capability_declaration
-from .mips32 import (MIPS32BE_BACKEND, MIPS32LE_BACKEND, Mips32Backend)
-from .names import ARCHITECTURE_CAPABILITY_SCHEMA, MIPS32BE, MIPS32LE, architecture_names
+from .arm32 import ARM32LE_BACKEND, Arm32ElfAnalysis, Arm32LittleEndianBackend
+from .mips32 import (MIPS32BE_BACKEND, MIPS32LE_BACKEND,
+                     REQUEST_SOURCE_LITERAL_CONSUMERS, ElfAnalysis,
+                     Mips32Backend)
+from .names import (ARCHITECTURE_CAPABILITY_SCHEMA, ARM32LE, MIPS32BE, MIPS32LE,
+                    architecture_names)
+from .platforms import ArchitecturePlatform, architecture_for_elf_bytes
+
+# Read-only analysis view returned by ``backend.analyze_elf``.  Firmware
+# modules annotate with this name instead of importing a concrete backend.
+AnalysisView = ElfAnalysis | Arm32ElfAnalysis
 
 
 class ArchitectureBackend(Protocol):
-    """Minimal phase-one interface wrapped around the existing MIPS code."""
+    """Interface every registered architecture backend implements."""
 
     name: str
     elf_machine: str
     elf_class: str
     endianness: str
     abi: str
+    byte_order: str
+    compiler_target: str
+    compiler_flags: tuple[str, ...]
+    platform: ArchitecturePlatform
+    qemu_user: str
 
     def capability_report(self) -> dict:
         """Describe the architecture and supported build operations."""
@@ -48,14 +65,46 @@ class ArchitectureBackend(Protocol):
         """Request a candidate region of the given size from the file analysis."""
         ...
 
+    def validate_repair_object(self, object_path, *, mode: str = "leaf",
+                               original_target: int | None = None,
+                               max_code_bytes: int | None = None) -> dict:
+        """Validate a compiled repair object against the relocation contract."""
+        ...
 
-ARCHITECTURE_BACKENDS: MappingProxyType[str, Mips32Backend] = MappingProxyType({
+    def wrapper_source(self, source: str, **geometry) -> str:
+        """Append the controller-generated trampoline to model wrapper C."""
+        ...
+
+    def relocate_implant(self, implant: bytearray, implant_vaddr: int, *,
+                         external_targets: dict, branches: list,
+                         jumps: list) -> None:
+        """Rebase implant-relative control transfers at the final address."""
+        ...
+
+    def patch_original_callee_load(self, data: bytearray, wrapper_off: int,
+                                   trampoline_size: int,
+                                   expected_hex: str) -> tuple[int, int]:
+        """Bind a wrapper's original-callee reference after placement."""
+        ...
+
+    def build_patch_trampoline(self, site: dict, operation: str,
+                               implant_address: int, **kwargs) -> dict:
+        """Emit a controller-proven structured patch gate."""
+        ...
+
+    def validate_trampoline_code(self, code: bytes, implant_vaddr: int) -> None:
+        """Prove injected machine code satisfies the trampoline contract."""
+        ...
+
+
+ARCHITECTURE_BACKENDS: MappingProxyType[str, Mips32Backend | Arm32LittleEndianBackend] = MappingProxyType({
     MIPS32BE: MIPS32BE_BACKEND,
     MIPS32LE: MIPS32LE_BACKEND,
+    ARM32LE: ARM32LE_BACKEND,
 })
 
 
-def architecture_backend(architecture: str) -> Mips32Backend:
+def architecture_backend(architecture: str) -> Mips32Backend | Arm32LittleEndianBackend:
     """Return the registered backend or raise RepairError for an unknown architecture."""
     try:
         return ARCHITECTURE_BACKENDS[architecture]
@@ -69,6 +118,25 @@ def architecture_backend(architecture: str) -> Mips32Backend:
 
 # Alias kept for callers that prefer an explicit lookup verb.
 get_architecture_backend = architecture_backend
+
+
+def backend_for_target_bytes(data: bytes) -> Mips32Backend | Arm32LittleEndianBackend:
+    """Return the backend matching raw target ELF bytes.
+
+    Raises:
+        RepairError: The bytes are not an ELF image of a registered architecture.
+    """
+    architecture = architecture_for_elf_bytes(data, strict_abi=False)
+    if architecture is None:
+        raise RepairError("unsupported_architecture",
+                          "Target is not an ELF32 image of a registered architecture")
+    return architecture_backend(architecture)
+
+
+def backend_for_target(path: str | Path) -> Mips32Backend | Arm32LittleEndianBackend:
+    """Return the backend matching the ELF file at ``path``."""
+    with open(path, "rb") as stream:
+        return backend_for_target_bytes(stream.read(64))
 
 
 def capability_report(architecture: str) -> dict:

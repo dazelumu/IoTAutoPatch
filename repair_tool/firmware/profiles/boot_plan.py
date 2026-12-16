@@ -13,9 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from xml.etree import ElementTree
 
-from ...arch.names import (MIPS32BE_E_FLAGS_ABI_MASK,
-                           MIPS32BE_E_FLAGS_ABI_O32,
-                           MIPS32BE_E_FLAGS_MICROMIPS)
+from ...arch.platforms import (ARCHITECTURE_PLATFORMS, ELF_MACHINE_NAMES,
+                               classify_elf_identity)
 from ...storage import sha as _sha256
 from .boot_plan_extensions import (
     csman_httpd_launch_evidence,
@@ -27,6 +26,7 @@ from .boot_plan_extensions import (
     mini_httpd_cgi_map,
     mini_httpd_launch_evidence,
     missing_lighttpd_cgi_symlinks,
+    pfrm_lighttpd_launch_evidence,
     resolve_lighttpd_cgi_paths,
     rgdb_mathopd_cgi_map,
     rgdb_mathopd_launch_evidence,
@@ -60,6 +60,7 @@ _TARGET_RULES = (
     TargetRule("usr/sbin/lighttpd", "lighttpd", "http-ascii-get-head-port80", 0.64),
     TargetRule("bin/lighttpd", "lighttpd", "http-ascii-get-head-port80", 0.66),
     TargetRule("usr/bin/lighttpd", "lighttpd", "http-ascii-get-head-port80", 0.65),
+    TargetRule("pfrm2.0/bin/lighttpd", "lighttpd", "http-ascii-get-head-port80", 0.65),
     TargetRule("usr/sbin/mini_httpd", "mini_httpd", "http-ascii-get-head-port80", 0.66),
     TargetRule("usr/sbin/nginx", "nginx", "http-ascii-get-head-port80", 0.64),
     TargetRule("usr/sbin/uhttpd", "uhttpd", "http-ascii-get-head-port80", 0.64),
@@ -168,18 +169,17 @@ def _elf_identity(path: Path) -> dict:
         return {"valid": False, "reason": "target has an unsupported ELF identity encoding"}
     byte_order = "big" if endianness == "big" else "little"
     machine_code = int.from_bytes(header[18:20], byte_order)
-    machine = {8: "MIPS", 40: "ARM", 183: "AArch64"}.get(machine_code, str(machine_code))
+    machine = ELF_MACHINE_NAMES.get(machine_code, str(machine_code))
     flags_offset = 36 if elf_class == "ELF32" else 48
     e_flags = int.from_bytes(header[flags_offset:flags_offset + 4], byte_order)
-    candidate = None
-    abi = None
-    if machine_code == 8 and elf_class == "ELF32":
-        abi = "o32" if e_flags & MIPS32BE_E_FLAGS_ABI_MASK == MIPS32BE_E_FLAGS_ABI_O32 else None
-        if abi == "o32" and not e_flags & MIPS32BE_E_FLAGS_MICROMIPS:
-            candidate = f"mips32{'be' if endianness == 'big' else 'le'}"
-    elif machine_code == 40 and elf_class == "ELF32":
+    classified = classify_elf_identity(
+        elf_class=elf_class, endianness=endianness,
+        machine_code=machine_code, e_flags=e_flags)
+    candidate = classified["candidate"]
+    abi = classified["abi"]
+    if candidate is None and machine_code == 40 and elf_class == "ELF32":
         candidate = "arm32"
-    elif machine_code == 183 and elf_class == "ELF64":
+    elif candidate is None and machine_code == 183 and elf_class == "ELF64":
         candidate = "aarch64"
     result = {
         "valid": True,
@@ -1663,6 +1663,11 @@ def _launch_evidence(rootfs: Path, relative: Path,
             if read_only_paths:
                 vendor["launch"]["read_only_paths"] = read_only_paths
             return vendor
+        pfrm = pfrm_lighttpd_launch_evidence(rootfs, relative)
+        if pfrm is not None:
+            if read_only_paths:
+                pfrm["launch"]["read_only_paths"] = read_only_paths
+            return pfrm
         return {
             "launch": {
                 "mode": "daemon-with-generated-config",
@@ -1907,7 +1912,7 @@ def infer_boot_plan(rootfs: str | Path,
         registered_architectures = set(architecture_names())
         registered_protocols = set(protocol_names())
     except (ImportError, OSError):
-        registered_architectures = {"mips32be", "mips32le"}
+        registered_architectures = set(ARCHITECTURE_PLATFORMS)
         registered_protocols = {"http-ascii-get-head-port80",
                                 "http-ascii-auth-form-multi-step-port80"}
 

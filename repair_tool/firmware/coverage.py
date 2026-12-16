@@ -718,12 +718,14 @@ class CoverageMixin:
                        or answer.get("capacity"))
                 if (isinstance(cap, dict)
                         and cap.get("decision") == "destination_stack_frame_established"
-                        and answer.get("sequence") in {"canonical_16_byte", "split_t9_jalr"}):
+                        and answer.get("sequence") in {
+                            "canonical_16_byte", "split_t9_jalr", "direct_bl"}):
                     evidence_bound_call_arg_sites.add(address)
                 if (query.get("controller_inventory") is not True
                         and str(answer.get("callee") or "").lower() in eligible_callee_names
                         and (answer.get("redirectable") is True
-                             or answer.get("sequence") in {"canonical_16_byte", "split_t9_jalr"})):
+                             or answer.get("sequence") in {
+                                 "canonical_16_byte", "split_t9_jalr", "direct_bl"})):
                     model_inspected_fatal_calls.add(address)
             elif op == "function_calls" and query.get("controller_inventory") is not True:
                 for call in answer.get("calls") or []:
@@ -760,7 +762,8 @@ class CoverageMixin:
                 if (query.get("controller_inventory") is not True
                         and str(answer.get("callee") or "").lower() in eligible_callee_names
                         and (answer.get("redirectable") is True
-                             or answer.get("call_sequence") in {"canonical_16_byte", "split_t9_jalr"})):
+                             or answer.get("call_sequence") in {
+                                 "canonical_16_byte", "split_t9_jalr", "direct_bl"})):
                     model_inspected_fatal_calls.add(address)
                 # argument_flow is a superset of call_arguments for the same
                 # call (it resolves and annotates those arguments).  Count it
@@ -1549,7 +1552,7 @@ class CoverageMixin:
                       and call.get("redirectable") is True
                       for call in indirect_call_answers)
                       or item["answer"].get("call_sequence") in {
-                          "canonical_16_byte", "split_t9_jalr"})],
+                          "canonical_16_byte", "split_t9_jalr", "direct_bl"})],
                 *evidence_bound_call_arg_sites,
             }),
             "model_inspected_fatal_calls": sorted(model_inspected_fatal_calls),

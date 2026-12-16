@@ -14878,7 +14878,9 @@ def test_fatal_runtime_sink_probe_wrapper_is_readiness_gated():
     edit = proposal["edits"][0]
 
     assert "volatile char gate_path[33]" in edit["source"]
-    assert "4288, -100, (long) gate_path" in edit["source"]
+    assert "#define REPAIR_SYS_OPENAT 4288" in edit["source"]
+    assert "REPAIR_SYS_OPENAT," in edit["source"]
+    assert "-100, (long) gate_path" in edit["source"]
     assert "if (descriptor < 0) { return 0; }" in edit["source"]
     assert edit["contract"]["preserve"] == (
         "before HTTP readiness, return 0 and call the original callee; "

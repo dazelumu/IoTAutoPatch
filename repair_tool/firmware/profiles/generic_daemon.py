@@ -29,7 +29,8 @@ from .daemon_config import (fastcgi_subpath_routing, lighttpd_config,
                             resolve_guest_file)
 _mathopd_server_blocks = mathopd_server_blocks
 from .daemon_toolchain import (compile_nvram_shim as compile_nvram_shim_source,
-                               compile_runtime_nvram_wrapper)
+                               compile_runtime_nvram_wrapper,
+                               compile_sched_shim)
 
 from repair_tool.firmware.profiles.vendor_service import run_vendor_service_chain
 
@@ -40,6 +41,7 @@ from repair_tool.firmware.session.processes import (
     remove_socket_path,
     sha,
 )
+from repair_tool.arch.platforms import platform
 from repair_tool.firmware.runtimes.native_proot_mips32be.loader import (
     executable_mappings,
     executable_mappings_from_bytes,
@@ -357,6 +359,12 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
                        "-b", "/dev/urandom:/dev/urandom",
                        "-w", self.working_directory or "/"]
         self.env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
+        library_path = config.get("library_path")
+        if isinstance(library_path, list) and library_path:
+            joined_libs = ":".join(str(item) for item in library_path if item)
+            if joined_libs:
+                self.env["LD_LIBRARY_PATH"] = joined_libs
+                self.env["QEMU_SET_ENV"] = f"LD_LIBRARY_PATH={joined_libs}"
         if config.get("nvram_shim"):
             shim = self.runtime / "librepair-nvram.so"
             if not compile_nvram_shim(self.profile.get("architecture"), shim):
@@ -365,8 +373,11 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
             guest_shim = guest_lib_dir / "librepair-nvram.so"
             guest_lib_dir.mkdir(parents=True, exist_ok=True)
             shutil.copy2(shim, guest_shim)
-            self.env["QEMU_SET_ENV"] = \
-                "LD_PRELOAD=/lib/librepair-nvram.so,Debug_Trace_Level=99"
+            existing = self.env.get("QEMU_SET_ENV", "")
+            self.env["QEMU_SET_ENV"] = (
+                (existing + "," if existing else "")
+                + "LD_PRELOAD=/lib/librepair-nvram.so,Debug_Trace_Level=99"
+            )
             nvramd_pid = self.root / "var/run/nvramd.pid"
             nvramd_pid.parent.mkdir(parents=True, exist_ok=True)
             nvramd_pid.write_text("1\n", encoding="utf-8")
@@ -386,6 +397,22 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
                 self.env["QEMU_SET_ENV"] = (
                     (existing + "," if existing else "")
                     + "LD_PRELOAD=/lib/librepair-csman.so"
+                )
+        if config.get("sched_shim"):
+            s_shim = self.runtime / "librepair-sched.so"
+            if not compile_sched_shim(self.profile.get("architecture"), s_shim):
+                raise RuntimeError("Cannot compile the guest sched shim")
+            guest_lib_dir = self.root / "lib"
+            guest_lib_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(s_shim, guest_lib_dir / "librepair-sched.so")
+            existing = self.env.get("QEMU_SET_ENV", "")
+            if "LD_PRELOAD=" in existing:
+                self.env["QEMU_SET_ENV"] = existing.replace(
+                    "LD_PRELOAD=", "LD_PRELOAD=/lib/librepair-sched.so:", 1)
+            else:
+                self.env["QEMU_SET_ENV"] = (
+                    (existing + "," if existing else "")
+                    + "LD_PRELOAD=/lib/librepair-sched.so"
                 )
 
     def event(self, name: str, **details) -> None:
@@ -908,16 +935,18 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
         """Replace the managed target from the supplied source file."""
         source = Path(source)
         data = source.read_bytes()
+        arch = platform(self.profile.get("architecture"))
         try:
-            executable_mappings_from_bytes(data)
+            mappings, header = executable_mappings_from_bytes(data)
+            if (isinstance(header, dict) and "machine" in header
+                    and header["machine"] != arch.elf_machine_code):
+                raise RuntimeError(f"unexpected ELF machine {header['machine']}")
         except RuntimeError as exc:
-            endian = "little-endian" if self.profile.get("architecture") == "mips32le" \
-                else "big-endian"
             raise ValueError(
-                f"Replacement must be a valid ELF32 {endian} MIPS image") from exc
+                f"Replacement must be a valid {arch.elf_class} "
+                f"{arch.endianness}-endian {arch.elf_machine} image") from exc
         program = self.root / self.target_rel
         before = sha(program)
-        mappings, _ = executable_mappings_from_bytes(data)
         self._mappings = mappings
         if self.cgi_lifecycle:
             # The daemon re-executes the CGI for every request, so an atomic

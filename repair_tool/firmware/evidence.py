@@ -17,7 +17,7 @@ import json
 import time
 from pathlib import Path
 
-from ..arch.mips32 import ElfAnalysis
+from ..arch.registry import AnalysisView as ElfAnalysis
 from ..storage import sha
 
 MAX_FUNCTION_RANGE = 0x10000

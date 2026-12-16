@@ -17,7 +17,7 @@ from pathlib import Path
 from dataclasses import dataclass
 from typing import Any
 
-from ..arch.mips32 import ElfAnalysis
+from ..arch.registry import AnalysisView as ElfAnalysis
 from ..config import RepairError
 from ..storage import sha
 from .evidence import (EvidenceLedger, register_model_code_site,

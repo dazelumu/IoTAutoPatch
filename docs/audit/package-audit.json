@@ -1,17 +1,17 @@
 [
  {
   "path": "repair_tool/firmware/coverage.py",
-  "lines": 1989,
+  "lines": 1992,
   "classes": [
    {
     "name": "CoverageMixin",
     "line": 41,
-    "len": 1949,
+    "len": 1952,
     "nodoc": false,
     "methods": 22,
     "biggest": [
      [
-      994,
+      997,
       "_marker_handler_coverage"
      ],
      [
@@ -89,8 +89,93 @@
   "cve_or_device_mentions": 3
  },
  {
+  "path": "repair_tool/firmware/repair_stage.py",
+  "lines": 1978,
+  "classes": [
+   {
+    "name": "RepairStageMixin",
+    "line": 29,
+    "len": 1950,
+    "nodoc": false,
+    "methods": 16,
+    "biggest": [
+     [
+      1069,
+      "repair_rounds"
+     ],
+     [
+      366,
+      "propose"
+     ],
+     [
+      73,
+      "_reset_feedback_after_relocalize"
+     ]
+    ],
+    "public_methods": [
+     "repair_rounds(self) -> None",
+     "propose(self, round_dir: Path, feedback: dict | None, *, deadline: float | None=None) -> dict",
+     "implant(self, proposal: dict, round_dir: Path, *, deadline: float | None=None) -> dict",
+     "deploy_and_verify(self, built: dict, round_dir: Path) -> dict",
+     "rollback(self, round_dir: Path) -> None"
+    ],
+    "method_docs": {
+     "repair_rounds": {
+      "len": 1069,
+      "doc": "Run the configured repair rounds and record each candidate's disposition.",
+      "nodoc": false
+     },
+     "propose": {
+      "len": 366,
+      "doc": "Return a validated proposal for the current round and archive its review inputs.",
+      "nodoc": false
+     },
+     "implant": {
+      "len": 42,
+      "doc": "Build the candidate and archive its patch record under round_dir.\n\nRaises:\n    RepairError: The deadline expires or the target no longer matches the baseline.",
+      "nodoc": false
+     },
+     "deploy_and_verify": {
+      "len": 63,
+      "doc": "Deploy the built candidate to the session and record verification in round_dir.",
+      "nodoc": false
+     },
+     "rollback": {
+      "len": 23,
+      "doc": "Restore the baseline bytes whenever a round ends without an\naccepted candidate; every failure path passes through here.",
+      "nodoc": false
+     }
+    },
+    "class_attrs": []
+   }
+  ],
+  "functions": [],
+  "undocumented_public": [],
+  "public_functions": [],
+  "imports": [
+   "..errors",
+   "..storage",
+   ".capacity",
+   ".equivalence_cases",
+   ".evidence",
+   ".format_string",
+   ".implant",
+   ".propose",
+   ".protocol",
+   ".query",
+   ".rehost",
+   ".repair_analogy",
+   ".repair_strategies",
+   ".semantic_oracle",
+   ".verify"
+  ],
+  "broad_except": 0,
+  "hnap_literals": 0,
+  "cve_or_device_mentions": 3
+ },
+ {
   "path": "repair_tool/firmware/profiles/boot_plan.py",
-  "lines": 1962,
+  "lines": 1967,
   "classes": [
    {
     "name": "TargetRule",
@@ -107,28 +192,28 @@
   "functions": [
    {
     "name": "_safe_relative",
-    "line": 107,
+    "line": 108,
     "len": 9
    },
    {
     "name": "_regular_file",
-    "line": 118,
+    "line": 119,
     "len": 15
    },
    {
     "name": "_directory",
-    "line": 135,
+    "line": 136,
     "len": 9
    },
    {
     "name": "_owned_directory",
-    "line": 146,
+    "line": 147,
     "len": 9
    },
    {
     "name": "_elf_identity",
-    "line": 157,
-    "len": 39
+    "line": 158,
+    "len": 38
    },
    {
     "name": "_init_evidence",
@@ -323,16 +408,16 @@
    {
     "name": "_launch_evidence",
     "line": 1632,
-    "len": 149
+    "len": 154
    },
    {
     "name": "_scripted_config_launch",
-    "line": 1783,
+    "line": 1788,
     "len": 106
    },
    {
     "name": "infer_boot_plan",
-    "line": 1891,
+    "line": 1896,
     "len": 72,
     "signature": "infer_boot_plan(rootfs: str | Path, target_hints: tuple[str, ...] | list[str]=(), declared_protocols: dict[str, str] | None=None) -> dict",
     "doc": "Infer bounded, static boot evidence from a materialized rootfs.",
@@ -344,7 +429,7 @@
    "infer_boot_plan"
   ],
   "imports": [
-   "...arch.names",
+   "...arch.platforms",
    "...arch.registry",
    "...storage",
    "..protocol",
@@ -356,12 +441,12 @@
  },
  {
   "path": "repair_tool/firmware/source_boundary.py",
-  "lines": 1900,
+  "lines": 1937,
   "classes": [
    {
     "name": "SourceBoundaryMixin",
     "line": 46,
-    "len": 1855,
+    "len": 1892,
     "nodoc": false,
     "methods": 30,
     "biggest": [
@@ -370,7 +455,7 @@
       "_probe_source_boundary"
      ],
      [
-      186,
+      187,
       "_source_boundary_candidates"
      ],
      [
@@ -408,107 +493,22 @@
   "cve_or_device_mentions": 4
  },
  {
-  "path": "repair_tool/firmware/repair_stage.py",
-  "lines": 1879,
-  "classes": [
-   {
-    "name": "RepairStageMixin",
-    "line": 29,
-    "len": 1851,
-    "nodoc": false,
-    "methods": 14,
-    "biggest": [
-     [
-      1052,
-      "repair_rounds"
-     ],
-     [
-      366,
-      "propose"
-     ],
-     [
-      63,
-      "deploy_and_verify"
-     ]
-    ],
-    "public_methods": [
-     "repair_rounds(self) -> None",
-     "propose(self, round_dir: Path, feedback: dict | None, *, deadline: float | None=None) -> dict",
-     "implant(self, proposal: dict, round_dir: Path, *, deadline: float | None=None) -> dict",
-     "deploy_and_verify(self, built: dict, round_dir: Path) -> dict",
-     "rollback(self, round_dir: Path) -> None"
-    ],
-    "method_docs": {
-     "repair_rounds": {
-      "len": 1052,
-      "doc": "Run the configured repair rounds and record each candidate's disposition.",
-      "nodoc": false
-     },
-     "propose": {
-      "len": 366,
-      "doc": "Return a validated proposal for the current round and archive its review inputs.",
-      "nodoc": false
-     },
-     "implant": {
-      "len": 42,
-      "doc": "Build the candidate and archive its patch record under round_dir.\n\nRaises:\n    RepairError: The deadline expires or the target no longer matches the baseline.",
-      "nodoc": false
-     },
-     "deploy_and_verify": {
-      "len": 63,
-      "doc": "Deploy the built candidate to the session and record verification in round_dir.",
-      "nodoc": false
-     },
-     "rollback": {
-      "len": 23,
-      "doc": "Restore the baseline bytes whenever a round ends without an\naccepted candidate; every failure path passes through here.",
-      "nodoc": false
-     }
-    },
-    "class_attrs": []
-   }
-  ],
-  "functions": [],
-  "undocumented_public": [],
-  "public_functions": [],
-  "imports": [
-   "..errors",
-   "..storage",
-   ".capacity",
-   ".equivalence_cases",
-   ".evidence",
-   ".format_string",
-   ".implant",
-   ".propose",
-   ".protocol",
-   ".query",
-   ".rehost",
-   ".repair_analogy",
-   ".repair_strategies",
-   ".semantic_oracle",
-   ".verify"
-  ],
-  "broad_except": 0,
-  "hnap_literals": 0,
-  "cve_or_device_mentions": 3
- },
- {
   "path": "repair_tool/firmware/capacity_planner.py",
-  "lines": 1865,
+  "lines": 1888,
   "classes": [
    {
     "name": "CapacityPlannerMixin",
     "line": 26,
-    "len": 1840,
+    "len": 1863,
     "nodoc": false,
-    "methods": 28,
+    "methods": 29,
     "biggest": [
      [
       363,
       "_return_capacity_proposal"
      ],
      [
-      273,
+      274,
       "_runtime_capacity_proposal"
      ],
      [
@@ -519,7 +519,8 @@
     "public_methods": [],
     "method_docs": {},
     "class_attrs": [
-     "_DIRECT_SYSCALL3"
+     "_DIRECT_SYSCALL3",
+     "_ARM32_DIRECT_SYSCALL3"
     ]
    }
   ],
@@ -527,7 +528,7 @@
   "undocumented_public": [],
   "public_functions": [],
   "imports": [
-   "..arch.mips32",
+   "..arch.platforms",
    "..arch.registry",
    "..errors",
    "..storage",
@@ -541,6 +542,264 @@
   "broad_except": 1,
   "hnap_literals": 0,
   "cve_or_device_mentions": 0
+ },
+ {
+  "path": "repair_tool/firmware/profiles/daemon_runtime.py",
+  "lines": 1865,
+  "classes": [
+   {
+    "name": "TargetStartError",
+    "line": 327,
+    "len": 5,
+    "nodoc": false,
+    "methods": 1,
+    "biggest": [
+     [
+      3,
+      "__init__"
+     ]
+    ],
+    "public_methods": [
+     "__init__(self, message: str, failure: dict)"
+    ],
+    "method_docs": {},
+    "class_attrs": []
+   },
+   {
+    "name": "SpawnedProcess",
+    "line": 404,
+    "len": 50,
+    "nodoc": false,
+    "methods": 5,
+    "biggest": [
+     [
+      16,
+      "wait"
+     ],
+     [
+      12,
+      "poll"
+     ],
+     [
+      6,
+      "terminate"
+     ]
+    ],
+    "public_methods": [
+     "__init__(self, pid: int)",
+     "poll(self) -> int | None",
+     "wait(self, timeout: float | None=None) -> int",
+     "kill(self) -> None",
+     "terminate(self) -> None"
+    ],
+    "method_docs": {
+     "poll": {
+      "len": 12,
+      "doc": "Process-handle method `poll`.",
+      "nodoc": false
+     },
+     "wait": {
+      "len": 16,
+      "doc": "Process-handle method `wait`.",
+      "nodoc": false
+     },
+     "kill": {
+      "len": 6,
+      "doc": "Process-handle method `kill`.",
+      "nodoc": false
+     },
+     "terminate": {
+      "len": 6,
+      "doc": "Process-handle method `terminate`.",
+      "nodoc": false
+     }
+    },
+    "class_attrs": []
+   },
+   {
+    "name": "DaemonRuntimeMixin",
+    "line": 463,
+    "len": 1403,
+    "nodoc": false,
+    "methods": 36,
+    "biggest": [
+     [
+      222,
+      "_qemu_wrapper_source"
+     ],
+     [
+      113,
+      "_bind_vendor_interfaces"
+     ],
+     [
+      89,
+      "_target_qemu_wrapper"
+     ]
+    ],
+    "public_methods": [
+     "parse_fault_context(self, fault_log: Path) -> dict | None",
+     "read_guest_word(self, stream: BinaryIO, address: int) -> str | None"
+    ],
+    "method_docs": {
+     "parse_fault_context": {
+      "len": 73,
+      "doc": "Extract a neutral QEMU register snapshot from the log tail.",
+      "nodoc": false
+     },
+     "read_guest_word": {
+      "len": 11,
+      "doc": "Read four mapped file bytes as hex, returning None for an unavailable word.",
+      "nodoc": false
+     }
+    },
+    "class_attrs": []
+   }
+  ],
+  "functions": [
+   {
+    "name": "resolve_qemu_user_dir",
+    "line": 248,
+    "len": 12,
+    "signature": "resolve_qemu_user_dir(configured: str | None) -> str | None",
+    "doc": "Where the patched qemu-user build lives for this installation.\n\nExplicit configuration (profile key or ``REPAIR_QEMU_USER_DIR``) wins.\nOtherwise the standard build location is used when it exists, so a\ndefault installation gets the emulation without extra setup.  ``None``\nmeans: use the system emulator.",
+    "nodoc": false
+   },
+   {
+    "name": "qemu_user_candidates",
+    "line": 262,
+    "len": 24,
+    "signature": "qemu_user_candidates(architecture: str, qemu_user_dir: str | None) -> list[tuple[str, str]]",
+    "doc": "Return ``(path, origin)`` candidates for the architecture's qemu-user.\n\nA configured directory (the patched build) wins; the system emulator is\nthe fallback so installations without the patched build keep working.",
+    "nodoc": false
+   },
+   {
+    "name": "compile_unaligned_probe",
+    "line": 288,
+    "len": 15,
+    "signature": "compile_unaligned_probe(architecture: str, output: Path) -> bool",
+    "doc": "Cross-compile the misaligned-store probe for the guest architecture.",
+    "nodoc": false
+   },
+   {
+    "name": "probe_unaligned_emulation",
+    "line": 305,
+    "len": 20,
+    "signature": "probe_unaligned_emulation(qemu: str, architecture: str, runtime: Path) -> dict",
+    "doc": "Run the probe under ``qemu`` and report whether it survived.",
+    "nodoc": false
+   },
+   {
+    "name": "gdb_checksum",
+    "line": 334,
+    "len": 3,
+    "signature": "gdb_checksum(packet: bytes) -> int",
+    "doc": "GDB remote stub helper `gdb_checksum`.",
+    "nodoc": false
+   },
+   {
+    "name": "encode_gdb_packet",
+    "line": 339,
+    "len": 3,
+    "signature": "encode_gdb_packet(payload: bytes) -> bytes",
+    "doc": "GDB remote stub helper `encode_gdb_packet`.",
+    "nodoc": false
+   },
+   {
+    "name": "decode_gdb_packet",
+    "line": 344,
+    "len": 10,
+    "signature": "decode_gdb_packet(data: bytes) -> bytes | None",
+    "doc": "GDB remote stub helper `decode_gdb_packet`.",
+    "nodoc": false
+   },
+   {
+    "name": "parse_gdb_stop",
+    "line": 356,
+    "len": 6,
+    "signature": "parse_gdb_stop(payload: bytes) -> tuple[str, int] | None",
+    "doc": "GDB remote stub helper `parse_gdb_stop`.",
+    "nodoc": false
+   },
+   {
+    "name": "parse_gdb_registers",
+    "line": 366,
+    "len": 36,
+    "signature": "parse_gdb_registers(payload: bytes, little_endian: bool=False, *, architecture: str | None=None) -> dict[str, int]",
+    "doc": "GDB remote stub helper `parse_gdb_registers`.",
+    "nodoc": false
+   }
+  ],
+  "undocumented_public": [],
+  "public_functions": [
+   "resolve_qemu_user_dir",
+   "qemu_user_candidates",
+   "compile_unaligned_probe",
+   "probe_unaligned_emulation",
+   "gdb_checksum",
+   "encode_gdb_packet",
+   "decode_gdb_packet",
+   "parse_gdb_stop",
+   "parse_gdb_registers"
+  ],
+  "imports": [
+   "repair_tool.arch.platforms",
+   "repair_tool.firmware.profiles.daemon_config",
+   "repair_tool.firmware.profiles.vendor_service",
+   "repair_tool.firmware.session.processes"
+  ],
+  "broad_except": 0,
+  "hnap_literals": 0,
+  "cve_or_device_mentions": 1
+ },
+ {
+  "path": "repair_tool/firmware/site_probes.py",
+  "lines": 1859,
+  "classes": [
+   {
+    "name": "SiteProbesMixin",
+    "line": 46,
+    "len": 1814,
+    "nodoc": false,
+    "methods": 26,
+    "biggest": [
+     [
+      282,
+      "_execute_capacity_scenarios"
+     ],
+     [
+      255,
+      "_patch_site_runtime_reachability"
+     ],
+     [
+      202,
+      "_patch_site_hit_probe"
+     ]
+    ],
+    "public_methods": [],
+    "method_docs": {},
+    "class_attrs": []
+   }
+  ],
+  "functions": [],
+  "undocumented_public": [],
+  "public_functions": [],
+  "imports": [
+   "..errors",
+   "..storage",
+   ".deployment",
+   ".evidence",
+   ".http",
+   ".http_multi_step",
+   ".implant",
+   ".protocol",
+   ".rehost",
+   ".reproduce",
+   ".semantic_oracle",
+   ".tests"
+  ],
+  "broad_except": 1,
+  "hnap_literals": 0,
+  "cve_or_device_mentions": 2
  },
  {
   "path": "repair_tool/firmware/loop.py",
@@ -747,7 +1006,6 @@
    "record_baseline_bytes"
   ],
   "imports": [
-   "..arch.mips32",
    "..arch.registry",
    "..config",
    "..model",
@@ -795,56 +1053,6 @@
   "broad_except": 3,
   "hnap_literals": 0,
   "cve_or_device_mentions": 0
- },
- {
-  "path": "repair_tool/firmware/site_probes.py",
-  "lines": 1848,
-  "classes": [
-   {
-    "name": "SiteProbesMixin",
-    "line": 46,
-    "len": 1803,
-    "nodoc": false,
-    "methods": 26,
-    "biggest": [
-     [
-      282,
-      "_execute_capacity_scenarios"
-     ],
-     [
-      255,
-      "_patch_site_runtime_reachability"
-     ],
-     [
-      195,
-      "_patch_site_hit_probe"
-     ]
-    ],
-    "public_methods": [],
-    "method_docs": {},
-    "class_attrs": []
-   }
-  ],
-  "functions": [],
-  "undocumented_public": [],
-  "public_functions": [],
-  "imports": [
-   "..errors",
-   "..storage",
-   ".deployment",
-   ".evidence",
-   ".http",
-   ".http_multi_step",
-   ".implant",
-   ".protocol",
-   ".rehost",
-   ".reproduce",
-   ".semantic_oracle",
-   ".tests"
-  ],
-  "broad_except": 1,
-  "hnap_literals": 0,
-  "cve_or_device_mentions": 2
  },
  {
   "path": "repair_tool/arch/mips32_dataflow.py",
@@ -940,213 +1148,6 @@
   "broad_except": 0,
   "hnap_literals": 0,
   "cve_or_device_mentions": 0
- },
- {
-  "path": "repair_tool/firmware/profiles/daemon_runtime.py",
-  "lines": 1825,
-  "classes": [
-   {
-    "name": "TargetStartError",
-    "line": 323,
-    "len": 5,
-    "nodoc": false,
-    "methods": 1,
-    "biggest": [
-     [
-      3,
-      "__init__"
-     ]
-    ],
-    "public_methods": [
-     "__init__(self, message: str, failure: dict)"
-    ],
-    "method_docs": {},
-    "class_attrs": []
-   },
-   {
-    "name": "SpawnedProcess",
-    "line": 383,
-    "len": 50,
-    "nodoc": false,
-    "methods": 5,
-    "biggest": [
-     [
-      16,
-      "wait"
-     ],
-     [
-      12,
-      "poll"
-     ],
-     [
-      6,
-      "terminate"
-     ]
-    ],
-    "public_methods": [
-     "__init__(self, pid: int)",
-     "poll(self) -> int | None",
-     "wait(self, timeout: float | None=None) -> int",
-     "kill(self) -> None",
-     "terminate(self) -> None"
-    ],
-    "method_docs": {
-     "poll": {
-      "len": 12,
-      "doc": "Process-handle method `poll`.",
-      "nodoc": false
-     },
-     "wait": {
-      "len": 16,
-      "doc": "Process-handle method `wait`.",
-      "nodoc": false
-     },
-     "kill": {
-      "len": 6,
-      "doc": "Process-handle method `kill`.",
-      "nodoc": false
-     },
-     "terminate": {
-      "len": 6,
-      "doc": "Process-handle method `terminate`.",
-      "nodoc": false
-     }
-    },
-    "class_attrs": []
-   },
-   {
-    "name": "DaemonRuntimeMixin",
-    "line": 442,
-    "len": 1384,
-    "nodoc": false,
-    "methods": 36,
-    "biggest": [
-     [
-      222,
-      "_qemu_wrapper_source"
-     ],
-     [
-      113,
-      "_bind_vendor_interfaces"
-     ],
-     [
-      89,
-      "_target_qemu_wrapper"
-     ]
-    ],
-    "public_methods": [
-     "parse_fault_context(self, fault_log: Path) -> dict | None",
-     "read_guest_word(self, stream: BinaryIO, address: int) -> str | None"
-    ],
-    "method_docs": {
-     "parse_fault_context": {
-      "len": 55,
-      "doc": "Extract a neutral QEMU register snapshot from the log tail.",
-      "nodoc": false
-     },
-     "read_guest_word": {
-      "len": 11,
-      "doc": "Read four mapped file bytes as hex, returning None for an unavailable word.",
-      "nodoc": false
-     }
-    },
-    "class_attrs": []
-   }
-  ],
-  "functions": [
-   {
-    "name": "resolve_qemu_user_dir",
-    "line": 245,
-    "len": 12,
-    "signature": "resolve_qemu_user_dir(configured: str | None) -> str | None",
-    "doc": "Where the patched qemu-user build lives for this installation.\n\nExplicit configuration (profile key or ``REPAIR_QEMU_USER_DIR``) wins.\nOtherwise the standard build location is used when it exists, so a\ndefault installation gets the emulation without extra setup.  ``None``\nmeans: use the system emulator.",
-    "nodoc": false
-   },
-   {
-    "name": "qemu_user_candidates",
-    "line": 259,
-    "len": 24,
-    "signature": "qemu_user_candidates(architecture: str, qemu_user_dir: str | None) -> list[tuple[str, str]]",
-    "doc": "Return ``(path, origin)`` candidates for the architecture's qemu-user.\n\nA configured directory (the patched build) wins; the system emulator is\nthe fallback so installations without the patched build keep working.",
-    "nodoc": false
-   },
-   {
-    "name": "compile_unaligned_probe",
-    "line": 285,
-    "len": 16,
-    "signature": "compile_unaligned_probe(architecture: str, output: Path) -> bool",
-    "doc": "Cross-compile the misaligned-store probe for the guest architecture.",
-    "nodoc": false
-   },
-   {
-    "name": "probe_unaligned_emulation",
-    "line": 303,
-    "len": 18,
-    "signature": "probe_unaligned_emulation(qemu: str, architecture: str, runtime: Path) -> dict",
-    "doc": "Run the probe under ``qemu`` and report whether it survived.",
-    "nodoc": false
-   },
-   {
-    "name": "gdb_checksum",
-    "line": 330,
-    "len": 3,
-    "signature": "gdb_checksum(packet: bytes) -> int",
-    "doc": "GDB remote stub helper `gdb_checksum`.",
-    "nodoc": false
-   },
-   {
-    "name": "encode_gdb_packet",
-    "line": 335,
-    "len": 3,
-    "signature": "encode_gdb_packet(payload: bytes) -> bytes",
-    "doc": "GDB remote stub helper `encode_gdb_packet`.",
-    "nodoc": false
-   },
-   {
-    "name": "decode_gdb_packet",
-    "line": 340,
-    "len": 10,
-    "signature": "decode_gdb_packet(data: bytes) -> bytes | None",
-    "doc": "GDB remote stub helper `decode_gdb_packet`.",
-    "nodoc": false
-   },
-   {
-    "name": "parse_gdb_stop",
-    "line": 352,
-    "len": 6,
-    "signature": "parse_gdb_stop(payload: bytes) -> tuple[str, int] | None",
-    "doc": "GDB remote stub helper `parse_gdb_stop`.",
-    "nodoc": false
-   },
-   {
-    "name": "parse_gdb_registers",
-    "line": 362,
-    "len": 19,
-    "signature": "parse_gdb_registers(payload: bytes, little_endian: bool=False) -> dict[str, int]",
-    "doc": "GDB remote stub helper `parse_gdb_registers`.",
-    "nodoc": false
-   }
-  ],
-  "undocumented_public": [],
-  "public_functions": [
-   "resolve_qemu_user_dir",
-   "qemu_user_candidates",
-   "compile_unaligned_probe",
-   "probe_unaligned_emulation",
-   "gdb_checksum",
-   "encode_gdb_packet",
-   "decode_gdb_packet",
-   "parse_gdb_stop",
-   "parse_gdb_registers"
-  ],
-  "imports": [
-   "repair_tool.firmware.profiles.daemon_config",
-   "repair_tool.firmware.profiles.vendor_service",
-   "repair_tool.firmware.session.processes"
-  ],
-  "broad_except": 0,
-  "hnap_literals": 0,
-  "cve_or_device_mentions": 1
  },
  {
   "path": "repair_tool/firmware/localize_stage.py",
@@ -1330,7 +1331,7 @@
    "parse_model_queries"
   ],
   "imports": [
-   "..arch.mips32",
+   "..arch.registry",
    "..config",
    "..storage",
    ".diagnostics_intake",
@@ -1343,14 +1344,14 @@
  },
  {
   "path": "repair_tool/arch/mips32.py",
-  "lines": 1617,
+  "lines": 1682,
   "classes": [
    {
     "name": "Mips32Backend",
-    "line": 110,
-    "len": 160,
+    "line": 111,
+    "len": 222,
     "nodoc": false,
-    "methods": 7,
+    "methods": 15,
     "biggest": [
      [
       78,
@@ -1361,12 +1362,20 @@
       "capability_report"
      ],
      [
-      11,
-      "compile_repair"
+      15,
+      "patch_original_callee_load"
      ]
     ],
     "public_methods": [
      "__init__(self, *, name: str, endianness: str, compiler_target: str, compiler_flags: tuple[str, ...], byte_order: str)",
+     "platform(self) -> ArchitecturePlatform",
+     "qemu_user(self) -> str",
+     "validate_repair_object(self, object_path: Path, *, mode: str='leaf', original_target: int | None=None, max_code_bytes: int | None=None) -> dict",
+     "wrapper_source(self, source: str, **geometry) -> str",
+     "relocate_implant(self, implant: bytearray, implant_vaddr: int, *, external_targets: dict[int, int], branches: list[dict], jumps: list[dict]) -> None",
+     "patch_original_callee_load(self, data: bytearray, wrapper_off: int, trampoline_size: int, expected_hex: str) -> tuple[int, int]",
+     "build_patch_trampoline(self, site: dict, operation: str, implant_address: int, **kwargs) -> dict",
+     "validate_trampoline_code(self, code: bytes, implant_vaddr: int) -> None",
      "capability_report(self) -> dict",
      "analyze_elf(self, path: Path) -> ElfAnalysis",
      "register_patch_site(self, analysis: ElfAnalysis, address: int) -> dict",
@@ -1375,6 +1384,46 @@
      "compile_repair(self, source: str, workdir: Path, deadline: float | None=None) -> Path"
     ],
     "method_docs": {
+     "platform": {
+      "len": 3,
+      "doc": "Emulator, toolchain and ELF identity facts for this backend.",
+      "nodoc": false
+     },
+     "qemu_user": {
+      "len": 3,
+      "doc": "QEMU user-mode emulator executable for this architecture.",
+      "nodoc": false
+     },
+     "validate_repair_object": {
+      "len": 11,
+      "doc": "Validate a compiled repair object against this backend's relocation rules.",
+      "nodoc": false
+     },
+     "wrapper_source": {
+      "len": 4,
+      "doc": "Append this backend's controller trampoline to model wrapper C.",
+      "nodoc": false
+     },
+     "relocate_implant": {
+      "len": 8,
+      "doc": "Rebase implant-relative jumps and branches at the final address.",
+      "nodoc": false
+     },
+     "patch_original_callee_load": {
+      "len": 15,
+      "doc": "Point the wrapper's original-callee load at the verified GOT slot.\n\nReturns ``(load_file_offset, original_got_offset)``.",
+      "nodoc": false
+     },
+     "build_patch_trampoline": {
+      "len": 5,
+      "doc": "Emit a controller-proven structured patch gate for a site.",
+      "nodoc": false
+     },
+     "validate_trampoline_code": {
+      "len": 3,
+      "doc": "Prove injected machine code satisfies the trampoline contract.",
+      "nodoc": false
+     },
      "capability_report": {
       "len": 30,
       "doc": "Return the ELF and build characteristics of this backend.",
@@ -1421,13 +1470,13 @@
    },
    {
     "name": "Mips32BigEndianBackend",
-    "line": 272,
-    "len": 9,
+    "line": 335,
+    "len": 10,
     "nodoc": false,
     "methods": 1,
     "biggest": [
      [
-      7,
+      8,
       "__init__"
      ]
     ],
@@ -1439,13 +1488,13 @@
    },
    {
     "name": "Mips32LittleEndianBackend",
-    "line": 283,
-    "len": 9,
+    "line": 347,
+    "len": 10,
     "nodoc": false,
     "methods": 1,
     "biggest": [
      [
-      7,
+      8,
       "__init__"
      ]
     ],
@@ -1457,7 +1506,7 @@
    },
    {
     "name": "ElfAnalysis",
-    "line": 298,
+    "line": 363,
     "len": 1320,
     "nodoc": false,
     "methods": 43,
@@ -1604,11 +1653,199 @@
    ".compiler",
    ".mips32_dataflow",
    ".mips32_encoding",
-   ".names"
+   ".mips32_implant",
+   ".names",
+   ".platforms"
   ],
   "broad_except": 0,
   "hnap_literals": 0,
   "cve_or_device_mentions": 1
+ },
+ {
+  "path": "repair_tool/firmware/equivalence_cases.py",
+  "lines": 1590,
+  "classes": [
+   {
+    "name": "TriggerInfo",
+    "line": 51,
+    "len": 15,
+    "nodoc": false,
+    "methods": 0,
+    "biggest": [],
+    "public_methods": [],
+    "method_docs": {},
+    "class_attrs": []
+   }
+  ],
+  "functions": [
+   {
+    "name": "_shell_injection_score",
+    "line": 68,
+    "len": 10
+   },
+   {
+    "name": "_pick_best_pair",
+    "line": 80,
+    "len": 14
+   },
+   {
+    "name": "_pick_query_field",
+    "line": 96,
+    "len": 16
+   },
+   {
+    "name": "_pick_xml_field",
+    "line": 114,
+    "len": 17
+   },
+   {
+    "name": "_pick_xml_tag_name",
+    "line": 133,
+    "len": 16
+   },
+   {
+    "name": "_pick_form_string_field",
+    "line": 151,
+    "len": 15
+   },
+   {
+    "name": "_pick_json_object_field",
+    "line": 168,
+    "len": 26
+   },
+   {
+    "name": "_parse_json_object",
+    "line": 196,
+    "len": 9
+   },
+   {
+    "name": "_resolved_form_value",
+    "line": 207,
+    "len": 9
+   },
+   {
+    "name": "_pick_form_dict_field",
+    "line": 218,
+    "len": 30
+   },
+   {
+    "name": "_soap_action_parts",
+    "line": 250,
+    "len": 9
+   },
+   {
+    "name": "_step_field_probe",
+    "line": 261,
+    "len": 52
+   },
+   {
+    "name": "extract_trigger_info",
+    "line": 315,
+    "len": 245,
+    "signature": "extract_trigger_info(plan: dict, *, trigger_field: str | None=None) -> TriggerInfo | None",
+    "doc": "Extract the trigger request, preceding steps, and mutable field from a plan.",
+    "nodoc": false
+   },
+   {
+    "name": "_sanitize_xml_tag",
+    "line": 562,
+    "len": 5
+   },
+   {
+    "name": "mutate_request_field",
+    "line": 569,
+    "len": 215,
+    "signature": "mutate_request_field(info: TriggerInfo, *, field_name: str | None=None, value: str='', omit: bool=False, replace_original_with_sibling: bool=False) -> dict",
+    "doc": "Build a modified copy of the trigger request with field-level substitution.",
+    "nodoc": false
+   },
+   {
+    "name": "build_equivalence_case",
+    "line": 786,
+    "len": 55,
+    "signature": "build_equivalence_case(case_id: str, category: str, eq_class: str, info: TriggerInfo, request: dict) -> dict",
+    "doc": "Wrap a mutated request into a standalone or multi-step execution entry.",
+    "nodoc": false
+   },
+   {
+    "name": "protocol_field_cap",
+    "line": 843,
+    "len": 18,
+    "signature": "protocol_field_cap(info: TriggerInfo) -> int",
+    "doc": "Return the protocol driver ceiling for the extracted field kind.",
+    "nodoc": false
+   },
+   {
+    "name": "protocol_allows_payload",
+    "line": 863,
+    "len": 68,
+    "signature": "protocol_allows_payload(info: TriggerInfo, payload: str) -> bool",
+    "doc": "Check whether a payload can be encoded by the target carrier and driver.",
+    "nodoc": false
+   },
+   {
+    "name": "_command_injection_variants",
+    "line": 933,
+    "len": 18
+   },
+   {
+    "name": "_extract_control_field_value",
+    "line": 953,
+    "len": 58
+   },
+   {
+    "name": "extract_co_occurring_fields",
+    "line": 1013,
+    "len": 31,
+    "signature": "extract_co_occurring_fields(info: TriggerInfo, *, exclude: set[str] | None=None, limit: int=3) -> list[str]",
+    "doc": "Extract non-trigger sibling parameters from the trigger request itself.",
+    "nodoc": false
+   },
+   {
+    "name": "generate_equivalence_cases",
+    "line": 1046,
+    "len": 257,
+    "signature": "generate_equivalence_cases(plan: dict, *, capacity: int | None=None, capacity_status: str | None=None, sibling_fields: list[str] | tuple[str, ...] | None=None, trigger_field: str | None=None) -> dict",
+    "doc": "Derive attack and normal equivalence classes from plan, capacity, and siblings.",
+    "nodoc": false
+   },
+   {
+    "name": "equivalence_evidence_from_run",
+    "line": 1305,
+    "len": 231,
+    "signature": "equivalence_evidence_from_run(root: Path, fw: dict, patch_record: dict | None=None) -> dict | None",
+    "doc": "Reconstruct equivalence-validation evidence from an archived firmware run.",
+    "nodoc": false
+   },
+   {
+    "name": "enrich_equivalence_evidence",
+    "line": 1538,
+    "len": 53,
+    "signature": "enrich_equivalence_evidence(evidence: dict, *, plan: dict | None=None, edits: list[dict] | None=None, artifacts: list[dict] | None=None, length_differential: dict | None=None) -> dict",
+    "doc": "Backfill capacity (from effect bounds / length differential) and PATH triggers.",
+    "nodoc": false
+   }
+  ],
+  "undocumented_public": [],
+  "public_functions": [
+   "extract_trigger_info",
+   "mutate_request_field",
+   "build_equivalence_case",
+   "protocol_field_cap",
+   "protocol_allows_payload",
+   "extract_co_occurring_fields",
+   "generate_equivalence_cases",
+   "equivalence_evidence_from_run",
+   "enrich_equivalence_evidence"
+  ],
+  "imports": [
+   ".format_string",
+   ".protocol",
+   ".udp_protocol"
+  ],
+  "broad_except": 0,
+  "hnap_literals": 0,
+  "cve_or_device_mentions": 0
  },
  {
   "path": "repair_tool/arch/mips32_encoding.py",
@@ -2022,184 +2259,8 @@
   "cve_or_device_mentions": 2
  },
  {
-  "path": "repair_tool/firmware/equivalence_cases.py",
-  "lines": 1437,
-  "classes": [
-   {
-    "name": "TriggerInfo",
-    "line": 51,
-    "len": 14,
-    "nodoc": false,
-    "methods": 0,
-    "biggest": [],
-    "public_methods": [],
-    "method_docs": {},
-    "class_attrs": []
-   }
-  ],
-  "functions": [
-   {
-    "name": "_shell_injection_score",
-    "line": 67,
-    "len": 10
-   },
-   {
-    "name": "_pick_best_pair",
-    "line": 79,
-    "len": 14
-   },
-   {
-    "name": "_pick_query_field",
-    "line": 95,
-    "len": 16
-   },
-   {
-    "name": "_pick_xml_field",
-    "line": 113,
-    "len": 17
-   },
-   {
-    "name": "_pick_xml_tag_name",
-    "line": 132,
-    "len": 16
-   },
-   {
-    "name": "_pick_form_string_field",
-    "line": 150,
-    "len": 15
-   },
-   {
-    "name": "_resolved_form_value",
-    "line": 167,
-    "len": 9
-   },
-   {
-    "name": "_pick_form_dict_field",
-    "line": 178,
-    "len": 30
-   },
-   {
-    "name": "_soap_action_parts",
-    "line": 210,
-    "len": 9
-   },
-   {
-    "name": "_step_field_probe",
-    "line": 221,
-    "len": 52
-   },
-   {
-    "name": "extract_trigger_info",
-    "line": 275,
-    "len": 217,
-    "signature": "extract_trigger_info(plan: dict, *, trigger_field: str | None=None) -> TriggerInfo | None",
-    "doc": "Extract the trigger request, preceding steps, and mutable field from a plan.",
-    "nodoc": false
-   },
-   {
-    "name": "_sanitize_xml_tag",
-    "line": 494,
-    "len": 5
-   },
-   {
-    "name": "mutate_request_field",
-    "line": 501,
-    "len": 152,
-    "signature": "mutate_request_field(info: TriggerInfo, *, field_name: str | None=None, value: str='', omit: bool=False, replace_original_with_sibling: bool=False) -> dict",
-    "doc": "Build a modified copy of the trigger request with field-level substitution.",
-    "nodoc": false
-   },
-   {
-    "name": "build_equivalence_case",
-    "line": 655,
-    "len": 55,
-    "signature": "build_equivalence_case(case_id: str, category: str, eq_class: str, info: TriggerInfo, request: dict) -> dict",
-    "doc": "Wrap a mutated request into a standalone or multi-step execution entry.",
-    "nodoc": false
-   },
-   {
-    "name": "protocol_field_cap",
-    "line": 712,
-    "len": 13,
-    "signature": "protocol_field_cap(info: TriggerInfo) -> int",
-    "doc": "Return the protocol driver ceiling for the extracted field kind.",
-    "nodoc": false
-   },
-   {
-    "name": "protocol_allows_payload",
-    "line": 727,
-    "len": 55,
-    "signature": "protocol_allows_payload(info: TriggerInfo, payload: str) -> bool",
-    "doc": "Check whether a payload can be encoded by the target carrier and driver.",
-    "nodoc": false
-   },
-   {
-    "name": "_command_injection_variants",
-    "line": 784,
-    "len": 18
-   },
-   {
-    "name": "_extract_control_field_value",
-    "line": 804,
-    "len": 54
-   },
-   {
-    "name": "extract_co_occurring_fields",
-    "line": 860,
-    "len": 31,
-    "signature": "extract_co_occurring_fields(info: TriggerInfo, *, exclude: set[str] | None=None, limit: int=3) -> list[str]",
-    "doc": "Extract non-trigger sibling parameters from the trigger request itself.",
-    "nodoc": false
-   },
-   {
-    "name": "generate_equivalence_cases",
-    "line": 893,
-    "len": 257,
-    "signature": "generate_equivalence_cases(plan: dict, *, capacity: int | None=None, capacity_status: str | None=None, sibling_fields: list[str] | tuple[str, ...] | None=None, trigger_field: str | None=None) -> dict",
-    "doc": "Derive attack and normal equivalence classes from plan, capacity, and siblings.",
-    "nodoc": false
-   },
-   {
-    "name": "equivalence_evidence_from_run",
-    "line": 1152,
-    "len": 231,
-    "signature": "equivalence_evidence_from_run(root: Path, fw: dict, patch_record: dict | None=None) -> dict | None",
-    "doc": "Reconstruct equivalence-validation evidence from an archived firmware run.",
-    "nodoc": false
-   },
-   {
-    "name": "enrich_equivalence_evidence",
-    "line": 1385,
-    "len": 53,
-    "signature": "enrich_equivalence_evidence(evidence: dict, *, plan: dict | None=None, edits: list[dict] | None=None, artifacts: list[dict] | None=None, length_differential: dict | None=None) -> dict",
-    "doc": "Backfill capacity (from effect bounds / length differential) and PATH triggers.",
-    "nodoc": false
-   }
-  ],
-  "undocumented_public": [],
-  "public_functions": [
-   "extract_trigger_info",
-   "mutate_request_field",
-   "build_equivalence_case",
-   "protocol_field_cap",
-   "protocol_allows_payload",
-   "extract_co_occurring_fields",
-   "generate_equivalence_cases",
-   "equivalence_evidence_from_run",
-   "enrich_equivalence_evidence"
-  ],
-  "imports": [
-   ".format_string",
-   ".protocol",
-   ".udp_protocol"
-  ],
-  "broad_except": 0,
-  "hnap_literals": 0,
-  "cve_or_device_mentions": 0
- },
- {
   "path": "repair_tool/firmware/equivalence.py",
-  "lines": 1320,
+  "lines": 1415,
   "classes": [],
   "functions": [
    {
@@ -2272,28 +2333,33 @@
     "len": 39
    },
    {
-    "name": "_raise_validation_error",
+    "name": "_check_renamed_field_baseline_crash",
     "line": 519,
+    "len": 52
+   },
+   {
+    "name": "_raise_validation_error",
+    "line": 573,
     "len": 10
    },
    {
     "name": "_extract_case_field_and_value",
-    "line": 531,
-    "len": 37
+    "line": 585,
+    "len": 57
    },
    {
     "name": "_triage_candidate_failure",
-    "line": 570,
+    "line": 644,
     "len": 86
    },
    {
     "name": "_longest_survived_seed",
-    "line": 658,
+    "line": 732,
     "len": 19
    },
    {
     "name": "run_bounded_mutation",
-    "line": 679,
+    "line": 753,
     "len": 203,
     "signature": "run_bounded_mutation(control: SessionControl, *, plan: dict, equivalence_bundle: dict, attack_results: list[dict], logs: Path, baseline: Path | None=None, candidate: Path | None=None, target_rel: str | None=None, transaction: str | None=None, exit_timeout: float=10.0, deadline: float | None=None, budget_seconds: float=DEFAULT_MUTATION_BUDGET_SECONDS, max_requests: int=DEFAULT_MUTATION_MAX_REQUESTS, batch_size: int=DEFAULT_MUTATION_BATCH_SIZE, sibling_fields: list[str] | tuple[str, ...] | None=None, seed: int | None=None) -> dict",
     "doc": "Run time/request-bounded mutation testing with batched restarts and triage.",
@@ -2301,18 +2367,18 @@
    },
    {
     "name": "_normal_oracle_quality",
-    "line": 884,
+    "line": 958,
     "len": 27
    },
    {
     "name": "_probe_co_occurring_fields",
-    "line": 913,
+    "line": 987,
     "len": 89
    },
    {
     "name": "run_equivalence_validation",
-    "line": 1004,
-    "len": 317,
+    "line": 1078,
+    "len": 338,
     "signature": "run_equivalence_validation(control: SessionControl, *, plan: dict, logs: Path, capacity: int | None=None, capacity_status: str | None=None, sibling_fields: list[str] | tuple[str, ...] | None=None, trigger_field: str | None=None, baseline: Path | None=None, candidate: Path | None=None, target_rel: str | None=None, transaction: str | None=None, exit_timeout: float=10.0, deadline: float | None=None, length_tolerance: float=DEFAULT_LENGTH_TOLERANCE, baseline_repeats: int=DEFAULT_BASELINE_REPEATS, mutation_budget_seconds: float=DEFAULT_MUTATION_BUDGET_SECONDS, mutation_max_requests: int=DEFAULT_MUTATION_MAX_REQUESTS, mutation_batch_size: int=DEFAULT_MUTATION_BATCH_SIZE, baseline_normal_signatures: dict[str, list[dict]] | None=None, skip_mutation: bool=False) -> dict",
     "doc": "Execute equivalence generation, normal differential denoising, and bounded mutation.",
     "nodoc": false
@@ -2342,153 +2408,18 @@
   "cve_or_device_mentions": 0
  },
  {
-  "path": "repair_tool/firmware/implant.py",
-  "lines": 1295,
-  "classes": [],
-  "functions": [
-   {
-    "name": "compile_repair_object",
-    "line": 52,
-    "len": 16,
-    "signature": "compile_repair_object(source: str, workdir: Path, deadline: float | None=None, *, flags: list[str] | None=None, architecture: str='mips32be', position_independent: bool=False) -> Path",
-    "doc": "Cross-compile repair C for a registered MIPS32 backend.",
-    "nodoc": false
-   },
-   {
-    "name": "validate_repair_object",
-    "line": 70,
-    "len": 192,
-    "signature": "validate_repair_object(object_path: Path, *, mode: str='leaf', original_target: int | None=None, architecture: str='mips32be') -> dict",
-    "doc": "Validate a model object (leaf) or controller wrapper object.\n\nLeaf mode keeps the historical contract: exactly `repair_entry`, no\nundefined symbols, and only own-.text R_MIPS_26 jumps. Wrapper mode allows\nthe controller-generated `repair_trampoline`, but still permits no\nundefined symbols or other external dependencies.",
-    "nodoc": false
-   },
-   {
-    "name": "_wrapper_source",
-    "line": 264,
-    "len": 126
-   },
-   {
-    "name": "_unused_pt_null_index",
-    "line": 391,
-    "len": 19
-   },
-   {
-    "name": "_architecture_for_target",
-    "line": 412,
-    "len": 6
-   },
-   {
-    "name": "_plan_dynamic_tail_placement",
-    "line": 420,
-    "len": 36
-   },
-   {
-    "name": "_plan_appended_placement",
-    "line": 458,
-    "len": 97
-   },
-   {
-    "name": "_write_appended_load_phdr",
-    "line": 557,
-    "len": 35
-   },
-   {
-    "name": "build_candidate",
-    "line": 594,
-    "len": 677,
-    "signature": "build_candidate(target: Path, edits: list[dict], out_dir: Path, *, code_hex_by_site: dict[int, str] | None=None, deadline: float | None=None) -> dict",
-    "doc": "Produce the patched candidate binary from validated edits.\n\nMulti-edit correctness: each edit's compiled code goes into its OWN\npadding region and each call site redirects to ITS implant -- edits are\nnever silently merged. Placement is sequential: implant i+1 starts after\nimplant i within the same padding block, moving to the next block when\nthe current one is exhausted. code_hex_by_site lets tests inject the\ncompiled code without invoking clang.",
-    "nodoc": false
-   },
-   {
-    "name": "patch_phdr",
-    "line": 1273,
-    "len": 23,
-    "signature": "patch_phdr(data: bytearray, analysis: ElfAnalysis, segment: dict, *, filesz_delta: int, memsz_delta: int) -> None",
-    "doc": "Extend one PT_LOAD header in place. Program headers live right after\nthe ELF header; each entry is 32 bytes (ELF32). The patched values must\nstay within the containing page block (checked by the caller's bounds).",
-    "nodoc": false
-   }
-  ],
-  "undocumented_public": [],
-  "public_functions": [
-   "compile_repair_object",
-   "validate_repair_object",
-   "build_candidate",
-   "patch_phdr"
-  ],
-  "imports": [
-   "..arch.compiler",
-   "..arch.mips32",
-   "..arch.registry",
-   "..config",
-   "..storage"
-  ],
-  "broad_except": 0,
-  "hnap_literals": 0,
-  "cve_or_device_mentions": 0
- },
- {
-  "path": "repair_tool/firmware/repair_proposals.py",
-  "lines": 1234,
-  "classes": [
-   {
-    "name": "RepairProposalsMixin",
-    "line": 28,
-    "len": 1207,
-    "nodoc": false,
-    "methods": 19,
-    "biggest": [
-     [
-      265,
-      "_request_owned_inplace_refinement"
-     ],
-     [
-      172,
-      "_controller_repeated_uri_normalizer"
-     ],
-     [
-      122,
-      "_authorize_capacity_aware_sink_if_proven"
-     ]
-    ],
-    "public_methods": [],
-    "method_docs": {},
-    "class_attrs": [
-     "_WRAPPER_REFINABLE_CATEGORIES"
-    ]
-   }
-  ],
-  "functions": [],
-  "undocumented_public": [],
-  "public_functions": [],
-  "imports": [
-   "..errors",
-   "..storage",
-   ".authorization",
-   ".capacity",
-   ".evidence",
-   ".localization_helpers",
-   ".protocol",
-   ".repair_plan",
-   ".trigger"
-  ],
-  "broad_except": 0,
-  "hnap_literals": 0,
-  "cve_or_device_mentions": 0
- },
- {
   "path": "repair_tool/firmware/profiles/generic_daemon.py",
-  "lines": 1232,
+  "lines": 1261,
   "classes": [
    {
     "name": "GenericDaemonSupervisor",
-    "line": 128,
-    "len": 1078,
+    "line": 130,
+    "len": 1105,
     "nodoc": false,
     "methods": 37,
     "biggest": [
      [
-      236,
+      261,
       "__init__"
      ],
      [
@@ -2537,7 +2468,7 @@
       "nodoc": false
      },
      "replace": {
-      "len": 66,
+      "len": 68,
       "doc": "Replace the managed target from the supplied source file.",
       "nodoc": false
      },
@@ -2591,7 +2522,7 @@
   "functions": [
    {
     "name": "resolve_fault_debug_settings",
-    "line": 92,
+    "line": 94,
     "len": 26,
     "signature": "resolve_fault_debug_settings(config: dict, *, fault_debug: bool=False, fault_debug_port: int | None=None) -> tuple[bool, int]",
     "doc": "Resolve fault diagnostics while preserving explicit profile choices.\n\nCPU tracing and gdbstub are diagnostic modes, not default boot modes: both\ncan materially change timing or output volume.  A confirmed crash is the\ntrigger for the controller to request one bounded diagnostic replay.",
@@ -2599,7 +2530,7 @@
    },
    {
     "name": "compile_nvram_shim",
-    "line": 120,
+    "line": 122,
     "len": 3,
     "signature": "compile_nvram_shim(architecture: str | None, output: Path) -> bool",
     "doc": "Compile a memory-backed NVRAM shim for the guest architecture.",
@@ -2607,7 +2538,7 @@
    },
    {
     "name": "main",
-    "line": 1208,
+    "line": 1237,
     "len": 21,
     "signature": "main() -> None",
     "doc": "Run the supervisor from its command-line configuration.",
@@ -2626,6 +2557,7 @@
    ".daemon_config",
    ".daemon_runtime",
    ".daemon_toolchain",
+   "repair_tool.arch.platforms",
    "repair_tool.firmware.profiles.vendor_service",
    "repair_tool.firmware.runtimes.native_proot_mips32be.loader",
    "repair_tool.firmware.session.http_tunnel",
@@ -2636,33 +2568,82 @@
   "cve_or_device_mentions": 3
  },
  {
+  "path": "repair_tool/firmware/repair_proposals.py",
+  "lines": 1234,
+  "classes": [
+   {
+    "name": "RepairProposalsMixin",
+    "line": 28,
+    "len": 1207,
+    "nodoc": false,
+    "methods": 19,
+    "biggest": [
+     [
+      265,
+      "_request_owned_inplace_refinement"
+     ],
+     [
+      172,
+      "_controller_repeated_uri_normalizer"
+     ],
+     [
+      122,
+      "_authorize_capacity_aware_sink_if_proven"
+     ]
+    ],
+    "public_methods": [],
+    "method_docs": {},
+    "class_attrs": [
+     "_WRAPPER_REFINABLE_CATEGORIES"
+    ]
+   }
+  ],
+  "functions": [],
+  "undocumented_public": [],
+  "public_functions": [],
+  "imports": [
+   "..errors",
+   "..storage",
+   ".authorization",
+   ".capacity",
+   ".evidence",
+   ".localization_helpers",
+   ".protocol",
+   ".repair_plan",
+   ".trigger"
+  ],
+  "broad_except": 0,
+  "hnap_literals": 0,
+  "cve_or_device_mentions": 0
+ },
+ {
   "path": "repair_tool/firmware/intake.py",
   "lines": 1209,
   "classes": [],
   "functions": [
    {
     "name": "_read_json",
-    "line": 76,
+    "line": 77,
     "len": 9
    },
    {
     "name": "_safe_archive_path",
-    "line": 87,
+    "line": 88,
     "len": 13
    },
    {
     "name": "_run_seven_zip",
-    "line": 102,
+    "line": 103,
     "len": 25
    },
    {
     "name": "_run_seven_zip_extract",
-    "line": 129,
+    "line": 130,
     "len": 38
    },
    {
     "name": "parse_seven_zip_listing",
-    "line": 169,
+    "line": 170,
     "len": 17,
     "signature": "parse_seven_zip_listing(text: str) -> dict[str, dict]",
     "doc": "Parse `7z l -ba -slt` records without trusting paths.",
@@ -2670,37 +2651,37 @@
    },
    {
     "name": "_add_listing_record",
-    "line": 188,
+    "line": 189,
     "len": 18
    },
    {
     "name": "_validate_archive_limits",
-    "line": 208,
+    "line": 209,
     "len": 9
    },
    {
     "name": "_file_list_paths",
-    "line": 219,
+    "line": 220,
     "len": 17
    },
    {
     "name": "_scan_materialized",
-    "line": 238,
+    "line": 239,
     "len": 59
    },
    {
     "name": "_recreate_declared_symlinks",
-    "line": 299,
+    "line": 300,
     "len": 49
    },
    {
     "name": "_validate_target",
-    "line": 350,
+    "line": 351,
     "len": 13
    },
    {
     "name": "materialize_rootfs",
-    "line": 365,
+    "line": 366,
     "len": 49,
     "signature": "materialize_rootfs(image: Path, file_list: Path, target: str | None, output_root: Path) -> tuple[Path, dict]",
     "doc": "Validate the archive and extract it into a newly owned directory.\n\nReturns:\n    The materialized path and its inventory.\n\nRaises:\n    RepairError: Archive entries or the requested target fail validation.",
@@ -2708,38 +2689,38 @@
    },
    {
     "name": "_validate_triage_run",
-    "line": 416,
+    "line": 417,
     "len": 42
    },
    {
     "name": "_validate_artifacts",
-    "line": 460,
+    "line": 461,
     "len": 49
    },
    {
     "name": "_text_artifact",
-    "line": 511,
+    "line": 512,
     "len": 9
    },
    {
     "name": "_validate_generated_case",
-    "line": 522,
+    "line": 523,
     "len": 8
    },
    {
     "name": "_write_generated_case",
-    "line": 532,
+    "line": 533,
     "len": 33
    },
    {
     "name": "_prepare_output_root",
-    "line": 567,
+    "line": 568,
     "len": 16
    },
    {
     "name": "_retarget_auto_profile",
-    "line": 585,
-    "len": 112
+    "line": 586,
+    "len": 111
    },
    {
     "name": "_merge_runtime_state",
@@ -2815,6 +2796,7 @@
    "run_intake"
   ],
   "imports": [
+   "..arch.platforms",
    "..arch.registry",
    "..config",
    "..paths",
@@ -3699,6 +3681,91 @@
   "cve_or_device_mentions": 0
  },
  {
+  "path": "repair_tool/firmware/implant.py",
+  "lines": 911,
+  "classes": [],
+  "functions": [
+   {
+    "name": "compile_repair_object",
+    "line": 47,
+    "len": 16,
+    "signature": "compile_repair_object(source: str, workdir: Path, deadline: float | None=None, *, flags: list[str] | None=None, architecture: str='mips32be', position_independent: bool=False) -> Path",
+    "doc": "Cross-compile repair C for a registered architecture backend.",
+    "nodoc": false
+   },
+   {
+    "name": "validate_repair_object",
+    "line": 65,
+    "len": 14,
+    "signature": "validate_repair_object(object_path: Path, *, mode: str='leaf', original_target: int | None=None, architecture: str='mips32be') -> dict",
+    "doc": "Validate a model object (leaf) or controller wrapper object.\n\nLeaf mode keeps the historical contract: exactly `repair_entry`, no\nundefined symbols, and only own-.text jumps the backend can rebase.\nWrapper mode allows the controller-generated `repair_trampoline`, but\nstill permits no undefined symbols or other external dependencies.  The\ninstruction-level relocation rules belong to the architecture backend.",
+    "nodoc": false
+   },
+   {
+    "name": "_backend_for_byte_order",
+    "line": 81,
+    "len": 5
+   },
+   {
+    "name": "_wrapper_source",
+    "line": 88,
+    "len": 16
+   },
+   {
+    "name": "_unused_pt_null_index",
+    "line": 106,
+    "len": 19
+   },
+   {
+    "name": "_plan_dynamic_tail_placement",
+    "line": 127,
+    "len": 36
+   },
+   {
+    "name": "_plan_appended_placement",
+    "line": 165,
+    "len": 97
+   },
+   {
+    "name": "_write_appended_load_phdr",
+    "line": 264,
+    "len": 35
+   },
+   {
+    "name": "build_candidate",
+    "line": 301,
+    "len": 586,
+    "signature": "build_candidate(target: Path, edits: list[dict], out_dir: Path, *, code_hex_by_site: dict[int, str] | None=None, deadline: float | None=None) -> dict",
+    "doc": "Produce the patched candidate binary from validated edits.\n\nMulti-edit correctness: each edit's compiled code goes into its OWN\npadding region and each call site redirects to ITS implant -- edits are\nnever silently merged. Placement is sequential: implant i+1 starts after\nimplant i within the same padding block, moving to the next block when\nthe current one is exhausted. code_hex_by_site lets tests inject the\ncompiled code without invoking clang.",
+    "nodoc": false
+   },
+   {
+    "name": "patch_phdr",
+    "line": 889,
+    "len": 23,
+    "signature": "patch_phdr(data: bytearray, analysis: ElfAnalysis, segment: dict, *, filesz_delta: int, memsz_delta: int) -> None",
+    "doc": "Extend one PT_LOAD header in place. Program headers live right after\nthe ELF header; each entry is 32 bytes (ELF32). The patched values must\nstay within the containing page block (checked by the caller's bounds).",
+    "nodoc": false
+   }
+  ],
+  "undocumented_public": [],
+  "public_functions": [
+   "compile_repair_object",
+   "validate_repair_object",
+   "build_candidate",
+   "patch_phdr"
+  ],
+  "imports": [
+   "..arch.compiler",
+   "..arch.registry",
+   "..config",
+   "..storage"
+  ],
+  "broad_except": 0,
+  "hnap_literals": 0,
+  "cve_or_device_mentions": 0
+ },
+ {
   "path": "repair_tool/firmware/profiles/dlink/go_rt_ac750_1_01b03/device_supervisor.py",
   "lines": 876,
   "classes": [
@@ -3880,6 +3947,297 @@
   "broad_except": 1,
   "hnap_literals": 1,
   "cve_or_device_mentions": 3
+ },
+ {
+  "path": "repair_tool/arch/arm32.py",
+  "lines": 809,
+  "classes": [
+   {
+    "name": "Arm32LittleEndianBackend",
+    "line": 35,
+    "len": 128,
+    "nodoc": false,
+    "methods": 14,
+    "biggest": [
+     [
+      24,
+      "capability_report"
+     ],
+     [
+      10,
+      "validate_repair_object"
+     ],
+     [
+      10,
+      "compile_repair"
+     ]
+    ],
+    "public_methods": [
+     "platform(self) -> ArchitecturePlatform",
+     "qemu_user(self) -> str",
+     "validate_repair_object(self, object_path: Path, *, mode: str='leaf', original_target: int | None=None, max_code_bytes: int | None=None) -> dict",
+     "wrapper_source(self, source: str, **geometry) -> str",
+     "relocate_implant(self, implant: bytearray, implant_vaddr: int, *, external_targets: dict[int, int], branches: list[dict], jumps: list[dict]) -> None",
+     "patch_original_callee_load(self, data: bytearray, wrapper_off: int, trampoline_size: int, expected_hex: str) -> tuple[int, int]",
+     "build_patch_trampoline(self, site: dict, operation: str, implant_address: int, **kwargs) -> dict",
+     "validate_trampoline_code(self, code: bytes, implant_vaddr: int) -> None",
+     "capability_report(self) -> dict",
+     "analyze_elf(self, path: Path) -> Arm32ElfAnalysis",
+     "register_patch_site(self, analysis: Arm32ElfAnalysis, address: int) -> dict",
+     "encode_redirect(self, site: dict, implant_address: int) -> bytes",
+     "find_implant_region(self, analysis: Arm32ElfAnalysis, size: int) -> dict",
+     "compile_repair(self, source: str, workdir: Path, deadline: float | None=None) -> Path"
+    ],
+    "method_docs": {
+     "platform": {
+      "len": 3,
+      "doc": "Emulator, toolchain and ELF identity facts for ``arm32le``.",
+      "nodoc": false
+     },
+     "qemu_user": {
+      "len": 3,
+      "doc": "QEMU user-mode emulator executable for ARM32LE.",
+      "nodoc": false
+     },
+     "validate_repair_object": {
+      "len": 10,
+      "doc": "Validate a compiled ARM32 repair object against relocation rules.",
+      "nodoc": false
+     },
+     "wrapper_source": {
+      "len": 4,
+      "doc": "Append the PIC ARM32 AAPCS trampoline to model wrapper C.",
+      "nodoc": false
+     },
+     "relocate_implant": {
+      "len": 9,
+      "doc": "Rebase ARM32 PC-relative branches at final implant address.",
+      "nodoc": false
+     },
+     "patch_original_callee_load": {
+      "len": 6,
+      "doc": "ARM32 direct wrappers patch PC-relative ``B`` via ``build_patch_trampoline``.",
+      "nodoc": false
+     },
+     "build_patch_trampoline": {
+      "len": 8,
+      "doc": "Emit a controller-proven ARM32 structured gate or wrapper trampoline.",
+      "nodoc": false
+     },
+     "validate_trampoline_code": {
+      "len": 4,
+      "doc": "Prove injected ARM32 code is word-aligned and trap-free.",
+      "nodoc": false
+     },
+     "capability_report": {
+      "len": 24,
+      "doc": "Describe ELF identity, call sequences and compiler config for ``arm32le``.",
+      "nodoc": false
+     },
+     "analyze_elf": {
+      "len": 3,
+      "doc": "Open a little-endian ARM32 ELF file for read-only analysis.",
+      "nodoc": false
+     },
+     "register_patch_site": {
+      "len": 3,
+      "doc": "Validate and describe one ARM-state ``bl`` patch site.",
+      "nodoc": false
+     },
+     "encode_redirect": {
+      "len": 9,
+      "doc": "Encode 4-byte ARM ``bl implant_address`` for a ``direct_bl`` site.",
+      "nodoc": false
+     },
+     "find_implant_region": {
+      "len": 3,
+      "doc": "Locate an executable padding block large enough for ``size`` bytes.",
+      "nodoc": false
+     },
+     "compile_repair": {
+      "len": 10,
+      "doc": "Compile freestanding ARMv5TE ARM-state repair C to an object file.",
+      "nodoc": false
+     }
+    },
+    "class_attrs": [
+     "name",
+     "elf_machine",
+     "elf_class",
+     "endianness",
+     "abi",
+     "byte_order",
+     "compiler_target",
+     "compiler_flags",
+     "call_sequence",
+     "direct_redirect_sequence"
+    ]
+   },
+   {
+    "name": "Arm32ElfAnalysis",
+    "line": 165,
+    "len": 642,
+    "nodoc": false,
+    "methods": 32,
+    "biggest": [
+     [
+      57,
+      "data_references"
+     ],
+     [
+      55,
+      "_scan_bl_calls"
+     ],
+     [
+      46,
+      "_plt_stub_map"
+     ]
+    ],
+    "public_methods": [
+     "__init__(self, path: Path)",
+     "close(self) -> None",
+     "load_segments(self) -> list[dict]",
+     "executable_segments(self) -> list[dict]",
+     "vaddr_to_offset(self, vaddr: int) -> int | None",
+     "bytes_at(self, vaddr: int, size: int) -> bytes",
+     "read_word(self, vaddr: int) -> int | None",
+     "symbol(self, name: str) -> dict | None",
+     "matching_symbols(self, contains: str) -> list[dict]",
+     "ascii_matches(self, text: str) -> list[int]",
+     "enclosing_ascii_string(self, address: int, *, max_scan: int=256) -> dict | None",
+     "relocations(self, contains: str='') -> list[dict]",
+     "direct_call_at(self, vaddr: int) -> dict",
+     "indirect_calls(self, contains: str) -> list[dict]",
+     "indirect_call_at(self, vaddr: int) -> dict",
+     "direct_callers(self, target: int) -> list[dict]",
+     "data_references(self, address: int) -> list[dict]",
+     "data_table_context(self, address: int) -> dict",
+     "containing_function(self, address: int) -> dict | None",
+     "function_calls(self, address: int) -> list[dict]",
+     "disassemble(self, address: int, count: int=32) -> list[dict]"
+    ],
+    "method_docs": {
+     "close": {
+      "len": 4,
+      "doc": "Close the underlying ELF file stream.",
+      "nodoc": false
+     },
+     "load_segments": {
+      "len": 17,
+      "doc": "Return PT_LOAD segments matching MIPS analysis field names.",
+      "nodoc": false
+     },
+     "executable_segments": {
+      "len": 3,
+      "doc": "Return executable PT_LOAD segments (``PF_X``).",
+      "nodoc": false
+     },
+     "vaddr_to_offset": {
+      "len": 7,
+      "doc": "Translate a virtual address to file offset when file-backed.",
+      "nodoc": false
+     },
+     "bytes_at": {
+      "len": 6,
+      "doc": "Read ``size`` file-backed bytes starting at ``vaddr``.",
+      "nodoc": false
+     },
+     "read_word": {
+      "len": 6,
+      "doc": "Read one 32-bit little-endian word at ``vaddr``, or None.",
+      "nodoc": false
+     },
+     "symbol": {
+      "len": 14,
+      "doc": "Find exact symbol record by name across ``.dynsym`` and ``.symtab``.",
+      "nodoc": false
+     },
+     "matching_symbols": {
+      "len": 20,
+      "doc": "List symbol records whose name contains ``contains``.",
+      "nodoc": false
+     },
+     "ascii_matches": {
+      "len": 16,
+      "doc": "Locate virtual addresses of ASCII occurrences across readable LOAD segments.",
+      "nodoc": false
+     },
+     "enclosing_ascii_string": {
+      "len": 27,
+      "doc": "Recover the NUL-delimited C string enclosing ``address``.",
+      "nodoc": false
+     },
+     "relocations": {
+      "len": 19,
+      "doc": "List dynamic/static relocations matching ``contains``.",
+      "nodoc": false
+     },
+     "direct_call_at": {
+      "len": 38,
+      "doc": "Validate and describe one ARM-state ``bl`` patch site.",
+      "nodoc": false
+     },
+     "indirect_calls": {
+      "len": 3,
+      "doc": "List resolved ARM32 PLT/symbol ``bl`` call sites matching ``contains``.",
+      "nodoc": false
+     },
+     "indirect_call_at": {
+      "len": 3,
+      "doc": "Validate and return description for patch site at ``vaddr``.",
+      "nodoc": false
+     },
+     "direct_callers": {
+      "len": 12,
+      "doc": "List all ARM ``bl`` call sites targeting ``target``.",
+      "nodoc": false
+     },
+     "data_references": {
+      "len": 57,
+      "doc": "Recover PC-relative literal pool and PIC ``add pc`` references to ``address``.",
+      "nodoc": false
+     },
+     "data_table_context": {
+      "len": 13,
+      "doc": "Describe a pointer/data slot context around ``address``.",
+      "nodoc": false
+     },
+     "containing_function": {
+      "len": 41,
+      "doc": "Recover enclosing ARM function boundaries around ``address``.",
+      "nodoc": false
+     },
+     "function_calls": {
+      "len": 18,
+      "doc": "List all ARM-state ``bl`` calls inside the function enclosing ``address``.",
+      "nodoc": false
+     },
+     "disassemble": {
+      "len": 23,
+      "doc": "Disassemble ``count`` ARM instructions starting at ``address`` using llvm-objdump.",
+      "nodoc": false
+     }
+    },
+    "class_attrs": [
+     "byte_order"
+    ]
+   }
+  ],
+  "functions": [],
+  "undocumented_public": [],
+  "public_functions": [],
+  "imports": [
+   "..errors",
+   ".arm32_dataflow",
+   ".arm32_encoding",
+   ".arm32_implant",
+   ".compiler",
+   ".names",
+   ".platforms"
+  ],
+  "broad_except": 1,
+  "hnap_literals": 0,
+  "cve_or_device_mentions": 0
  },
  {
   "path": "repair_tool/firmware/http_multi_step.py",
@@ -4550,32 +4908,32 @@
  },
  {
   "path": "repair_tool/firmware/propose.py",
-  "lines": 746,
+  "lines": 747,
   "classes": [],
   "functions": [
    {
     "name": "_site_hex",
-    "line": 49,
+    "line": 50,
     "len": 4
    },
    {
     "name": "_contains_local_path",
-    "line": 55,
+    "line": 56,
     "len": 5
    },
    {
     "name": "_validate_semantic_rejection",
-    "line": 62,
+    "line": 63,
     "len": 32
    },
    {
     "name": "_runtime_hit_for_site",
-    "line": 96,
+    "line": 97,
     "len": 6
    },
    {
     "name": "validate_proposal",
-    "line": 104,
+    "line": 105,
     "len": 228,
     "signature": "validate_proposal(proposal, ledger: EvidenceLedger, *, target_sha: str | None=None, require_runtime_hit: bool=False, authorized_effects: set[str] | None=None) -> dict",
     "doc": "Validate one model proposal against the ledger. Returns the sanitized\nproposal or raises with a machine-readable reason. Explanatory keys the\nmodel sometimes adds (analysis/notes/explanation) are tolerated -- they\nare dropped from the sanitized result.",
@@ -4583,7 +4941,7 @@
    },
    {
     "name": "candidate_payload",
-    "line": 334,
+    "line": 335,
     "len": 29,
     "signature": "candidate_payload(entry: dict) -> dict",
     "doc": "Return only fields needed to cite one model-selected code site.",
@@ -4591,7 +4949,7 @@
    },
    {
     "name": "proposal_prompt",
-    "line": 365,
+    "line": 366,
     "len": 382,
     "signature": "proposal_prompt(localization: dict, fault: dict, *, rounds_left: int, feedback: dict | None=None, architecture: str='mips32be') -> str",
     "doc": "Prompt for one repair round using only model-selected code sites.",
@@ -4605,6 +4963,7 @@
    "proposal_prompt"
   ],
   "imports": [
+   "..arch.platforms",
    "..arch.registry",
    "..config",
    ".evidence",
@@ -4851,6 +5210,187 @@
   ],
   "broad_except": 0,
   "hnap_literals": 0,
+  "cve_or_device_mentions": 0
+ },
+ {
+  "path": "repair_tool/firmware/profiles/boot_plan_extensions.py",
+  "lines": 724,
+  "classes": [],
+  "functions": [
+   {
+    "name": "_resolve_include_file",
+    "line": 31,
+    "len": 17
+   },
+   {
+    "name": "expand_lighttpd_config_text",
+    "line": 50,
+    "len": 24,
+    "signature": "expand_lighttpd_config_text(rootfs: Path, config_rel: str, text: str, *, _seen: set[Path] | None=None) -> str",
+    "doc": "Inline static ``include`` directives so modules and CGI maps are visible.",
+    "nodoc": false
+   },
+   {
+    "name": "find_lighttpd_module_dir",
+    "line": 76,
+    "len": 12,
+    "signature": "find_lighttpd_module_dir(rootfs: Path) -> str | None",
+    "doc": "Locate lighttpd's module directory directly when init scripts omit it.",
+    "nodoc": false
+   },
+   {
+    "name": "lighttpd_vars",
+    "line": 90,
+    "len": 10,
+    "signature": "lighttpd_vars(text: str) -> dict[str, str]",
+    "doc": "Extract simple string variable definitions from a lighttpd config.",
+    "nodoc": false
+   },
+   {
+    "name": "resolve_lighttpd_cgi_paths",
+    "line": 102,
+    "len": 35,
+    "signature": "resolve_lighttpd_cgi_paths(rootfs: Path, text: str) -> list[str]",
+    "doc": "Resolve CGI handler ELF paths including ``var + 'file.cgi'`` expressions.",
+    "nodoc": false
+   },
+   {
+    "name": "missing_lighttpd_cgi_symlinks",
+    "line": 139,
+    "len": 39,
+    "signature": "missing_lighttpd_cgi_symlinks(rootfs: Path, text: str) -> list[dict]",
+    "doc": "Return missing CGI symlink specs (e.g. ``/www/my_cgi.cgi -> /usr/bin/my_cgi.cgi``).",
+    "nodoc": false
+   },
+   {
+    "name": "lighttpd_extra_runtime_dirs",
+    "line": 180,
+    "len": 10,
+    "signature": "lighttpd_extra_runtime_dirs(text: str) -> list[str]",
+    "doc": "Return additional runtime directories referenced by a lighttpd config.",
+    "nodoc": false
+   },
+   {
+    "name": "lighttpd_static_readiness_path",
+    "line": 192,
+    "len": 59,
+    "signature": "lighttpd_static_readiness_path(rootfs: Path, text: str) -> str",
+    "doc": "Return a plain static HTTP path under the lighttpd document root.",
+    "nodoc": false
+   },
+   {
+    "name": "filter_writable_target_read_only_paths",
+    "line": 253,
+    "len": 19,
+    "signature": "filter_writable_target_read_only_paths(read_only_paths: list[str] | tuple[str, ...], *writable_rels: str | None) -> list[str]",
+    "doc": "Exclude read-only mounts that enclose a writable patch or CGI target.",
+    "nodoc": false
+   },
+   {
+    "name": "stage_init_mnt_copy",
+    "line": 274,
+    "len": 41,
+    "signature": "stage_init_mnt_copy(rootfs: Path) -> bool",
+    "doc": "Copy initial `/mnt/*` seed files into `/etc` when init scripts do `cp ... /mnt/* /etc`.",
+    "nodoc": false
+   },
+   {
+    "name": "csman_httpd_launch_evidence",
+    "line": 317,
+    "len": 20,
+    "signature": "csman_httpd_launch_evidence(rootfs: Path, relative: Path) -> dict | None",
+    "doc": "Build launch metadata for Accton/AMIT ``httpd`` linked to ``libcsman.so``.",
+    "nodoc": false
+   },
+   {
+    "name": "_mini_httpd_docroot",
+    "line": 339,
+    "len": 6
+   },
+   {
+    "name": "mini_httpd_launch_evidence",
+    "line": 347,
+    "len": 31,
+    "signature": "mini_httpd_launch_evidence(rootfs: Path, relative: Path) -> dict",
+    "doc": "Build launch metadata for standalone ``mini_httpd`` daemons.",
+    "nodoc": false
+   },
+   {
+    "name": "mini_httpd_cgi_map",
+    "line": 380,
+    "len": 24,
+    "signature": "mini_httpd_cgi_map(rootfs: Path) -> dict[str, str]",
+    "doc": "Map ``*/cgi-bin/*`` ELF handlers to ``mini_httpd`` when present.",
+    "nodoc": false
+   },
+   {
+    "name": "_resolve_in_rootfs_file",
+    "line": 410,
+    "len": 13
+   },
+   {
+    "name": "_is_elf_file",
+    "line": 425,
+    "len": 6
+   },
+   {
+    "name": "_rgdb_external_pairs",
+    "line": 433,
+    "len": 21
+   },
+   {
+    "name": "_rgdb_readiness_path",
+    "line": 456,
+    "len": 14
+   },
+   {
+    "name": "rgdb_mathopd_cgi_map",
+    "line": 472,
+    "len": 31,
+    "signature": "rgdb_mathopd_cgi_map(rootfs: Path) -> dict[str, str]",
+    "doc": "Map Alpha ``rgdb`` Mathopd External/CGI ELF handlers to ``httpd``.",
+    "nodoc": false
+   },
+   {
+    "name": "rgdb_mathopd_launch_evidence",
+    "line": 505,
+    "len": 154,
+    "signature": "rgdb_mathopd_launch_evidence(rootfs: Path, relative: Path) -> dict | None",
+    "doc": "Build static Mathopd config and launch metadata from ``etc/templates/httpd/``.",
+    "nodoc": false
+   },
+   {
+    "name": "pfrm_lighttpd_launch_evidence",
+    "line": 661,
+    "len": 64,
+    "signature": "pfrm_lighttpd_launch_evidence(rootfs: Path, relative: Path) -> dict | None",
+    "doc": "Build launch metadata for TeamF1 ``pfrm2.0`` ``lighttpd`` layouts.",
+    "nodoc": false
+   }
+  ],
+  "undocumented_public": [],
+  "public_functions": [
+   "expand_lighttpd_config_text",
+   "find_lighttpd_module_dir",
+   "lighttpd_vars",
+   "resolve_lighttpd_cgi_paths",
+   "missing_lighttpd_cgi_symlinks",
+   "lighttpd_extra_runtime_dirs",
+   "lighttpd_static_readiness_path",
+   "filter_writable_target_read_only_paths",
+   "stage_init_mnt_copy",
+   "csman_httpd_launch_evidence",
+   "mini_httpd_launch_evidence",
+   "mini_httpd_cgi_map",
+   "rgdb_mathopd_cgi_map",
+   "rgdb_mathopd_launch_evidence",
+   "pfrm_lighttpd_launch_evidence"
+  ],
+  "imports": [
+   ".csman_shim"
+  ],
+  "broad_except": 0,
+  "hnap_literals": 1,
   "cve_or_device_mentions": 0
  },
  {
@@ -5573,6 +6113,112 @@
   "cve_or_device_mentions": 1
  },
  {
+  "path": "repair_tool/arch/arm32_dataflow.py",
+  "lines": 674,
+  "classes": [
+   {
+    "name": "Arm32DataflowMixin",
+    "line": 65,
+    "len": 610,
+    "nodoc": false,
+    "methods": 15,
+    "biggest": [
+     [
+      188,
+      "_analyze_call_window"
+     ],
+     [
+      67,
+      "_arm_request_source_literal"
+     ],
+     [
+      58,
+      "argument_flow"
+     ]
+    ],
+    "public_methods": [
+     "call_arguments(self, site: int, *, _include_callee_buffers: bool=True) -> dict",
+     "inline_copy_sequence(self, address: int, *, max_instructions: int=120) -> dict",
+     "request_source_dataflow(self, field: str) -> dict",
+     "argument_flow(self, site: int, field: str, *, max_instructions: int=120) -> dict",
+     "call_sites(self, callee_names: tuple[str, ...]=('strcat', 'strcpy', 'sprintf', 'vsprintf')) -> list[dict]",
+     "redirect_words(self, site_vaddr: int, target_vaddr: int, *, position_independent: bool=False) -> bytes",
+     "redirect_region(self, site_vaddr: int) -> dict",
+     "padding_region(self, min_size: int) -> dict",
+     "executable_padding_regions(self, *, alignment: int=8, page: int=4096) -> list[dict]"
+    ],
+    "method_docs": {
+     "call_arguments": {
+      "len": 51,
+      "doc": "Recover bounded static AAPCS argument origins at one ARM32 call site.",
+      "nodoc": false
+     },
+     "inline_copy_sequence": {
+      "len": 51,
+      "doc": "Bounded linear instruction summary for ARM32 around ``address``.",
+      "nodoc": false
+     },
+     "request_source_dataflow": {
+      "len": 21,
+      "doc": "Resolve bounded static provenance for one confirmed request field.",
+      "nodoc": false
+     },
+     "argument_flow": {
+      "len": 58,
+      "doc": "Combine one selected ARM32 call's arguments with request-source facts.",
+      "nodoc": false
+     },
+     "call_sites": {
+      "len": 5,
+      "doc": "List ARM32 ``bl`` sites whose resolved PLT/dynsym target matches ``callee_names``.",
+      "nodoc": false
+     },
+     "redirect_words": {
+      "len": 7,
+      "doc": "Encode 4-byte PC-relative ``bl target_vaddr`` at ``site_vaddr``.",
+      "nodoc": false
+     },
+     "redirect_region": {
+      "len": 9,
+      "doc": "Return exact 4-byte window replaced at ``site_vaddr``.",
+      "nodoc": false
+     },
+     "padding_region": {
+      "len": 6,
+      "doc": "Return first executable alignment padding block with at least ``min_size`` bytes.",
+      "nodoc": false
+     },
+     "executable_padding_regions": {
+      "len": 56,
+      "doc": "Safe, aligned file padding after executable LOAD segments.",
+      "nodoc": false
+     }
+    },
+    "class_attrs": []
+   }
+  ],
+  "functions": [
+   {
+    "name": "_contains_literal",
+    "line": 36,
+    "len": 11
+   },
+   {
+    "name": "_request_origin",
+    "line": 49,
+    "len": 14
+   }
+  ],
+  "undocumented_public": [],
+  "public_functions": [],
+  "imports": [
+   ".arm32_encoding"
+  ],
+  "broad_except": 0,
+  "hnap_literals": 0,
+  "cve_or_device_mentions": 0
+ },
+ {
   "path": "repair_tool/config.py",
   "lines": 658,
   "classes": [],
@@ -5712,178 +6358,6 @@
   ],
   "broad_except": 0,
   "hnap_literals": 0,
-  "cve_or_device_mentions": 0
- },
- {
-  "path": "repair_tool/firmware/profiles/boot_plan_extensions.py",
-  "lines": 658,
-  "classes": [],
-  "functions": [
-   {
-    "name": "_resolve_include_file",
-    "line": 31,
-    "len": 17
-   },
-   {
-    "name": "expand_lighttpd_config_text",
-    "line": 50,
-    "len": 24,
-    "signature": "expand_lighttpd_config_text(rootfs: Path, config_rel: str, text: str, *, _seen: set[Path] | None=None) -> str",
-    "doc": "Inline static ``include`` directives so modules and CGI maps are visible.",
-    "nodoc": false
-   },
-   {
-    "name": "find_lighttpd_module_dir",
-    "line": 76,
-    "len": 12,
-    "signature": "find_lighttpd_module_dir(rootfs: Path) -> str | None",
-    "doc": "Locate lighttpd's module directory directly when init scripts omit it.",
-    "nodoc": false
-   },
-   {
-    "name": "lighttpd_vars",
-    "line": 90,
-    "len": 10,
-    "signature": "lighttpd_vars(text: str) -> dict[str, str]",
-    "doc": "Extract simple string variable definitions from a lighttpd config.",
-    "nodoc": false
-   },
-   {
-    "name": "resolve_lighttpd_cgi_paths",
-    "line": 102,
-    "len": 35,
-    "signature": "resolve_lighttpd_cgi_paths(rootfs: Path, text: str) -> list[str]",
-    "doc": "Resolve CGI handler ELF paths including ``var + 'file.cgi'`` expressions.",
-    "nodoc": false
-   },
-   {
-    "name": "missing_lighttpd_cgi_symlinks",
-    "line": 139,
-    "len": 39,
-    "signature": "missing_lighttpd_cgi_symlinks(rootfs: Path, text: str) -> list[dict]",
-    "doc": "Return missing CGI symlink specs (e.g. ``/www/my_cgi.cgi -> /usr/bin/my_cgi.cgi``).",
-    "nodoc": false
-   },
-   {
-    "name": "lighttpd_extra_runtime_dirs",
-    "line": 180,
-    "len": 10,
-    "signature": "lighttpd_extra_runtime_dirs(text: str) -> list[str]",
-    "doc": "Return additional runtime directories referenced by a lighttpd config.",
-    "nodoc": false
-   },
-   {
-    "name": "lighttpd_static_readiness_path",
-    "line": 192,
-    "len": 59,
-    "signature": "lighttpd_static_readiness_path(rootfs: Path, text: str) -> str",
-    "doc": "Return a plain static HTTP path under the lighttpd document root.",
-    "nodoc": false
-   },
-   {
-    "name": "filter_writable_target_read_only_paths",
-    "line": 253,
-    "len": 19,
-    "signature": "filter_writable_target_read_only_paths(read_only_paths: list[str] | tuple[str, ...], *writable_rels: str | None) -> list[str]",
-    "doc": "Exclude read-only mounts that enclose a writable patch or CGI target.",
-    "nodoc": false
-   },
-   {
-    "name": "stage_init_mnt_copy",
-    "line": 274,
-    "len": 41,
-    "signature": "stage_init_mnt_copy(rootfs: Path) -> bool",
-    "doc": "Copy initial `/mnt/*` seed files into `/etc` when init scripts do `cp ... /mnt/* /etc`.",
-    "nodoc": false
-   },
-   {
-    "name": "csman_httpd_launch_evidence",
-    "line": 317,
-    "len": 20,
-    "signature": "csman_httpd_launch_evidence(rootfs: Path, relative: Path) -> dict | None",
-    "doc": "Build launch metadata for Accton/AMIT ``httpd`` linked to ``libcsman.so``.",
-    "nodoc": false
-   },
-   {
-    "name": "_mini_httpd_docroot",
-    "line": 339,
-    "len": 6
-   },
-   {
-    "name": "mini_httpd_launch_evidence",
-    "line": 347,
-    "len": 31,
-    "signature": "mini_httpd_launch_evidence(rootfs: Path, relative: Path) -> dict",
-    "doc": "Build launch metadata for standalone ``mini_httpd`` daemons.",
-    "nodoc": false
-   },
-   {
-    "name": "mini_httpd_cgi_map",
-    "line": 380,
-    "len": 24,
-    "signature": "mini_httpd_cgi_map(rootfs: Path) -> dict[str, str]",
-    "doc": "Map ``*/cgi-bin/*`` ELF handlers to ``mini_httpd`` when present.",
-    "nodoc": false
-   },
-   {
-    "name": "_resolve_in_rootfs_file",
-    "line": 410,
-    "len": 13
-   },
-   {
-    "name": "_is_elf_file",
-    "line": 425,
-    "len": 6
-   },
-   {
-    "name": "_rgdb_external_pairs",
-    "line": 433,
-    "len": 21
-   },
-   {
-    "name": "_rgdb_readiness_path",
-    "line": 456,
-    "len": 14
-   },
-   {
-    "name": "rgdb_mathopd_cgi_map",
-    "line": 472,
-    "len": 31,
-    "signature": "rgdb_mathopd_cgi_map(rootfs: Path) -> dict[str, str]",
-    "doc": "Map Alpha ``rgdb`` Mathopd External/CGI ELF handlers to ``httpd``.",
-    "nodoc": false
-   },
-   {
-    "name": "rgdb_mathopd_launch_evidence",
-    "line": 505,
-    "len": 154,
-    "signature": "rgdb_mathopd_launch_evidence(rootfs: Path, relative: Path) -> dict | None",
-    "doc": "Build static Mathopd config and launch metadata from ``etc/templates/httpd/``.",
-    "nodoc": false
-   }
-  ],
-  "undocumented_public": [],
-  "public_functions": [
-   "expand_lighttpd_config_text",
-   "find_lighttpd_module_dir",
-   "lighttpd_vars",
-   "resolve_lighttpd_cgi_paths",
-   "missing_lighttpd_cgi_symlinks",
-   "lighttpd_extra_runtime_dirs",
-   "lighttpd_static_readiness_path",
-   "filter_writable_target_read_only_paths",
-   "stage_init_mnt_copy",
-   "csman_httpd_launch_evidence",
-   "mini_httpd_launch_evidence",
-   "mini_httpd_cgi_map",
-   "rgdb_mathopd_cgi_map",
-   "rgdb_mathopd_launch_evidence"
-  ],
-  "imports": [
-   ".csman_shim"
-  ],
-  "broad_except": 0,
-  "hnap_literals": 1,
   "cve_or_device_mentions": 0
  },
  {
@@ -6063,25 +6537,25 @@
    {
     "name": "architecture_facts",
     "line": 207,
-    "len": 47,
+    "len": 42,
     "signature": "architecture_facts(target: Path) -> dict",
     "doc": "Read only the neutral ELF identity needed by the capability gate.",
     "nodoc": false
    },
    {
     "name": "_protocol_support",
-    "line": 259,
+    "line": 254,
     "len": 40
    },
    {
     "name": "_capability_diagnosis",
-    "line": 301,
+    "line": 296,
     "len": 103
    },
    {
     "name": "firmware_doctor",
-    "line": 406,
-    "len": 156,
+    "line": 401,
+    "len": 161,
     "signature": "firmware_doctor(cfg: dict) -> dict",
     "doc": "Firmware-mode readiness: WSL tools, materials and adapter support.\n\nReports facts; never mutates state. A not_ready result must stop run.",
     "nodoc": false
@@ -6095,7 +6569,7 @@
    "firmware_doctor"
   ],
   "imports": [
-   "..arch.names",
+   "..arch.platforms",
    "..arch.registry",
    "..credentials",
    "..errors",
@@ -6115,12 +6589,12 @@
  },
  {
   "path": "repair_tool/firmware/profiles/auto_profile_schema.py",
-  "lines": 487,
+  "lines": 496,
   "classes": [],
   "functions": [
    {
     "name": "by_path_target",
-    "line": 30,
+    "line": 28,
     "len": 6,
     "signature": "by_path_target(boot_plan: dict, path: str) -> dict | None",
     "doc": "Find a target entry by its path in a boot plan, or return None.",
@@ -6128,7 +6602,7 @@
    },
    {
     "name": "auto_profile_candidates",
-    "line": 38,
+    "line": 36,
     "len": 39,
     "signature": "auto_profile_candidates(boot_plan: dict) -> list[dict]",
     "doc": "Return a bounded list of locally supported resident-daemon candidates.",
@@ -6136,15 +6610,15 @@
    },
    {
     "name": "build_auto_profile",
-    "line": 79,
-    "len": 106,
+    "line": 77,
+    "len": 109,
     "signature": "build_auto_profile(rootfs: Path, boot_plan: dict, *, firmware_sha256: str, rehost_run_id: str, brand: str, candidate: dict | None=None) -> dict",
     "doc": "Turn one static candidate into a draft profile without executing it.",
     "nodoc": false
    },
    {
     "name": "safe_profile_path",
-    "line": 187,
+    "line": 188,
     "len": 9,
     "signature": "safe_profile_path(value: str) -> str",
     "doc": "Validate and normalize a relative POSIX path inside the firmware rootfs.",
@@ -6152,7 +6626,7 @@
    },
    {
     "name": "safe_guest_paths",
-    "line": 198,
+    "line": 199,
     "len": 12,
     "signature": "safe_guest_paths(value: Any) -> bool",
     "doc": "Return whether *value* is a list of safe guest-absolute paths inside rootfs.",
@@ -6160,15 +6634,15 @@
    },
    {
     "name": "validate_auto_profile",
-    "line": 216,
-    "len": 235,
+    "line": 217,
+    "len": 243,
     "signature": "validate_auto_profile(value: Any, *, require_boot_trial: bool=True) -> dict",
     "doc": "Check the profile schema and optionally require completed trial evidence.",
     "nodoc": false
    },
    {
     "name": "load_auto_profile",
-    "line": 453,
+    "line": 462,
     "len": 10,
     "signature": "load_auto_profile(path: Path | str, *, require_boot_trial: bool=True) -> dict",
     "doc": "Read and validate a saved profile, honoring the trial requirement.",
@@ -6176,7 +6650,7 @@
    },
    {
     "name": "save_auto_profile",
-    "line": 465,
+    "line": 474,
     "len": 9,
     "signature": "save_auto_profile(profile: dict, path: Path) -> Path",
     "doc": "Persist the profile and return the destination path.",
@@ -6184,7 +6658,7 @@
    },
    {
     "name": "mark_boot_trial",
-    "line": 476,
+    "line": 485,
     "len": 12,
     "signature": "mark_boot_trial(profile: dict, trial: dict) -> dict",
     "doc": "Attach the trial result and validate the resulting profile.",
@@ -6204,6 +6678,7 @@
    "mark_boot_trial"
   ],
   "imports": [
+   "...arch.platforms",
    "...errors",
    "...storage",
    "..protocol",
@@ -6616,10 +7091,10 @@
    "incomplete_indirect_call_page"
   ],
   "imports": [
+   "..arch.registry",
    "..errors",
    ".query",
-   ".trigger",
-   "repair_tool.arch.mips32"
+   ".trigger"
   ],
   "broad_except": 0,
   "hnap_literals": 0,
@@ -6870,6 +7345,68 @@
   "cve_or_device_mentions": 1
  },
  {
+  "path": "repair_tool/arch/mips32_implant.py",
+  "lines": 447,
+  "classes": [],
+  "functions": [
+   {
+    "name": "validate_repair_object",
+    "line": 21,
+    "len": 192,
+    "signature": "validate_repair_object(object_path: Path, *, byte_order: str, little_endian: bool, mode: str='leaf', original_target: int | None=None, max_code_bytes: int=MAX_CODE_BYTES) -> dict",
+    "doc": "Validate a model object (leaf) or controller wrapper object.\n\nLeaf mode keeps the historical contract: exactly `repair_entry`, no\nundefined symbols, and only own-.text R_MIPS_26 jumps. Wrapper mode allows\nthe controller-generated `repair_trampoline`, but still permits no\nundefined symbols or other external dependencies.",
+    "nodoc": false
+   },
+   {
+    "name": "wrapper_source",
+    "line": 215,
+    "len": 127,
+    "signature": "wrapper_source(source: str, replayed_gap_hex: str='', replayed_delay_hex: str='', sequence: str='', original_target: int | None=None, byte_order: str='>', position_independent: bool=False, redirect_vaddr: int | None=None, return_vaddr: int | None=None) -> str",
+    "doc": "Append the controller-generated MIPS o32 repair_trampoline to model C.",
+    "nodoc": false
+   },
+   {
+    "name": "relocate_implant",
+    "line": 344,
+    "len": 56,
+    "signature": "relocate_implant(implant: bytearray, implant_vaddr: int, *, byte_order: str, external_targets: dict[int, int], branches: list[dict], jumps: list[dict]) -> None",
+    "doc": "Rebase direct-original J/JAL, PC16 branches and own-text jumps in place.",
+    "nodoc": false
+   },
+   {
+    "name": "original_callee_load_offset",
+    "line": 402,
+    "len": 5,
+    "signature": "original_callee_load_offset(expected_hex: str, *, byte_order: str) -> int",
+    "doc": "GOT offset of the original call site's leading ``lw $t9, off($gp)``.",
+    "nodoc": false
+   },
+   {
+    "name": "patch_original_callee_load",
+    "line": 409,
+    "len": 39,
+    "signature": "patch_original_callee_load(data: bytearray, wrapper_off: int, trampoline_size: int, original_lw_offset: int, *, byte_order: str) -> int",
+    "doc": "Rewrite the wrapper's placeholder GOT load; return its file offset.",
+    "nodoc": false
+   }
+  ],
+  "undocumented_public": [],
+  "public_functions": [
+   "validate_repair_object",
+   "wrapper_source",
+   "relocate_implant",
+   "original_callee_load_offset",
+   "patch_original_callee_load"
+  ],
+  "imports": [
+   "..errors",
+   ".mips32_encoding"
+  ],
+  "broad_except": 0,
+  "hnap_literals": 0,
+  "cve_or_device_mentions": 0
+ },
+ {
   "path": "repair_tool/firmware/text_patcher.py",
   "lines": 430,
   "classes": [],
@@ -7111,6 +7648,68 @@
   "cve_or_device_mentions": 0
  },
  {
+  "path": "repair_tool/arch/arm32_implant.py",
+  "lines": 370,
+  "classes": [],
+  "functions": [
+   {
+    "name": "validate_repair_object",
+    "line": 45,
+    "len": 184,
+    "signature": "validate_repair_object(object_path: Path, *, mode: str='leaf', original_target: int | None=None, max_code_bytes: int=MAX_CODE_BYTES) -> dict",
+    "doc": "Validate an ARM32 LE freestanding ``.o`` for leaf or wrapper implant.",
+    "nodoc": false
+   },
+   {
+    "name": "wrapper_source",
+    "line": 231,
+    "len": 34,
+    "signature": "wrapper_source(source: str, **geometry) -> str",
+    "doc": "Append the PIC ARM-state AAPCS ``repair_trampoline`` to model C source.",
+    "nodoc": false
+   },
+   {
+    "name": "relocate_implant",
+    "line": 267,
+    "len": 34,
+    "signature": "relocate_implant(implant: bytearray, implant_vaddr: int, *, external_targets: dict[int, int], branches: list[dict], jumps: list[dict]) -> None",
+    "doc": "Rebase ARM32 PC-relative branches inside ``implant`` at ``implant_vaddr``.",
+    "nodoc": false
+   },
+   {
+    "name": "build_arm_trampoline",
+    "line": 303,
+    "len": 52,
+    "signature": "build_arm_trampoline(site: dict, operation: str, implant_address: int, *, entry_offset: int=0) -> dict",
+    "doc": "Emit a controller-proven ARM32 structured gate or wrapper trampoline.",
+    "nodoc": false
+   },
+   {
+    "name": "validate_trampoline_code",
+    "line": 357,
+    "len": 14,
+    "signature": "validate_trampoline_code(code: bytes, implant_vaddr: int) -> None",
+    "doc": "Prove injected ARM32 machine code is aligned and free of trap/svc words.",
+    "nodoc": false
+   }
+  ],
+  "undocumented_public": [],
+  "public_functions": [
+   "validate_repair_object",
+   "wrapper_source",
+   "relocate_implant",
+   "build_arm_trampoline",
+   "validate_trampoline_code"
+  ],
+  "imports": [
+   "..errors",
+   ".arm32_encoding"
+  ],
+  "broad_except": 0,
+  "hnap_literals": 0,
+  "cve_or_device_mentions": 0
+ },
+ {
   "path": "repair_tool/cli.py",
   "lines": 364,
   "classes": [],
@@ -7173,22 +7772,22 @@
  },
  {
   "path": "repair_tool/firmware/runtime.py",
-  "lines": 330,
+  "lines": 338,
   "classes": [],
   "functions": [
    {
     "name": "_protocol_bindings",
-    "line": 177,
+    "line": 185,
     "len": 20
    },
    {
     "name": "_architecture_bindings",
-    "line": 199,
+    "line": 207,
     "len": 20
    },
    {
     "name": "runtime_names",
-    "line": 237,
+    "line": 245,
     "len": 3,
     "signature": "runtime_names() -> tuple[str, ...]",
     "doc": "Return the runtime identifiers registered in declaration order.",
@@ -7196,7 +7795,7 @@
    },
    {
     "name": "capability_report",
-    "line": 242,
+    "line": 250,
     "len": 10,
     "signature": "capability_report(runtime: str) -> dict",
     "doc": "Return an independent copy of a runtime declaration.\n\nRaises:\n    RepairError: The runtime identifier is unknown.",
@@ -7204,7 +7803,7 @@
    },
    {
     "name": "is_authoritative",
-    "line": 254,
+    "line": 262,
     "len": 3,
     "signature": "is_authoritative(runtime: str) -> bool",
     "doc": "Return whether this runtime can provide authoritative verification.",
@@ -7212,7 +7811,7 @@
    },
    {
     "name": "supports",
-    "line": 259,
+    "line": 267,
     "len": 15,
     "signature": "supports(runtime: str, capability: str) -> bool",
     "doc": "Read a named capability or raise RepairError for an unknown capability.",
@@ -7220,7 +7819,7 @@
    },
    {
     "name": "supports_architecture",
-    "line": 276,
+    "line": 284,
     "len": 3,
     "signature": "supports_architecture(runtime: str, architecture: str) -> bool",
     "doc": "Check whether the runtime declares the supplied architecture.",
@@ -7228,7 +7827,7 @@
    },
    {
     "name": "supports_protocol",
-    "line": 281,
+    "line": 289,
     "len": 3,
     "signature": "supports_protocol(runtime: str, protocol: str) -> bool",
     "doc": "Check whether the runtime declares the supplied protocol.",
@@ -7236,7 +7835,7 @@
    },
    {
     "name": "validate_registered_report",
-    "line": 289,
+    "line": 297,
     "len": 37,
     "signature": "validate_registered_report(report: dict, schema: str) -> dict",
     "doc": "Validate a capability report against declarations of the requested kind.\n\nProtocol drivers can share a protocol label, so the entire declaration\nidentifies a match. Architecture and runtime identifiers select a single\ndeclaration and retain their specific lookup errors.\n\nReturns:\n    The original report on an exact match.\n\nRaises:\n    RepairError: The schema, identifier or declared capability is invalid.",
@@ -7244,7 +7843,7 @@
    },
    {
     "name": "validate_capability_report",
-    "line": 328,
+    "line": 336,
     "len": 3,
     "signature": "validate_capability_report(report: dict) -> dict",
     "doc": "Return the original report after verifying its runtime declaration.",
@@ -7342,6 +7941,250 @@
    "..diagnostics_ledger",
    "._process"
   ],
+  "broad_except": 0,
+  "hnap_literals": 0,
+  "cve_or_device_mentions": 0
+ },
+ {
+  "path": "repair_tool/arch/arm32_encoding.py",
+  "lines": 312,
+  "classes": [],
+  "functions": [
+   {
+    "name": "sign_extend",
+    "line": 17,
+    "len": 4,
+    "signature": "sign_extend(value: int, bits: int) -> int",
+    "doc": "Sign-extend an unsigned ``bits``-wide integer.",
+    "nodoc": false
+   },
+   {
+    "name": "read_u32",
+    "line": 23,
+    "len": 3,
+    "signature": "read_u32(data: bytes, offset: int=0) -> int",
+    "doc": "Unpack one 32-bit little-endian ARM instruction word.",
+    "nodoc": false
+   },
+   {
+    "name": "word_to_bytes",
+    "line": 28,
+    "len": 3,
+    "signature": "word_to_bytes(word: int) -> bytes",
+    "doc": "Pack one 32-bit little-endian ARM instruction word.",
+    "nodoc": false
+   },
+   {
+    "name": "arm_condition",
+    "line": 33,
+    "len": 3,
+    "signature": "arm_condition(word: int) -> int",
+    "doc": "Return the 4-bit condition field of an ARM instruction word.",
+    "nodoc": false
+   },
+   {
+    "name": "is_conditional",
+    "line": 38,
+    "len": 4,
+    "signature": "is_conditional(word: int) -> bool",
+    "doc": "Return True if the instruction carries a predicate other than AL/NV.",
+    "nodoc": false
+   },
+   {
+    "name": "is_b",
+    "line": 44,
+    "len": 3,
+    "signature": "is_b(word: int) -> bool",
+    "doc": "Return True if ``word`` is an ARM ``B{cond} imm24`` instruction.",
+    "nodoc": false
+   },
+   {
+    "name": "is_bl",
+    "line": 49,
+    "len": 3,
+    "signature": "is_bl(word: int) -> bool",
+    "doc": "Return True if ``word`` is an ARM ``BL{cond} imm24`` instruction.",
+    "nodoc": false
+   },
+   {
+    "name": "is_blx_imm",
+    "line": 54,
+    "len": 3,
+    "signature": "is_blx_imm(word: int) -> bool",
+    "doc": "Return True if ``word`` is an unconditional ``BLX imm24H`` instruction.",
+    "nodoc": false
+   },
+   {
+    "name": "is_blx_reg",
+    "line": 59,
+    "len": 5,
+    "signature": "is_blx_reg(word: int) -> int | None",
+    "doc": "Return target register index if ``word`` is ``BLX Rm``, else None.",
+    "nodoc": false
+   },
+   {
+    "name": "is_bx_reg",
+    "line": 66,
+    "len": 5,
+    "signature": "is_bx_reg(word: int) -> int | None",
+    "doc": "Return target register index if ``word`` is ``BX Rm``, else None.",
+    "nodoc": false
+   },
+   {
+    "name": "is_bx_lr",
+    "line": 73,
+    "len": 3,
+    "signature": "is_bx_lr(word: int) -> bool",
+    "doc": "Return True if ``word`` is ``BX LR`` (conditional or unconditional).",
+    "nodoc": false
+   },
+   {
+    "name": "is_unconditional_branch",
+    "line": 78,
+    "len": 3,
+    "signature": "is_unconditional_branch(word: int) -> bool",
+    "doc": "Return True for unconditional ``B``.",
+    "nodoc": false
+   },
+   {
+    "name": "decode_branch_target",
+    "line": 83,
+    "len": 10,
+    "signature": "decode_branch_target(word: int, pc: int) -> int | None",
+    "doc": "Decode target virtual address for ARM ``B``, ``BL``, or ``BLX imm``.",
+    "nodoc": false
+   },
+   {
+    "name": "_encode_branch_with_prefix",
+    "line": 95,
+    "len": 11
+   },
+   {
+    "name": "encode_b",
+    "line": 108,
+    "len": 5,
+    "signature": "encode_b(site: int, target: int, *, cond: int=ARM_COND_ALWAYS) -> bytes",
+    "doc": "Encode unconditional or predicated ARM ``B target`` at ``site``.",
+    "nodoc": false
+   },
+   {
+    "name": "encode_bl",
+    "line": 115,
+    "len": 5,
+    "signature": "encode_bl(site: int, target: int, *, cond: int=ARM_COND_ALWAYS) -> bytes",
+    "doc": "Encode unconditional or predicated ARM ``BL target`` at ``site``.",
+    "nodoc": false
+   },
+   {
+    "name": "is_push_lr",
+    "line": 122,
+    "len": 9,
+    "signature": "is_push_lr(word: int) -> bool",
+    "doc": "Return True if ``word`` saves LR onto the descending stack (function prologue).",
+    "nodoc": false
+   },
+   {
+    "name": "is_pop_pc",
+    "line": 133,
+    "len": 9,
+    "signature": "is_pop_pc(word: int) -> bool",
+    "doc": "Return True if ``word`` pops PC from the stack (function epilogue).",
+    "nodoc": false
+   },
+   {
+    "name": "expand_arm_imm12",
+    "line": 144,
+    "len": 7,
+    "signature": "expand_arm_imm12(imm12: int) -> int",
+    "doc": "Decode a rotated ARM modified immediate constant.",
+    "nodoc": false
+   },
+   {
+    "name": "encode_arm_imm12",
+    "line": 153,
+    "len": 9,
+    "signature": "encode_arm_imm12(value: int) -> int | None",
+    "doc": "Encode a 32-bit constant as ARM rotated imm12 if possible, else None.",
+    "nodoc": false
+   },
+   {
+    "name": "decode_movw_movt",
+    "line": 164,
+    "len": 14,
+    "signature": "decode_movw_movt(word: int) -> tuple[str, int, int] | None",
+    "doc": "Decode ARMv6T2/ARMv7 ``MOVW`` / ``MOVT Rd, #imm16`` as ``(op, rd, imm16)``.",
+    "nodoc": false
+   },
+   {
+    "name": "decode_data_proc",
+    "line": 180,
+    "len": 48,
+    "signature": "decode_data_proc(word: int) -> dict | None",
+    "doc": "Decode ARM data-processing ``mov``, ``mvn``, ``add``, ``sub`` instructions.",
+    "nodoc": false
+   },
+   {
+    "name": "decode_ldr_str",
+    "line": 230,
+    "len": 42,
+    "signature": "decode_ldr_str(word: int) -> dict | None",
+    "doc": "Decode ARM single-register ``LDR``/``STR`` immediate or register-offset.",
+    "nodoc": false
+   },
+   {
+    "name": "decode_pc_relative_ldr",
+    "line": 274,
+    "len": 13,
+    "signature": "decode_pc_relative_ldr(word: int, pc: int) -> tuple[int, int] | None",
+    "doc": "Return ``(rd, literal_pool_vaddr)`` for ARM ``LDR Rd, [pc, #imm]``.",
+    "nodoc": false
+   },
+   {
+    "name": "decode_sp_adjust",
+    "line": 289,
+    "len": 12,
+    "signature": "decode_sp_adjust(word: int) -> int | None",
+    "doc": "Return allocated stack bytes when ``word`` is ``SUB sp, sp, #imm``.",
+    "nodoc": false
+   },
+   {
+    "name": "decode_sp_buffer_ref",
+    "line": 303,
+    "len": 10,
+    "signature": "decode_sp_buffer_ref(word: int) -> tuple[int, int] | None",
+    "doc": "Return ``(rd, sp_offset)`` for ``ADD Rd, sp, #imm`` or ``MOV Rd, sp``.",
+    "nodoc": false
+   }
+  ],
+  "undocumented_public": [],
+  "public_functions": [
+   "sign_extend",
+   "read_u32",
+   "word_to_bytes",
+   "arm_condition",
+   "is_conditional",
+   "is_b",
+   "is_bl",
+   "is_blx_imm",
+   "is_blx_reg",
+   "is_bx_reg",
+   "is_bx_lr",
+   "is_unconditional_branch",
+   "decode_branch_target",
+   "encode_b",
+   "encode_bl",
+   "is_push_lr",
+   "is_pop_pc",
+   "expand_arm_imm12",
+   "encode_arm_imm12",
+   "decode_movw_movt",
+   "decode_data_proc",
+   "decode_ldr_str",
+   "decode_pc_relative_ldr",
+   "decode_sp_adjust",
+   "decode_sp_buffer_ref"
+  ],
+  "imports": [],
   "broad_except": 0,
   "hnap_literals": 0,
   "cve_or_device_mentions": 0
@@ -7565,7 +8408,7 @@
    "localization_view"
   ],
   "imports": [
-   "..arch.mips32",
+   "..arch.registry",
    "..storage"
   ],
   "broad_except": 0,
@@ -8046,6 +8889,63 @@
   "cve_or_device_mentions": 0
  },
  {
+  "path": "repair_tool/firmware/profiles/csman_shim.py",
+  "lines": 215,
+  "classes": [],
+  "functions": [
+   {
+    "name": "detect_csman_daemon",
+    "line": 22,
+    "len": 11,
+    "signature": "detect_csman_daemon(rootfs: Path, daemon_rel: str) -> bool",
+    "doc": "Return True when *daemon_rel* dynamically depends on ``lib/libcsman.so``.",
+    "nodoc": false
+   },
+   {
+    "name": "parse_csman_defaults",
+    "line": 35,
+    "len": 28,
+    "signature": "parse_csman_defaults(rootfs: Path) -> dict[int, bytes]",
+    "doc": "Decode default CSID records from compressed CSMan seed blobs in *rootfs*.",
+    "nodoc": false
+   },
+   {
+    "name": "uses_legacy_linuxthreads",
+    "line": 65,
+    "len": 18,
+    "signature": "uses_legacy_linuxthreads(rootfs: Path) -> bool",
+    "doc": "Return True when the rootfs ships old uClibc LinuxThreads (no NPTL).",
+    "nodoc": false
+   },
+   {
+    "name": "_render_csman_shim_c",
+    "line": 85,
+    "len": 96
+   },
+   {
+    "name": "compile_csman_shim",
+    "line": 183,
+    "len": 33,
+    "signature": "compile_csman_shim(architecture: str | None, rootfs: Path, output: Path) -> bool",
+    "doc": "Cross-compile a memory-backed CSMan + LinuxThreads preload library.",
+    "nodoc": false
+   }
+  ],
+  "undocumented_public": [],
+  "public_functions": [
+   "detect_csman_daemon",
+   "parse_csman_defaults",
+   "uses_legacy_linuxthreads",
+   "compile_csman_shim"
+  ],
+  "imports": [
+   "...arch.platforms"
+  ],
+  "broad_except": 0,
+  "hnap_literals": 0,
+  "cve_or_device_mentions": 0
+ },
+ {
   "path": "repair_tool/firmware/triage_adapters/_process.py",
   "lines": 214,
   "classes": [
@@ -8151,61 +9051,6 @@
    "fd_path",
    "syscalls",
    "execution_images"
-  ],
-  "imports": [],
-  "broad_except": 0,
-  "hnap_literals": 0,
-  "cve_or_device_mentions": 0
- },
- {
-  "path": "repair_tool/firmware/profiles/csman_shim.py",
-  "lines": 213,
-  "classes": [],
-  "functions": [
-   {
-    "name": "detect_csman_daemon",
-    "line": 20,
-    "len": 11,
-    "signature": "detect_csman_daemon(rootfs: Path, daemon_rel: str) -> bool",
-    "doc": "Return True when *daemon_rel* dynamically depends on ``lib/libcsman.so``.",
-    "nodoc": false
-   },
-   {
-    "name": "parse_csman_defaults",
-    "line": 33,
-    "len": 28,
-    "signature": "parse_csman_defaults(rootfs: Path) -> dict[int, bytes]",
-    "doc": "Decode default CSID records from compressed CSMan seed blobs in *rootfs*.",
-    "nodoc": false
-   },
-   {
-    "name": "uses_legacy_linuxthreads",
-    "line": 63,
-    "len": 18,
-    "signature": "uses_legacy_linuxthreads(rootfs: Path) -> bool",
-    "doc": "Return True when the rootfs ships old uClibc LinuxThreads (no NPTL).",
-    "nodoc": false
-   },
-   {
-    "name": "_render_csman_shim_c",
-    "line": 83,
-    "len": 96
-   },
-   {
-    "name": "compile_csman_shim",
-    "line": 181,
-    "len": 33,
-    "signature": "compile_csman_shim(architecture: str | None, rootfs: Path, output: Path) -> bool",
-    "doc": "Cross-compile a memory-backed CSMan + LinuxThreads preload library.",
-    "nodoc": false
-   }
-  ],
-  "undocumented_public": [],
-  "public_functions": [
-   "detect_csman_daemon",
-   "parse_csman_defaults",
-   "uses_legacy_linuxthreads",
-   "compile_csman_shim"
   ],
   "imports": [],
   "broad_except": 0,
@@ -8516,6 +9361,276 @@
   ],
   "imports": [
    ".errors"
+  ],
+  "broad_except": 0,
+  "hnap_literals": 0,
+  "cve_or_device_mentions": 0
+ },
+ {
+  "path": "repair_tool/arch/platforms.py",
+  "lines": 169,
+  "classes": [
+   {
+    "name": "ArchitecturePlatform",
+    "line": 28,
+    "len": 28,
+    "nodoc": false,
+    "methods": 2,
+    "biggest": [
+     [
+      4,
+      "helper_compile_flags"
+     ],
+     [
+      3,
+      "elf_machine"
+     ]
+    ],
+    "public_methods": [
+     "elf_machine(self) -> str",
+     "helper_compile_flags(self, *, wrapper: bool=False) -> list[str]"
+    ],
+    "method_docs": {
+     "elf_machine": {
+      "len": 3,
+      "doc": "Human-readable ELF machine name.",
+      "nodoc": false
+     },
+     "helper_compile_flags": {
+      "len": 4,
+      "doc": "Static musl helper compile flags (shims, wrappers) for this platform.",
+      "nodoc": false
+     }
+    },
+    "class_attrs": []
+   }
+  ],
+  "functions": [
+   {
+    "name": "platform",
+    "line": 91,
+    "len": 4,
+    "signature": "platform(architecture: str | None) -> ArchitecturePlatform",
+    "doc": "Return the platform facts; unknown or missing names use the default platform.",
+    "nodoc": false
+   },
+   {
+    "name": "registered_machine_codes",
+    "line": 97,
+    "len": 3,
+    "signature": "registered_machine_codes() -> frozenset[int]",
+    "doc": "ELF e_machine values accepted by at least one registered platform.",
+    "nodoc": false
+   },
+   {
+    "name": "runtime_architectures",
+    "line": 102,
+    "len": 3,
+    "signature": "runtime_architectures() -> dict[str, str]",
+    "doc": "Map each registered architecture to its authoritative native runtime.",
+    "nodoc": false
+   },
+   {
+    "name": "classify_elf_identity",
+    "line": 107,
+    "len": 35,
+    "signature": "classify_elf_identity(*, elf_class: str, endianness: str, machine_code: int, e_flags: int) -> dict",
+    "doc": "Classify ELF identity fields against the registered platforms.\n\nReturns ``candidate`` (registered architecture or None), ``abi`` (the ABI\nname when the machine family recognises it), ``micromips`` and a\n``family_reason`` explaining why a recognised machine family was refused.",
+    "nodoc": false
+   },
+   {
+    "name": "architecture_for_elf_bytes",
+    "line": 144,
+    "len": 26,
+    "signature": "architecture_for_elf_bytes(data: bytes, *, strict_abi: bool=True) -> str | None",
+    "doc": "Return the registered architecture for raw ELF bytes, or None.\n\n``strict_abi=False`` matches only class, byte order and machine.  The\nimplant stage uses it for controller-built candidates whose ABI flags are\nalready proven by the original target's doctor classification.",
+    "nodoc": false
+   }
+  ],
+  "undocumented_public": [],
+  "public_functions": [
+   "platform",
+   "registered_machine_codes",
+   "runtime_architectures",
+   "classify_elf_identity",
+   "architecture_for_elf_bytes"
+  ],
+  "imports": [
+   ".names"
+  ],
+  "broad_except": 0,
+  "hnap_literals": 0,
+  "cve_or_device_mentions": 0
+ },
+ {
+  "path": "repair_tool/arch/registry.py",
+  "lines": 163,
+  "classes": [
+   {
+    "name": "ArchitectureBackend",
+    "line": 30,
+    "len": 68,
+    "nodoc": false,
+    "methods": 12,
+    "biggest": [
+     [
+      5,
+      "validate_repair_object"
+     ],
+     [
+      5,
+      "relocate_implant"
+     ],
+     [
+      5,
+      "patch_original_callee_load"
+     ]
+    ],
+    "public_methods": [
+     "capability_report(self) -> dict",
+     "analyze_elf(self, path) -> object",
+     "register_patch_site(self, analysis, address: int) -> dict",
+     "encode_redirect(self, site: dict, implant_address: int) -> bytes",
+     "compile_repair(self, source: str, workdir, deadline: float | None=None)",
+     "find_implant_region(self, analysis, size: int) -> dict",
+     "validate_repair_object(self, object_path, *, mode: str='leaf', original_target: int | None=None, max_code_bytes: int | None=None) -> dict",
+     "wrapper_source(self, source: str, **geometry) -> str",
+     "relocate_implant(self, implant: bytearray, implant_vaddr: int, *, external_targets: dict, branches: list, jumps: list) -> None",
+     "patch_original_callee_load(self, data: bytearray, wrapper_off: int, trampoline_size: int, expected_hex: str) -> tuple[int, int]",
+     "build_patch_trampoline(self, site: dict, operation: str, implant_address: int, **kwargs) -> dict",
+     "validate_trampoline_code(self, code: bytes, implant_vaddr: int) -> None"
+    ],
+    "method_docs": {
+     "capability_report": {
+      "len": 3,
+      "doc": "Describe the architecture and supported build operations.",
+      "nodoc": false
+     },
+     "analyze_elf": {
+      "len": 3,
+      "doc": "Open the supplied ELF file using this backend’s byte order.",
+      "nodoc": false
+     },
+     "register_patch_site": {
+      "len": 3,
+      "doc": "Return the backend’s assessment of the proposed edit location.",
+      "nodoc": false
+     },
+     "encode_redirect": {
+      "len": 3,
+      "doc": "Return the backend-specific instruction bytes for an approved redirect.",
+      "nodoc": false
+     },
+     "compile_repair": {
+      "len": 3,
+      "doc": "Build the supplied repair source in the specified working directory.",
+      "nodoc": false
+     },
+     "find_implant_region": {
+      "len": 3,
+      "doc": "Request a candidate region of the given size from the file analysis.",
+      "nodoc": false
+     },
+     "validate_repair_object": {
+      "len": 5,
+      "doc": "Validate a compiled repair object against the relocation contract.",
+      "nodoc": false
+     },
+     "wrapper_source": {
+      "len": 3,
+      "doc": "Append the controller-generated trampoline to model wrapper C.",
+      "nodoc": false
+     },
+     "relocate_implant": {
+      "len": 5,
+      "doc": "Rebase implant-relative control transfers at the final address.",
+      "nodoc": false
+     },
+     "patch_original_callee_load": {
+      "len": 5,
+      "doc": "Bind a wrapper's original-callee reference after placement.",
+      "nodoc": false
+     },
+     "build_patch_trampoline": {
+      "len": 4,
+      "doc": "Emit a controller-proven structured patch gate.",
+      "nodoc": false
+     },
+     "validate_trampoline_code": {
+      "len": 3,
+      "doc": "Prove injected machine code satisfies the trampoline contract.",
+      "nodoc": false
+     }
+    },
+    "class_attrs": []
+   }
+  ],
+  "functions": [
+   {
+    "name": "architecture_backend",
+    "line": 107,
+    "len": 10,
+    "signature": "architecture_backend(architecture: str) -> Mips32Backend | Arm32LittleEndianBackend",
+    "doc": "Return the registered backend or raise RepairError for an unknown architecture.",
+    "nodoc": false
+   },
+   {
+    "name": "backend_for_target_bytes",
+    "line": 123,
+    "len": 11,
+    "signature": "backend_for_target_bytes(data: bytes) -> Mips32Backend | Arm32LittleEndianBackend",
+    "doc": "Return the backend matching raw target ELF bytes.\n\nRaises:\n    RepairError: The bytes are not an ELF image of a registered architecture.",
+    "nodoc": false
+   },
+   {
+    "name": "backend_for_target",
+    "line": 136,
+    "len": 4,
+    "signature": "backend_for_target(path: str | Path) -> Mips32Backend | Arm32LittleEndianBackend",
+    "doc": "Return the backend matching the ELF file at ``path``.",
+    "nodoc": false
+   },
+   {
+    "name": "capability_report",
+    "line": 142,
+    "len": 3,
+    "signature": "capability_report(architecture: str) -> dict",
+    "doc": "Return the public declaration for the named architecture.",
+    "nodoc": false
+   },
+   {
+    "name": "supports_architecture",
+    "line": 147,
+    "len": 6,
+    "signature": "supports_architecture(architecture: str) -> bool",
+    "doc": "Return whether the supplied identifier is present in the architecture registry.",
+    "nodoc": false
+   },
+   {
+    "name": "validate_capability_report",
+    "line": 155,
+    "len": 9,
+    "signature": "validate_capability_report(report: dict) -> dict",
+    "doc": "Check the schema and reject changes to the registered architecture declaration.",
+    "nodoc": false
+   }
+  ],
+  "undocumented_public": [],
+  "public_functions": [
+   "architecture_backend",
+   "backend_for_target_bytes",
+   "backend_for_target",
+   "capability_report",
+   "supports_architecture",
+   "validate_capability_report"
+  ],
+  "imports": [
+   "..errors",
+   "..firmware.capabilities",
+   ".arm32",
+   ".mips32",
+   ".names",
+   ".platforms"
   ],
   "broad_except": 0,
   "hnap_literals": 0,
@@ -9139,6 +10254,92 @@
   "cve_or_device_mentions": 0
  },
  {
+  "path": "repair_tool/firmware/runtimes/native_proot_mips32be/loader.py",
+  "lines": 106,
+  "classes": [],
+  "functions": [
+   {
+    "name": "executable_mappings_from_bytes",
+    "line": 21,
+    "len": 69,
+    "signature": "executable_mappings_from_bytes(data: bytes, *, allowed_machines: set[int] | frozenset[int] | None=None) -> tuple[list[dict], dict]",
+    "doc": "Strictly parse file-backed LOAD mappings of a registered ELF32 image.",
+    "nodoc": false
+   },
+   {
+    "name": "executable_mappings",
+    "line": 92,
+    "len": 8,
+    "signature": "executable_mappings(target: Path, *, allowed_machines: set[int] | frozenset[int] | None=None) -> tuple[list[dict], dict]",
+    "doc": "Extract validated LOAD mappings and header fields from a target ELF.",
+    "nodoc": false
+   },
+   {
+    "name": "remove_guest_qemu_logs",
+    "line": 102,
+    "len": 5,
+    "signature": "remove_guest_qemu_logs(runtime: Path) -> None",
+    "doc": "Bound session disk by discarding completed QEMU CPU traces.",
+    "nodoc": false
+   }
+  ],
+  "undocumented_public": [],
+  "public_functions": [
+   "executable_mappings_from_bytes",
+   "executable_mappings",
+   "remove_guest_qemu_logs"
+  ],
+  "imports": [
+   "....arch.platforms"
+  ],
+  "broad_except": 0,
+  "hnap_literals": 0,
+  "cve_or_device_mentions": 0
+ },
+ {
+  "path": "repair_tool/firmware/profiles/daemon_toolchain.py",
+  "lines": 104,
+  "classes": [],
+  "functions": [
+   {
+    "name": "compile_nvram_shim",
+    "line": 12,
+    "len": 15,
+    "signature": "compile_nvram_shim(architecture: str | None, output: Path, source: str) -> bool",
+    "doc": "Compile a memory-backed NVRAM shim for the guest architecture.",
+    "nodoc": false
+   },
+   {
+    "name": "compile_runtime_nvram_wrapper",
+    "line": 32,
+    "len": 47,
+    "signature": "compile_runtime_nvram_wrapper(profile: dict, output: Path) -> bool",
+    "doc": "Compile a static NVRAM reader outside the PID-1 namespace.",
+    "nodoc": false
+   },
+   {
+    "name": "compile_sched_shim",
+    "line": 81,
+    "len": 21,
+    "signature": "compile_sched_shim(architecture: str | None, output: Path) -> bool",
+    "doc": "Compile a minimal ``sched_setscheduler`` preload shim for unprivileged PRoot.",
+    "nodoc": false
+   }
+  ],
+  "undocumented_public": [],
+  "public_functions": [
+   "compile_nvram_shim",
+   "compile_runtime_nvram_wrapper",
+   "compile_sched_shim"
+  ],
+  "imports": [
+   "...arch.platforms"
+  ],
+  "broad_except": 0,
+  "hnap_literals": 0,
+  "cve_or_device_mentions": 0
+ },
+ {
   "path": "repair_tool/firmware/udp_protocol.py",
   "lines": 104,
   "classes": [
@@ -9234,124 +10435,6 @@
   "cve_or_device_mentions": 0
  },
  {
-  "path": "repair_tool/arch/registry.py",
-  "lines": 95,
-  "classes": [
-   {
-    "name": "ArchitectureBackend",
-    "line": 18,
-    "len": 32,
-    "nodoc": false,
-    "methods": 6,
-    "biggest": [
-     [
-      3,
-      "register_patch_site"
-     ],
-     [
-      3,
-      "find_implant_region"
-     ],
-     [
-      3,
-      "encode_redirect"
-     ]
-    ],
-    "public_methods": [
-     "capability_report(self) -> dict",
-     "analyze_elf(self, path) -> object",
-     "register_patch_site(self, analysis, address: int) -> dict",
-     "encode_redirect(self, site: dict, implant_address: int) -> bytes",
-     "compile_repair(self, source: str, workdir, deadline: float | None=None)",
-     "find_implant_region(self, analysis, size: int) -> dict"
-    ],
-    "method_docs": {
-     "capability_report": {
-      "len": 3,
-      "doc": "Describe the architecture and supported build operations.",
-      "nodoc": false
-     },
-     "analyze_elf": {
-      "len": 3,
-      "doc": "Open the supplied ELF file using this backend’s byte order.",
-      "nodoc": false
-     },
-     "register_patch_site": {
-      "len": 3,
-      "doc": "Return the backend’s assessment of the proposed edit location.",
-      "nodoc": false
-     },
-     "encode_redirect": {
-      "len": 3,
-      "doc": "Return the backend-specific instruction bytes for an approved redirect.",
-      "nodoc": false
-     },
-     "compile_repair": {
-      "len": 3,
-      "doc": "Build the supplied repair source in the specified working directory.",
-      "nodoc": false
-     },
-     "find_implant_region": {
-      "len": 3,
-      "doc": "Request a candidate region of the given size from the file analysis.",
-      "nodoc": false
-     }
-    },
-    "class_attrs": []
-   }
-  ],
-  "functions": [
-   {
-    "name": "architecture_backend",
-    "line": 58,
-    "len": 10,
-    "signature": "architecture_backend(architecture: str) -> Mips32Backend",
-    "doc": "Return the registered backend or raise RepairError for an unknown architecture.",
-    "nodoc": false
-   },
-   {
-    "name": "capability_report",
-    "line": 74,
-    "len": 3,
-    "signature": "capability_report(architecture: str) -> dict",
-    "doc": "Return the public declaration for the named architecture.",
-    "nodoc": false
-   },
-   {
-    "name": "supports_architecture",
-    "line": 79,
-    "len": 6,
-    "signature": "supports_architecture(architecture: str) -> bool",
-    "doc": "Return whether the supplied identifier is present in the architecture registry.",
-    "nodoc": false
-   },
-   {
-    "name": "validate_capability_report",
-    "line": 87,
-    "len": 9,
-    "signature": "validate_capability_report(report: dict) -> dict",
-    "doc": "Check the schema and reject changes to the registered architecture declaration.",
-    "nodoc": false
-   }
-  ],
-  "undocumented_public": [],
-  "public_functions": [
-   "architecture_backend",
-   "capability_report",
-   "supports_architecture",
-   "validate_capability_report"
-  ],
-  "imports": [
-   "..errors",
-   "..firmware.capabilities",
-   ".mips32",
-   ".names"
-  ],
-  "broad_except": 0,
-  "hnap_literals": 0,
-  "cve_or_device_mentions": 0
- },
- {
   "path": "repair_tool/elf.py",
   "lines": 92,
   "classes": [],
@@ -9368,47 +10451,6 @@
   "undocumented_public": [],
   "public_functions": [
    "elf_evidence"
-  ],
-  "imports": [],
-  "broad_except": 0,
-  "hnap_literals": 0,
-  "cve_or_device_mentions": 0
- },
- {
-  "path": "repair_tool/firmware/runtimes/native_proot_mips32be/loader.py",
-  "lines": 92,
-  "classes": [],
-  "functions": [
-   {
-    "name": "executable_mappings_from_bytes",
-    "line": 19,
-    "len": 62,
-    "signature": "executable_mappings_from_bytes(data: bytes) -> tuple[list[dict], dict]",
-    "doc": "Strictly parse file-backed LOAD mappings of an ELF32 BE MIPS image.",
-    "nodoc": false
-   },
-   {
-    "name": "executable_mappings",
-    "line": 83,
-    "len": 3,
-    "signature": "executable_mappings(target: Path) -> tuple[list[dict], dict]",
-    "doc": "Extract validated LOAD mappings and header fields from a MIPS32 ELF.",
-    "nodoc": false
-   },
-   {
-    "name": "remove_guest_qemu_logs",
-    "line": 88,
-    "len": 5,
-    "signature": "remove_guest_qemu_logs(runtime: Path) -> None",
-    "doc": "Bound session disk by discarding completed QEMU CPU traces.",
-    "nodoc": false
-   }
-  ],
-  "undocumented_public": [],
-  "public_functions": [
-   "executable_mappings_from_bytes",
-   "executable_mappings",
-   "remove_guest_qemu_logs"
   ],
   "imports": [],
   "broad_except": 0,
@@ -9525,38 +10567,6 @@
   "public_functions": [
    "software_lineage",
    "render_html"
-  ],
-  "imports": [],
-  "broad_except": 0,
-  "hnap_literals": 0,
-  "cve_or_device_mentions": 0
- },
- {
-  "path": "repair_tool/firmware/profiles/daemon_toolchain.py",
-  "lines": 81,
-  "classes": [],
-  "functions": [
-   {
-    "name": "compile_nvram_shim",
-    "line": 10,
-    "len": 16,
-    "signature": "compile_nvram_shim(architecture: str | None, output: Path, source: str) -> bool",
-    "doc": "Compile a memory-backed NVRAM shim for the guest architecture.",
-    "nodoc": false
-   },
-   {
-    "name": "compile_runtime_nvram_wrapper",
-    "line": 31,
-    "len": 48,
-    "signature": "compile_runtime_nvram_wrapper(profile: dict, output: Path) -> bool",
-    "doc": "Compile a static NVRAM reader outside the PID-1 namespace.",
-    "nodoc": false
-   }
-  ],
-  "undocumented_public": [],
-  "public_functions": [
-   "compile_nvram_shim",
-   "compile_runtime_nvram_wrapper"
   ],
   "imports": [],
   "broad_except": 0,
@@ -9791,12 +10801,12 @@
  },
  {
   "path": "repair_tool/arch/names.py",
-  "lines": 13,
+  "lines": 17,
   "classes": [],
   "functions": [
    {
     "name": "architecture_names",
-    "line": 11,
+    "line": 15,
     "len": 3,
     "signature": "architecture_names() -> tuple[str, ...]",
     "doc": "Closed architecture names without importing ELF analysis code.",

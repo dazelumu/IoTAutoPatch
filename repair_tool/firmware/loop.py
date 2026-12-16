@@ -36,7 +36,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from .. import __version__
-from ..arch.mips32 import ElfAnalysis, build_patch_trampoline
+from ..arch.registry import AnalysisView as ElfAnalysis
 from ..arch.registry import architecture_backend
 from ..config import RepairError, model_secret, public_config
 from ..model import ModelClient, redact_data

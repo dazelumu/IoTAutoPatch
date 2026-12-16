@@ -2065,7 +2065,8 @@ def test_capacity_observers_bind_mips_o32_syscall_registers(argument_index):
         assert f"output_path[{output_length - 1}] = 0;" in source
         assert "output_path[16] = '\\\\';" not in source
         assert "output_path[17] = '0';" not in source
-    assert "result = REPAIR_SYSCALL3(4004, output_fd," in source
+    assert "#define REPAIR_SYS_WRITE 4004" in source
+    assert "result = REPAIR_SYSCALL3(REPAIR_SYS_WRITE, output_fd," in source
     assert "(long) pointer, 64);" in source
     if argument_index == -1:
         assert proposal["edits"][0]["effect"][

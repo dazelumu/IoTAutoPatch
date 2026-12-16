@@ -5,7 +5,7 @@ import pytest
 
 from repair_tool.config import RepairError
 from repair_tool.arch.names import architecture_names
-from repair_tool.arch.registry import MIPS32BE_BACKEND, MIPS32LE_BACKEND
+from repair_tool.arch.registry import ARM32LE_BACKEND, MIPS32BE_BACKEND, MIPS32LE_BACKEND
 from repair_tool.firmware.protocol import (HTTP_ASCII_GET_HEAD_PORT80,
                                            HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
                                            HTTP_ASCII_HNAP_SESSION_PORT80,
@@ -29,9 +29,11 @@ from repair_tool.firmware.runtime import (RUNTIME_CAPABILITY_SCHEMA,
 
 def test_registered_runtime_names() -> None:
     assert runtime_names() == ("native-proot-mips32be", "native-proot-mips32le",
+                               "native-proot-arm32le",
                                "firmae", "greenhouse", "firmwell")
     assert architecture_names() == (MIPS32BE_BACKEND.name,
-                                    MIPS32LE_BACKEND.name)
+                                    MIPS32LE_BACKEND.name,
+                                    ARM32LE_BACKEND.name)
 
 
 def test_native_dir825_runtime_is_the_current_authority() -> None:

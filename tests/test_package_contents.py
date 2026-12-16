@@ -41,9 +41,9 @@ def test_package_manifest_includes_curated_documentation() -> None:
     spec.loader.exec_module(module)
     relative = {path.relative_to(root).as_posix() for path in module.collect_files(root)}
     expected = {
+        "docs/README.md",
         "docs/ARCHITECTURE.md",
         "docs/MODULES.md",
-        "docs/audit/iteration-debt.md",
         "docs/audit/package-audit.json",
         "docs/audit/undocumented-public.txt",
         "docs/SUPPORTED_FIRMWARE.md",
@@ -58,12 +58,8 @@ def test_package_manifest_includes_curated_documentation() -> None:
         "cases/dlink/dir825b-2.03/cve-2025-6291/results/result-summary.json",
         "cases/dlink/dir825b-2.03/cve-2025-6291/results/poc-plan.json",
         "cases/dlink/dir825b-2.03/cve-2025-6291/results/generated-tests.json",
-        "docs/ROADMAP.md",
         "docs/OPERATIONS.md",
         "docs/CHANGELOG.md",
-        "docs/releases/0.3.0.md",
-        "docs/releases/0.3.1.md",
-        "docs/releases/0.3.2.md",
         "README.md",
         "VALIDATION.md",
         "AGENTS.md",

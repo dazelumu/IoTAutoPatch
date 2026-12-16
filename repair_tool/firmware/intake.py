@@ -21,6 +21,7 @@ from typing import Any
 import yaml
 
 from ..paths import contains_or_equals
+from ..arch.platforms import architecture_for_elf_bytes
 from ..arch.registry import architecture_names
 from ..config import RepairError, case_triage_overrides, load_config
 from ..storage import save_json, sha as _sha256
@@ -598,9 +599,8 @@ def _retarget_auto_profile(rootfs: Path, artifact_path: Path, cfg: dict,
     process_target = profile.get("process_target", profile["target"])
     safe_patch_target = _safe_archive_path(patch_target)
     module_sha256, module_elf = _validate_target(rootfs, safe_patch_target)
-    module_architecture = {
-        "big": "mips32be", "little": "mips32le"
-    }.get(module_elf.get("endianness"))
+    module_architecture = architecture_for_elf_bytes(
+        (rootfs / safe_patch_target).read_bytes()[:64], strict_abi=False)
     if module_architecture != profile["architecture"]:
         raise RepairError("unsupported_architecture",
                           "Case patch target architecture differs from the "

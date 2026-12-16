@@ -13,6 +13,7 @@ import subprocess
 import time
 from pathlib import Path, PurePosixPath
 
+from repair_tool.arch.platforms import platform
 from repair_tool.firmware.profiles.daemon_config import (
     mathopd_server_blocks,
     resolve_guest_file,
@@ -33,6 +34,8 @@ QEMU_PC_PATTERN = re.compile(r"\bpc=0x([0-9a-fA-F]{8})\b", re.IGNORECASE)
 QEMU_GPR_LINE_PATTERN = re.compile(r"^\s*GPR(?:04|28):\s*(.*)$", re.IGNORECASE)
 QEMU_REGISTER_PATTERN = re.compile(
     r"\b(a[0-3]|gp|sp|ra)\s+(?:0x)?([0-9a-fA-F]{8})\b", re.IGNORECASE)
+QEMU_ARM_REG_PATTERN = re.compile(
+    r"\bR(0[0-3]|1[3-5])=([0-9a-fA-F]{8})\b", re.IGNORECASE)
 
 NVRAM_SHIM_SOURCE = """
 typedef unsigned int nv_size;
@@ -263,7 +266,7 @@ def qemu_user_candidates(architecture: str,
     A configured directory (the patched build) wins; the system emulator is
     the fallback so installations without the patched build keep working.
     """
-    name = "qemu-mipsel" if architecture == "mips32le" else "qemu-mips"
+    name = platform(architecture).qemu_user
     found: list[tuple[str, str]] = []
     seen: set[str] = set()
     if qemu_user_dir:
@@ -287,13 +290,12 @@ def compile_unaligned_probe(architecture: str, output: Path) -> bool:
     clang = shutil.which("clang")
     if not clang:
         return False
-    target = ("mipsel-linux-musl" if architecture == "mips32le"
-              else "mips-linux-musl")
+    compile_flags = platform(architecture).helper_compile_flags(wrapper=True)
     source_path = output.with_suffix(".S")
     source_path.write_text(UNALIGNED_PROBE_SOURCE, encoding="utf-8")
     result = subprocess.run(
-        [clang, f"--target={target}", "-nostdlib", "-static",
-         "-march=mips32r2", "-fuse-ld=lld", "-Wl,-e,__start",
+        [clang, compile_flags[0], "-nostdlib", "-static",
+         compile_flags[1], "-fuse-ld=lld", "-Wl,-e,__start",
          "-o", str(output), str(source_path)],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
     )
@@ -303,6 +305,8 @@ def compile_unaligned_probe(architecture: str, output: Path) -> bool:
 def probe_unaligned_emulation(qemu: str, architecture: str,
                               runtime: Path) -> dict:
     """Run the probe under ``qemu`` and report whether it survived."""
+    if not (architecture or "").startswith("mips"):
+        return {"status": "not_applicable", "architecture": architecture}
     probe = runtime / f"unaligned-probe-{architecture}"
     if not probe.is_file() and not compile_unaligned_probe(architecture, probe):
         return {"status": "probe_unavailable"}
@@ -360,9 +364,26 @@ def parse_gdb_stop(payload: bytes) -> tuple[str, int] | None:
 
 
 def parse_gdb_registers(payload: bytes,
-                         little_endian: bool = False) -> dict[str, int]:
+                         little_endian: bool = False,
+                         *,
+                         architecture: str | None = None) -> dict[str, int]:
     """GDB remote stub helper `parse_gdb_registers`."""
     raw = bytes.fromhex(payload.decode("ascii"))
+    if architecture == "arm32le":
+        arm_names = {
+            0: "r0", 1: "r1", 2: "r2", 3: "r3",
+            13: "sp", 14: "lr", 15: "pc",
+        }
+        parsed = {
+            name: int.from_bytes(raw[index * 4:index * 4 + 4], "little")
+            for index, name in arm_names.items()
+            if len(raw) >= (index + 1) * 4
+        }
+        for src, alias in (("r0", "a0"), ("r1", "a1"), ("r2", "a2"),
+                           ("r3", "a3"), ("lr", "ra")):
+            if src in parsed:
+                parsed[alias] = parsed[src]
+        return parsed
     # Linux MIPS32 o32 register order ends with pc at word 37. The argument
     # and frame registers used here precede it and do not require a full XML
     # target description.  QEMU reports each register in target byte order,
@@ -444,8 +465,8 @@ class DaemonRuntimeMixin:
 
     def _collect_gdb_fault_context(self) -> dict | None:
         try:
-            endian = "little" if self.profile.get(
-                "architecture") == "mips32le" else "big"
+            arch = self.profile.get("architecture")
+            endian = platform(arch).endianness
             while True:
                 payload = self._gdb_read_packet()
                 if payload is None:
@@ -456,7 +477,8 @@ class DaemonRuntimeMixin:
                 if stop[1] not in {11, 7, 4, 10, 8}:
                     return None
                 registers = parse_gdb_registers(
-                    self._gdb_command(b"g"), little_endian=endian == "little")
+                    self._gdb_command(b"g"), little_endian=endian == "little",
+                    architecture=arch)
                 context = {
                     "source": "qemu gdbstub fault stop",
                     "signal": stop[1],
@@ -585,7 +607,23 @@ class DaemonRuntimeMixin:
             return None
         snapshots: list[dict] = []
         registers: dict | None = None
+        arm_snap: dict[str, int] = {}
+        arm_map = {"00": "a0", "01": "a1", "02": "a2", "03": "a3",
+                   "13": "sp", "14": "ra", "15": "pc"}
         for line in text.splitlines():
+            arm_matches = QEMU_ARM_REG_PATTERN.findall(line)
+            if arm_matches:
+                for reg_num, hex_val in arm_matches:
+                    val = int(hex_val, 16)
+                    if reg_num == "00" and arm_snap.get("pc") is not None:
+                        snapshots.append(arm_snap)
+                        arm_snap = {}
+                    arm_snap[arm_map[reg_num]] = val
+                    if reg_num in ("00", "01", "02", "03"):
+                        arm_snap[f"r{int(reg_num)}"] = val
+                    elif reg_num == "14":
+                        arm_snap["lr"] = val
+                continue
             pc_match = QEMU_PC_PATTERN.search(line)
             if pc_match:
                 registers = {"pc": int(pc_match.group(1), 16)}
@@ -596,6 +634,8 @@ class DaemonRuntimeMixin:
                 continue
             for match in QEMU_REGISTER_PATTERN.finditer(gpr_match.group(1)):
                 registers[match.group(1).lower()] = int(match.group(2), 16)
+        if arm_snap:
+            snapshots.append(arm_snap)
         if not snapshots:
             return None
         registers = snapshots[-1]

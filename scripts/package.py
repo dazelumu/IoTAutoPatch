@@ -13,8 +13,7 @@ def collect_files(root: Path) -> list[Path]:
                                       "pyproject.toml", "requirements.txt",
                                       ".gitignore", ".gitattributes")]
     files.extend(sorted((root / "docs").glob("*.md")))
-    files.extend(sorted((root / "docs" / "releases").glob("*.md")))
-    for name in ("iteration-debt.md", "package-audit.json", "undocumented-public.txt"):
+    for name in ("package-audit.json", "undocumented-public.txt"):
         audit = root / "docs" / "audit" / name
         if audit.is_file():
             files.append(audit)

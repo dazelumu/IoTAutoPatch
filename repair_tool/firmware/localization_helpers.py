@@ -110,7 +110,7 @@ def binding_from_confirmed_input(value: object, terms: set[str]) -> bool:
         # Helpers that merely consume the literal are not lookups; this is
         # the same rule the architecture backend applies when recovering
         # ``input_lookups`` for request_source_dataflow.
-        from repair_tool.arch.mips32 import REQUEST_SOURCE_LITERAL_CONSUMERS
+        from ..arch.registry import REQUEST_SOURCE_LITERAL_CONSUMERS
         is_input_lookup = str(value.get("callee") or "").lower() not in \
             REQUEST_SOURCE_LITERAL_CONSUMERS
         for argument in value.get("arguments", []):

@@ -8,7 +8,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from .. import __version__
-from ..arch.mips32 import build_patch_trampoline
+from ..arch.platforms import architecture_for_elf_bytes
 from ..arch.registry import architecture_backend
 from ..errors import RepairError
 from ..storage import save_json, sha
@@ -35,6 +35,13 @@ class CapacityPlannerMixin:
         return "/tmp/PSC" + f"{site & 0xffffffff:08x}"
 
     _DIRECT_SYSCALL3 = (
+        "#define REPAIR_SYS_READ 4003\n"
+        "#define REPAIR_SYS_WRITE 4004\n"
+        "#define REPAIR_SYS_CLOSE 4006\n"
+        "#define REPAIR_SYS_LSEEK 4019\n"
+        "#define REPAIR_SYS_OPENAT 4288\n"
+        "#define REPAIR_O_CREAT_WRONLY 0x101\n"
+        "#define REPAIR_O_CREAT_APPEND_WRONLY 0x109\n"
         "#define REPAIR_SYSCALL3(number, argument0, argument1, argument2) "
         "({ \\\n"
         "    register long syscall_number asm(\"$2\") = (long)(number); \\\n"
@@ -80,6 +87,57 @@ class CapacityPlannerMixin:
         "                       \"$25\", \"memory\"); \\\n"
         "    syscall_number; })\n"
     )
+    _ARM32_DIRECT_SYSCALL3 = (
+        "#define REPAIR_SYS_READ 3\n"
+        "#define REPAIR_SYS_WRITE 4\n"
+        "#define REPAIR_SYS_CLOSE 6\n"
+        "#define REPAIR_SYS_LSEEK 19\n"
+        "#define REPAIR_SYS_OPENAT 322\n"
+        "#define REPAIR_O_CREAT_WRONLY 0x41\n"
+        "#define REPAIR_O_CREAT_APPEND_WRONLY 0x441\n"
+        "#define REPAIR_SYSCALL3(number, argument0, argument1, argument2) "
+        "({ \\\n"
+        "    register long syscall_number asm(\"r7\") = (long)(number); \\\n"
+        "    register long syscall_argument0 asm(\"r0\") = "
+        "(long)(argument0); \\\n"
+        "    register long syscall_argument1 asm(\"r1\") = "
+        "(long)(argument1); \\\n"
+        "    register long syscall_argument2 asm(\"r2\") = "
+        "(long)(argument2); \\\n"
+        "    __asm__ volatile(\"svc #0\\n\\t\" \\\n"
+        "                     : \"+r\"(syscall_argument0) \\\n"
+        "                     : \"r\"(syscall_number), "
+        "\"r\"(syscall_argument1), \\\n"
+        "                       \"r\"(syscall_argument2) \\\n"
+        "                     : \"memory\"); \\\n"
+        "    syscall_argument0; })\n"
+        "#define REPAIR_SYSCALL4(number, argument0, argument1, argument2, "
+        "argument3) "
+        "({ \\\n"
+        "    register long syscall_number asm(\"r7\") = (long)(number); \\\n"
+        "    register long syscall_argument0 asm(\"r0\") = "
+        "(long)(argument0); \\\n"
+        "    register long syscall_argument1 asm(\"r1\") = "
+        "(long)(argument1); \\\n"
+        "    register long syscall_argument2 asm(\"r2\") = "
+        "(long)(argument2); \\\n"
+        "    register long syscall_argument3 asm(\"r3\") = "
+        "(long)(argument3); \\\n"
+        "    __asm__ volatile(\"svc #0\\n\\t\" \\\n"
+        "                     : \"+r\"(syscall_argument0) \\\n"
+        "                     : \"r\"(syscall_number), "
+        "\"r\"(syscall_argument1), \\\n"
+        "                       \"r\"(syscall_argument2), "
+        "\"r\"(syscall_argument3) \\\n"
+        "                     : \"memory\"); \\\n"
+        "    syscall_argument0; })\n"
+    )
+
+    @classmethod
+    def _syscall_preamble(cls, architecture: str | None = None) -> str:
+        """Return direct-syscall macros for the target architecture."""
+        return (cls._ARM32_DIRECT_SYSCALL3 if architecture == "arm32le"
+                else cls._DIRECT_SYSCALL3)
 
     @classmethod
     def _runtime_capacity_entry_guest_path(cls, site: int) -> str:
@@ -94,13 +152,24 @@ class CapacityPlannerMixin:
         return "/tmp/PSH" + f"{site & 0xffffffff:08x}"
 
     @classmethod
-    def _patch_site_hit_proposal(cls, edit: dict) -> dict:
+    def _patch_site_hit_proposal(cls, edit: dict,
+                                 architecture: str | None = None) -> dict:
         """Build a controller-only wrapper that observes a call-site hit.
 
-        The marker is emitted with the Linux MIPS o32 ``write`` syscall and the
-        wrapper always returns 0, so the original callee still executes.  This
-        is diagnostic evidence only and is never treated as a repair.
+        The marker is emitted with direct Linux syscalls and the wrapper
+        always returns 0, so the original callee still executes.  This is
+        diagnostic evidence only and is never treated as a repair.
         """
+        baseline = edit.get("_baseline_path")
+        if baseline is None:
+            raise RepairError(
+                "preparation_failed",
+                "Patch-site probe needs baseline target bytes")
+        baseline_bytes = Path(baseline).read_bytes()
+        baseline_architecture = (
+            architecture_for_elf_bytes(baseline_bytes[:64], strict_abi=False)
+            or architecture or "mips32be")
+        probe_arch = architecture or baseline_architecture
         site = edit["site"]
         marker = cls._patch_site_hit_marker(site)
         guest_path = cls._patch_site_hit_guest_path(site)
@@ -110,13 +179,12 @@ class CapacityPlannerMixin:
         path_assignments = "\n".join(
             f"    path[{index}] = {byte};"
             for index, byte in enumerate(path_bytes))
-        source = (
+        source = cls._syscall_preamble(probe_arch) + (
             "int repair_entry(unsigned int a0, unsigned int a1,\n"
             "                unsigned int a2, unsigned int a3) {\n"
             "    volatile char message[24];\n"
             "    volatile char path[17];\n"
             "    volatile unsigned int observed[4];\n"
-            "    long result;\n"
             "    int fd;\n"
             f"{assignments}\n"
             f"{path_assignments}\n"
@@ -124,73 +192,20 @@ class CapacityPlannerMixin:
             "    observed[1] = a1;\n"
             "    observed[2] = a2;\n"
             "    observed[3] = a3;\n"
-            "    register long syscall_number asm(\"$2\") = 4288;\n"
-            "    register long open_dirfd asm(\"$4\") = -100;\n"
-            "    register long open_path asm(\"$5\") = (long) path;\n"
-            "    register long open_flags asm(\"$6\") = 0x109;\n"
-            "    register long open_mode asm(\"$7\") = 0600;\n"
-            "    __asm__ volatile(\n"
-            "        \"syscall\\n\\t\"\n"
-            "        : \"+r\"(syscall_number)\n"
-            "        : \"r\"(open_dirfd), \"r\"(open_path),\n"
-            "          \"r\"(open_flags), \"r\"(open_mode)\n"
-            "        : \"$1\", \"$3\", \"$8\", \"$9\", \"$10\", \"$11\",\n"
-            "          \"$12\", \"$13\", \"$14\", \"$15\", \"$24\", \"$25\",\n"
-            "          \"memory\");\n"
-            "    result = syscall_number;\n"
-            "    fd = (int) result;\n"
+            "    fd = (int) REPAIR_SYSCALL4(\n"
+            "        REPAIR_SYS_OPENAT, -100, (long) path, "
+            "REPAIR_O_CREAT_APPEND_WRONLY, 0600);\n"
             "    if (fd >= 0) {\n"
-            "        register long write_number asm(\"$2\") = 4004;\n"
-            "        register long write_fd asm(\"$4\") = fd;\n"
-            "        register long write_buffer asm(\"$5\") = (long) message;\n"
-            "        register long write_size asm(\"$6\") = 24;\n"
-            "        __asm__ volatile(\n"
-            "            \"syscall\\n\\t\"\n"
-            "            : \"+r\"(write_number)\n"
-            "            : \"r\"(write_fd), \"r\"(write_buffer),\n"
-            "              \"r\"(write_size)\n"
-            "            : \"$1\", \"$3\", \"$7\", \"$8\", \"$9\", \"$10\",\n"
-            "              \"$11\", \"$12\", \"$13\", \"$14\", \"$15\", \"$24\",\n"
-            "              \"$25\", \"memory\");\n"
-            "        result = write_number;\n"
-            "        register long args_number asm(\"$2\") = 4004;\n"
-            "        register long args_fd asm(\"$4\") = fd;\n"
-            "        register long args_buffer asm(\"$5\") = "
-            "(long) observed;\n"
-            "        register long args_size asm(\"$6\") = 16;\n"
-            "        __asm__ volatile(\n"
-            "            \"syscall\\n\\t\"\n"
-            "            : \"+r\"(args_number)\n"
-            "            : \"r\"(args_fd), \"r\"(args_buffer),\n"
-            "              \"r\"(args_size)\n"
-            "            : \"$1\", \"$3\", \"$7\", \"$8\", \"$9\", \"$10\",\n"
-            "              \"$11\", \"$12\", \"$13\", \"$14\", \"$15\", \"$24\",\n"
-            "              \"$25\", \"memory\");\n"
-            "        (void) args_number;\n"
-            "        register long close_number asm(\"$2\") = 4006;\n"
-            "        register long close_fd asm(\"$4\") = fd;\n"
-            "        __asm__ volatile(\n"
-            "            \"syscall\"\n"
-            "            : \"+r\"(close_number)\n"
-            "            : \"r\"(close_fd)\n"
-            "            : \"$1\", \"$3\", \"$7\", \"$8\", \"$9\", \"$10\",\n"
-            "              \"$11\", \"$12\", \"$13\", \"$14\", \"$15\", \"$24\",\n"
-            "              \"$25\", \"memory\");\n"
-            "        (void) close_number;\n"
+            "        (void) REPAIR_SYSCALL3(\n"
+            "            REPAIR_SYS_WRITE, fd, (long) message, 24);\n"
+            "        (void) REPAIR_SYSCALL3(\n"
+            "            REPAIR_SYS_WRITE, fd, (long) observed, 16);\n"
+            "        (void) REPAIR_SYSCALL3(REPAIR_SYS_CLOSE, fd, 0, 0);\n"
             "    }\n"
             "    return 0;\n"
             "}\n"
         )
         sequence = None
-        baseline = edit.get("_baseline_path")
-        if baseline is None:
-            raise RepairError(
-                "preparation_failed",
-                "Patch-site probe needs baseline target bytes")
-        baseline_bytes = Path(baseline).read_bytes()
-        baseline_architecture = (
-            "mips32be" if baseline_bytes[:6] == b"\x7fELF\x01\x02"
-            else "mips32le")
         with architecture_backend(baseline_architecture).analyze_elf(
                 baseline) as analysis:
             try:
@@ -228,7 +243,8 @@ class CapacityPlannerMixin:
 
     @classmethod
     def _direct_capacity_proposal(cls, edit: dict, argument_index: int,
-                                  bound: int) -> dict:
+                                  bound: int,
+                                  architecture: str = "mips32be") -> dict:
         """Emit bounded bytes by direct write, avoiding /proc address bias."""
         site = int(edit["site"])
         marker = cls._patch_site_hit_marker(site)
@@ -275,22 +291,24 @@ class CapacityPlannerMixin:
             if is_return else ""
         )
         stage_entry = "" if not is_return else f"""
-    result = REPAIR_SYSCALL4(4288, -100, (long) entry_path, 0x109, 0600);
+    result = REPAIR_SYSCALL4(
+        REPAIR_SYS_OPENAT, -100, (long) entry_path, REPAIR_O_CREAT_APPEND_WRONLY, 0600);
     fd = (int) result;
     if (fd >= 0) {{
-        (void) REPAIR_SYSCALL3(4004, fd, (long) record, {len(marker)});
-        (void) REPAIR_SYSCALL3(4006, fd, 0, 0);
+        (void) REPAIR_SYSCALL3(REPAIR_SYS_WRITE, fd, (long) record, {len(marker)});
+        (void) REPAIR_SYSCALL3(REPAIR_SYS_CLOSE, fd, 0, 0);
     }}
 """
         stage_complete = "" if not is_return else f"""
-    result = REPAIR_SYSCALL4(4288, -100, (long) complete_path, 0x109, 0600);
+    result = REPAIR_SYSCALL4(
+        REPAIR_SYS_OPENAT, -100, (long) complete_path, REPAIR_O_CREAT_APPEND_WRONLY, 0600);
     fd = (int) result;
     if (fd >= 0) {{
-        (void) REPAIR_SYSCALL3(4004, fd, (long) record, {len(marker)});
-        (void) REPAIR_SYSCALL3(4006, fd, 0, 0);
+        (void) REPAIR_SYSCALL3(REPAIR_SYS_WRITE, fd, (long) record, {len(marker)});
+        (void) REPAIR_SYSCALL3(REPAIR_SYS_CLOSE, fd, 0, 0);
     }}
 """
-        source = cls._DIRECT_SYSCALL3 + (
+        source = cls._syscall_preamble(architecture) + (
             f"int repair_entry({signature}) {{\n"
             "    volatile char record[32];\n"
             f"    volatile char output_path[{len(output_path)}];\n"
@@ -316,16 +334,17 @@ class CapacityPlannerMixin:
             "record[31] = 255;\n"
             f"{stage_entry}"
             "    output_fd = (int) REPAIR_SYSCALL4("
-            "4288, -100, (long) output_path, 0x101, 0600);\n"
+            "REPAIR_SYS_OPENAT, -100, (long) output_path, "
+            "REPAIR_O_CREAT_WRONLY, 0600);\n"
             "    if (output_fd >= 0) {\n"
             "        record_start = REPAIR_SYSCALL3("
-            "4019, output_fd, 0, 2);\n"
+            "REPAIR_SYS_LSEEK, output_fd, 0, 2);\n"
             "    }\n"
             "    if (output_fd >= 0) {\n"
-            "        (void) REPAIR_SYSCALL3(4004, output_fd, "
+            "        (void) REPAIR_SYSCALL3(REPAIR_SYS_WRITE, output_fd, "
             "(long) record, 32);\n"
             "        if (pointer != 0) {\n"
-            f"            result = REPAIR_SYSCALL3(4004, output_fd, "
+            f"            result = REPAIR_SYSCALL3(REPAIR_SYS_WRITE, output_fd, "
             f"(long) pointer, {bound});\n"
             "        }\n"
             "        record[28] = (unsigned char) "
@@ -336,22 +355,22 @@ class CapacityPlannerMixin:
             "((result >> 8) & 255u);\n"
             "        record[31] = (unsigned char) (result & 255u);\n"
             "        maps_fd = (int) REPAIR_SYSCALL4("
-            "4288, -100, (long) maps_path, 0, 0);\n"
+            "REPAIR_SYS_OPENAT, -100, (long) maps_path, 0, 0);\n"
             "        while (maps_fd >= 0) {\n"
             "            result = REPAIR_SYSCALL3("
-            "4003, maps_fd, (long) map_block, 128);\n"
+            "REPAIR_SYS_READ, maps_fd, (long) map_block, 128);\n"
             "            if (result <= 0) { break; }\n"
             "            (void) REPAIR_SYSCALL3("
-            "4004, output_fd, (long) map_block, result);\n"
+            "REPAIR_SYS_WRITE, output_fd, (long) map_block, result);\n"
             "        }\n"
             "        if (maps_fd >= 0) {\n"
-            "            (void) REPAIR_SYSCALL3(4006, maps_fd, 0, 0);\n"
+            "            (void) REPAIR_SYSCALL3(REPAIR_SYS_CLOSE, maps_fd, 0, 0);\n"
             "        }\n"
             "        (void) REPAIR_SYSCALL3("
-            "4019, output_fd, record_start + 28, 0);\n"
+            "REPAIR_SYS_LSEEK, output_fd, record_start + 28, 0);\n"
             "        (void) REPAIR_SYSCALL3("
-            "4004, output_fd, (long) (record + 28), 4);\n"
-            "        (void) REPAIR_SYSCALL3(4006, output_fd, 0, 0);\n"
+            "REPAIR_SYS_WRITE, output_fd, (long) (record + 28), 4);\n"
+            "        (void) REPAIR_SYSCALL3(REPAIR_SYS_CLOSE, output_fd, 0, 0);\n"
             "    }\n"
             f"{stage_complete}"
             "    return 0;\n"
@@ -391,7 +410,8 @@ class CapacityPlannerMixin:
 
     @classmethod
     def _runtime_capacity_proposal(cls, edit: dict, argument_index: int,
-                                   bound: int) -> dict:
+                                   bound: int,
+                                   architecture: str = "mips32be") -> dict:
         """Build a read-only bounded argument-prefix observation probe.
 
         The wrapper reads only through ``/proc/self/mem`` and streams
@@ -400,7 +420,7 @@ class CapacityPlannerMixin:
         """
         if argument_index in {-1, 0, 1, 2, 3}:
             return cls._direct_capacity_proposal(
-                edit, argument_index, bound)
+                edit, argument_index, bound, architecture=architecture)
         if argument_index == -1:
             return cls._return_capacity_proposal(edit, bound)
         site = edit["site"]
@@ -1054,9 +1074,8 @@ class CapacityPlannerMixin:
                                          implant_vaddr: int) -> dict:
         """Build and prove the redirect-only Patch IR trampoline."""
         try:
-            return build_patch_trampoline(
-                record, "redirect_passthrough", implant_vaddr,
-                byte_order=self.architecture_backend.byte_order)
+            return self.architecture_backend.build_patch_trampoline(
+                record, "redirect_passthrough", implant_vaddr)
         except ValueError as exc:
             raise RepairError(
                 "preparation_failed",
@@ -1083,7 +1102,10 @@ class CapacityPlannerMixin:
         argument_observation = None
         if marker_file is not None and len(contents) >= len(marker) + 16:
             raw = contents[len(marker):len(marker) + 16]
-            words = [int.from_bytes(raw[index:index + 4], "big")
+            endianness = getattr(
+                getattr(self, "architecture_backend", None),
+                "endianness", "big")
+            words = [int.from_bytes(raw[index:index + 4], endianness)
                      for index in range(0, 16, 4)]
             argument_observation = {
                 "mode": "raw_pointer_pass_through",
@@ -1753,7 +1775,8 @@ class CapacityPlannerMixin:
         bound = INPLACE_NORMALIZATION_MAX_BOUND
         directory.mkdir(parents=True, exist_ok=True)
         proposal = self._runtime_capacity_proposal(
-            edit, argument_index, bound)
+            edit, argument_index, bound,
+            architecture=self.architecture_backend.name)
         save_json(directory / "proposal.json", proposal)
         built = self._loop_attr("build_candidate", build_candidate)(
             self.baseline_bytes, proposal["edits"], directory / "build",

@@ -656,3 +656,69 @@ def rgdb_mathopd_launch_evidence(rootfs: Path, relative: Path) -> dict | None:
         },
         "launch_evidence": evidence,
     }
+
+
+def pfrm_lighttpd_launch_evidence(rootfs: Path, relative: Path) -> dict | None:
+    """Build launch metadata for TeamF1 ``pfrm2.0`` ``lighttpd`` layouts."""
+    cfg_candidates = (
+        rootfs / "pfrm2.0" / "etc" / "lighttpd.config",
+        rootfs / "etc" / "lighttpd.config",
+    )
+    cfg_path = next((p for p in cfg_candidates if p.is_file() and not p.is_symlink()), None)
+    if cfg_path is None:
+        return None
+    try:
+        text = cfg_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if "LIGHTTPD_ROOT_DIR" not in text and "LIGHTTPD_MODULES_DIR" not in text:
+        return None
+    vars_map = dict(re.findall(r"^\s*([A-Z0-9_]+)\s*=\s*(\S+)", text, re.MULTILINE))
+    docroot = vars_map.get("LIGHTTPD_ROOT_DIR", "/pfrm2.0/var/www").strip("\"'")
+    modules_dir = vars_map.get(
+        "LIGHTTPD_MODULES_DIR", "/pfrm2.0/lib/modules/lighttpd").strip("\"'")
+    if not docroot.startswith("/") or not (rootfs / docroot.lstrip("/")).is_dir():
+        return None
+    doc_dir = rootfs / docroot.lstrip("/")
+    readiness = "/platform.cgi" if (doc_dir / "platform.cgi").is_file() else "/"
+    rendered = "\n".join([
+        'server.tag = "Light Weight Web Server"',
+        f'server.document-root = "{docroot}"',
+        'server.errorlog = "/var/log/lighttpd/error.log"',
+        'server.modules = ("mod_access", "mod_cgi", "mod_rewrite")',
+        '$SERVER["socket"] == "0.0.0.0:80" { }',
+        'cgi.assign = (".cgi" => "")',
+        'index-file.names = ("platform.cgi")',
+        'server.pid-file = "/var/run/lighttpd.pid"',
+    ]) + "\n"
+    argv = ["/" + relative.as_posix(), "-D", "-f", "/var/lighttpd.conf"]
+    if modules_dir.startswith("/") and (rootfs / modules_dir.lstrip("/")).is_dir():
+        argv.extend(["-m", modules_dir])
+    library_path = [
+        item for item in ("/pfrm2.0/lib", "/lib", "/usr/lib")
+        if (rootfs / item.lstrip("/")).is_dir()
+    ]
+    return {
+        "launch": {
+            "mode": "daemon-with-rendered-config",
+            "argv": argv,
+            "config": "/var/lighttpd.conf",
+            "port": 80,
+            "readiness_path": readiness,
+            "sched_shim": True,
+            "runtime_state": [
+                {"path": "var/lighttpd.conf", "content": rendered},
+                {"path": "flash/tmp/lang.txt", "content": "en_US\n"},
+            ],
+            "runtime_dirs": [
+                "/var/run", "/var/log/lighttpd", "/var/tmp", "/tmp",
+                "/data/tmp", "/flash/tmp",
+            ],
+            **({"library_path": library_path} if library_path else {}),
+        },
+        "launch_evidence": [
+            f"TeamF1 pfrm2.0 lighttpd configuration sourced from {cfg_path.relative_to(rootfs).as_posix()}",
+            f"generated plain HTTP port-80 /var/lighttpd.conf with mod_cgi against {docroot}",
+            f"readiness path: {readiness}",
+        ],
+    }

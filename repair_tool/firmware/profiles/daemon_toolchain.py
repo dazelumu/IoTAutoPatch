@@ -6,19 +6,20 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from ...arch.platforms import platform
+
 
 def compile_nvram_shim(architecture: str | None, output: Path, source: str) -> bool:
     """Compile a memory-backed NVRAM shim for the guest architecture."""
     clang = shutil.which("clang")
     if not clang:
         return False
-    target = ("mipsel-linux-musl" if architecture == "mips32le"
-              else "mips-linux-musl")
+    compile_flags = platform(architecture).helper_compile_flags()
     source_path = output.with_suffix(".c")
     source_path.write_text(source, encoding="utf-8")
     result = subprocess.run(
-        [clang, f"--target={target}", "-nostdlib", "-shared", "-fPIC",
-         "-march=mips1", "-fuse-ld=lld", "-O2", "-o", str(output),
+        [clang, compile_flags[0], "-nostdlib", "-shared", "-fPIC",
+         compile_flags[1], "-fuse-ld=lld", "-O2", "-o", str(output),
          str(source_path)],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
     )
@@ -68,11 +69,33 @@ def compile_runtime_nvram_wrapper(profile: dict, output: Path) -> bool:
     )
     source_path = output.with_suffix(".c")
     source_path.write_text(source, encoding="utf-8")
-    target = "mipsel-linux-musl" \
-        if profile.get("architecture") == "mips32le" else "mips-linux-musl"
+    target = platform(profile.get("architecture")).helper_triple
     result = subprocess.run(
         [clang, f"--target={target}", "-fuse-ld=lld", "-static", "-O2",
          "-o", str(output), str(source_path)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+    )
+    return result.returncode == 0 and output.is_file()
+
+
+def compile_sched_shim(architecture: str | None, output: Path) -> bool:
+    """Compile a minimal ``sched_setscheduler`` preload shim for unprivileged PRoot."""
+    clang = shutil.which("clang")
+    if not clang:
+        return False
+    compile_flags = platform(architecture).helper_compile_flags()
+    source_path = output.with_suffix(".c")
+    source_path.write_text(
+        "int sched_setscheduler(int pid, int policy, const void *param) {\n"
+        "    (void)pid; (void)policy; (void)param;\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [clang, compile_flags[0], "-nostdlib", "-shared", "-fPIC",
+         compile_flags[1], "-fuse-ld=lld", "-O2", "-o", str(output),
+         str(source_path)],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
     )
     return result.returncode == 0 and output.is_file()

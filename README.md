@@ -2,14 +2,14 @@
 
 Project Vuln Repair 是面向无源码 IoT 固件的漏洞修复控制器。控制器负责固件接入与物化、隔离重托管、PoC 复现、只读 ELF 调查、补丁交叉编译与植入、多维正确性验证和事务回滚；大模型只在受限只读会话中分析二进制证据并提交结构化修复提案，不直接执行系统命令、修改文件系统或判定修复是否成立。
 
-当前发布版本为 **0.3.5**，已完成 **22 个**受控真实端到端修复与独立验证闭环（包含 D-Link 60 固件数据集中的 **20 条**已确认漏洞及 `DIR-825B` 基线 **2 条**；另有 **8 条** `absent` 阴性门禁保持零误修），涵盖栈溢出（含调用者栈槽跨函数回溯、第 5–8 栈传参转发与状态污染）、格式串、OS 命令注入（HTTP/HNAP/SOAP/UDP SSDP 及 `popen` 非空句柄保护）、HTTP 语义违规（反射 XSS/SQL 注入）与非 ELF 配置文件策略修复（`text_file`/`text-policy`）。已验证范围仅代表这批受控样本，不构成任意固件的通用支持承诺。
+当前发布版本为 **0.4.0**，已完成 **24 个**受控真实端到端修复与独立验证闭环（涵盖 MIPS32 BE/LE 与 ARM32 LE，另有 **9 条**确认 `absent` 阴性门禁保持零误修），覆盖栈溢出（含调用者栈槽跨函数回溯、第 5–8 栈传参转发、状态污染及 ARM32 `memset`/JSON 嵌入双位点协同修复）、格式串、OS 命令注入（HTTP/HNAP/SOAP/UDP SSDP 及 `popen` 非空句柄保护）、HTTP 语义违规（反射 XSS/SQL 注入）与非 ELF 文本策略修复（`text_file`/`text-policy`）。已验证范围仅代表这批受控样本，不构成任意固件的通用支持承诺。
 
 ## 当前能力与边界
 
 | 维度 | 当前状态 |
 |---|---|
-| 权威运行时 | `native-proot-mips32be`、`native-proot-mips32le`（独立 Linux namespace + PRoot + QEMU user + UDP/TCP 隔离转发） |
-| 架构后端 | `mips32be`、`mips32le`（ELF32 MIPS32 / o32；clang `-O0 -ffreestanding` 交叉编译，支持规范间接调用、PIC `split_t9_jalr`、`direct_jal`、56 字节第 5–6 栈传参转发 Trampoline、追加 `PT_LOAD` 及 `ET_DYN` 尾段植入） |
+| 权威运行时 | `native-proot-mips32be`、`native-proot-mips32le`、`native-proot-arm32le`（独立 Linux namespace + PRoot + QEMU user + UDP/TCP 隔离转发） |
+| 架构后端 | `mips32be`、`mips32le`（o32，支持 PIC `split_t9_jalr`、`direct_jal`、56B 第 5–6 栈参转发）；`arm32le`（EABI5，`armv5te-linux-gnueabi`，PLT/PIC、`direct_bl`、AAPCS 6 参 trampoline 及 `ET_DYN` 尾段植入） |
 | 协议驱动 | `http-ascii-get-head-port80`、`http-ascii-auth-form-multi-step-port80`、`http-ascii-hnap-soapaction-port80`、`http-ascii-hnap-session-port80`、`http-ascii-soap-multi-port`、`udp-ascii-ssdp-msearch-port1900` |
 | 已验证目标形态 | 常驻 httpd（`sbin/httpd`、`sbin/lighttpd`、`bin/alphapd`）、加载 DSO（`lib/mod_graph_auth.so`）、per-request CGI（`cgibin`、`atp`、`hnap_service`、`setconf.cgi`、`my_cgi.cgi`、`upnpkits`）及非 ELF 文本配置/脚本（`text_file` / `text-policy`） |
 | 固件接入路线 | 内置 `shrs` 与 `squashfs` 提取（含双 SquashFS D-Section 与 `usr/mv2ram` 物化），及 FirmAE → Greenhouse → Firmwell diagnostic-only 级联接入 |
@@ -39,8 +39,8 @@ sudo apt install -y python3 python3-venv python3-pip build-essential cmake clang
 
 mkdir -p ~/tools
 cd /path/to/release-download
-sha256sum -c project-vuln-repair-0.3.5.zip.sha256
-unzip project-vuln-repair-0.3.5.zip -d ~/tools
+sha256sum -c project-vuln-repair-0.4.0.zip.sha256
+unzip project-vuln-repair-0.4.0.zip -d ~/tools
 
 cd ~/tools/project-vuln-repair
 python3 -m venv .venv
@@ -51,7 +51,7 @@ python -m pip check
 python -c "import repair_tool; print(repair_tool.__version__)"
 ```
 
-版本检查应输出 `0.3.5`。
+版本检查应输出 `0.4.0`。
 
 ### 检查就绪状态
 
@@ -140,54 +140,43 @@ python scripts/firmae_route_a_wizard.py \
 
 ```text
 repair_tool/                 控制器核心包（CLI、基础设施、架构后端、固件闭环）
-  arch/                      架构注册表、交叉编译入口、MIPS32 指令编码与数据流分析
-  firmware/                  FirmwareWorkflow 门面、9 个无环阶段 Mixin、协议、植入与验证
+  arch/                      架构注册与后端（platforms、mips32*、arm32*、compiler）
+  firmware/                  FirmwareWorkflow 门面、9 个无环阶段 Mixin、协议、植入、文本修复与验证
     profiles/                设备 profile 注册表、通用 daemon 运行时、BootPlan 与 auto profile
-    runtimes/                native-proot-mips32be / native-proot-mips32le 装载器与日志适配
-    session/                 进程/listener 身份锁定、目录清理与私有 HTTP Unix socket 隧道
-    triage_adapters/         SHRS、FirmAE、Greenhouse、Firmwell 受控适配器
+    runtimes/                native-proot-{mips32be,mips32le,arm32le} 装载器与日志适配
+    session/                 进程/listener 身份锁定、目录清理与私有 HTTP/UDP 隔离隧道
+    triage_adapters/         SHRS、SquashFS、FirmAE、Greenhouse、Firmwell 受控适配器
 scripts/                     打包、静态审计、QEMU 未对齐构建配方、路线 A 向导与受控 wrapper
 tests/                       单元、架构门禁、打包契约、文档一致性与 Linux 集成测试
-docs/                        架构、设计、模块接口、操作手册、已验证清单、审计与发布记录
+docs/                        文档索引、操作手册、技术架构、模块与开发规范、已验证固件清单及变更记录
 cases/                       可公开分享的案例卡、声明式 PoC、示例配置、补丁源码与脱敏摘要
 ```
 
 ## 已验证闭环摘要
 
-以下 11 个固件/CVE 闭环已在 0.3.4 版本下全部通过 `validated_candidate` 与强化版独立 `repair verify`（含结构不变量与连续 3 轮稳定性校验）：
+现已累计归档 **24 个 `validated`** 真实闭环案例（覆盖 11 个 0.3.4 强化基线、11 个 0.3.5 扩展闭环及 2 个 0.4.0 ARM32LE `ET_DYN` DSO 闭环），以下为代表性闭环概览，完整 24 案例清单、SHA256 与 run ID 见 [已验证固件与演进规划](docs/SUPPORTED_FIRMWARE.md) 与 [案例索引](cases/README.md)：
 
-| 设备与版本 | CVE | 目标二进制 | 漏洞类型与载体 |
+| 设备与版本 | CVE | 目标二进制 / 配置 | 漏洞类型与修复摘要 |
 |---|---|---|---|
 | D-Link DIR-825 Rev. B 2.03 NA | CVE-2025-6291 | `sbin/httpd` | 长 URI 路径栈溢出（`path_segment:PATH`） |
 | D-Link DIR-825 Rev. B 2.03 NA | CVE-2024-57595 | `sbin/httpd` | 多步认证表单 `wps_pin` 命令注入 |
-| D-Link DIR-825 Rev. B1 2.09EU | CVE-2025-10666 | `sbin/httpd` | 状态污染 `countdown_time` 栈溢出 |
-| D-Link GO-RT-AC750 A1 1.01b03 | CVE-2024-27683 | `htdocs/cgibin` | HNAP `SOAPAction` 栈溢出 |
-| D-Link DAP-1620 A1 1.03b08 | CVE-2025-2621 | `sbin/lighttpd` | `?uid=` 查询参数栈溢出 |
-| D-Link DAP-1620 A1 1.03b08 | CVE-2025-2620 | `lib/mod_graph_auth.so` | 重复 URI DSO 栈溢出（`path_segment:PATH`） |
-| D-Link DCS-5020L A1 1.15b12 | CVE-2019-10999 | `bin/alphapd` | Basic Auth `WEPEncryption` 栈溢出 |
-| D-Link DCS-960L A1 1.09b02 | CVE-2024-44589 | `web/cgi-bin/hnap/hnap_service` | 未认证 HNAP `<Action>` 栈溢出 |
-| D-Link DCS-960L A1 1.09b02 | CVE-2024-48168 | `web/cgi-bin/hnap/hnap_service` | `soap:Body` 子元素名栈溢出（`xml_tag_name`） |
-| D-Link DIR-865L A1 1.00B24 | CVE-2018-6530 | `htdocs/cgibin` | 49152 端口 SOAP `?service=` 命令注入 |
-| D-Link DCS-935L A1 1.10B01 | CVE-2026-13545 | `web/cgi-bin/localrecording/setconf.cgi` | `UID` 表单参数 `popen` 命令注入 |
-
-详细 SHA256、run ID、等价类覆盖情况与边界说明见 [已验证固件清单](docs/SUPPORTED_FIRMWARE.md) 与 [验证账本](VALIDATION.md)。
+| D-Link GO-RT-AC750 A1 1.01b03 | CVE-2024-27683 | `htdocs/cgibin` | HNAP `SOAPAction` 边界归一化修复 |
+| D-Link DAP-1620 A1 1.03b08 | CVE-2025-2620 | `lib/mod_graph_auth.so` | `mips32le` `ET_DYN` DSO `PATH` 栈溢出 |
+| D-Link DIR-1960 A1 1.11B03 | CVE-2022-31414 | `bin/prog.cgi` | `shrs` + 未对齐 `qemu-user` + FastCGI 栈溢出 |
+| D-Link DIR-600 | CVE-2026-2163 | `sbin/upnpkits` | UDP 1900 SSDP `ST` 命令注入（56B 栈参转发） |
+| D-Link DCS-5615 A1 1.00 | CVE-2026-11497 | `boa.conf` | `text_file`/`text-policy` root 运行策略合规修复 |
+| D-Link DSR-150N A1 3.17B901C | CVE-2024-57376 | `captivePortalLib.so` | `arm32le` `ET_DYN` JSON 嵌入 `clientMac` 双位点协同修复 |
+| D-Link DSR-250N A1 3.17B901C | CVE-2024-57376 | `captivePortalLib.so` | `arm32le` `ET_DYN` JSON 嵌入 `clientMac` 双位点协同修复 |
 
 ## 文档导航
 
 | 文档 | 内容 |
 |---|---|
-| [文档索引](docs/README.md) | 文档阅读路径与各文档职责分工 |
-| [操作手册](docs/OPERATIONS.md) | 依赖安装、配置示例、接入工作流、结果判读、原路径升级与排障 |
-| [技术设计](docs/DESIGN.md) | 重托管、受控调查、编译植入与多维补丁正确性验证的工程设计 |
-| [架构说明](docs/ARCHITECTURE.md) | 控制流、分层边界、能力注册表与安全拓展条件 |
-| [模块说明与接口](docs/MODULES.md) | 全包分层地图、公共接口、静态架构门禁与 CLI 退出码表 |
-| [自动设备接入](docs/AUTO_PROFILE_ONBOARDING.md) | BootPlan、Boot Trial 与 `auto-device-profile-v1` 契约 |
-| [修复规划设计](docs/REPAIR_PLANNING.md) | Source–Copy–Sink–Capacity 证据图、Repair IR 与性质探针 |
-| [已验证固件清单](docs/SUPPORTED_FIRMWARE.md) | 11 个真实闭环矩阵、0.3.4 强化验证明细与能力边界 |
-| [数据集测试跟踪](docs/DATASET_TEST_PLAN.md) | 60 固件参考数据集筛选状态与能力缺口 |
-| [路线图](docs/ROADMAP.md) | 通用化演进阶段与准出标准 |
-| [案例规范](cases/README.md) | 团队案例卡、PoC 与脱敏结果目录约定 |
-| [重构质量与债务审计](docs/audit/iteration-debt.md) | 0.3.4 架构解耦验收数据、已清理缺陷与剩余结构权衡 |
-| [贡献指南](docs/CONTRIBUTING.md) | 开发环境、定向测试策略、静态门禁与提交检查清单 |
-| [安全策略](docs/SECURITY.md) | 不可信输入隔离、外发授权边界与关键不变量 |
-| [变更记录](docs/CHANGELOG.md) | 各发布版本变更摘要及 [0.3.4 发布说明](docs/releases/0.3.4.md) |
+| [文档索引](docs/README.md) | 文档阅读路径与编写维护规范 |
+| [操作手册](docs/OPERATIONS.md) | 依赖安装、配置示例、接入工作流、结果判读、原路径升级、安全边界与排障 |
+| [技术架构](docs/ARCHITECTURE.md) | 控制流、身份与安全边界、分层注册表、自动接入、修复规划与多维验证设计 |
+| [模块与开发规范](docs/MODULES.md) | 全包分层地图、公共接口、静态架构门禁、开发测试约定与 CLI 退出码表 |
+| [已验证固件与演进规划](docs/SUPPORTED_FIRMWARE.md) | 24 个已验证闭环全表、阴性门禁、60 固件数据集进度、限制与后续规划 |
+| [案例索引](cases/README.md) | 团队案例卡、PoC 与脱敏结果归档约定（24 例） |
+| [变更记录](docs/CHANGELOG.md) | `0.4.0` 至历史版本的变更与验收摘要 |
+| [验证记录](VALIDATION.md) | 独立验证账本 |

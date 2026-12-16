@@ -8,6 +8,8 @@ import subprocess
 import zlib
 from pathlib import Path
 
+from ...arch.platforms import platform
+
 _CSMAN_SEED_FILES = (
     "usr/www/reset.dat",
     "usr/www/pre7.dat",
@@ -183,7 +185,7 @@ def compile_csman_shim(architecture: str | None, rootfs: Path, output: Path) -> 
     clang = shutil.which("clang")
     if not clang:
         return False
-    target = "mipsel-linux-musl" if architecture == "mips32le" else "mips-linux-musl"
+    compile_flags = platform(architecture).helper_compile_flags()
     cs_db = parse_csman_defaults(rootfs)
     linuxthreads = uses_legacy_linuxthreads(rootfs)
     source_path = output.with_suffix(".c")
@@ -194,12 +196,12 @@ def compile_csman_shim(architecture: str | None, rootfs: Path, output: Path) -> 
     result = subprocess.run(
         [
             clang,
-            f"--target={target}",
+            compile_flags[0],
             "-nostdlib",
             "-fno-builtin",
             "-shared",
             "-fPIC",
-            "-march=mips1",
+            compile_flags[1],
             "-fuse-ld=lld",
             "-O1",
             "-o",

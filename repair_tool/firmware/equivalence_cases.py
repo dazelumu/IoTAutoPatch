@@ -62,6 +62,7 @@ class TriggerInfo:
     value_prefix: str = ""
     body_key: str = "body"
     post_steps: tuple[dict, ...] = ()
+    json_key: str = ""
 
 
 def _shell_injection_score(value: str, marker: str | None) -> tuple[int, int, int]:
@@ -162,6 +163,45 @@ def _pick_form_string_field(
             if key == preferred:
                 return key, value
     return _pick_best_pair(pairs, prefer_shell_meta=prefer_shell_meta, marker=marker)
+
+
+def _pick_json_object_field(
+    raw_value: str,
+    preferred: str | None = None,
+    *,
+    prefer_shell_meta: bool = False,
+    marker: str | None = None,
+) -> tuple[str, str] | None:
+    if not isinstance(raw_value, str) or not raw_value.lstrip().startswith("{"):
+        return None
+    try:
+        obj = json.loads(raw_value)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    pairs = [
+        (k, v) for k, v in obj.items()
+        if isinstance(k, str) and isinstance(v, str)
+    ]
+    if not pairs:
+        return None
+    if preferred:
+        for key, value in pairs:
+            if key == preferred:
+                return key, value
+    return _pick_best_pair(pairs, prefer_shell_meta=prefer_shell_meta, marker=marker)
+
+
+def _parse_json_object(raw_value: object) -> dict:
+    if isinstance(raw_value, str) and raw_value.lstrip().startswith("{"):
+        try:
+            obj = json.loads(raw_value)
+        except ValueError:
+            return {}
+        if isinstance(obj, dict):
+            return dict(obj)
+    return {}
 
 
 def _resolved_form_value(raw: object) -> tuple[str, str] | None:
@@ -389,6 +429,16 @@ def extract_trigger_info(
             form_pick = _pick_form_string_field(
                 body_text, trigger_field, prefer_shell_meta=shell_mode, marker=marker)
             if form_pick is not None:
+                json_pick = _pick_json_object_field(
+                    form_pick[1], trigger_field, prefer_shell_meta=shell_mode, marker=marker)
+                if json_pick is not None:
+                    return TriggerInfo(
+                        protocol=protocol, outcome=outcome, marker=marker,
+                        pre_steps=pre_steps, trigger_request=trigger_req,
+                        field_name=form_pick[0], field_kind="form",
+                        original_value=json_pick[1], body_key="body",
+                        post_steps=post_steps, json_key=json_pick[0],
+                    )
                 return TriggerInfo(
                     protocol=protocol, outcome=outcome, marker=marker,
                     pre_steps=pre_steps, trigger_request=trigger_req,
@@ -401,6 +451,24 @@ def extract_trigger_info(
         form_dict_pick = _pick_form_dict_field(
             trigger_req["form"], trigger_field, prefer_shell_meta=shell_mode, marker=marker)
         if form_dict_pick is not None:
+            json_pick = (
+                _pick_json_object_field(
+                    form_dict_pick[2], trigger_field,
+                    prefer_shell_meta=shell_mode, marker=marker,
+                )
+                if not form_dict_pick[1]
+                else None
+            )
+            if json_pick is not None:
+                return TriggerInfo(
+                    protocol=protocol, outcome=outcome, marker=marker,
+                    pre_steps=pre_steps, trigger_request=trigger_req,
+                    field_name=form_dict_pick[0], field_kind="form_dict",
+                    original_value=json_pick[1],
+                    value_prefix=form_dict_pick[1],
+                    post_steps=post_steps,
+                    json_key=json_pick[0],
+                )
             return TriggerInfo(
                 protocol=protocol, outcome=outcome, marker=marker,
                 pre_steps=pre_steps, trigger_request=trigger_req,
@@ -586,6 +654,32 @@ def mutate_request_field(
             form.pop(info.field_name, None)
             if not form:
                 form["_eq_placeholder"] = "1"
+        elif info.json_key:
+            orig_obj = _parse_json_object(
+                (info.trigger_request.get("form") or {}).get(info.field_name)
+            )
+            if replace_original_with_sibling and target_name != info.field_name:
+                if target_name in form:
+                    if info.field_name in form:
+                        orig_obj[info.json_key] = "1"
+                        form[info.field_name] = json.dumps(
+                            orig_obj, separators=(",", ":"), ensure_ascii=False,
+                        )
+                    form[target_name] = effective
+                else:
+                    orig_obj[info.json_key] = "1"
+                    orig_obj[target_name] = effective
+                    form[info.field_name] = json.dumps(
+                        orig_obj, separators=(",", ":"), ensure_ascii=False,
+                    )
+            else:
+                orig_obj[info.json_key] = value
+                serialized = json.dumps(
+                    orig_obj, separators=(",", ":"), ensure_ascii=False,
+                )
+                if target_name != info.field_name:
+                    form.pop(info.field_name, None)
+                form[target_name] = serialized
         elif replace_original_with_sibling and target_name != info.field_name:
             if info.field_name in form:
                 form[info.field_name] = "1"
@@ -601,11 +695,41 @@ def mutate_request_field(
         pairs = parse_qsl(req.get("body", ""), keep_blank_values=True)
         new_pairs: list[tuple[str, str]] = []
         placed = False
+        orig_json_obj = (
+            _parse_json_object(
+                dict(parse_qsl(info.trigger_request.get("body", ""), keep_blank_values=True)).get(info.field_name)
+            )
+            if info.json_key
+            else {}
+        )
+        outer_keys = {k for k, _ in pairs}
         for key, existing in pairs:
             if key == info.field_name:
                 if omit:
                     continue
-                if replace_original_with_sibling and target_name != info.field_name:
+                if info.json_key:
+                    if replace_original_with_sibling and target_name != info.field_name:
+                        orig_json_obj[info.json_key] = "1"
+                        if target_name in outer_keys:
+                            new_pairs.append((
+                                key,
+                                json.dumps(orig_json_obj, separators=(",", ":"), ensure_ascii=False),
+                            ))
+                        else:
+                            orig_json_obj[target_name] = value
+                            new_pairs.append((
+                                key,
+                                json.dumps(orig_json_obj, separators=(",", ":"), ensure_ascii=False),
+                            ))
+                            placed = True
+                    else:
+                        orig_json_obj[info.json_key] = value
+                        new_pairs.append((
+                            target_name,
+                            json.dumps(orig_json_obj, separators=(",", ":"), ensure_ascii=False),
+                        ))
+                        placed = True
+                elif replace_original_with_sibling and target_name != info.field_name:
                     new_pairs.append((key, "ok"))
                 else:
                     new_pairs.append((target_name, value))
@@ -616,7 +740,14 @@ def mutate_request_field(
             else:
                 new_pairs.append((key, existing))
         if not omit and not placed:
-            new_pairs.append((target_name, value))
+            if info.json_key:
+                orig_json_obj[info.json_key] = value
+                new_pairs.append((
+                    target_name,
+                    json.dumps(orig_json_obj, separators=(",", ":"), ensure_ascii=False),
+                ))
+            else:
+                new_pairs.append((target_name, value))
         req["body"] = urlencode(new_pairs)
         return req
 
@@ -716,7 +847,12 @@ def protocol_field_cap(info: TriggerInfo) -> int:
     if info.field_kind == "ssdp_st":
         return max(1, MAX_SSDP_ST_BYTES - len(info.value_prefix))
     if info.field_kind == "form_dict":
-        return min(MAX_FORM_VALUE_BYTES, MAX_FORM_BODY_BYTES) - len(info.value_prefix)
+        cap = min(MAX_FORM_VALUE_BYTES, MAX_FORM_BODY_BYTES) - len(info.value_prefix)
+        if info.json_key:
+            cap -= len(info.json_key) + 16
+        return max(1, cap)
+    if info.field_kind == "form" and info.json_key:
+        return max(1, MAX_EQUIVALENCE_PAYLOAD_BYTES - (len(info.json_key) + 16))
     if info.field_kind == "xml_tag_name":
         return min(MAX_EQUIVALENCE_PAYLOAD_BYTES, MAX_XML_BODY_BYTES // 4)
     if info.field_kind == "path_segment":
@@ -756,6 +892,19 @@ def protocol_allows_payload(info: TriggerInfo, payload: str) -> bool:
         except ElementTree.ParseError:
             return False
         return True
+    if info.json_key and info.field_kind in {"form_dict", "form"}:
+        if info.outcome != "command_injection_marker" and (
+            '"' in payload or "\x00" in payload
+        ):
+            return False
+        try:
+            encoded_json = json.dumps(
+                {info.json_key: payload}, separators=(",", ":"), ensure_ascii=False,
+            ).encode("utf-8", "strict")
+        except UnicodeEncodeError:
+            return False
+        limit = MAX_FORM_VALUE_BYTES if info.field_kind == "form_dict" else MAX_FORM_BODY_BYTES
+        return len(encoded_json) <= limit
     if info.field_kind == "form_dict":
         try:
             encoded = (info.value_prefix + payload).encode("utf-8", "strict")
@@ -852,6 +1001,10 @@ def _extract_control_field_value(plan: dict, info: TriggerInfo) -> str | None:
                 candidate = bare[:-len(info.value_prefix)]
             else:
                 candidate = bare
+        if info.json_key and candidate:
+            parsed_obj = _parse_json_object(candidate)
+            if isinstance(parsed_obj.get(info.json_key), str):
+                candidate = parsed_obj[info.json_key]
         if candidate and candidate != info.original_value:
             return candidate
     return None

@@ -10,7 +10,8 @@ from __future__ import annotations
 from copy import deepcopy
 from types import MappingProxyType
 
-from ..arch.names import ARCHITECTURE_CAPABILITY_SCHEMA, MIPS32BE, MIPS32LE, architecture_names
+from ..arch.names import (ARCHITECTURE_CAPABILITY_SCHEMA, ARM32LE,
+                          MIPS32BE, MIPS32LE, architecture_names)
 from ..errors import RepairError
 from .capabilities import (
     matches_declaration,
@@ -77,6 +78,12 @@ NATIVE_PROOT_MIPS32LE = {
     **NATIVE_PROOT_MIPS32BE,
     "runtime": "native-proot-mips32le",
     "supported_architectures": [MIPS32LE],
+}
+
+NATIVE_PROOT_ARM32LE = {
+    **NATIVE_PROOT_MIPS32BE,
+    "runtime": "native-proot-arm32le",
+    "supported_architectures": [ARM32LE],
 }
 
 FIRMAE = {
@@ -168,6 +175,7 @@ FIRMWELL = {
 _RUNTIME_DEFINITIONS = {
     NATIVE_PROOT_MIPS32BE["runtime"]: NATIVE_PROOT_MIPS32BE,
     NATIVE_PROOT_MIPS32LE["runtime"]: NATIVE_PROOT_MIPS32LE,
+    NATIVE_PROOT_ARM32LE["runtime"]: NATIVE_PROOT_ARM32LE,
     FIRMAE["runtime"]: FIRMAE,
     GREENHOUSE["runtime"]: GREENHOUSE,
     FIRMWELL["runtime"]: FIRMWELL,

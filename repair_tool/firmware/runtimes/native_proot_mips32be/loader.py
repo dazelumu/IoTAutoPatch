@@ -5,6 +5,8 @@ import struct
 import shutil
 from pathlib import Path
 
+from ....arch.platforms import registered_machine_codes
+
 ELF32_HEADER_BE = struct.Struct(">HHIIIIIHHHHHH")
 ELF32_HEADER_LE = struct.Struct("<HHIIIIIHHHHHH")
 ELF32_HEADER_NAMES = (
@@ -16,8 +18,13 @@ ELF32_PROGRAM_HEADER_LE = struct.Struct("<IIIIIIII")
 ELF32_HEADER_SIZE = 52
 
 
-def executable_mappings_from_bytes(data: bytes) -> tuple[list[dict], dict]:
-    """Strictly parse file-backed LOAD mappings of an ELF32 BE MIPS image."""
+def executable_mappings_from_bytes(
+    data: bytes,
+    *,
+    allowed_machines: set[int] | frozenset[int] | None = None,
+) -> tuple[list[dict], dict]:
+    """Strictly parse file-backed LOAD mappings of a registered ELF32 image."""
+    allowed = registered_machine_codes() if allowed_machines is None else allowed_machines
     elf_header_size = ELF32_HEADER_SIZE
     if len(data) < elf_header_size:
         raise RuntimeError("target has a truncated ELF32 header")
@@ -35,8 +42,10 @@ def executable_mappings_from_bytes(data: bytes) -> tuple[list[dict], dict]:
 
     values = elf32_header.unpack_from(data, 16)
     header = dict(zip(ELF32_HEADER_NAMES, values, strict=True))
-    if header["machine"] != 8:
-        raise RuntimeError("target is not MIPS")
+    if header["machine"] not in allowed:
+        if allowed == frozenset({8}):
+            raise RuntimeError("target is not MIPS")
+        raise RuntimeError(f"unsupported ELF machine: {header['machine']}")
     if header["version"] != 1:
         raise RuntimeError("target has an unsupported ELF version")
     if header["ehsize"] != elf_header_size:
@@ -80,9 +89,14 @@ def executable_mappings_from_bytes(data: bytes) -> tuple[list[dict], dict]:
     return mappings, header
 
 
-def executable_mappings(target: Path) -> tuple[list[dict], dict]:
-    """Extract validated LOAD mappings and header fields from a MIPS32 ELF."""
-    return executable_mappings_from_bytes(Path(target).read_bytes())
+def executable_mappings(
+    target: Path,
+    *,
+    allowed_machines: set[int] | frozenset[int] | None = None,
+) -> tuple[list[dict], dict]:
+    """Extract validated LOAD mappings and header fields from a target ELF."""
+    return executable_mappings_from_bytes(
+        Path(target).read_bytes(), allowed_machines=allowed_machines)
 
 
 def remove_guest_qemu_logs(runtime: Path) -> None:

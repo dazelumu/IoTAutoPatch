@@ -455,11 +455,16 @@ class RepairStageMixin:
                                 "exhausted without a deployable site")
                         break
                     try:
-                        retired_resubmission = {
+                        proposed_sites = {
                             self._query_address(edit.get("site"))
                             for edit in proposal.get("edits", [])
                             if isinstance(edit, dict)
-                        } & self._runtime_retired_sites
+                        } - {None}
+                        retired_resubmission = (
+                            proposed_sites
+                            if proposed_sites and proposed_sites <= self._runtime_retired_sites
+                            else set()
+                        )
                         authorized_refinement = any(
                             isinstance(fb, dict)
                             and fb.get("retry_scope") == "same_localization"
@@ -758,6 +763,11 @@ class RepairStageMixin:
                         # fault intact is a runtime contradiction for this
                         # site/mode.  Do not spend another round nominating it.
                         self._semantically_rejected_sites.add(site)
+                        solo = getattr(self, "_runtime_solo_rejected_sites", None)
+                        if not isinstance(solo, set):
+                            solo = set()
+                            self._runtime_solo_rejected_sites = solo
+                        solo.add(site)
                         self._retire_runtime_patch_mode(
                             site, edit.get("mode", "wrapper"))
                 hit_outcome = None
@@ -1025,7 +1035,10 @@ class RepairStageMixin:
                         partially.update(effective_sites)
                         for s in effective_sites:
                             self._semantically_rejected_sites.discard(s)
-                            self._runtime_retired_sites.discard(s)
+                        self._release_runtime_solo_rejections()
+                        self._runtime_retired_sites.clear()
+                        self._runtime_block_only_retired_sites.clear()
+                        self._runtime_structured_retired_sites.clear()
                         feedback["partially_effective_sites"] = [
                             f"0x{s:08x}" for s in effective_sites
                         ]
@@ -1079,8 +1092,94 @@ class RepairStageMixin:
                     record["relocalize_error"] = str(loc_exc)[:4000]
                     save_json(round_dir / "record.json", record)
                     raise
+                self._relocalization_internal_context = None
+                feedback = self._reset_feedback_after_relocalize(
+                    self.root, feedback)
         self.report.update({"status": "rounds_exhausted",
-                            "error": feedback["error"] if feedback else ""})
+                            "error": feedback.get("error", "")
+                            if isinstance(feedback, dict) else ""})
+
+    def _release_runtime_solo_rejections(self) -> None:
+        """Restore sites rejected only as solo wrappers for multi-site co-patching."""
+        solo = getattr(self, "_runtime_solo_rejected_sites", None)
+        if isinstance(solo, set) and solo:
+            self._semantically_rejected_sites.difference_update(solo)
+            solo.clear()
+
+    @staticmethod
+    def _reset_feedback_after_relocalize(
+        root: Path, feedback: dict | None,
+    ) -> dict | None:
+        """Drop stale per-site failure feedback when relocalization switches sites."""
+        if not isinstance(feedback, dict):
+            return feedback
+        loc_data: dict = {}
+        for rel in ("relocalize/result.json", "localize/result.json"):
+            cand = root / rel
+            if cand.is_file():
+                try:
+                    loaded = json.loads(cand.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    loaded = None
+                if isinstance(loaded, dict):
+                    loc_data = loaded
+                    break
+        new_sites: set[int] = set()
+        for item in loc_data.get("selected_sites", []) if isinstance(
+            loc_data.get("selected_sites"), list
+        ) else []:
+            if not isinstance(item, dict):
+                continue
+            raw_site = item.get("site")
+            if isinstance(raw_site, int) and not isinstance(raw_site, bool):
+                new_sites.add(raw_site)
+            elif isinstance(raw_site, str):
+                try:
+                    new_sites.add(int(raw_site, 0))
+                except ValueError:
+                    pass
+        triage = feedback.get("failure_triage")
+        if (isinstance(triage, dict)
+                and triage.get("category") == "validation_failed_equivalence"
+                and len(new_sites) > 1
+                and isinstance(feedback.get("equivalence_feedback"), dict)):
+            return {
+                "stage": "relocalize",
+                "equivalence_feedback": copy.deepcopy(
+                    feedback["equivalence_feedback"]),
+                "note": (
+                    "Relocalized to a multi-site set after equivalence "
+                    "failure; propose coordinated wrappers covering every "
+                    "selected site."),
+            }
+        raw_prev = (feedback.get("internal_previous_patch_context") or {}).get("site")
+        prev_site: int | None = None
+        if isinstance(raw_prev, int) and not isinstance(raw_prev, bool):
+            prev_site = raw_prev
+        elif isinstance(raw_prev, str):
+            try:
+                prev_site = int(raw_prev, 0)
+            except ValueError:
+                prev_site = None
+        if prev_site is None or prev_site in new_sites:
+            return feedback
+        auth = feedback.get("controller_authorized_effect")
+        if isinstance(auth, dict):
+            raw_auth = auth.get("site") if "site" in auth else auth.get("address")
+            auth_site: int | None = None
+            if isinstance(raw_auth, int) and not isinstance(raw_auth, bool):
+                auth_site = raw_auth
+            elif isinstance(raw_auth, str):
+                try:
+                    auth_site = int(raw_auth, 0)
+                except ValueError:
+                    auth_site = None
+            if auth_site in new_sites:
+                return {
+                    "stage": "relocalize",
+                    "controller_authorized_effect": auth,
+                }
+        return None
 
     @classmethod
     def _repair_contract_feedback(cls, exc: RepairError,

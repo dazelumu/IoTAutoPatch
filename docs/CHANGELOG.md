@@ -2,6 +2,29 @@
 
 本文件保留压缩后的版本历史。详细历史证据和旧发布记录保存在被忽略的本机归档中，不进入团队源码树。
 
+## 0.4.0 - 2026-12-16
+
+- **文档重构精简与发布收口**：
+  - 重写并合并 `docs/` 文档体系，由 19 份精简为 6 份核心文档（`README.md`、`OPERATIONS.md`、`ARCHITECTURE.md`、`MODULES.md`、`SUPPORTED_FIRMWARE.md`、`CHANGELOG.md`），移除过期分拆文档与 `docs/releases/0.3.*.md`，同步清理文末重复历史片段与失效链接，并同步更新顶层 `README.md`、`cases/README.md`、`scripts/package.py` 与 `tests/test_package_contents.py`。
+
+- **阶段 3：ARM32 数据流容量恢复、JSON 嵌入等价性验证、重定位恢复与端到端实测闭环**：
+  - `repair_tool/arch/arm32_dataflow.py`：在 `_analyze_call_window` 与 `_stack_destination_capacity` 中新增 `memset`/`bzero` 栈槽尺寸及直接 `sp` 相对偏移追踪（`captivePortalLib.so` 实测恢复 `0x1900` 512B、`0x1960` 50B、`0x19b8` 48B）。
+  - `repair_tool/firmware/equivalence_cases.py` 与 `equivalence.py`：新增 `form_dict`/`form` 嵌 JSON 字段抽取与保真变异（`json_key`）、JSON 包装开销扣减、引号/空字节过滤、大小写混合字段解析与重命名字段基线空解引用判别（`_check_renamed_field_baseline_crash`）。
+  - `repair_tool/firmware/source_boundary.py` 与 `repair_stage.py`：在 `validation_failed_equivalence` 重定位反馈中保留等价绕过详情并放行多点协同补丁；区分语义拒绝与仅运行时退出的单点失败（`_release_runtime_solo_rejections`、`retired_resubmission` 协同白名单），并在 `relocalize` 后清理过期单点错误提示（`_reset_feedback_after_relocalize`）。
+  - 完成首批 ARM32LE `ET_DYN` DSO 真实闭环验证：`DSR-150N A1 3.17B901C / CVE-2024-57376`（Run `20261215-055349-5a7aa9ee`，双位点 `0x1900`/`0x1960` `validated_candidate` 且 `repair verify --run` 为 `verified`）与 `DSR-250N A1 3.17B901C / CVE-2024-57376`（Run `20261215-070135-1436aa99`，双位点 `0x1900`/`0x1960` `validated_candidate` 且独立 `repair verify --run` 为 `verified`）；确认 `DCS-7410 / CVE-2013-1599` 阴性门禁（`/var/www/cgi-bin/rtpd.cgi` `absent`，仅存 `/sbin/rtpd` 守护进程及 `/var/www/cgi/` 等路径，且 `sbin/lighttpd` 为 ARM OABI `e_flags=0x202` `registered=false` 零候选拒入）。
+  - 脱敏归档新增 2 例 ARM32 闭环案例至 `cases/dlink/`，总计归档 24 个 `validated` 案例。
+- **阶段 2：`native-proot-arm32le` 运行时与 TeamF1 `pfrm2.0` 启动链**：
+  - 在 `repair_tool/firmware/runtime.py` 注册权威运行时 `native-proot-arm32le`（绑定 `arm32le` 与 HTTP/SSDP 协议簇）。
+  - 在 `profiles/daemon_runtime.py` 适配 ARM32 行为：`probe_unaligned_emulation` 对非 MIPS 返回 `not_applicable`，`parse_gdb_registers(..., architecture="arm32le")` 解码 ARM32 `g` 包 `r0–r3/sp/lr/pc`，`parse_fault_context` 兼容 `qemu-arm` `R00..R15` 转储。
+  - 在 `profiles/boot_plan_extensions.py`、`boot_plan.py`、`auto_profile_schema.py` 与 `generic_daemon.py` 新增 `pfrm_lighttpd_launch_evidence`（支持 `pfrm2.0/bin/lighttpd` + `/var/lighttpd.conf` 无 TLS 80 端口 `mod_cgi`）及受限 `library_path`（`LD_LIBRARY_PATH` / `QEMU_SET_ENV`）传递。
+- **阶段 1：`arm32le` 架构后端与 22 案例全量脱敏归档**：
+  - 新增 `repair_tool/arch/arm32_encoding.py`、`arm32_implant.py`、`arm32_dataflow.py` 与 `arm32.py`，在 `arch/names.py` / `arch/platforms.py` / `arch/registry.py` 正式注册 `arm32le`（ARM32 little-endian EABI5，`armv5te-linux-gnueabi` `-marm -mfloat-abi=soft`，支持 PLT `R_ARM_JUMP_SLOT` 解析、PIC 字面量池与 `add pc` 引用追踪、AAPCS `r0-r3` + `[sp,#0/#4]` 栈参数切片、56 字节 ARM 状态 AAPCS wrapper Trampoline 与 `direct_bl` 重定向），同时在 `firmware/implant.py` 接入 `direct_bl` 封装门禁路径；`tests/test_arm32_backend.py` 已通过 `clang` + `qemu-arm` 6 参实测与 `captivePortalLib.so` 静态解析校验。
+  - 将全部 **22 个**历史通过闭环案例（含 `DIR-1960`/`DIR-3060` 升级及 `DCS-935L CVE-2026-12174`、`DCS-5615`、`DIR-600`、`DWR-512`、`DAP-1350`、`DAP-3662`、`DAP-2360`、`DAP-3520`、`DIR-645`）完整脱敏归档至 `cases/dlink/` 并更新 `cases/README.md`。
+- **阶段 0：架构后端契约解耦（MIPS32 行为保持不变）**：
+  - 新增 `repair_tool/arch/platforms.py` 收口平台元数据（`ArchitecturePlatform`、`ARCHITECTURE_PLATFORMS`、`ELF_MACHINE_NAMES`、`classify_elf_identity`、`architecture_for_elf_bytes`、`runtime_architectures`），消除 `firmware/`、`case.py`、`boot_plan.py`、`auto_profile_schema.py` 与辅助工具链中对 `qemu-mips`/`linux-musl`/MIPS `e_flags` 的散落硬编码。
+  - 新增 `repair_tool/arch/mips32_implant.py` 承接 MIPS32/o32 指令级植入原语（对象重定位校验证明、56 字节第 5–6 栈传参转发 wrapper 生成、植入重定位与原调地址回填）；扩展 `ArchitectureBackend` v2 契约与 `backend_for_target_bytes` / `AnalysisView` 导出，`firmware/` 层对 `arch.mips32*` 达成零直接导入并由单测 AST 门禁锁定。
+  - 将 `runtimes/native_proot_mips32be/loader.py` 的 `e_machine` 校验参数化（默认读取 `registered_machine_codes()`），为后续阶段接入 `arm32le` 预留清晰扩展点。
+
 ## 0.3.5 - 2026-12-14
 
 - **Batch 1–2 通用协议、双 SquashFS 与引导运行时扩展**：
@@ -18,8 +41,6 @@
   - 实测闭环验证扩展至 **22/22**（包含 D-Link 60 固件数据集 `20` 对已验证目标与 `2` 条 `DIR-825B` 基线，及 `8` 条 `absent` 阴性门禁零误修）。
 
 ## 0.3.4 - 2026-12-11
-
-完整说明见 [0.3.4 发布说明](releases/0.3.4.md)。
 
 - **系统性架构重构与静态门禁落地**：
   - 将 `repair_tool/firmware/loop.py` 由 16,173 行按阶段拆解为门面 + 9 个无环单向 Mixin（`capacity_planner`、`site_probes`、`coverage`、`coverage_gates`、`source_boundary`、`localize_seed`、`localize_stage`、`repair_proposals`、`repair_stage`）及下层独立辅助模块（`authorization`、`localization_helpers`、`equivalence_cases`、`manifest`、`reporting`、`credentials`、`errors`、`paths`、`arch/compiler`、`arch/mips32_dataflow`、`arch/mips32_encoding`）。
@@ -261,25 +282,3 @@
 ## 0.2.0 之前
 
 0.0.x 与 0.1.x 建立了控制器早期执行、测试、模型契约、报告和打包机制。该阶段已结束，当前产品路线只面向 IoT 固件修复。
-## 0.3.2（进行中）
-
-- 移除团队脚本中的固定个人用户名和目录：FirmAE root wrapper 由 sudo
-  调用身份与 passwd 记录推导授权 firmware-lab；三个后端安装脚本默认使用
-  调用用户工具目录。rehost 后端配置默认来自软件级全局配置，案例可按字段
-  覆盖，未写字段继承全局默认。
-- capacity oracle 增加 request-scoped provenance：normal / trigger 观测分别
-  绑定请求、长度和 SHA-256。
-- capacity marker 记录路径、存在性、大小、哈希并保留 raw 字节；零观测被
-  分类为控制器观测失败，不再误判为 normal 缺少 NUL。
-- source boundary probe 基础设施失败不再关闭源头候选，已反证 downstream
-  位点禁止重新注册。
-- capacity replay 复用 confirmed normal control，并重放 generated tests 中
-  已通过 baseline oracle 的去重 HNAP pass 请求；不合成协议值。
-- return capacity observer 增加三阶段 marker 审计；零观测区分 gate 未到达和 observer 中断；controller capacity 失败终局映射为 infrastructure failure，不再关闭源头候选。
-- direct capacity observer 的路径数组显式包含 NUL；`PSC` 记录先取得本条
-  record 的追加起点，写完前缀后回写 read result，多请求 marker 不再丢失
-  长度字段；零长度观测不能被误判为请求前缀匹配。
-- HNAP 候选/诊断 replay 允许记录 confirmed trigger `fault_not_observed`；
-  baseline 复现仍严格要求崩溃。源头截断让 trigger 不再崩时可继续分类为
-  dominating，而不是在异常处理中丢失状态。
-- 2026-11-25 追加 DCS-960L A1 1.09b02 / CVE-2024-44589 MIPS32BE per-request CGI 真实闭环：FirmAE intake + auto profile 接入 `hnap_service`，未认证 HNAP `Login` 请求 84,600 字节 `<Action>` 触发栈溢出，模型定位 `0x00404154`，静态容量 32,596 字节。请求字段来源改为按数据形状识别（不依赖 `getenv` / `get_cgi` 等函数名白名单），`argument_flow` 历史裁剪保留门禁依赖的 `arguments` / `wrapper_guard_evidence`，修复提案向模型说明控制器实测触发长度，XML body 叶子元素进入异常字段种子，sink probe 不重探已观察位点。真实 run `20261125-151724-a6329abc` 一轮修复达到 `validated_candidate`，独立 verify 为 `verified`。

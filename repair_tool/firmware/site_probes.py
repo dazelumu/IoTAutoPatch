@@ -213,7 +213,10 @@ class SiteProbesMixin:
     def _runtime_sink_probe_proposal(self, candidate: dict) -> dict:
         """Build the fixed diagnostic-only wrapper used by the controller."""
         if self.fault_summary().get("outcome") == "fatal_exit":
-            source = self._DIRECT_SYSCALL3 + (
+            arch_name = getattr(
+                getattr(self, "architecture_backend", None), "name", "mips32be"
+            )
+            source = self._syscall_preamble(arch_name) + (
                 "int repair_entry(void) {\n"
                 "    volatile char gate_path[33];\n"
                 "    long descriptor;\n"
@@ -251,10 +254,10 @@ class SiteProbesMixin:
                 "    gate_path[31] = 101;\n"
                 "    gate_path[32] = 0;\n"
                 "    descriptor = REPAIR_SYSCALL4(\n"
-                "        4288, -100, (long) gate_path,\n"
+                "        REPAIR_SYS_OPENAT, -100, (long) gate_path,\n"
                 "        0, 0);\n"
                 "    if (descriptor < 0) { return 0; }\n"
-                "    (void) REPAIR_SYSCALL3(4006, descriptor, 0, 0);\n"
+                "    (void) REPAIR_SYSCALL3(REPAIR_SYS_CLOSE, descriptor, 0, 0);\n"
                 "    return 1;\n"
                 "}\n"
             )
@@ -264,7 +267,8 @@ class SiteProbesMixin:
                 "evidence": [candidate["source_evidence"]],
                 "mode": "wrapper",
                 "contract": {
-                    "abi": "controller diagnostic at the original MIPS o32 call",
+                    "abi": (f"controller diagnostic at the original "
+                            f"{arch_name} call"),
                     "bounds": "reads only the controller gate path",
                     "preserve": (
                         "before HTTP readiness, return 0 and call the "
@@ -320,8 +324,15 @@ class SiteProbesMixin:
                 ) from exc
         else:
             site_record = probe_registration
-        proposal = self._patch_site_hit_proposal({
-            **edit, "_baseline_path": str(self.baseline_bytes)})
+        arch_name = getattr(
+            getattr(self, "architecture_backend", None), "name", "mips32be"
+        )
+        payload = {**edit, "_baseline_path": str(self.baseline_bytes)}
+        proposal = (
+            self._patch_site_hit_proposal(payload, architecture=arch_name)
+            if arch_name != "mips32be"
+            else self._patch_site_hit_proposal(payload)
+        )
         save_json(directory / "proposal.json", proposal)
         built = self._loop_attr("build_candidate", build_candidate)(
             self.baseline_bytes, proposal["edits"], directory / "build",

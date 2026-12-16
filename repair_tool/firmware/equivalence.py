@@ -516,6 +516,60 @@ def _check_command_injection_crash(
     return None
 
 
+def _check_renamed_field_baseline_crash(
+    control: SessionControl,
+    *,
+    case: dict,
+    eq_class: str,
+    failing_field: str,
+    info: TriggerInfo,
+    expected_sha: str,
+    baseline: Path | None,
+    candidate: Path | None,
+    target_rel: str | None,
+    transaction: str | None,
+    exit_timeout: float,
+    deadline: float | None,
+) -> dict | None:
+    """Detect baseline faults caused solely by renaming/omitting the trigger field."""
+    if baseline is None or target_rel is None:
+        return None
+    benign_req = mutate_request_field(
+        info,
+        field_name=failing_field,
+        value="1",
+    )
+    benign_case = build_equivalence_case(
+        f"{case['id']}-benign-check",
+        "attack",
+        eq_class,
+        info,
+        benign_req,
+    )
+    with _baseline_phase(
+        control, baseline, candidate, target_rel, transaction=transaction,
+    ):
+        base_res = _execute_case(
+            control,
+            benign_case,
+            phase="baseline",
+            exit_timeout=exit_timeout,
+            deadline=deadline,
+        )
+    if base_res["crashed"] and not base_res["marker_created"]:
+        if control.target_sha() != expected_sha:
+            _restart_and_verify_sha(control, expected_sha, transaction=transaction)
+        return {
+            "id": case["id"],
+            "equivalence_class": eq_class,
+            "field": failing_field,
+            "reason": "omitted_field_baseline_crash",
+            "baseline_crashed": True,
+            "marker_created": False,
+        }
+    return None
+
+
 def _raise_validation_error(
     verification_class: str,
     message: str,
@@ -530,10 +584,17 @@ def _raise_validation_error(
 
 def _extract_case_field_and_value(case: dict, info: TriggerInfo) -> tuple[str, str]:
     eq_class = str(case.get("equivalence_class") or "")
-    target_field = (
-        eq_class.split(":", 1)[1]
-        if eq_class.startswith("sibling:") else info.field_name
-    )
+    if eq_class.startswith("sibling:"):
+        target_field = eq_class.split(":", 1)[1]
+    elif eq_class == "encoding:field_upper":
+        target_field = info.field_name.upper()
+    elif eq_class == "encoding:field_mixed":
+        target_field = "".join(
+            ch.upper() if idx % 2 == 0 else ch.lower()
+            for idx, ch in enumerate(info.field_name)
+        )
+    else:
+        target_field = info.field_name
     req = case.get("trigger_request") or case.get("request") or {}
     if info.field_kind == "soap_action":
         soap = req.get("soap_action", "")
@@ -547,6 +608,19 @@ def _extract_case_field_and_value(case: dict, info: TriggerInfo) -> tuple[str, s
         return target_field, st_val
     if info.field_kind == "form_dict":
         form = req.get("form") or {}
+        if info.json_key:
+            raw = form.get(target_field)
+            if not isinstance(raw, str):
+                raw = form.get(info.field_name)
+            if isinstance(raw, str) and raw.lstrip().startswith("{"):
+                try:
+                    parsed_obj = json.loads(raw)
+                except ValueError:
+                    parsed_obj = None
+                if isinstance(parsed_obj, dict):
+                    jkey = target_field if isinstance(parsed_obj.get(target_field), str) else info.json_key
+                    if isinstance(parsed_obj.get(jkey), str):
+                        return target_field, parsed_obj[jkey]
         if target_field in form and isinstance(form[target_field], str):
             val = form[target_field]
             if info.value_prefix and val.startswith(info.value_prefix):
@@ -1056,6 +1130,27 @@ def run_equivalence_validation(
                         "command_injection_marker", SEMANTIC_RESPONSE_VIOLATION}))):
             assert info is not None
             failing_field, failing_value = _extract_case_field_and_value(case, info)
+            if (res["crashed"] and not res["marker_created"]
+                    and case.get("equivalence_class") in {
+                        "encoding:field_upper", "encoding:field_mixed",
+                    }):
+                omitted_fault = _check_renamed_field_baseline_crash(
+                    control,
+                    case=case,
+                    eq_class=case["equivalence_class"],
+                    failing_field=failing_field,
+                    info=info,
+                    expected_sha=candidate_sha,
+                    baseline=baseline,
+                    candidate=candidate,
+                    target_rel=target_rel,
+                    transaction=transaction,
+                    exit_timeout=exit_timeout,
+                    deadline=deadline,
+                )
+                if omitted_fault is not None:
+                    unrelated_attack_crashes.append(omitted_fault)
+                    continue
             _triage_candidate_failure(
                 control,
                 info=info,

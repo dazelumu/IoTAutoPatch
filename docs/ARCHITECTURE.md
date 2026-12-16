@@ -1,81 +1,73 @@
-# Project Vuln Repair 架构说明 (0.3.4)
+# Project Vuln Repair 技术架构（0.4.0）
 
-## 定位与原则
+Project Vuln Repair 是确定性的无源码 IoT 固件漏洞修复控制器。控制器掌控固件提取物化、隔离重托管、PoC 复现、只读 ELF 调查、补丁交叉编译与植入、多维验证以及回滚复验；大模型仅在受限的只读查询会话中分析证据并提交结构化修复提案，不直接操作文件系统、发送原始网络字节或裁定修复是否成立。
 
-本系统是确定性漏洞修复控制器，而非模型外壳脚本。控制器掌控固件接入、隔离重托管、证据采集、请求编码、补丁交叉编译与植入、功能/漏洞验证及事务回滚；大模型只在受限只读查询会话中分析 ELF 并输出结构化提案，无权直接修改文件系统、构造任意网络报文或裁定候选是否通过。
+## 1. 端到端控制流
 
-## 顶层工作流
+```text
+原始固件 / rootfs
+  └─▶ triage & intake（shrs → firmae → greenhouse → firmwell；有界安全物化）
+        └─▶ boot-plan / boot-trial（受控启动与 readiness 验证 → auto-profile.json）
+              └─▶ doctor（校验模型、namespace、runtime、架构、协议与目标 ELF）
+                    └─▶ reproduce（隔离运行固定 checks 与 PoC，绑定基线故障签名）
+                          └─▶ localize（只读 ELF 查询 + 动态覆盖/探针 → register_patch_site）
+                                └─▶ generate-tests（public + holdout，基线 oracle 反向验证）
+                                      └─▶ repair rounds（交叉编译 → 植入 → 多维验证 / 失败分诊 → relocalize）
+                                            └─▶ finalize & verify（回滚基线复现 → 重部署候选 → 全量复验）
+```
 
-1. **接入与物化（`triage` / `intake` / `rehost`）**：按 SHRS → FirmAE → Greenhouse → Firmwell 固定顺序尝试提取，绑定原始固件 SHA256，校验导出报告并安全物化有界私有 rootfs。
-2. **环境准入（`doctor`）**：校验模型配置、Linux namespace 能力、已注册 runtime、架构后端、协议驱动、设备 profile 与 `checks` 定义。任一项未注册即拒绝启动。
-3. **基线复现（`reproduce`）**：启动隔离会话并运行固定功能检查与声明式 PoC，确认基线在正常请求下存活、在触发请求下稳定产出可归因致命退出或预声明 marker 文件。
-4. **受控定位（`localize`）**：模型通过只读 ELF 查询原语调查静态数据流与调用点，必要时结合控制器动态覆盖与 runtime sink 差分探针收敛候选，最后必须在当前会话内调用 `register_patch_site` 注册目标位点。
-5. **测试生成（`generate-tests`）**：模型生成经控制器校验的 public 与 holdout 测试集，并在未打补丁基线上验证预期 Oracle。
-6. **修复轮次与多维验证（`repair_rounds` / `verify`）**：控制器将提案编译为 freestanding C 植入体并写入目标私有副本，部署后依次执行固定检查、PoC 重放、生成测试、补丁结构不变量校验、等价类与共现参数探测及无重启连续稳定性校验。
-7. **回滚与独立复验（`finalize` / `repair verify`）**：强制回滚基线确认原故障可稳定复现，再重新部署候选做全量二次确认，并支持脱离模型离线执行 `repair verify`。
+## 2. 身份绑定与安全不变量
 
-## 证据与身份模型
+控制器将每次执行的核心步骤绑定到可校验工件：
+- **静态身份**：原始固件 SHA256、物化目标二进制/DSO 的 SHA256、PoC 计划及固定功能检查摘要；
+- **进程与故障身份**：PID、启动时间戳、`cmdline`、可执行映射路径及 SHA256。崩溃类漏洞仅采信目标进程或包装器记录的非自愿致命信号（`SIGSEGV`、`SIGABRT`、`SIGBUS`、`SIGILL`、`SIGFPE`）；命令注入仅采信预声明 guest 绝对路径 `marker` 的差分存在；HTTP 非崩溃语义违规仅由 `semantic_oracle` 基于严格基线差分裁定；
+- **变更与脱敏边界**：baseline → candidate → rollback 全程保留二进制 SHA256 账本与审计日志；`intake` 禁止提取设备节点、socket、`setuid/setgid` 或越界符号链接，并将绝对路径符号链接按 `link.parent` 归一化为相对链接；
+- **外发边界**：发往模型的提示词和查询结果经受控脱敏，排除本机路径、密钥与 Cookie。
 
-控制器将每一次运行的关键状态绑定到可审计工件：
-- **静态身份**：原始固件 SHA256、物化后目标 ELF（或加载的 DSO）SHA256、PoC 与固定检查字节摘要。
-- **进程身份**：活动目标进程 PID、启动时间戳、`cmdline`、`exe`/映射路径与 ELF SHA256，防止 PID 复用或子进程退出误归因。
-- **故障语义**：崩溃类漏洞仅认可绑定到当前目标身份的非自愿致命信号（`SIGSEGV`、`SIGABRT`、`SIGBUS`、`SIGILL`、`SIGFPE`），排除 `SIGTERM`/`SIGKILL`；命令注入类漏洞仅认可预声明 guest 绝对路径空文件 `marker` 的差分生成，不以 HTTP 状态码作为判断依据；per-request CGI 崩溃由会话级 QEMU wrapper 从退出记录与 `cgi-<pid>.qemu.log` 恢复。
-- **变更身份**：baseline / candidate / rollback 三阶段的二进制 SHA256 转换链与部署审计日志。
+## 3. 分层与能力注册表
 
-## 物化与安全边界
+系统采用严格单向分层，所有外部能力均收敛在封闭注册表内，未注册组合在 `doctor` 阶段显式拒绝：
 
-`repair_tool.firmware.intake` 从不直接挂载镜像或执行固件内脚本，而是以有界复制和静态审计构建私有工作区：
-- 限制文件条目数、总字节数、符号链接深度及重托管注入清单上限；
-- 拒绝设备节点、UNIX socket、setuid/setgid 文件及逃逸出 rootfs 的符号链接；
-- 规范化指向 guest 绝对路径的符号链接（基于 `link.parent` 计算相对路径）；
-- 输出独立的 `case.generated.yaml`，仅记录案例对全局 `triage` 配置的显式覆盖项。
-
-## 设备接入分层
-
-设备特定启动细节下沉至 `firmware/profiles/`，核心会话控制与运行时保持通用：
-
-| 分层 | 路径 | 职责 |
+| 层级 | 模块路径 | 支持能力 |
 |---|---|---|
-| 会话与隔离 | `firmware/session/` | Linux namespace、进程与 listener 身份校验、安全目录清理、私有 HTTP Unix socket 隧道 |
-| 运行时装载 | `firmware/runtimes/` | `native-proot-mips32be` 与 `native-proot-mips32le` 对应的 ELF LOAD 解析与 QEMU 日志适配 |
-| 设备 Profile | `firmware/profiles/` | 封闭内置兼容 profile、通用 `GenericDaemonSupervisor`（常驻 daemon / `per-request-cgi` / FastCGI）及本地 verified auto profile |
-| 启动推断 | `firmware/profiles/boot_plan.py` | 只读扫描 rootfs 服务程序、init 脚本、`runcgi` 前缀表、lighttpd 配置与 CGI 符号链接别名 |
+| 架构后端 | `repair_tool/arch/`（`ArchitectureBackend` v2 + `platforms.py`） | `mips32be`、`mips32le`（o32，规范 `lw $t9; jalr` 与 PIC `split_t9_jalr`、`direct_jal`、5–6 栈参转发）；`arm32le`（EABI5，`armv5te-linux-gnueabi -marm -mfloat-abi=soft`，PLT `R_ARM_JUMP_SLOT`、PIC 字面量池、`direct_bl`、AAPCS 6 参 trampoline）；`text_file` 仅限受控正则文本策略替换 |
+| 权威运行时 | `repair_tool/firmware/runtimes/` + `runtime.py` | `native-proot-mips32be`、`native-proot-mips32le`、`native-proot-arm32le`（独立 user/net/pid/mount namespace + PRoot + QEMU user + UDP/TCP 隔离转发）；另有 `firmae`/`greenhouse`/`firmwell` 仅作只读提取来源 |
+| 会话隔离 | `repair_tool/firmware/session/` | Linux namespace 生命周期、Unix socket 私有 HTTP 隧道、命名空间隔离 `SOCK_DGRAM` UDP 通道与进程清理 |
+| 协议驱动 | `repair_tool/firmware/protocol.py`、`http_multi_step.py`、`udp_protocol.py` | `http-ascii-get-head-port80`、`http-ascii-auth-form-multi-step-port80`、`http-ascii-hnap-soapaction-port80`、`http-ascii-hnap-session-port80`、`http-ascii-soap-multi-port`、`udp-ascii-ssdp-msearch-port1900` |
+| 设备适配 | `repair_tool/firmware/profiles/` | 内置兼容 profile、通用守护进程监督器 `GenericDaemonSupervisor`（常驻 daemon / `per-request-cgi` / lighttpd FastCGI / TeamF1 `pfrm2.0`）、`csman` / RGDB 环境辅助、文本策略适配器 `text-policy` |
 
-当 `firmware.adapter: auto` 时，`repair rehost` 基于 `BootPlan` 生成 `auto-device-profile-v1` 草案并执行最多 3 个候选的受控 Boot Trial；仅当启动与 HTTP readiness 验证通过且绑定目标身份后，才持久化为案例本地 `auto-profile.json`。
+### 自动设备接入（`BootPlan` 与 `auto-device-profile-v1`）
 
-## 能力注册表与编排拆分
+当采用 `adapter: auto` 时，系统通过 `boot_plan.py` 与 `boot_plan_extensions.py` 对 rootfs 做静态只读扫描，识别常见 Web 服务、Vendor init 参数（`runcgi` 前缀、`fastcgi.server`、lighttpd 模块目录、`pfrm_lighttpd_launch_evidence`）、CGI 符号链接别名及依赖库路径，生成纯数据草案 `auto-device-profile-v1`；再经 `boot-trial` 在隔离 namespace 内实际拉起并探通 HTTP readiness 与目标进程身份后，才标记为 `verified` 并写入 `auto-profile.json`。
 
-### 封闭能力注册表
-1. **权威运行时**：`native-proot-mips32be`、`native-proot-mips32le`，在独立 user/net/pid/mount namespace 中运行 PRoot + QEMU user（支持自动探测并使用构建好的未对齐访存 `qemu-user`）。
-2. **接入与诊断后端**：`shrs`（内置加密固件本地提取）、`firmae`、`greenhouse`、`firmwell`。外部分析仅作 diagnostic-only 输入，不直接授权 `validated_candidate`。
-3. **架构后端（`arch/`）**：`mips32be` 与 `mips32le`（o32 ABI），支持规范 `lw $t9, off($gp); nop; jalr $t9` 与 GCC PIC split `move $t9, $rX; jalr $t9` 调用重定向、空洞植入、追加 `PT_LOAD` 段（含 64 KiB 页隔离）及 `ET_DYN` DSO 首 RX 段尾植入。
-4. **封闭协议驱动（`firmware/protocol.py`）**：
-   - `http-ascii-get-head-port80`：有界 ASCII GET/HEAD（含长 URI `PATH`）
-   - `http-ascii-auth-form-multi-step-port80`：受限表单 POST、Cookie/HTML 字段捕获与多步流程
-   - `http-ascii-hnap-soapaction-port80`：80 端口 `POST /HNAP1`（`/HNAP1/`）+ 有界 XML body + `SOAPAction`
-   - `http-ascii-hnap-session-port80`：支持 `/HNAP1/Login` challenge-response 与 HMAC-MD5 `HNAP_AUTH`
-   - `http-ascii-soap-multi-port`：显式端口的 SOAP POST 与查询参数组合
+## 4. 只读调查、数据流与修复规划
 
-所有线级编码（URL 编码、`Content-Length`、Cookie 注入、`SOAPAction` 引号选项）均由协议驱动确定性构造，模型与操作者均不可注入原始 HTTP 报文字节流。
+1. **受控 ELF 调查（`query.py`、`evidence.py`、`mips32_dataflow.py`、`arm32_dataflow.py`）**：
+   - 模型通过 `elf_info`、`symbols`、`disassemble`、`containing_function`、`function_calls`、`call_arguments`、`argument_flow`、`request_source_dataflow`、`inline_copy_sequence` 与 `register_patch_site` 获取结构化证据，每次访问记录到只读 `EvidenceLedger`。
+   - `mips32_dataflow.py` 与 `arm32_dataflow.py` 负责调用窗口参数溯源、Caller 栈槽容量（`via_caller`）及 `memset`/`bzero` 直接 `sp` 相对缓冲区尺寸恢复；对缺失精确字节数的场景支持从 `effect.max_offset` 或经验基线推算安全下界。
+   - **定位门禁（`coverage.py`、`coverage_gates.py`、`site_probes.py`）**：仅当位点属于当前函数/有效调用链且通过动态命中（`marker` 命中或 `simple_http_fatal`）或控制器证据资格检查时，才允许进入提案阶段。
+2. **规划与协同修复（`repair_graph.py`、`repair_plan.py`、`source_boundary.py`、`repair_stage.py`）**：
+   - 控制器从证据账本融合生成有界 **Source–Copy–Sink–Capacity** 证据图，并将每类策略（`wrapper_block`、`capacity_guard`、`bounded_copy`、`return_normalization`、`multi_site_transaction` 等）与性质探针（Taint、Capacity、Cut Dominance、Semantic Blast Radius）关联。
+   - 当下游仅拦截单一调用点引发同请求内兄弟路径等价崩溃（`validation_failed_equivalence`）或发现前序有效截断位点时，`source_boundary.py` 与 `repair_stage.py` 保留等价绕过反馈并放行多点协同提案（`_release_runtime_solo_rejections` 与 `retired_resubmission` 协同机制），在重定位轮实现多点协同修补。
 
-### 编排架构与静态门禁
+## 5. 编译植入与多维验证
 
-`firmware/loop.py`（`FirmwareWorkflow`）作为顶层工作流门面，通过组合 9 个无环单向 Mixin 驱动各阶段状态机：`capacity_planner`、`site_probes`、`coverage`、`coverage_gates`、`source_boundary`、`localize_seed`、`localize_stage`、`repair_proposals`、`repair_stage`。
+### 5.1 编译植入与 Trampoline（`arch/*_implant.py`、`implant.py`）
 
-仓库通过 [tests/test_architecture_guards.py](../tests/test_architecture_guards.py) 与 `scripts/audit_package.py --check-arch` 强制执行四项静态门禁：
-1. 全包零运行时循环依赖（Tarjan SCC 检测，覆盖函数内延迟导入）；
-2. 零跨模块私有符号导入（`from ... import _xxx`）；
-3. 严格单向分层依赖（`workflow.py` 与 `firmware/loop.py` 互斥，所有下层/Mixin 模块禁止反向导入 `firmware/loop.py`）；
-4. 单文件规模不超过 2,000 行，`firmware/loop.py` 受 `LOOP_MAX_LINES = 1850` 棘轮阈值约束。
+- 提案源码经 `clang -O0 -ffreestanding -fno-stack-protector` 编译后，经静态指令/重定位校验器检查（禁止非法分支越区、非预期内存写入与不安全延迟槽重放）；
+- 按目标 ELF 类型选择空闲段内空洞、页隔离追加 `PT_LOAD`（对齐 64 KiB 防止与 `.data` 同页失执）或 `ET_DYN` DSO 首段 RX 尾部植入；
+- 架构层生成 Trampoline 保存现场并调用 `repair_entry`：放行路径恢复完整寄存器与栈/延迟槽并回到原 target，跳过路径写入受控安全返回值（如返回 `0`/`NULL`）并直接返回调用者。对 `text_file` 目标，`text_patcher.py` 使用白名单正则替换并保持完整字节备份与回滚校验。
 
-## 模型循环与多维候选验收
+### 5.2 多维正确性验证（`verify.py`、`equivalence_cases.py`、`equivalence.py`）
 
-- **只读查询与差分探针**：所有定位查询受字节预算和阶段超时约束；流式 SSE 仅在 chunk JSON 损坏并落盘现场证据后允许同参数重试一次。多候选取向的命令注入场景通过 runtime sink differential probe 确认实际阻断效果，通信/认证失败记为 `inconclusive`。
-- **补丁正确性验证门禁**：通过基础固定检查、PoC 重放和生成测试的候选，仍需接受：
-  1. **结构不变量校验（`verify_patch_invariants`）**：验证基线/候选字节变更、ELF32 MIPS 头结构与植入边界；
-  2. **等价类与变异验证（`equivalence_cases.py` + `equivalence.py`）**：自动推导攻击类（含边界长度、内容变换、编码变换、`PATH`、超长 XML 标签、扩展命令注入绕过）、反过杀语义正常样本与同请求共现参数探测；崩溃输入经前缀二分 + ddmin 两遍最小化并在重启基线后精确归因；
-  3. **连续稳定性校验（`run_stability_check`）**：无重启连续执行 `3` 轮健康检查并校验目标 SHA256。
-
-## 扩展边界与不支持范围
-
-新增固件类别必须具备完整的多维证据链与真实 `validated_candidate` 闭环验证，严禁仅因架构或文件相似而放行。当前明确不支持：ARM32 / AArch64 / x86 架构、HTTPS、multipart 文件上传、任意自定义 header/body、原始非 HTTP TCP/UDP 服务、堆溢出/UAF/整数溢出漏洞闭环，以及物理硬件实机验收。
+候选部署后按固定顺序穿过以下验证门禁：
+1. **固定功能检查与 PoC 重放**：验证正常控制请求语义 intact 且确认漏洞触发已消除（不中断服务或不再产生 `marker`/违规响应）；
+2. **Public 与 Holdout 模型测试**：生成测试经未补丁基线 Oracle 校准后在候选上全量复测；
+3. **补丁结构不变量（`verify_patch_invariants`）**：校验 ELF header、Program Header、植入字节与预期替换偏移精确一致；
+4. **多维等价性与防过杀校验**：
+   - 自动抽取攻击字段（兼容 URL 查询、多步表单、表单内嵌 JSON `json_key`、XML 值与标签名、`SOAPAction`、纯 URI `PATH`、`ssdp_st` 等）；
+   - 运行两遍负载最小化（前缀二分 + ddmin）、编码/shell 元字符绕过变体、同请求共现参数旁路探测（`_probe_co_occurring_fields`）及重命名字段基线空解引用判别（`_check_renamed_field_baseline_crash`）；
+   - 执行正常业务等价对照（`empty`、`omitted`、`benign_symbols`、`control_value` 等）并按基线行为标注 `normal_oracle_quality`，随后运行有界输入变异；
+   - 按可用证据分级输出 `full` / `partial` / `skipped`，防止因缺项掩盖真实验证覆盖情况；
+5. **连续稳定性检查（`run_stability_check`）**：无重启连续 3 轮压测并统计延迟；
+6. **回滚与独立复验**：`finalize` 强制回滚基线确认故障可恢复复现后再重部署候选，`repair verify` 可独立离线复现上述全套流程。

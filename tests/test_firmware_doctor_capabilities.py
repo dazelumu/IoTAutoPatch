@@ -102,10 +102,10 @@ def test_doctor_lists_registries_and_supports_current_dir825_case(
 
     assert [item["runtime"] for item in
             capabilities["registered_runtimes"]] == [
-        "native-proot-mips32be", "native-proot-mips32le",
+        "native-proot-mips32be", "native-proot-mips32le", "native-proot-arm32le",
         "firmae", "greenhouse", "firmwell"]
     assert capabilities["registered_architectures"] == [
-        "mips32be", "mips32le"]
+        "mips32be", "mips32le", "arm32le"]
     assert capabilities["registered_protocols"] == [
         "http-ascii-get-head-port80",
         "http-ascii-auth-form-multi-step-port80",
@@ -168,7 +168,7 @@ def test_doctor_explicitly_rejects_unregistered_architecture(
 
     patch_doctor_environment(monkeypatch)
     result = firmware_doctor(doctor_case(tmp_path, minimal_elf32(
-        machine=40, big_endian=False)))
+        machine=40, big_endian=False, e_flags=0)))
     architecture = result["capabilities"]["case"]["architecture"]
 
     assert result["capabilities"]["case"]["status"] == "unsupported"

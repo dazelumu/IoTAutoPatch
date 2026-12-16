@@ -239,7 +239,8 @@ def test_site_hex_accepts_8_byte_direct_jal_and_rejects_short() -> None:
 
     assert _site_hex("0c10181c24840944") is True
     assert _site_hex("0c10181c2484094") is False
-    assert _site_hex("0c10181c") is False
+    assert _site_hex("0c10181c") is True
+    assert _site_hex("0c1018") is False
 
 
 def test_rgdb_xmldb_prestart_and_upnp_block_and_udp_driver(tmp_path: Path) -> None:

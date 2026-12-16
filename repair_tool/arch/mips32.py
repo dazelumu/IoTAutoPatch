@@ -92,6 +92,7 @@ from .names import (
     MIPS32BE,
     MIPS32LE,
 )
+from .platforms import ARCHITECTURE_PLATFORMS, ArchitecturePlatform
 
 _contains_request_field_literal = contains_request_field_literal
 _is_jalr_t9 = is_jalr_t9
@@ -133,6 +134,68 @@ class Mips32Backend:
         self.compiler_target = compiler_target
         self.compiler_flags = compiler_flags
         self.byte_order = byte_order
+
+    @property
+    def platform(self) -> ArchitecturePlatform:
+        """Emulator, toolchain and ELF identity facts for this backend."""
+        return ARCHITECTURE_PLATFORMS[self.name]
+
+    @property
+    def qemu_user(self) -> str:
+        """QEMU user-mode emulator executable for this architecture."""
+        return self.platform.qemu_user
+
+    def validate_repair_object(self, object_path: Path, *, mode: str = "leaf",
+                               original_target: int | None = None,
+                               max_code_bytes: int | None = None) -> dict:
+        """Validate a compiled repair object against this backend's relocation rules."""
+        from . import mips32_implant
+        return mips32_implant.validate_repair_object(
+            object_path, byte_order=self.byte_order,
+            little_endian=self.endianness == "little", mode=mode,
+            original_target=original_target,
+            max_code_bytes=(mips32_implant.MAX_CODE_BYTES
+                            if max_code_bytes is None else max_code_bytes))
+
+    def wrapper_source(self, source: str, **geometry) -> str:
+        """Append this backend's controller trampoline to model wrapper C."""
+        from .mips32_implant import wrapper_source
+        return wrapper_source(source, byte_order=self.byte_order, **geometry)
+
+    def relocate_implant(self, implant: bytearray, implant_vaddr: int, *,
+                         external_targets: dict[int, int],
+                         branches: list[dict], jumps: list[dict]) -> None:
+        """Rebase implant-relative jumps and branches at the final address."""
+        from .mips32_implant import relocate_implant
+        relocate_implant(implant, implant_vaddr, byte_order=self.byte_order,
+                         external_targets=external_targets,
+                         branches=branches, jumps=jumps)
+
+    def patch_original_callee_load(self, data: bytearray, wrapper_off: int,
+                                   trampoline_size: int,
+                                   expected_hex: str) -> tuple[int, int]:
+        """Point the wrapper's original-callee load at the verified GOT slot.
+
+        Returns ``(load_file_offset, original_got_offset)``.
+        """
+        from .mips32_implant import (original_callee_load_offset,
+                                     patch_original_callee_load)
+        original = original_callee_load_offset(
+            expected_hex, byte_order=self.byte_order)
+        offset = patch_original_callee_load(
+            data, wrapper_off, trampoline_size, original,
+            byte_order=self.byte_order)
+        return offset, original
+
+    def build_patch_trampoline(self, site: dict, operation: str,
+                               implant_address: int, **kwargs) -> dict:
+        """Emit a controller-proven structured patch gate for a site."""
+        return build_patch_trampoline(site, operation, implant_address,
+                                      byte_order=self.byte_order, **kwargs)
+
+    def validate_trampoline_code(self, code: bytes, implant_vaddr: int) -> None:
+        """Prove injected machine code satisfies the trampoline contract."""
+        validate_trampoline_code(code, implant_vaddr, byte_order=self.byte_order)
 
     def capability_report(self) -> dict:
         """Return the ELF and build characteristics of this backend."""
@@ -272,23 +335,25 @@ class Mips32Backend:
 class Mips32BigEndianBackend(Mips32Backend):
     """Architecture backend for big-endian MIPS32 files."""
     def __init__(self) -> None:
+        facts = ARCHITECTURE_PLATFORMS[MIPS32BE]
         super().__init__(
             name=MIPS32BE,
-            endianness="big",
-            compiler_target="mips-linux-gnu",
-            compiler_flags=("-march=mips32", "-mabi=32", "-EB", "-G0"),
-            byte_order=">")
+            endianness=facts.endianness,
+            compiler_target=facts.repair_compiler_target,
+            compiler_flags=facts.repair_compiler_flags,
+            byte_order=facts.byte_order)
 
 
 class Mips32LittleEndianBackend(Mips32Backend):
     """Architecture backend for little-endian MIPS32 files."""
     def __init__(self) -> None:
+        facts = ARCHITECTURE_PLATFORMS[MIPS32LE]
         super().__init__(
             name=MIPS32LE,
-            endianness="little",
-            compiler_target="mipsel-linux-gnu",
-            compiler_flags=("-march=mips32", "-mabi=32", "-EL", "-G0"),
-            byte_order="<")
+            endianness=facts.endianness,
+            compiler_target=facts.repair_compiler_target,
+            compiler_flags=facts.repair_compiler_flags,
+            byte_order=facts.byte_order)
 
 
 MIPS32BE_BACKEND = Mips32BigEndianBackend()

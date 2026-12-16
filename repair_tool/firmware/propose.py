@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import re
 
+from ..arch.platforms import platform
 from ..arch.registry import architecture_backend
 from ..config import RepairError
 from .evidence import EvidenceLedger
@@ -48,7 +49,7 @@ STRUCTURED_EFFECT_KINDS_REQUIRING_AUTHORIZATION = {
 
 def _site_hex(text) -> bool:
     return (isinstance(text, str)
-            and re.fullmatch(r"[0-9a-fA-F]{16,}", text) is not None
+            and re.fullmatch(r"[0-9a-fA-F]{8,}", text) is not None
             and len(text) % 2 == 0)
 
 
@@ -373,7 +374,7 @@ def proposal_prompt(localization: dict, fault: dict, *, rounds_left: int,
         *backend.compiler_flags,
     ))
     target_description = (
-        f"Target: MIPS32 {backend.endianness}-endian ELF "
+        f"Target: {platform(architecture).label} {backend.endianness}-endian ELF "
         f"(sha256 {localization['target_sha256'][:16]}...).")
     listing = "\n".join(
         "  - " + json.dumps(candidate_payload(c), separators=(",", ":"),

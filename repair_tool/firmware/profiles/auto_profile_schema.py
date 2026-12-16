@@ -9,6 +9,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
 
+from ...arch.platforms import ARCHITECTURE_PLATFORMS, runtime_architectures
 from ...errors import RepairError
 from ...storage import sha as _sha256
 from ..protocol import protocol_names
@@ -17,11 +18,8 @@ from .boot_plan_extensions import filter_writable_target_read_only_paths
 BOOT_PLAN_SCHEMA = "candidate-boot-plan-v1"
 AUTO_PROFILE_SCHEMA = "auto-device-profile-v1"
 BOOT_TRIAL_SCHEMA = "boot-trial-v1"
-SUPPORTED_ARCHITECTURES = {"mips32be", "mips32le"}
-SUPPORTED_RUNTIMES = {
-    "mips32be": "native-proot-mips32be",
-    "mips32le": "native-proot-mips32le",
-}
+SUPPORTED_ARCHITECTURES = set(ARCHITECTURE_PLATFORMS)
+SUPPORTED_RUNTIMES = runtime_architectures()
 SUPPORTED_PROTOCOLS = frozenset(protocol_names())
 DEFAULT_FAULT_DEBUG_PORT = 12345
 MAX_AUTO_CANDIDATES = 3
@@ -149,8 +147,11 @@ def build_auto_profile(rootfs: Path, boot_plan: dict, *,
                 for k, v in launch["prestart_args"].items()}}
                if launch.get("prestart_args") else {}),
             **({"read_only_paths": ro_paths} if ro_paths else {}),
+            **({"library_path": [str(item) for item in launch["library_path"]]}
+               if launch.get("library_path") else {}),
             **({"nvram_shim": True} if launch.get("nvram_shim") else {}),
             **({"csman_shim": True} if launch.get("csman_shim") else {}),
+            **({"sched_shim": True} if launch.get("sched_shim") else {}),
             **({"runtime_config": launch["runtime_config"]}
                if launch.get("runtime_config") else {}),
             **({"runtime_state": [
@@ -329,6 +330,10 @@ def validate_auto_profile(value: Any, *, require_boot_trial: bool = True) -> dic
     if not isinstance(csman_shim, bool):
         raise RepairError("preparation_failed",
                           "Invalid csman_shim configuration")
+    sched_shim = config.get("sched_shim", False)
+    if not isinstance(sched_shim, bool):
+        raise RepairError("preparation_failed",
+                          "Invalid sched_shim configuration")
     fault_debug = config.get("fault_debug", True)
     if not isinstance(fault_debug, bool):
         raise RepairError("preparation_failed",
@@ -342,6 +347,10 @@ def validate_auto_profile(value: Any, *, require_boot_trial: bool = True) -> dic
     if not safe_guest_paths(read_only_paths):
         raise RepairError("preparation_failed",
                           "Invalid read-only content paths")
+    library_path = config.get("library_path", [])
+    if not safe_guest_paths(library_path):
+        raise RepairError("preparation_failed",
+                          "Invalid guest library paths")
     runtime_config = config.get("runtime_config")
     if runtime_config not in (None, "lighttpd-minimal") and not isinstance(
             runtime_config, dict):
