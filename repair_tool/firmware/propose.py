@@ -19,7 +19,8 @@ from ..arch.platforms import platform
 from ..arch.registry import architecture_backend
 from ..config import RepairError
 from .evidence import EvidenceLedger
-from .semantic_oracle import SEMANTIC_RESPONSE_VIOLATION
+from .patch_primitives import compile_patch_primitive, validate_patch_primitive
+from .semantic_oracle import is_semantic_violation_outcome
 
 MAX_SOURCE_BYTES = 8192
 MAX_EDITS = 4
@@ -148,18 +149,18 @@ def validate_proposal(proposal, ledger: EvidenceLedger, *,
         if not isinstance(edit, dict) or set(edit) - {"site", "expected_hex",
                                                       "evidence", "contract",
                                                       "source", "mode",
-                                                      "effect"}:
+                                                      "effect", "primitive"}:
             raise RepairError("model_output_invalid",
                               "Edit fields: site, expected_hex, evidence, "
-                              "contract, source, mode, effect")
+                              "contract, source, mode, effect, primitive")
         mode = edit.get("mode", "leaf")
         if mode not in {"leaf", "wrapper"}:
             raise RepairError("model_output_invalid",
                               "edit.mode must be leaf or wrapper")
         site = edit.get("site")
-        if type(site) is not int or not 0 < site < 0x80000000 or site % 4 != 0:
+        if type(site) is not int or not 0 < site < (1 << 48) or site % 4 != 0:
             raise RepairError("model_output_invalid",
-                              "site must be a word-aligned 32-bit virtual address")
+                              "site must be a word-aligned virtual address")
         if any(abs(e["site"] - site) < 16 for e in clean):
             raise RepairError("model_output_invalid", "Duplicate or overlapping edit sites")
         if not _site_hex(edit.get("expected_hex")):
@@ -223,7 +224,19 @@ def validate_proposal(proposal, ledger: EvidenceLedger, *,
                     "retry_scope": "relocalize",
                 }
                 raise error
+        raw_primitive = edit.get("primitive")
+        effect = edit.get("effect")
+        if effect is not None and raw_primitive is not None:
+            raise RepairError("model_output_invalid",
+                              "edit cannot set both effect and primitive")
+        compiled_primitive = None
+        clean_primitive = None
+        if raw_primitive is not None:
+            clean_primitive = validate_patch_primitive(raw_primitive)
+            compiled_primitive = compile_patch_primitive(clean_primitive)
         contract = edit.get("contract")
+        if contract is None and compiled_primitive is not None:
+            contract = compiled_primitive["contract"]
         if not isinstance(contract, dict):
             raise RepairError(
                 "model_output_invalid",
@@ -245,6 +258,8 @@ def validate_proposal(proposal, ledger: EvidenceLedger, *,
         effect = edit.get("effect")
         if effect is None:
             source = edit.get("source")
+            if source is None and compiled_primitive is not None:
+                source = compiled_primitive["source"]
             if not isinstance(source, str) or not 16 <= len(source) <= MAX_SOURCE_BYTES:
                 raise RepairError(
                     "model_output_invalid",
@@ -314,6 +329,7 @@ def validate_proposal(proposal, ledger: EvidenceLedger, *,
                       "mode": mode,
                       "contract": {f: contract[f] for f in CONTRACT_FIELDS},
                       **({"source": source} if effect is None else {}),
+                      **({"primitive": clean_primitive} if clean_primitive is not None else {}),
                       **({"effect": clean_effect} if effect is not None else {})})
     rationale = proposal.get("rationale")
     if rationale is not None and (not isinstance(rationale, str)
@@ -385,8 +401,8 @@ def proposal_prompt(localization: dict, fault: dict, *, rounds_left: int,
     request = fault.get("request") if isinstance(fault.get("request"), dict) else {}
     if request.get("method") is not None and request.get("path") is not None:
         outcome_label = (
-            "semantic response violation"
-            if fault.get("outcome") == SEMANTIC_RESPONSE_VIOLATION
+            str(fault.get("outcome")).replace("_", " ")
+            if is_semantic_violation_outcome(fault.get("outcome"))
             else fault.get("signal", "fatal exit")
         )
         fault_description = (
@@ -591,9 +607,10 @@ bytes_hex exactly.
             "`expected_hex`). Respect any `downstream_callee_stack_buffer` or "
             "`callee_internal_stack_buffer` bounds alongside destination "
             "capacity.")
-    if isinstance(fault, dict) and fault.get("outcome") == SEMANTIC_RESPONSE_VIOLATION:
+    if isinstance(fault, dict) and is_semantic_violation_outcome(fault.get("outcome")):
+        sem_outcome = str(fault.get("outcome"))
         localization_rules += (
-            "\n- Non-crash HTTP semantic violation (`semantic_response_violation`): this "
+            f"\n- Non-crash semantic violation (`{sem_outcome}`): this "
             "defect is NOT a buffer overflow. `safe_max_offset`, destination-buffer "
             "capacity proofs, and `inplace_normalization.authorization` are NOT required "
             "for a read-only `mode=\"wrapper\"` guard. Do NOT return semantic rejection "

@@ -22,8 +22,10 @@ from .protocol import (
     MAX_FORM_VALUE_BYTES,
     MAX_SOAP_ACTION_BYTES,
     MAX_XML_BODY_BYTES,
+    STEP_PROTOCOLS,
     UDP_ASCII_SSDP_MSEARCH_PORT1900,
 )
+from .semantic_oracle import is_semantic_violation_outcome
 from .udp_protocol import MAX_SSDP_ST_BYTES
 
 MAX_EQUIVALENCE_PAYLOAD_BYTES = 32768
@@ -45,6 +47,7 @@ _AUTH_ONLY_FORM_KEYS = frozenset({
 
 # Need a dataclass for normalized trigger properties.
 from dataclasses import dataclass  # noqa: E402
+from .carrier_path import mutate_carrier_path, resolve_carrier_path
 
 
 @dataclass(frozen=True)
@@ -63,6 +66,7 @@ class TriggerInfo:
     body_key: str = "body"
     post_steps: tuple[dict, ...] = ()
     json_key: str = ""
+    carrier_path: tuple[str, ...] = ()
 
 
 def _shell_injection_score(value: str, marker: str | None) -> tuple[int, int, int]:
@@ -345,12 +349,7 @@ def extract_trigger_info(
     trigger_req = copy.deepcopy(requests[trigger_index])
     pre_steps = tuple(copy.deepcopy(step) for step in requests[:trigger_index])
     post_steps: tuple[dict, ...] = ()
-    if protocol not in {
-        HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
-        HTTP_ASCII_SOAP_MULTI_PORT,
-        HTTP_ASCII_HNAP_SESSION_PORT80,
-        UDP_ASCII_SSDP_MSEARCH_PORT1900,
-    }:
+    if protocol not in STEP_PROTOCOLS:
         pre_steps = ()
     elif trigger_index > 0:
         trig_has_pref, trig_max_len = _step_field_probe(
@@ -446,6 +445,19 @@ def extract_trigger_info(
                     original_value=form_pick[1], body_key="body",
                     post_steps=post_steps,
                 )
+
+    if isinstance(trigger_req.get("json_body"), dict) or isinstance(trigger_req.get("headers"), dict) or any(
+        isinstance(trigger_req.get(k), str) and trigger_req.get(k) for k in ("session", "transport_hdr")
+    ):
+        cnode = resolve_carrier_path(trigger_req, trigger_field)
+        if cnode is not None and cnode.carrier in {"json_body", "header", "rtsp_header"}:
+            return TriggerInfo(
+                protocol=protocol, outcome=outcome, marker=marker,
+                pre_steps=pre_steps, trigger_request=trigger_req,
+                field_name=cnode.field_name, field_kind=cnode.carrier,
+                original_value=cnode.value, post_steps=post_steps,
+                json_key=cnode.json_key, carrier_path=cnode.path,
+            )
 
     if isinstance(trigger_req.get("form"), dict) and trigger_req["form"]:
         form_dict_pick = _pick_form_dict_field(
@@ -577,6 +589,17 @@ def mutate_request_field(
     """Build a modified copy of the trigger request with field-level substitution."""
     req = copy.deepcopy(info.trigger_request)
     target_name = field_name or info.field_name
+
+    if info.carrier_path:
+        mutated = mutate_carrier_path(
+            req,
+            info.carrier_path,
+            value,
+            target_key=field_name,
+            omit=omit,
+        )
+        if mutated is not None:
+            return mutated
 
     if info.field_kind == "soap_action":
         if omit:
@@ -920,10 +943,9 @@ def protocol_allows_payload(info: TriggerInfo, payload: str) -> bool:
             len(encoded) <= _MAX_PATH_TRIGGER_BYTES
             and all(0x21 <= byte < 0x7f for byte in encoded)
         )
-    if info.field_kind == "query" and info.protocol in {
-        HTTP_ASCII_GET_HEAD_PORT80,
-        HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
-    }:
+    if info.field_kind == "query" and info.protocol in (
+        STEP_PROTOCOLS | {HTTP_ASCII_GET_HEAD_PORT80}
+    ):
         # Query values are URL-encoded by mutate_request_field, so ASCII control
         # bytes become %XX; keep length bounded.
         return len(payload) <= _MAX_PATH_TRIGGER_BYTES
@@ -1118,7 +1140,8 @@ def generate_equivalence_cases(
             info,
             mutate_request_field(info, value="a" * max_valid_len),
         ))
-    elif info.outcome not in {"command_injection_marker", "semantic_response_violation"}:
+    elif (info.outcome != "command_injection_marker"
+          and not is_semantic_violation_outcome(info.outcome)):
         if is_format_string_payload(info.original_value):
             inapplicable.extend(["boundary_length", "normal_capacity_boundary"])
         else:
@@ -1565,9 +1588,10 @@ def enrich_equivalence_evidence(
             if capacity is not None:
                 break
     outcome = plan.get("outcome") if isinstance(plan, dict) else None
-    if (capacity is None or capacity_status == "not_established") \
-            and outcome not in {"command_injection_marker", "semantic_response_violation"} \
-            and isinstance(length_differential, dict):
+    if ((capacity is None or capacity_status == "not_established")
+            and outcome != "command_injection_marker"
+            and not is_semantic_violation_outcome(outcome)
+            and isinstance(length_differential, dict)):
         for key in ("lower_bound_run_length", "safe_run_length"):
             val = length_differential.get(key)
             if isinstance(val, int) and not isinstance(val, bool) and val > 0:

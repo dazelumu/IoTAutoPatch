@@ -382,6 +382,10 @@ class ElfAnalysis(ElfDataflowMixin):
             raise ValueError("Target uses microMIPS; only MIPS32 o32 is supported")
         if e_flags & EF_MIPS_ABI_MASK != EF_MIPS_ABI_O32:
             raise ValueError("Target ABI is not o32; only MIPS32 o32 is supported")
+        self._init_elf_tables()
+
+    def _init_elf_tables(self) -> None:
+        """Open pyelftools handle, collect symbol tables, and reset lazy caches."""
         self.elf = ELFFile(open(self.path, "rb"))     # closed in close()
         self.sections = {s.name: s for s in self.elf.iter_sections()}
         # Prefer full symbols with values; fall back to dynamic symbols.

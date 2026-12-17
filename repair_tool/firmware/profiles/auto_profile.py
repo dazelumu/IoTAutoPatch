@@ -15,7 +15,15 @@ from pathlib import Path
 
 from ...errors import RepairError
 from ...storage import sha as _sha256
-from ..protocol import HTTP_ASCII_SOAP_MULTI_PORT
+from ..protocol import (
+    HTTP_ASCII_SOAP_MULTI_PORT,
+    RTSP_ASCII_PORT554,
+    UDP_SNMP_V2C_GET_PORT161,
+)
+from .env_synthesis import (
+    synthesize_boot_failure_recovery,
+    synthesize_preboot_profile_env,
+)
 from .auto_profile_schema import (
     AUTO_PROFILE_SCHEMA,
     BOOT_PLAN_SCHEMA,
@@ -40,38 +48,54 @@ _safe_profile_path = safe_profile_path
 _safe_guest_paths = safe_guest_paths
 
 
-def run_boot_trial(profile_artifact: Path | str, rootfs: Path | str,
-                   output: Path | str, *, timeout: float = 150.0,
-                   readiness_request: dict | None = None) -> dict:
-    """Start a generic daemon session and record bounded readiness evidence.
+def _collect_trial_diagnostics(session_dir: Path, error: BaseException) -> str:
+    chunks = [str(error)]
+    for log_name in ("supervisor.log", "target.stderr", "target.stdout", "boot.log"):
+        log_path = session_dir / log_name
+        if log_path.is_file():
+            try:
+                chunks.append(log_path.read_text(encoding="utf-8", errors="replace")[-8192:])
+            except OSError:
+                pass
+    return "\n".join(chunks)
 
-    The session is disposable and always stopped.  This function calls no
-    model; a successful HTTP response promotes the profile from draft to
-    verified and rewrites the artifact atomically.
-    """
+
+def _readiness_request_for_protocol(profile: dict, readiness_path: str, readiness_port: int) -> dict:
+    protocol = profile["protocol"]
+    if protocol == HTTP_ASCII_SOAP_MULTI_PORT:
+        return {
+            "method": "POST", "path": readiness_path, "port": readiness_port,
+            "soap_action": '"urn:schemas-upnp-org:device:InternetGatewayDevice:1#Readiness"',
+            "xml_body": '<?xml version="1.0"?><readiness/>',
+        }
+    if protocol == RTSP_ASCII_PORT554:
+        return {"method": "OPTIONS", "path": readiness_path or "*", "port": readiness_port}
+    if protocol == UDP_SNMP_V2C_GET_PORT161:
+        return {"method": "GET", "oids": ["1.3.6.1.2.1.1.1.0"], "port": readiness_port}
+    return {"method": "GET", "path": readiness_path}
+
+
+def _execute_boot_trial_attempt(
+    artifact: Path,
+    profile: dict,
+    rootfs: Path,
+    output: Path,
+    *,
+    timeout: float,
+    readiness_request: dict | None,
+) -> tuple[dict, str]:
     from ..rehost import SessionControl, SessionSupervisor
 
-    artifact = Path(profile_artifact).resolve()
-    profile = load_auto_profile(artifact, require_boot_trial=False)
-    if profile["target_sha256"] != _sha256(Path(rootfs) / profile["target"]):
-        raise RepairError("integrity_failed",
-                          "Rootfs target no longer matches automatic profile")
-    output = Path(output)
-    output.mkdir(parents=True, exist_ok=True)
     session = output / "session"
     actual_session = _session_launch_dir(session)
     started = time.time()
     launcher = None
     try:
-        launcher = SessionSupervisor(Path(rootfs), actual_session,
-                                     adapter="auto:" + str(artifact))
+        launcher = SessionSupervisor(rootfs, actual_session, adapter="auto:" + str(artifact))
         launcher.start(deadline=time.monotonic() + timeout)
-        control = SessionControl(actual_session,
-                                 timeout=max(5.0, timeout / 5))
+        control = SessionControl(actual_session, timeout=max(5.0, timeout / 5))
         readiness_path = profile["supervisor_config"]["readiness_path"]
         readiness_port = int(profile["supervisor_config"].get("port") or 80)
-        # A vendor-chain session selects a path the daemon serves without
-        # its CGI interpreter and records it in the session report.
         report_path = actual_session / "report.json"
         try:
             session_report = json.loads(report_path.read_text(encoding="utf-8"))
@@ -80,26 +104,18 @@ def run_boot_trial(profile_artifact: Path | str, rootfs: Path | str,
                 readiness_port = session_report["readiness_port"]
         except (OSError, json.JSONDecodeError):
             pass
-        if readiness_request is not None:
-            request = readiness_request
-        elif profile["protocol"] == HTTP_ASCII_SOAP_MULTI_PORT:
-            # The SOAP driver only encodes POST with a SOAPAction header
-            # and an XML body; readiness still only needs a complete HTTP
-            # answer from the daemon's port.
-            request = {
-                "method": "POST", "path": readiness_path, "port": readiness_port,
-                "soap_action": '"urn:schemas-upnp-org:device:InternetGatewayDevice:1#Readiness"',
-                "xml_body": '<?xml version="1.0"?><readiness/>',
-            }
-        else:
-            request = {"method": "GET", "path": readiness_path}
+        request = (
+            readiness_request
+            if readiness_request is not None
+            else _readiness_request_for_protocol(profile, readiness_path, readiness_port)
+        )
         delivery = control.deliver(request, timeout=max(5.0, timeout / 10), protocol=profile["protocol"])
         if not delivery.get("http_complete"):
             (output / "failed-delivery.json").write_text(
                 json.dumps(delivery, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8")
-            raise RepairError("adaptation_required",
-                              "Automatic daemon did not return complete HTTP")
+                encoding="utf-8",
+            )
+            raise RepairError("adaptation_required", "Automatic daemon did not return complete response")
         target = control.current_target()
         trial = {
             "schema": BOOT_TRIAL_SCHEMA,
@@ -112,11 +128,58 @@ def run_boot_trial(profile_artifact: Path | str, rootfs: Path | str,
         }
         verified = mark_boot_trial(profile, trial)
         save_auto_profile(verified, artifact)
-        return trial
+        return trial, ""
+    except (RepairError, OSError) as exc:
+        diag = _collect_trial_diagnostics(actual_session, exc)
+        raise exc.__class__(*(exc.args)) if isinstance(exc, OSError) else RepairError(
+            exc.status, f"{exc}",
+        ) from None
     finally:
         if launcher is not None:
             launcher.stop()
         _restore_boot_trial_session(actual_session, session)
+
+
+def run_boot_trial(profile_artifact: Path | str, rootfs: Path | str,
+                   output: Path | str, *, timeout: float = 150.0,
+                   readiness_request: dict | None = None) -> dict:
+    """Start a generic daemon session and record bounded readiness evidence.
+
+    Pre-populates static DT_NEEDED library paths and seed overlays without
+    mutating source rootfs, and retries once when initial failure diagnostics
+    identify recoverable missing files or directories.
+    """
+    artifact = Path(profile_artifact).resolve()
+    rootfs_path = Path(rootfs)
+    profile = load_auto_profile(artifact, require_boot_trial=False)
+    if profile["target_sha256"] != _sha256(rootfs_path / profile["target"]):
+        raise RepairError("integrity_failed",
+                          "Rootfs target no longer matches automatic profile")
+    profile = synthesize_preboot_profile_env(rootfs_path, profile)
+    save_auto_profile(profile, artifact)
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    try:
+        trial, _ = _execute_boot_trial_attempt(
+            artifact, profile, rootfs_path, output,
+            timeout=timeout, readiness_request=readiness_request,
+        )
+        return trial
+    except (RepairError, OSError) as first_exc:
+        diag = _collect_trial_diagnostics(output / "session", first_exc)
+        recovered_profile, actions = synthesize_boot_failure_recovery(
+            rootfs_path, profile, diag,
+        )
+        if not actions:
+            raise
+        save_auto_profile(recovered_profile, artifact)
+        retry_output = output / "recovery-attempt"
+        retry_output.mkdir(parents=True, exist_ok=True)
+        trial, _ = _execute_boot_trial_attempt(
+            artifact, recovered_profile, rootfs_path, retry_output,
+            timeout=timeout, readiness_request=readiness_request,
+        )
+        return trial
 
 
 def _session_launch_dir(session: Path) -> Path:

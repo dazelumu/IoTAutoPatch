@@ -29,13 +29,11 @@ from .http import http_status, parse_response
 from .equivalence import run_equivalence_validation
 from .http_multi_step import (execute_steps, marker_scenario_passed,
                               retryable_transport_failure)
-from .protocol import (HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
-                       HTTP_ASCII_GET_HEAD_PORT80,
-                       HTTP_ASCII_HNAP_SESSION_PORT80,
+from .protocol import (HTTP_ASCII_GET_HEAD_PORT80,
                        HTTP_ASCII_HNAP_SOAPACTION_PORT80,
-                       HTTP_ASCII_SOAP_MULTI_PORT,
-                       UDP_ASCII_SSDP_MSEARCH_PORT1900)
-from .semantic_oracle import (SEMANTIC_RESPONSE_VIOLATION,
+                       STEP_PROTOCOLS,
+                       protocol_driver)
+from .semantic_oracle import (is_semantic_violation_outcome,
                               semantic_scenario_passed)
 from .rehost import (SessionControl, deliver_request, firmware_deadline_exceeded,
                      observe_exits, restore)
@@ -157,7 +155,8 @@ def run_fixed_checks(control: SessionControl, checks: list[dict], logs: Path, *,
         new_exits = observe_exits(control, exits_before, exit_timeout,
                                   deadline=deadline)
         response = bytes.fromhex(delivery["response_hex"])
-        parsed = parse_response(response, request.get("method", "GET"))
+        parsed = protocol_driver(protocol).parse_response(
+            response, request.get("method", "GET"))
         status = parsed.status if parsed is not None else http_status(response)
         record = {"protocol": protocol, "request": request,
                   "http_status": status,
@@ -201,13 +200,9 @@ def replay_plan(control: SessionControl, plan: dict, logs: Path, *,
     before must now survive."""
     target0 = control.current_target()
     plan_protocol = plan.get("protocol")
-    if plan_protocol in {HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
-                         HTTP_ASCII_HNAP_SESSION_PORT80,
-                         HTTP_ASCII_SOAP_MULTI_PORT,
-                         UDP_ASCII_SSDP_MSEARCH_PORT1900}:
-        if plan.get("outcome") not in {
-                "command_injection_marker", "fatal_exit",
-                SEMANTIC_RESPONSE_VIOLATION}:
+    if plan_protocol in STEP_PROTOCOLS:
+        if (plan.get("outcome") not in {"command_injection_marker", "fatal_exit"}
+                and not is_semantic_violation_outcome(plan.get("outcome"))):
             raise RepairError("preparation_failed", "Unsupported multi-step replay")
         marker = plan.get("marker") if plan.get("outcome") == "command_injection_marker" else None
         execution = execute_steps(
@@ -262,7 +257,7 @@ def replay_plan(control: SessionControl, plan: dict, logs: Path, *,
             if marker is not None else True)
         semantic_passed = (
             semantic_scenario_passed(execution, phase="candidate")
-            if plan.get("outcome") == SEMANTIC_RESPONSE_VIOLATION else True)
+            if is_semantic_violation_outcome(plan.get("outcome")) else True)
         if bad or not execution["passed"] or not marker_passed or not semantic_passed:
             reasons = [
                 f"{item['id']}: {item['reason'] or item['status']}"
@@ -272,7 +267,7 @@ def replay_plan(control: SessionControl, plan: dict, logs: Path, *,
                 reasons.append(
                     "marker replay did not complete" if marker is not None
                     else ("semantic violation replay did not complete"
-                          if plan.get("outcome") == SEMANTIC_RESPONSE_VIOLATION
+                          if is_semantic_violation_outcome(plan.get("outcome"))
                           else "stateful crash replay did not complete"))
             failure = next(
                 (item for item in (

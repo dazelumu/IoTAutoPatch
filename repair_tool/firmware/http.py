@@ -66,7 +66,7 @@ def parse_response(data: bytes, method: str = "GET") -> ParsedResponse | None:
         if not separator:
             return None
         lines = head.split(b"\r\n")
-        match = re.fullmatch(rb"HTTP/1\.[01] ([0-9]{3})(?: .*)?", lines[0])
+        match = re.fullmatch(rb"(?:HTTP|RTSP)/1\.[01] ([0-9]{3})(?: .*)?", lines[0])
         if not match:
             return None
         status = int(match[1])
@@ -134,7 +134,7 @@ def response_complete(data: bytes, method: str, receive: str) -> bool:
 
 
 def http_status(response: bytes) -> int | None:
-    """Extract the 3-digit HTTP/1.x status code from the response status line."""
+    """Extract the 3-digit HTTP/1.x or RTSP/1.x status code from the response status line."""
     head = response.split(b"\r\n", 1)[0]
-    match = re.match(rb"HTTP/\d\.\d (\d{3})", head)
+    match = re.match(rb"(?:HTTP|RTSP)/\d\.\d (\d{3})", head)
     return int(match.group(1)) if match else None

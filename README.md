@@ -2,19 +2,20 @@
 
 Project Vuln Repair 是面向无源码 IoT 固件的漏洞修复控制器。控制器负责固件接入与物化、隔离重托管、PoC 复现、只读 ELF 调查、补丁交叉编译与植入、多维正确性验证和事务回滚；大模型只在受限只读会话中分析二进制证据并提交结构化修复提案，不直接执行系统命令、修改文件系统或判定修复是否成立。
 
-当前发布版本为 **0.4.0**，已完成 **24 个**受控真实端到端修复与独立验证闭环（涵盖 MIPS32 BE/LE 与 ARM32 LE，另有 **9 条**确认 `absent` 阴性门禁保持零误修），覆盖栈溢出（含调用者栈槽跨函数回溯、第 5–8 栈传参转发、状态污染及 ARM32 `memset`/JSON 嵌入双位点协同修复）、格式串、OS 命令注入（HTTP/HNAP/SOAP/UDP SSDP 及 `popen` 非空句柄保护）、HTTP 语义违规（反射 XSS/SQL 注入）与非 ELF 文本策略修复（`text_file`/`text-policy`）。已验证范围仅代表这批受控样本，不构成任意固件的通用支持承诺。
+当前发布版本为 **0.5.0**，已完成 **28 个**受控真实端到端修复与独立验证闭环（涵盖 MIPS32 BE/LE、ARM32 LE 与固件 PHP 文本目标，含最新完成闭环归档的 Category A `DIR-865L CVE-2018-6529`、`GO-RT-AC750 CVE-2024-27684` 与 `DIR-655 CVE-2019-13562`，另有 **9 条**确认 `absent` 阴性门禁保持零误修），完成 `aarch64le` 交叉编译与 `qemu-aarch64` 真实二进制闭环验证，并扩展 Category A 通用底座支持（`mips64n32be` 架构后端、ARM32 软浮点 OABI 兼容、`CramFS`/`1QS8` 容器解包与 `sasquatch -p 1` 自适应解压重试、RGDB/XMLDB `defaultvalue.gz` 出厂配置自动注入、`violation_headers_regex` 与语义 PoC 等价基线崩溃分诊）。已验证范围仅代表这批受控样本，不构成任意固件的通用支持承诺。
 
 ## 当前能力与边界
 
 | 维度 | 当前状态 |
 |---|---|
-| 权威运行时 | `native-proot-mips32be`、`native-proot-mips32le`、`native-proot-arm32le`（独立 Linux namespace + PRoot + QEMU user + UDP/TCP 隔离转发） |
-| 架构后端 | `mips32be`、`mips32le`（o32，支持 PIC `split_t9_jalr`、`direct_jal`、56B 第 5–6 栈参转发）；`arm32le`（EABI5，`armv5te-linux-gnueabi`，PLT/PIC、`direct_bl`、AAPCS 6 参 trampoline 及 `ET_DYN` 尾段植入） |
-| 协议驱动 | `http-ascii-get-head-port80`、`http-ascii-auth-form-multi-step-port80`、`http-ascii-hnap-soapaction-port80`、`http-ascii-hnap-session-port80`、`http-ascii-soap-multi-port`、`udp-ascii-ssdp-msearch-port1900` |
-| 已验证目标形态 | 常驻 httpd（`sbin/httpd`、`sbin/lighttpd`、`bin/alphapd`）、加载 DSO（`lib/mod_graph_auth.so`）、per-request CGI（`cgibin`、`atp`、`hnap_service`、`setconf.cgi`、`my_cgi.cgi`、`upnpkits`）及非 ELF 文本配置/脚本（`text_file` / `text-policy`） |
-| 固件接入路线 | 内置 `shrs` 与 `squashfs` 提取（含双 SquashFS D-Section 与 `usr/mv2ram` 物化），及 FirmAE → Greenhouse → Firmwell diagnostic-only 级联接入 |
-| 设备接入 | 封闭 profile 注册表 + `boot-plan` 只读推断（含 RGDB `xmldb`/`prestart_args`/多播路由、`csman` shim）+ 受控 `boot-trial` 自动 profile（`auto-device-profile-v1`） |
-| 候选验证门禁 | 固定检查 → PoC 重放 → 模型生成测试（Public + Holdout）→ ELF/植入结构不变量 → 等价类/共现参数探测/有界变异（含 `semantic_response_violation`、`ssdp_st`）→ 无重启连续稳定性检查 → 基线回滚复现与重部署 |
+| 权威运行时 | `native-proot-mips32be`、`native-proot-mips32le`、`native-proot-mips64n32be`、`native-proot-arm32le`、`native-proot-aarch64le`（独立 Linux namespace + PRoot + QEMU user + UDP/TCP 隔离转发） |
+| 架构后端 | `mips32be`、`mips32le`（o32，支持 PIC `split_t9_jalr`、`direct_jal`、56B 第 5–6 栈参转发）；`mips64n32be`（ELF32 MIPS64 N32 BE，RELA `.rela.text` 重定位与 96B `sd`/`ld` trampoline）；`arm32le`（EABI5/EABI4/软浮点 OABI，PLT/PIC、`direct_bl`、AAPCS 6 参 trampoline 及 `ET_DYN` 尾段植入）；`aarch64le`（AAPCS64，ELF64 装载与 17 字 `direct_bl` trampoline）；统一中间表示 `MicroIR`（`ir_dataflow.py`） |
+| 协议驱动 | `http-generic`（通用 HTTP 请求原语与递归 `CarrierPath` 抽取/变异）、`rtsp-ascii-port554`、`udp-snmp-v2c-get-port161`，以及原有 6 类 HTTP/HNAP/SOAP/UDP SSDP 协议簇 |
+| 已验证目标形态 | 常驻 daemon（`sbin/httpd`、`sbin/lighttpd`、`bin/alphapd`、`usr/sbin/snmpd` 启动验证）、加载 DSO（`lib/mod_graph_auth.so`）、per-request CGI（`cgibin`、`atp`、`hnap_service`、`setconf.cgi`、`my_cgi.cgi`、`upnpkits`、`www/cgi/ssi`）及非 ELF 文本配置/脚本（`text_file` / `text-policy`） |
+| 固件接入路线 | 内置 `shrs` 与 `squashfs` 提取（含双 SquashFS D-Section、`usr/mv2ram` 物化、`sasquatch -p 1` 自适应压缩重试与 `container_fs.py` CramFS LE/`1QS8` tar.gz 提取），及 FirmAE → Greenhouse → Firmwell diagnostic-only 级联接入 |
+| 设备接入 | 封闭 profile 注册表 + 数据驱动 `boot_plan_rules.py` 与 `boot-plan` 只读推断（含 RGDB `xmldb`/`prestart_args`/多播路由、`csman` shim、`rtspd`/`snmpd`）+ 按需环境合成 `env_synthesis.py`（`DT_NEEDED` 依赖库、`defaultvalue.gz` XMLDB 种子、失败恢复）+ 受控 `boot-trial`（`auto-device-profile-v1`） |
+| 候选验证门禁 | 固定检查 → PoC 重放 → 模型生成测试（Public + Holdout）→ ELF64/32 与植入结构不变量 → 等价类/共现参数探测/递归 `CarrierPath` 变异（含 `semantic_response_violation`、`auth_boundary_violation`、`info_disclosure_violation`、`violation_regex`、`violation_headers_regex`、`safe_statuses` 防崩溃门禁、`ssdp_st`）→ 无重启连续稳定性检查 → 基线回滚复现与重部署 |
+| 补丁结构原语 | `PatchPrimitive`（`branch_guard` / `argument_clamp` / `value_redact` / `zero_return` / `call_replace`）声明式校验与审计元数据 |
 | 模型接口 | OpenAI 兼容 Chat Completions；真实闭环验证使用 GLM-5.3 / GLM-5.4 |
 
 未注册的 runtime、架构、协议、品牌或 profile 会被 `repair doctor` 显式拒绝，不会静默降级。
@@ -39,8 +40,8 @@ sudo apt install -y python3 python3-venv python3-pip build-essential cmake clang
 
 mkdir -p ~/tools
 cd /path/to/release-download
-sha256sum -c project-vuln-repair-0.4.0.zip.sha256
-unzip project-vuln-repair-0.4.0.zip -d ~/tools
+sha256sum -c project-vuln-repair-0.5.0.zip.sha256
+unzip project-vuln-repair-0.5.0.zip -d ~/tools
 
 cd ~/tools/project-vuln-repair
 python3 -m venv .venv
@@ -51,7 +52,7 @@ python -m pip check
 python -c "import repair_tool; print(repair_tool.__version__)"
 ```
 
-版本检查应输出 `0.4.0`。
+版本检查应输出 `0.5.0`。
 
 ### 检查就绪状态
 
@@ -140,10 +141,10 @@ python scripts/firmae_route_a_wizard.py \
 
 ```text
 repair_tool/                 控制器核心包（CLI、基础设施、架构后端、固件闭环）
-  arch/                      架构注册与后端（platforms、mips32*、arm32*、compiler）
-  firmware/                  FirmwareWorkflow 门面、9 个无环阶段 Mixin、协议、植入、文本修复与验证
-    profiles/                设备 profile 注册表、通用 daemon 运行时、BootPlan 与 auto profile
-    runtimes/                native-proot-{mips32be,mips32le,arm32le} 装载器与日志适配
+  arch/                      架构注册与后端（platforms、ir_dataflow、mips32*、arm32*、aarch64*、compiler）
+  firmware/                  FirmwareWorkflow 门面、9 个无环阶段 Mixin、协议、CarrierPath、Oracle、植入、文本修复与验证
+    profiles/                设备 profile 注册表、通用 daemon 运行时、BootPlan 规则库、环境合成与 auto profile
+    runtimes/                native-proot-{mips32be,mips32le,arm32le,aarch64le} ELF32/ELF64 装载器与日志适配
     session/                 进程/listener 身份锁定、目录清理与私有 HTTP/UDP 隔离隧道
     triage_adapters/         SHRS、SquashFS、FirmAE、Greenhouse、Firmwell 受控适配器
 scripts/                     打包、静态审计、QEMU 未对齐构建配方、路线 A 向导与受控 wrapper
@@ -154,7 +155,7 @@ cases/                       可公开分享的案例卡、声明式 PoC、示�
 
 ## 已验证闭环摘要
 
-现已累计归档 **24 个 `validated`** 真实闭环案例（覆盖 11 个 0.3.4 强化基线、11 个 0.3.5 扩展闭环及 2 个 0.4.0 ARM32LE `ET_DYN` DSO 闭环），以下为代表性闭环概览，完整 24 案例清单、SHA256 与 run ID 见 [已验证固件与演进规划](docs/SUPPORTED_FIRMWARE.md) 与 [案例索引](cases/README.md)：
+现已累计归档 **28 个 `validated`** 真实闭环案例（覆盖 11 个 0.3.4 强化基线、11 个 0.3.5 扩展闭环、2 个 0.4.0 ARM32LE `ET_DYN` DSO 闭环及 4 个 0.5.0 Category A 闭环），以下为代表性闭环概览，完整 28 案例清单、SHA256 与 run ID 见 [已验证固件与演进规划](docs/SUPPORTED_FIRMWARE.md) 与 [案例索引](cases/README.md)：
 
 | 设备与版本 | CVE | 目标二进制 / 配置 | 漏洞类型与修复摘要 |
 |---|---|---|---|
@@ -167,6 +168,7 @@ cases/                       可公开分享的案例卡、声明式 PoC、示�
 | D-Link DCS-5615 A1 1.00 | CVE-2026-11497 | `boa.conf` | `text_file`/`text-policy` root 运行策略合规修复 |
 | D-Link DSR-150N A1 3.17B901C | CVE-2024-57376 | `captivePortalLib.so` | `arm32le` `ET_DYN` JSON 嵌入 `clientMac` 双位点协同修复 |
 | D-Link DSR-250N A1 3.17B901C | CVE-2024-57376 | `captivePortalLib.so` | `arm32le` `ET_DYN` JSON 嵌入 `clientMac` 双位点协同修复 |
+| D-Link DCS-5020L A1 1.15b12 | CVE-2018-18441 | `bin/alphapd` | `http-generic` + `info_disclosure_violation` (`violation_regex`) 信息泄露拦截 |
 
 ## 文档导航
 
@@ -176,7 +178,7 @@ cases/                       可公开分享的案例卡、声明式 PoC、示�
 | [操作手册](docs/OPERATIONS.md) | 依赖安装、配置示例、接入工作流、结果判读、原路径升级、安全边界与排障 |
 | [技术架构](docs/ARCHITECTURE.md) | 控制流、身份与安全边界、分层注册表、自动接入、修复规划与多维验证设计 |
 | [模块与开发规范](docs/MODULES.md) | 全包分层地图、公共接口、静态架构门禁、开发测试约定与 CLI 退出码表 |
-| [已验证固件与演进规划](docs/SUPPORTED_FIRMWARE.md) | 24 个已验证闭环全表、阴性门禁、60 固件数据集进度、限制与后续规划 |
-| [案例索引](cases/README.md) | 团队案例卡、PoC 与脱敏结果归档约定（24 例） |
-| [变更记录](docs/CHANGELOG.md) | `0.4.0` 至历史版本的变更与验收摘要 |
+| [已验证固件与演进规划](docs/SUPPORTED_FIRMWARE.md) | 28 个已验证闭环全表、阴性门禁、60 固件数据集进度、限制与后续规划 |
+| [案例索引](cases/README.md) | 团队案例卡、PoC 与脱敏结果归档约定（28 例） |
+| [变更记录](docs/CHANGELOG.md) | `0.5.0` 至历史版本的变更与验收摘要 |
 | [验证记录](VALIDATION.md) | 独立验证账本 |

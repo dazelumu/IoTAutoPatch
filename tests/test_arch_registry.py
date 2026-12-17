@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from repair_tool.arch.aarch64 import AARCH64LE_BACKEND
 from repair_tool.arch.arm32 import ARM32LE_BACKEND
 from repair_tool.arch.mips32 import MIPS32BE_BACKEND, MIPS32LE_BACKEND
 from repair_tool.arch.platforms import (
@@ -27,11 +28,13 @@ from repair_tool.config import RepairError
 
 
 def test_mips32_backends_are_registered() -> None:
-    assert architecture_names() == ("mips32be", "mips32le", "arm32le")
+    assert architecture_names() == ("mips32be", "mips32le", "mips64n32be", "arm32le", "aarch64le")
     assert architecture_backend("mips32be") is MIPS32BE_BACKEND
     assert get_architecture_backend("mips32be") is MIPS32BE_BACKEND
     assert architecture_backend("mips32le") is MIPS32LE_BACKEND
+    assert architecture_backend("mips64n32be").name == "mips64n32be"
     assert architecture_backend("arm32le") is ARM32LE_BACKEND
+    assert architecture_backend("aarch64le") is AARCH64LE_BACKEND
 
 
 def test_mips32be_capability_report_is_explicit() -> None:
@@ -62,6 +65,7 @@ def test_supports_architecture_does_not_register_or_dispatch() -> None:
     assert supports_architecture("mips32be")
     assert supports_architecture("mips32le")
     assert supports_architecture("arm32le")
+    assert supports_architecture("aarch64le")
     assert not any(supports_architecture(name)
                    for name in ("arm32", "aarch64"))
     assert not supports_architecture(None)
@@ -72,7 +76,7 @@ def test_registry_is_closed_for_mutation() -> None:
 
     with pytest.raises(TypeError):
         ARCHITECTURE_BACKENDS["arm32"] = object()
-    assert architecture_names() == ("mips32be", "mips32le", "arm32le")
+    assert architecture_names() == ("mips32be", "mips32le", "mips64n32be", "arm32le", "aarch64le")
 
 
 def test_capability_reports_are_detached_and_validated() -> None:
@@ -105,11 +109,13 @@ def test_platforms_facts_and_elf_classification() -> None:
         "--target=mipsel-linux-musl", "-march=mips32r2"
     ]
     assert platform(None) is platform(DEFAULT_ARCHITECTURE)
-    assert registered_machine_codes() == frozenset({8, 40})
+    assert registered_machine_codes() == frozenset({8, 40, 183})
     assert runtime_architectures() == {
         "mips32be": "native-proot-mips32be",
         "mips32le": "native-proot-mips32le",
+        "mips64n32be": "native-proot-mips64n32be",
         "arm32le": "native-proot-arm32le",
+        "aarch64le": "native-proot-aarch64le",
     }
 
     o32_flags = 0x50001007

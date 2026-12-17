@@ -22,16 +22,13 @@ from .http_multi_step import execute_steps
 from .implant import build_candidate
 from .protocol import (
     HNAP_PATH,
-    HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
     HTTP_ASCII_GET_HEAD_PORT80,
-    HTTP_ASCII_HNAP_SESSION_PORT80,
     HTTP_ASCII_HNAP_SOAPACTION_PORT80,
-    HTTP_ASCII_SOAP_MULTI_PORT,
-    UDP_ASCII_SSDP_MSEARCH_PORT1900,
+    STEP_PROTOCOLS,
 )
 from .semantic_oracle import (
-    SEMANTIC_RESPONSE_VIOLATION,
     SEMANTIC_STEP_EXPECTATION,
+    is_semantic_violation_outcome,
     semantic_scenario_passed,
 )
 from .rehost import deliver_request, observe_exits, restore
@@ -1466,12 +1463,9 @@ class SiteProbesMixin:
                 and plan.get("outcome") == "fatal_exit")
                 or derived_simple_http_fatal):
             return [trigger] if isinstance(trigger, dict) else None
-        if (plan.get("protocol") not in {HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
-                                       HTTP_ASCII_HNAP_SESSION_PORT80,
-                                       HTTP_ASCII_SOAP_MULTI_PORT,
-                                       UDP_ASCII_SSDP_MSEARCH_PORT1900}
-                or plan.get("outcome") not in {
-                    "command_injection_marker", SEMANTIC_RESPONSE_VIOLATION}):
+        if (plan.get("protocol") not in STEP_PROTOCOLS
+                or (plan.get("outcome") != "command_injection_marker"
+                    and not is_semantic_violation_outcome(plan.get("outcome")))):
             if not (isinstance(plan, dict) and isinstance(reproduction, dict)
                     and plan.get("protocol")
                     == HTTP_ASCII_HNAP_SOAPACTION_PORT80
@@ -1626,7 +1620,7 @@ class SiteProbesMixin:
         if self is not None and self.fault_summary().get("outcome") == "fatal_exit":
             return self._fatal_exit_probe_observation(
                 execution, getattr(self, "_last_sink_probe_scenario", None))
-        if self is not None and self.fault_summary().get("outcome") == SEMANTIC_RESPONSE_VIOLATION:
+        if self is not None and is_semantic_violation_outcome(self.fault_summary().get("outcome")):
             sem_ok = semantic_scenario_passed(execution, phase="candidate")
             failed_steps = [
                 {"id": item.get("id"), "reason": item.get("reason"),

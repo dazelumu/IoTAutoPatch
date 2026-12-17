@@ -42,6 +42,11 @@ from repair_tool.firmware.session.processes import (
     sha,
 )
 from repair_tool.arch.platforms import platform
+from repair_tool.firmware.generic_protocols import (
+    RTSP_ASCII_PORT554,
+    UDP_SNMP_V2C_GET_PORT161,
+    UDP_SNMP_V2C_GET_PORT161_DRIVER,
+)
 from repair_tool.firmware.runtimes.native_proot_mips32be.loader import (
     executable_mappings,
     executable_mappings_from_bytes,
@@ -180,6 +185,12 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
             "/" + str(config["cwd"]).lstrip("/")
             if config.get("cwd") else None)
         self.port = int(config.get("port", 80))
+        self.protocol = str(self.profile.get("protocol", ""))
+        self.transport = (
+            "udp"
+            if (config.get("transport") == "udp" or self.protocol.startswith("udp-"))
+            else "tcp"
+        )
         self.readiness_path = str(config.get("readiness_path", "/"))
         self.readiness_statuses = set(config.get("readiness_statuses", (200,)))
         self.prestart, self.prestart_skipped_for_shim = (
@@ -552,7 +563,48 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
         # A daemon bound with SO_BINDTODEVICE to a vendor interface is not
         # reachable through loopback; probe the addresses assigned to the
         # session interfaces first, then loopback.
+        transport = getattr(self, "transport", "tcp")
+        protocol = getattr(self, "protocol", "")
         for address in self._readiness_addresses():
+            if transport == "udp":
+                if protocol == UDP_SNMP_V2C_GET_PORT161:
+                    payload = UDP_SNMP_V2C_GET_PORT161_DRIVER.encode_request({
+                        "method": "GET",
+                        "oids": ["1.3.6.1.2.1.1.1.0"],
+                        "port": self.port,
+                    })
+                    try:
+                        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                            udp.settimeout(READY_HTTP_TIMEOUT_SECONDS)
+                            udp.sendto(payload, (address, self.port))
+                            reply, _ = udp.recvfrom(4096)
+                            if reply[:1] == b"\x30":
+                                return True
+                    except OSError:
+                        continue
+                elif self._listener_exists():
+                    return True
+                continue
+            if protocol == RTSP_ASCII_PORT554:
+                rtsp_target = "*" if self.readiness_path in ("", "/") else self.readiness_path
+                request = (
+                    f"OPTIONS {rtsp_target} RTSP/1.0\r\n"
+                    "CSeq: 1\r\n\r\n"
+                ).encode("ascii")
+                try:
+                    with socket.create_connection((address, self.port),
+                                                  timeout=READY_HTTP_TIMEOUT_SECONDS) as stream:
+                        stream.settimeout(READY_HTTP_TIMEOUT_SECONDS)
+                        stream.sendall(request)
+                        status = stream.recv(128)
+                        if not status or not status.startswith(b"RTSP/"):
+                            continue
+                        code = int(status.split(b" ", 2)[1])
+                        if code in (self.readiness_statuses | {200, 401, 403, 404}):
+                            return True
+                except (OSError, ValueError, IndexError):
+                    continue
+                continue
             request = (
                 f"GET {self.readiness_path} HTTP/1.0\r\n"
                 f"Host: {address}\r\n"
@@ -581,16 +633,23 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
         return addresses
 
     def _listener_exists(self) -> bool:
-        """Check the isolated namespace TCP table without resolving fd owners."""
+        """Check the isolated namespace TCP/UDP table without resolving fd owners."""
         port = f"{self.port:04X}"
-        for table in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")):
+        transport = getattr(self, "transport", "tcp")
+        if transport == "udp":
+            tables = (Path("/proc/net/udp"), Path("/proc/net/udp6"))
+            state_code = "07"
+        else:
+            tables = (Path("/proc/net/tcp"), Path("/proc/net/tcp6"))
+            state_code = "0A"
+        for table in tables:
             try:
                 lines = table.read_text().splitlines()[1:]
             except OSError:
                 continue
             for line in lines:
                 fields = line.split()
-                if (len(fields) >= 4 and fields[3] == "0A"
+                if (len(fields) >= 4 and fields[3] == state_code
                         and fields[1].rsplit(":", 1)[-1].upper() == port):
                     return True
         return False

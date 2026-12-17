@@ -132,7 +132,8 @@ def validate_repair_object(object_path: Path, *, byte_order: str,
                 else:
                     own_text = (symbol["st_info"]["type"] == "STT_SECTION"
                                 and symbol["st_shndx"] == text_index)
-                if section.name == ".rel.text" and rel["r_info_type"] == 4 \
+                if section.name in {".rel.text", ".rela.text"} \
+                        and rel["r_info_type"] == 4 \
                         and own_text and target.name == ".text":
                     # J-type jump to the object's own .text: rebased at
                     # implant time (link-time .text base is 0).
@@ -149,6 +150,9 @@ def validate_repair_object(object_path: Path, *, byte_order: str,
                             "repair_invalid",
                             "R_MIPS_26 relocation is not attached to J/JAL")
                     encoded_target = (word & 0x03FFFFFF) << 2
+                    rel_addend = int(rel["r_addend"]) if rel.is_RELA() else 0
+                    if rel.is_RELA() and encoded_target == 0 and rel_addend:
+                        encoded_target = rel_addend
                     section_symbol = own_text and not symbol.name
                     if (original_target is not None
                             and mode == "wrapper"
@@ -157,9 +161,12 @@ def validate_repair_object(object_path: Path, *, byte_order: str,
                                  or section_symbol)):
                         external_targets[offset] = original_target
                     else:
-                        jumps.append({"offset": offset})
+                        jump_entry = {"offset": offset}
+                        if rel.is_RELA() and rel_addend:
+                            jump_entry["addend"] = rel_addend
+                        jumps.append(jump_entry)
                     continue
-                if (section.name == ".rel.text"
+                if (section.name in {".rel.text", ".rela.text"}
                         and rel["r_info_type"] == 10 and own_text
                         and target.name == ".text"):
                     offset = int(rel["r_offset"])
@@ -177,7 +184,8 @@ def validate_repair_object(object_path: Path, *, byte_order: str,
                             "R_MIPS_PC16 relocation is not attached to B/BAL")
                     branches.append({
                         "offset": offset,
-                        "target": int(symbol["st_value"]),
+                        "target": int(symbol["st_value"])
+                        + (int(rel["r_addend"]) if rel.is_RELA() else 0),
                     })
                     continue
                 raise RepairError("repair_invalid",
@@ -386,8 +394,9 @@ def relocate_implant(implant: bytearray, implant_vaddr: int, *,
         word = struct.unpack(
             byte_order + "I", implant[off:off + 4])[0]
         imm26 = word & 0x3FFFFFF
-        new_target = implant_vaddr + imm26 * 4
-        if imm26 * 4 >= len(implant):
+        rel_offset = jump.get("addend", imm26 * 4)
+        new_target = implant_vaddr + rel_offset
+        if rel_offset < 0 or rel_offset >= len(implant):
             raise RepairError(
                 "repair_invalid",
                 "Rebased jump target leaves the repair text")

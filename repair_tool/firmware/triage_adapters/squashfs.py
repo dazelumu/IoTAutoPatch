@@ -25,6 +25,7 @@ from typing import Any
 from ...config import RepairError
 from ...paths import contains_or_equals
 from ...storage import save_json, sha
+from .container_fs import extract_container_partitions, has_container_partition
 
 SQUASHFS_REPORT_SCHEMA = "squashfs-report-v1"
 
@@ -96,7 +97,7 @@ def _extract_squashfs_slice(blob_path: Path, destination: Path) -> str:
     unsquashfs = shutil.which("unsquashfs")
     tools: list[tuple[str, list[str]]] = []
     if sasquatch:
-        tools.append(("sasquatch", [sasquatch, "-f", "-d", str(destination), str(blob_path)]))
+        tools.append(("sasquatch", [sasquatch, "-p", "1", "-f", "-d", str(destination), str(blob_path)]))
     if unsquashfs:
         tools.append(("unsquashfs", [unsquashfs, "-f", "-no-xattrs", "-d", str(destination), str(blob_path)]))
     last_error = "no extractor available"
@@ -111,6 +112,18 @@ def _extract_squashfs_slice(blob_path: Path, destination: Path) -> str:
                 timeout=300,
                 check=False,
             )
+            if name == "sasquatch" and "Failed to write " in (proc.stderr or ""):
+                detected = re.search(r"Detected ([A-Za-z0-9_-]+) compression", proc.stderr or "")
+                if detected:
+                    shutil.rmtree(destination, ignore_errors=True)
+                    proc = subprocess.run(
+                        [sasquatch, "-p", "1", "-c", detected.group(1), "-f", "-d", str(destination), str(blob_path)],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=300,
+                        check=False,
+                    )
         except (OSError, subprocess.SubprocessError) as exc:
             last_error = f"{name}: {exc}"
             continue
@@ -298,7 +311,7 @@ class SquashfsAdapter:
         data = firmware.read_bytes()
         if data.startswith(_SHRS_MAGIC):
             raise RepairError("unsupported_firmware_format", "SHRS image handled by shrs")
-        if not find_squashfs_offsets(data):
+        if not find_squashfs_offsets(data) and not has_container_partition(data):
             raise RepairError("unsupported_firmware_format", "No SquashFS superblock found")
 
     @staticmethod
@@ -374,6 +387,8 @@ class SquashfsAdapter:
                 finally:
                     slice_path.unlink(missing_ok=True)
                 extracted_parts.append((off, part_dir, tool))
+            if not any(_is_primary_rootfs(item[1]) for item in extracted_parts):
+                extracted_parts.extend(extract_container_partitions(data, stage))
             del data
             primary = next(
                 (item for item in extracted_parts if _is_primary_rootfs(item[1])),

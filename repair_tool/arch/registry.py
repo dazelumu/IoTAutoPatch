@@ -14,17 +14,20 @@ from typing import Protocol
 
 from ..errors import RepairError
 from ..firmware.capabilities import validate_capability_declaration
+from .aarch64 import AARCH64LE_BACKEND, AArch64ElfAnalysis, AArch64LittleEndianBackend
 from .arm32 import ARM32LE_BACKEND, Arm32ElfAnalysis, Arm32LittleEndianBackend
 from .mips32 import (MIPS32BE_BACKEND, MIPS32LE_BACKEND,
                      REQUEST_SOURCE_LITERAL_CONSUMERS, ElfAnalysis,
                      Mips32Backend)
-from .names import (ARCHITECTURE_CAPABILITY_SCHEMA, ARM32LE, MIPS32BE, MIPS32LE,
-                    architecture_names)
+from .mips64n32 import (MIPS64N32BE_BACKEND, Mips64N32BigEndianBackend,
+                        Mips64N32ElfAnalysis)
+from .names import (AARCH64LE, ARCHITECTURE_CAPABILITY_SCHEMA, ARM32LE, MIPS32BE,
+                    MIPS32LE, MIPS64N32BE, architecture_names)
 from .platforms import ArchitecturePlatform, architecture_for_elf_bytes
 
 # Read-only analysis view returned by ``backend.analyze_elf``.  Firmware
 # modules annotate with this name instead of importing a concrete backend.
-AnalysisView = ElfAnalysis | Arm32ElfAnalysis
+AnalysisView = ElfAnalysis | Mips64N32ElfAnalysis | Arm32ElfAnalysis | AArch64ElfAnalysis
 
 
 class ArchitectureBackend(Protocol):
@@ -97,14 +100,20 @@ class ArchitectureBackend(Protocol):
         ...
 
 
-ARCHITECTURE_BACKENDS: MappingProxyType[str, Mips32Backend | Arm32LittleEndianBackend] = MappingProxyType({
+ARCHITECTURE_BACKENDS: MappingProxyType[
+    str, Mips32Backend | Mips64N32BigEndianBackend | Arm32LittleEndianBackend | AArch64LittleEndianBackend
+] = MappingProxyType({
     MIPS32BE: MIPS32BE_BACKEND,
     MIPS32LE: MIPS32LE_BACKEND,
+    MIPS64N32BE: MIPS64N32BE_BACKEND,
     ARM32LE: ARM32LE_BACKEND,
+    AARCH64LE: AARCH64LE_BACKEND,
 })
 
 
-def architecture_backend(architecture: str) -> Mips32Backend | Arm32LittleEndianBackend:
+def architecture_backend(
+    architecture: str,
+) -> Mips32Backend | Mips64N32BigEndianBackend | Arm32LittleEndianBackend | AArch64LittleEndianBackend:
     """Return the registered backend or raise RepairError for an unknown architecture."""
     try:
         return ARCHITECTURE_BACKENDS[architecture]
@@ -120,7 +129,9 @@ def architecture_backend(architecture: str) -> Mips32Backend | Arm32LittleEndian
 get_architecture_backend = architecture_backend
 
 
-def backend_for_target_bytes(data: bytes) -> Mips32Backend | Arm32LittleEndianBackend:
+def backend_for_target_bytes(
+    data: bytes,
+) -> Mips32Backend | Mips64N32BigEndianBackend | Arm32LittleEndianBackend | AArch64LittleEndianBackend:
     """Return the backend matching raw target ELF bytes.
 
     Raises:
@@ -129,11 +140,13 @@ def backend_for_target_bytes(data: bytes) -> Mips32Backend | Arm32LittleEndianBa
     architecture = architecture_for_elf_bytes(data, strict_abi=False)
     if architecture is None:
         raise RepairError("unsupported_architecture",
-                          "Target is not an ELF32 image of a registered architecture")
+                          "Target is not an ELF32/ELF64 image of a registered architecture")
     return architecture_backend(architecture)
 
 
-def backend_for_target(path: str | Path) -> Mips32Backend | Arm32LittleEndianBackend:
+def backend_for_target(
+    path: str | Path,
+) -> Mips32Backend | Mips64N32BigEndianBackend | Arm32LittleEndianBackend | AArch64LittleEndianBackend:
     """Return the backend matching the ELF file at ``path``."""
     with open(path, "rb") as stream:
         return backend_for_target_bytes(stream.read(64))

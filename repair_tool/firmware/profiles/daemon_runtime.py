@@ -30,12 +30,14 @@ QEMU_TARGET_SIGNAL = re.compile(
     rb"qemu: uncaught target signal (\d+)", re.IGNORECASE)
 FATAL_SIGNAL_NAMES = {"SIGSEGV", "SIGBUS", "SIGILL", "SIGABRT", "SIGFPE"}
 GDB_REGISTER_NAMES = ("pc", "ra", "sp", "gp", "a0", "a1", "a2", "a3")
-QEMU_PC_PATTERN = re.compile(r"\bpc=0x([0-9a-fA-F]{8})\b", re.IGNORECASE)
+QEMU_PC_PATTERN = re.compile(r"\bpc=(?:0x)?([0-9a-fA-F]{8,16})\b", re.IGNORECASE)
 QEMU_GPR_LINE_PATTERN = re.compile(r"^\s*GPR(?:04|28):\s*(.*)$", re.IGNORECASE)
 QEMU_REGISTER_PATTERN = re.compile(
     r"\b(a[0-3]|gp|sp|ra)\s+(?:0x)?([0-9a-fA-F]{8})\b", re.IGNORECASE)
 QEMU_ARM_REG_PATTERN = re.compile(
     r"\bR(0[0-3]|1[3-5])=([0-9a-fA-F]{8})\b", re.IGNORECASE)
+QEMU_AARCH64_REG_PATTERN = re.compile(
+    r"\b(?:X(0[0-3]|29|30)|(SP|PC))=([0-9a-fA-F]{16})\b", re.IGNORECASE)
 
 NVRAM_SHIM_SOURCE = """
 typedef unsigned int nv_size;
@@ -369,6 +371,21 @@ def parse_gdb_registers(payload: bytes,
                          architecture: str | None = None) -> dict[str, int]:
     """GDB remote stub helper `parse_gdb_registers`."""
     raw = bytes.fromhex(payload.decode("ascii"))
+    if architecture == "aarch64le":
+        a64_names = {
+            0: "x0", 1: "x1", 2: "x2", 3: "x3",
+            29: "x29", 30: "x30", 31: "sp", 32: "pc",
+        }
+        parsed = {
+            name: int.from_bytes(raw[index * 8:index * 8 + 8], "little")
+            for index, name in a64_names.items()
+            if len(raw) >= (index + 1) * 8
+        }
+        for src, alias in (("x0", "a0"), ("x1", "a1"), ("x2", "a2"),
+                           ("x3", "a3"), ("x30", "ra")):
+            if src in parsed:
+                parsed[alias] = parsed[src]
+        return parsed
     if architecture == "arm32le":
         arm_names = {
             0: "r0", 1: "r1", 2: "r2", 3: "r3",
@@ -610,7 +627,26 @@ class DaemonRuntimeMixin:
         arm_snap: dict[str, int] = {}
         arm_map = {"00": "a0", "01": "a1", "02": "a2", "03": "a3",
                    "13": "sp", "14": "ra", "15": "pc"}
+        a64_snap: dict[str, int] = {}
+        a64_map = {"00": "a0", "01": "a1", "02": "a2", "03": "a3",
+                   "29": "x29", "30": "ra"}
         for line in text.splitlines():
+            a64_matches = QEMU_AARCH64_REG_PATTERN.findall(line)
+            if a64_matches:
+                for reg_num, special, hex_val in a64_matches:
+                    val = int(hex_val, 16)
+                    if reg_num == "00" and a64_snap.get("pc") is not None:
+                        snapshots.append(a64_snap)
+                        a64_snap = {}
+                    if special:
+                        a64_snap[special.lower()] = val
+                    elif reg_num in a64_map:
+                        a64_snap[a64_map[reg_num]] = val
+                        if reg_num in ("00", "01", "02", "03"):
+                            a64_snap[f"x{int(reg_num)}"] = val
+                        elif reg_num == "30":
+                            a64_snap["lr"] = val
+                continue
             arm_matches = QEMU_ARM_REG_PATTERN.findall(line)
             if arm_matches:
                 for reg_num, hex_val in arm_matches:
@@ -636,6 +672,8 @@ class DaemonRuntimeMixin:
                 registers[match.group(1).lower()] = int(match.group(2), 16)
         if arm_snap:
             snapshots.append(arm_snap)
+        if a64_snap:
+            snapshots.append(a64_snap)
         if not snapshots:
             return None
         registers = snapshots[-1]
@@ -1640,6 +1678,12 @@ int main(int argc, char **argv) {
             self.prestart_processes.append(process)
             self.event("prestart_started", program=relative,
                        pid=process.pid, launch_id=f"launch-{self.launch_sequence}")
+            if wait_for_xmldb_sock and (self.runtime / "xmldb_sock").exists():
+                from .env_synthesis import seed_xmldb_default_config
+                seed_info = seed_xmldb_default_config(
+                    self.root, self.runtime, self.prefix, self.env)
+                if seed_info is not None:
+                    self.event("xmldb_default_seeded", **seed_info)
 
     def _stop_prestart_daemons(self) -> None:
         for process in getattr(self, "prestart_processes", ()):

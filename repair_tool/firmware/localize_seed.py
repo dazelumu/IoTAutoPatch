@@ -13,13 +13,13 @@ from .coverage import CONTROLLER_SEED_MAX_REFERENCES
 from .evidence import localization_view
 from .localization_helpers import finalize_fatal_probe_dominance
 from .query import EvidenceSession
-from .semantic_oracle import SEMANTIC_RESPONSE_VIOLATION
+from .semantic_oracle import is_semantic_violation_outcome
 from .template_seed import seed_rootfs_template_context
 
 
 def _semantic_literal_seeds(fault: dict | None) -> list[str]:
     """Extract concise printable ASCII anchor literals from a semantic fault."""
-    if not isinstance(fault, dict) or fault.get("outcome") != SEMANTIC_RESPONSE_VIOLATION:
+    if not isinstance(fault, dict) or not is_semantic_violation_outcome(fault.get("outcome")):
         return []
     plan = fault.get("plan")
     if not isinstance(plan, dict):
@@ -450,8 +450,8 @@ class LocalizeSeedMixin:
         runtime_probe_eligible = (
             stage == "relocalize"
             or (stage == "localize"
-                and fault.get("outcome") in {
-                    "command_injection_marker", SEMANTIC_RESPONSE_VIOLATION}
+                and (fault.get("outcome") == "command_injection_marker"
+                     or is_semantic_violation_outcome(fault.get("outcome")))
                 and len(runtime_probe_candidates) >= 2))
         # A fatal-exit probe in the first localize round would run before
         # the model has inspected any handler, so the only ranking left

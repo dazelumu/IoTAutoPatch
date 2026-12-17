@@ -23,11 +23,17 @@ from .http import parse_response
 from . import rehost
 from .rehost import deliver_request
 from .protocol import (FORM_CONTENT_TYPE,
+                       HNAP_CONTENT_TYPE,
                        HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
                        HTTP_ASCII_HNAP_SESSION_PORT80,
-                       HTTP_ASCII_SOAP_MULTI_PORT, HNAP_CONTENT_TYPE,
-                       MAX_FORM_FIELDS, MAX_FORM_VALUE_BYTES,
+                       HTTP_ASCII_SOAP_MULTI_PORT,
+                       HTTP_GENERIC,
+                       MAX_FORM_FIELDS,
+                       MAX_FORM_VALUE_BYTES,
+                       RTSP_ASCII_PORT554,
+                       STEP_PROTOCOLS,
                        UDP_ASCII_SSDP_MSEARCH_PORT1900,
+                       UDP_SNMP_V2C_GET_PORT161,
                        protocol_driver)
 from .semantic_oracle import (SEMANTIC_STEP_EXPECTATION, SEMANTIC_STEP_KEYS,
                               evaluate_semantic_violation,
@@ -240,13 +246,10 @@ def validate_marker(marker: object) -> str:
 
 def validate_steps(steps: object, *, protocol: str) -> list[dict]:
     """Normalize scenario steps for the declared protocol. Invalid input raises RepairError."""
-    if protocol not in {HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
-                        HTTP_ASCII_SOAP_MULTI_PORT,
-                        HTTP_ASCII_HNAP_SESSION_PORT80,
-                        UDP_ASCII_SSDP_MSEARCH_PORT1900}:
+    if protocol not in STEP_PROTOCOLS:
         raise RepairError(
             "protocol_unsupported",
-            "Multi-step scenarios require the registered form/auth, SOAP, or SSDP protocol")
+            "Multi-step scenarios require a registered step-capable protocol")
     if not isinstance(steps, list) or not 1 <= len(steps) <= MAX_STEPS:
         raise RepairError("preparation_failed",
                           f"A scenario requires 1..{MAX_STEPS} steps")
@@ -259,10 +262,13 @@ def validate_steps(steps: object, *, protocol: str) -> list[dict]:
         "content_type", "capture_cookies", "capture_fields", "expect",
         "statuses", "contains", "accept_timeout", "basic_auth",
         "user_agent", "soap_action", "soap_action_quoted", "xml_body",
-        "st", "man", "mx",
+        "st", "man", "mx", "headers", "json_body", "raw_body",
+        "cseq", "session", "transport_hdr", "community", "oids", "request_id",
         "capture_xml", "hmac_md5", *SEMANTIC_STEP_KEYS,
     }
     ssdp = protocol == UDP_ASCII_SSDP_MSEARCH_PORT1900
+    snmp = protocol == UDP_SNMP_V2C_GET_PORT161
+    rtsp = protocol == RTSP_ASCII_PORT554
     for step in steps:
         if not isinstance(step, dict) or set(step) - allowed:
             raise RepairError("preparation_failed", "Invalid multi-step fields")
@@ -271,6 +277,14 @@ def validate_steps(steps: object, *, protocol: str) -> list[dict]:
                 raise RepairError(
                     "preparation_failed",
                     "SSDP M-SEARCH requests require path '*' or '/'")
+        elif snmp:
+            pass
+        elif rtsp:
+            path = step.get("path", "/")
+            if not isinstance(path, str) or (not path.startswith("/") and not path.startswith("rtsp://")):
+                raise RepairError(
+                    "preparation_failed",
+                    "RTSP step path must start with '/' or 'rtsp://'")
         elif not isinstance(step.get("path"), str) or not step["path"].startswith("/"):
             raise RepairError(
                 "preparation_failed",
@@ -296,9 +310,15 @@ def validate_steps(steps: object, *, protocol: str) -> list[dict]:
         request = {
             key: step[key] for key in
             ("method", "path", "host", "port", "referer", "cookies",
-             "basic_auth", "user_agent", "st", "man", "mx")
+             "basic_auth", "user_agent", "st", "man", "mx",
+             "headers", "json_body", "xml_body", "raw_body",
+             "cseq", "session", "transport_hdr", "community", "oids", "request_id")
             if key in step
         }
+        if step.get("soap_action") is not None and protocol == HTTP_GENERIC:
+            request["soap_action"] = step["soap_action"]
+            if step.get("soap_action_quoted") is not None:
+                request["soap_action_quoted"] = step["soap_action_quoted"]
         if form:
             request["form"] = {
                 name: _expanded_form_value(value)
@@ -325,7 +345,10 @@ def validate_steps(steps: object, *, protocol: str) -> list[dict]:
         driver.validate_request(request)
         if protocol not in {HTTP_ASCII_SOAP_MULTI_PORT,
                             HTTP_ASCII_HNAP_SESSION_PORT80,
-                            UDP_ASCII_SSDP_MSEARCH_PORT1900} and \
+                            UDP_ASCII_SSDP_MSEARCH_PORT1900,
+                            HTTP_GENERIC,
+                            RTSP_ASCII_PORT554,
+                            UDP_SNMP_V2C_GET_PORT161} and \
                 step.get("content_type", FORM_CONTENT_TYPE) != FORM_CONTENT_TYPE:
             raise RepairError("preparation_failed", "Unsupported form content type")
         if step.get("capture_cookies", False) not in (True, False):
@@ -563,7 +586,10 @@ def execute_steps(control, steps: object, *, protocol: str,
             request = {key: item[key] for key in
                        ("method", "path", "host", "port", "referer",
                          "basic_auth", "user_agent", "soap_action",
-                         "soap_action_quoted", "xml_body", "st", "man", "mx")
+                         "soap_action_quoted", "xml_body", "st", "man", "mx",
+                         "headers", "json_body", "raw_body",
+                         "cseq", "session", "transport_hdr",
+                         "community", "oids", "request_id")
                        if key in item}
             if hnap:
                 request.pop("referer", None)
@@ -604,7 +630,7 @@ def execute_steps(control, steps: object, *, protocol: str,
                                   if marker_size_fn is not None else None)
             response = bytes.fromhex(delivery.get("response_hex", ""))
             method = request.get("method", "GET")
-            parsed = parse_response(response, method)
+            parsed = protocol_driver(protocol).parse_response(response, method)
             record = {
                 "id": item["id"],
                 "expect": item.get("expect", "response"),
@@ -711,6 +737,8 @@ def execute_steps(control, steps: object, *, protocol: str,
                 violation = evaluate_semantic_violation(response, parsed, item)
                 record["violation_observed"] = violation["observed"]
                 record["violation_detail"] = violation
+                if item.get("safe_statuses") is not None:
+                    record["safe_statuses"] = list(item["safe_statuses"])
                 if phase == "baseline":
                     if not violation["observed"]:
                         results.append(_step_failed(record, "violation_not_observed"))

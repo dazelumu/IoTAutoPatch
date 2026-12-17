@@ -9,8 +9,11 @@ from repair_tool.firmware.protocol import (HTTP_ASCII_GET_HEAD_PORT80,
                                            HTTP_ASCII_HNAP_SESSION_PORT80,
                                            HTTP_ASCII_HNAP_SOAPACTION_PORT80,
                                            HTTP_ASCII_SOAP_MULTI_PORT,
+                                           HTTP_GENERIC,
                                            PROTOCOL_CAPABILITY_SCHEMA,
+                                           RTSP_ASCII_PORT554,
                                            UDP_ASCII_SSDP_MSEARCH_PORT1900,
+                                           UDP_SNMP_V2C_GET_PORT161,
                                            capability_report,
                                            protocol_driver, protocol_names,
                                            supports_protocol,
@@ -26,7 +29,8 @@ def test_registry_contains_the_registered_http_drivers() -> None:
     assert protocol_names() == (
         HTTP_ASCII_GET_HEAD_PORT80, HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
         HTTP_ASCII_HNAP_SOAPACTION_PORT80, HTTP_ASCII_HNAP_SESSION_PORT80,
-        HTTP_ASCII_SOAP_MULTI_PORT, UDP_ASCII_SSDP_MSEARCH_PORT1900)
+        HTTP_ASCII_SOAP_MULTI_PORT, UDP_ASCII_SSDP_MSEARCH_PORT1900,
+        HTTP_GENERIC, RTSP_ASCII_PORT554, UDP_SNMP_V2C_GET_PORT161)
     assert supports_protocol(HTTP_ASCII_GET_HEAD_PORT80)
     assert not supports_protocol(None)
     assert not supports_protocol("http-with-body")
@@ -42,7 +46,8 @@ def test_registry_is_closed_for_mutation() -> None:
     assert protocol_names() == (
         HTTP_ASCII_GET_HEAD_PORT80, HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
         HTTP_ASCII_HNAP_SOAPACTION_PORT80, HTTP_ASCII_HNAP_SESSION_PORT80,
-        HTTP_ASCII_SOAP_MULTI_PORT, UDP_ASCII_SSDP_MSEARCH_PORT1900)
+        HTTP_ASCII_SOAP_MULTI_PORT, UDP_ASCII_SSDP_MSEARCH_PORT1900,
+        HTTP_GENERIC, RTSP_ASCII_PORT554, UDP_SNMP_V2C_GET_PORT161)
 
 
 def test_capability_report_declares_exact_phase_one_boundaries() -> None:

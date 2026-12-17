@@ -34,9 +34,11 @@ from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
 
 OPCODE_LW = 0x23
+OPCODE_LD = 0x37
 OPCODE_ORI = 0x0D
 OPCODE_LUI = 0x0F
 OPCODE_ADDIU = 0x09
+OPCODE_DADDIU = 0x19
 OPCODE_JAL = 0x03
 OPCODE_J = 0x02
 OPCODE_SPECIAL = 0x00
@@ -78,6 +80,8 @@ STORE_OPCODES = {
     0x2D,  # sdr
     0x2E,  # swr
     0x38,  # sc
+    0x3C,  # scd
+    0x3F,  # sd
 }
 # Helpers that receive a field literal only to compare, copy, or format it.
 # They never produce the request value, so they are not input lookups.
@@ -1327,7 +1331,7 @@ def is_move_t9_from(word: int, source: int) -> bool:
     if (word >> 26) != OPCODE_SPECIAL:
         return False
     funct = word & 0x3F
-    if funct not in {0x21, 0x25}:  # addu / or
+    if funct not in {0x21, 0x25, 0x2D}:  # addu / or / daddu
         return False
     return (((word >> 11) & 0x1F) == REG_T9
             and ((word >> 21) & 0x1F) == source
@@ -1342,15 +1346,16 @@ def is_jalr_t9(word: int) -> bool:
 def writes_t9(word: int) -> bool:
     """Conservative destination check for common MIPS I instruction forms."""
     opcode = word >> 26
-    if opcode == OPCODE_LW:
+    if opcode in {OPCODE_LW, OPCODE_LD}:
         return ((word >> 16) & 0x1F) == REG_T9
     if opcode == OPCODE_LUI:
         return ((word >> 16) & 0x1F) == REG_T9
-    if opcode in {OPCODE_ORI, OPCODE_ADDIU}:
+    if opcode in {OPCODE_ORI, OPCODE_ADDIU, OPCODE_DADDIU}:
         return ((word >> 16) & 0x1F) == REG_T9
     if opcode == OPCODE_SPECIAL:
         funct = word & 0x3F
-        if funct in {0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x2A}:  # add/sub/logic/slt
+        if funct in {0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x2A,
+                     0x2C, 0x2D, 0x2E, 0x2F}:  # add/sub/logic/slt/dadd/dsub
             return ((word >> 11) & 0x1F) == REG_T9
         if funct == FUNCT_JALR:
             return ((word >> 11) & 0x1F) == REG_T9
@@ -1360,7 +1365,7 @@ def writes_t9(word: int) -> bool:
 def _writes_ra(word: int) -> bool:
     """Conservative $ra destination check for the replayable tail subset."""
     opcode = word >> 26
-    if opcode in {OPCODE_ORI, OPCODE_ADDIU, OPCODE_LUI}:
+    if opcode in {OPCODE_ORI, OPCODE_ADDIU, OPCODE_DADDIU, OPCODE_LUI}:
         return ((word >> 16) & 0x1F) == 31
     if opcode == OPCODE_SPECIAL and (word & 0x3F) == FUNCT_JALR:
         return ((word >> 11) & 0x1F) == 31
@@ -1369,20 +1374,24 @@ def _writes_ra(word: int) -> bool:
 
 def _writes_gp(word: int) -> bool:
     opcode = word >> 26
-    if opcode in {OPCODE_ORI, OPCODE_ADDIU, OPCODE_LUI, OPCODE_LW}:
+    if opcode in {OPCODE_ORI, OPCODE_ADDIU, OPCODE_DADDIU, OPCODE_LUI,
+                  OPCODE_LW, OPCODE_LD}:
         return ((word >> 16) & 0x1F) == REG_GP
     if opcode == OPCODE_SPECIAL and (word & 0x3F) in {
-            0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x2A}:
+            0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x2A,
+            0x2C, 0x2D, 0x2E, 0x2F}:
         return ((word >> 11) & 0x1F) == REG_GP
     return False
 
 
 def _writes_sp(word: int) -> bool:
     opcode = word >> 26
-    if opcode in {OPCODE_ORI, OPCODE_ADDIU, OPCODE_LUI, OPCODE_LW}:
+    if opcode in {OPCODE_ORI, OPCODE_ADDIU, OPCODE_DADDIU, OPCODE_LUI,
+                  OPCODE_LW, OPCODE_LD}:
         return ((word >> 16) & 0x1F) == REG_SP
     if opcode == OPCODE_SPECIAL and (word & 0x3F) in {
-            0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x2A}:
+            0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x2A,
+            0x2C, 0x2D, 0x2E, 0x2F}:
         return ((word >> 11) & 0x1F) == REG_SP
     return False
 
@@ -1390,10 +1399,12 @@ def _writes_sp(word: int) -> bool:
 def writes_register(word: int, register: int) -> bool:
     """MIPS32 instruction encoding/classification helper `writes_register`."""
     opcode = word >> 26
-    if opcode in {OPCODE_ORI, OPCODE_ADDIU, OPCODE_LUI, OPCODE_LW}:
+    if opcode in {OPCODE_ORI, OPCODE_ADDIU, OPCODE_DADDIU, OPCODE_LUI,
+                  OPCODE_LW, OPCODE_LD}:
         return ((word >> 16) & 0x1F) == register
     if opcode == OPCODE_SPECIAL and (word & 0x3F) in {
-            0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x2A}:
+            0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x2A,
+            0x2C, 0x2D, 0x2E, 0x2F}:
         return ((word >> 11) & 0x1F) == register
     return False
 

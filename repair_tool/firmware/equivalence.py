@@ -25,7 +25,7 @@ from .equivalence_cases import (
 from .http import http_status, parse_response
 from .http_multi_step import execute_steps
 from .protocol import HTTP_ASCII_GET_HEAD_PORT80
-from .semantic_oracle import SEMANTIC_RESPONSE_VIOLATION
+from .semantic_oracle import is_semantic_violation_outcome
 from .rehost import FATAL_SIGNALS, SessionControl, deliver_request, observe_exits, restore
 from .tests import delivery_complete
 
@@ -489,8 +489,8 @@ def _check_command_injection_crash(
     exit_timeout: float,
     deadline: float | None,
 ) -> dict | None:
-    """Distinguish unrelated baseline crashes from true command-injection regressions."""
-    if info.outcome != "command_injection_marker":
+    """Distinguish unrelated baseline crashes from true command/semantic regressions."""
+    if info.outcome != "command_injection_marker" and not is_semantic_violation_outcome(info.outcome):
         return None
     if baseline is None or target_rel is None:
         return None
@@ -504,7 +504,7 @@ def _check_command_injection_crash(
             exit_timeout=exit_timeout,
             deadline=deadline,
         )
-    if base_res["crashed"] and not base_res["marker_created"]:
+    if base_res["crashed"] and not base_res["marker_created"] and not base_res.get("violation_observed"):
         if control.target_sha() != expected_sha:
             _restart_and_verify_sha(control, expected_sha, transaction=transaction)
         return {
@@ -512,6 +512,7 @@ def _check_command_injection_crash(
             "equivalence_class": eq_class,
             "baseline_crashed": True,
             "marker_created": False,
+            "violation_observed": False,
         }
     return None
 
@@ -881,10 +882,11 @@ def run_bounded_mutation(
             adaptive_applied = True
 
         if (res["marker_created"]
-                or (info.outcome == SEMANTIC_RESPONSE_VIOLATION
+                or (is_semantic_violation_outcome(info.outcome)
                     and res.get("violation_observed"))
-                or (res["crashed"] and info.outcome not in {
-                    "command_injection_marker", SEMANTIC_RESPONSE_VIOLATION})):
+                or (res["crashed"]
+                    and info.outcome != "command_injection_marker"
+                    and not is_semantic_violation_outcome(info.outcome))):
             _triage_candidate_failure(
                 control,
                 info=info,
@@ -1123,11 +1125,12 @@ def run_equivalence_validation(
         attack_results.append(res)
         if (res["marker_created"]
                 or (info is not None
-                    and info.outcome == SEMANTIC_RESPONSE_VIOLATION
+                    and is_semantic_violation_outcome(info.outcome)
                     and res.get("violation_observed"))
                 or (res["crashed"]
-                    and (info is None or info.outcome not in {
-                        "command_injection_marker", SEMANTIC_RESPONSE_VIOLATION}))):
+                    and (info is None or (
+                        info.outcome != "command_injection_marker"
+                        and not is_semantic_violation_outcome(info.outcome))))):
             assert info is not None
             failing_field, failing_value = _extract_case_field_and_value(case, info)
             if (res["crashed"] and not res["marker_created"]
@@ -1171,6 +1174,27 @@ def run_equivalence_validation(
             )
         elif res["crashed"]:
             assert info is not None
+            failing_field, failing_value = _extract_case_field_and_value(case, info)
+            if case.get("equivalence_class") in {
+                "encoding:field_upper", "encoding:field_mixed",
+            }:
+                omitted_fault = _check_renamed_field_baseline_crash(
+                    control,
+                    case=case,
+                    eq_class=case["equivalence_class"],
+                    failing_field=failing_field,
+                    info=info,
+                    expected_sha=candidate_sha,
+                    baseline=baseline,
+                    candidate=candidate,
+                    target_rel=target_rel,
+                    transaction=transaction,
+                    exit_timeout=exit_timeout,
+                    deadline=deadline,
+                )
+                if omitted_fault is not None:
+                    unrelated_attack_crashes.append(omitted_fault)
+                    continue
             unrelated = _check_command_injection_crash(
                 control,
                 case=case,
@@ -1187,7 +1211,6 @@ def run_equivalence_validation(
             if unrelated is not None:
                 unrelated_attack_crashes.append(unrelated)
                 continue
-            failing_field, failing_value = _extract_case_field_and_value(case, info)
             _triage_candidate_failure(
                 control,
                 info=info,

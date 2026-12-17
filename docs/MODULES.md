@@ -1,6 +1,6 @@
-# 模块说明、架构门禁与开发规范（0.4.0）
+# 模块说明、架构门禁与开发规范（0.5.0）
 
-本文档说明 `repair_tool` 的代码分层、关键模块接口、静态架构约束、本地开发与测试流程以及 CLI 退出码映射。全包模块行数、函数清单及复杂度由 `python scripts/audit_package.py --write` 导出至 `docs/audit/package-audit.json`（当前共 113 个模块文件、63,695 行源码）。
+本文档说明 `repair_tool` 的代码分层、关键模块接口、静态架构约束、本地开发与测试流程以及 CLI 退出码映射。全包模块行数、函数清单及复杂度由 `python scripts/audit_package.py --write` 导出至 `docs/audit/package-audit.json`（当前共 124 个模块文件、67,526 行源码）。
 
 ## 1. 包内分层总览
 
@@ -12,12 +12,12 @@ cli.py                       命令行入口：doctor / run / inspect / verify /
        ├─ 阶段 Mixin         capacity_planner / site_probes / coverage / coverage_gates /
        │                     source_boundary / localize_seed / localize_stage / repair_proposals / repair_stage
        ├─ 接入与配置         triage / intake / case / triage_adapters/ / diagnostics_intake / diagnostics_ledger
-       ├─ 会话与运行时       rehost / capabilities / runtime / runtimes/ / profiles/ / session/
-       ├─ 协议与 Oracle      protocol / http / http_multi_step / udp_protocol / semantic_oracle / format_string / plan / reproduce
-       ├─ 调查与规划         query / evidence / localization_helpers / capacity / property_probe /
-       │                     repair_plan / repair_strategies / repair_graph / repair_templates / repair_analogy / propose / template_seed
+       ├─ 会话与运行时       rehost / capabilities / runtime / runtimes/ / profiles/（boot_plan / boot_plan_rules / env_synthesis）/ session/
+       ├─ 协议与 Oracle      protocol / generic_protocols / carrier_path / http / http_multi_step / udp_protocol / semantic_oracle / format_string / plan / reproduce
+       ├─ 调查、规划与原语   query / evidence / localization_helpers / capacity / property_probe /
+       │                     patch_primitives / repair_plan / repair_strategies / repair_graph / repair_templates / repair_analogy / propose / template_seed
        └─ 验证、植入与文本   verify / equivalence / equivalence_cases / tests / implant / deployment / text_patcher / reporting / manifest / authorization / trigger
-arch/                        架构注册与后端：names / platforms / registry / compiler / mips32* / arm32*
+arch/                        架构注册与后端：names / platforms / ir_dataflow / registry / compiler / mips32* / arm32* / aarch64*
 基础设施                     config / credentials / errors / paths / storage / model / contracts / execution / tracing
 ```
 
@@ -33,24 +33,27 @@ arch/                        架构注册与后端：names / platforms / registr
 |---|---|
 | `platforms.py` | 统一平台与 ELF 机器码元数据（`ArchitecturePlatform`、`classify_elf_identity`、`architecture_for_elf_bytes`、`runtime_architectures`） |
 | `registry.py`、`names.py` | `ArchitectureBackend` v2 契约、注册与后端解析（`architecture_backend`、`backend_for_target_bytes`） |
+| `ir_dataflow.py` | 跨架构轻量中间表示 `MicroIR`（`MicroOp`、`AbiSpec`、`MIPS32_O32_ABI`、`MIPS64_N32_ABI`、`ARM32_AAPCS_ABI`、`AARCH64_AAPCS64_ABI` 及栈槽/调用窗口静态分析） |
 | `compiler.py` | 架构无关 freestanding C 交叉编译入口（`compile_c_object`） |
-| `mips32*.py` | `mips32be` / `mips32le` 后端：`mips32.py`、`mips32_encoding.py`、`mips32_dataflow.py`、`mips32_implant.py`（o32 指令编码、数据流切片、56B 栈参 trampoline 与 PIC 延迟槽处理） |
-| `arm32*.py` | `arm32le` 后端：`arm32.py`、`arm32_encoding.py`、`arm32_dataflow.py`、`arm32_implant.py`（PLT slot、PIC 字面量池、`memset`/直接 `sp` 缓冲区容量追踪、AAPCS `direct_bl` 6 参 trampoline） |
+| `mips32*.py` | `mips32be` / `mips32le` 后端：`mips32.py`、`mips32_encoding.py`、`mips32_dataflow.py`、`mips32_implant.py`（o32 指令编码与部分 64 位 N32 指令跟踪、数据流切片、56B 栈参 trampoline、`.rel.text`/`.rela.text` 校验及 PIC 延迟槽处理） |
+| `mips64n32.py` | `mips64n32be` 后端：`Mips64N32ElfAnalysis`、`Mips64N32BigEndianBackend`（ELF32 MIPS64 N32 BE 解析、96B `sd`/`ld` 寄存器现场保存 trampoline 与 `lw $t9, off($gp)` 原调回填） |
+| `arm32*.py` | `arm32le` 后端：`arm32.py`、`arm32_encoding.py`、`arm32_dataflow.py`、`arm32_implant.py`（EABI5/EABI4/软浮点 OABI、PLT slot、PIC 字面量池、`memset`/直接 `sp` 缓冲区容量追踪、AAPCS `direct_bl` 6 参 trampoline） |
+| `aarch64*.py` | `aarch64le` 后端：`aarch64.py`、`aarch64_encoding.py`、`aarch64_implant.py`（ELF64 解析、ADRP+ADD GOT/字面量池、MicroIR 数据流、AAPCS64 17 字 `direct_bl` trampoline） |
 
-`firmware/` 层禁止直接导入具体架构模块（如 `arch.mips32*` 或 `arch.arm32*`），统一经由 `arch/registry.py` 与 `arch/platforms.py` 调用。
+`firmware/` 层禁止直接导入具体架构模块（如 `arch.mips32*`、`arch.arm32*` 或 `arch.aarch64*`），统一经由 `arch/registry.py` 与 `arch/platforms.py` 调用。
 
 ## 4. 固件接入与会话层
 
-- **`triage.py`、`intake.py`、`case.py`、`triage_adapters/`**：支持内置 `shrs` 解密与 `squashfs` 双区物化，及受控 `firmae` / `greenhouse` / `firmwell` 级联适配；`case.py` 与 `doctor` 校验模型、namespace 与目标架构能力。
-- **`rehost.py`、`capabilities.py`、`runtime.py`、`runtimes/`、`session/`**：管理 `SessionSupervisor`、`SessionLock`、Unix socket HTTP 隧道、命名空间清理，以及注册 `native-proot-mips32be`、`native-proot-mips32le` 与 `native-proot-arm32le`。
-- **`profiles/`**：`boot_plan.py` / `boot_plan_extensions.py` 只读扫描服务与启动线索（含 `pfrm2.0` lighttpd、FastCGI 与 `runcgi`）；`auto_profile*.py` 处理 Boot Trial 与 `auto-profile.json` 持久化；`daemon_runtime.py`、`daemon_config.py`、`generic_daemon.py` 封装多架构 QEMU/GDB 包装器、退出账本与通用 daemon 生命周期。
+- **`triage.py`、`intake.py`、`case.py`、`triage_adapters/`**：支持内置 `shrs` 解密与 `squashfs` 双区物化（含 `sasquatch -p 1` 自适应压缩重试与 `container_fs.py` CramFS LE/`1QS8` tar.gz 提取），及受控 `firmae` / `greenhouse` / `firmwell` 级联适配；`case.py` 与 `doctor` 校验模型、namespace 与目标架构能力。
+- **`rehost.py`、`capabilities.py`、`runtime.py`、`runtimes/`、`session/`**：管理 `SessionSupervisor`、`SessionLock`、Unix socket HTTP 隧道、命名空间 `SOCK_DGRAM` UDP 转发、`ELFCLASS32`/`ELFCLASS64` 可执行映射装载器，以及注册 `native-proot-mips32be`、`native-proot-mips32le`、`native-proot-mips64n32be`、`native-proot-arm32le` 与 `native-proot-aarch64le`。
+- **`profiles/`**：`boot_plan.py`（`1,100` 行）/ `boot_plan_rules.py` / `boot_plan_extensions.py` 数据驱动只读扫描服务与启动线索（含 `pfrm2.0` lighttpd、FastCGI、`runcgi`、`rtspd`、`snmpd`）；`env_synthesis.py` 在 `auto_profile.py` 前后按需合成 `DT_NEEDED` 依赖库、`defaultvalue.gz` XMLDB 默认配置注入（`seed_xmldb_default_config`）与 `ENOENT` 恢复环境；`daemon_runtime.py` 与 `generic_daemon.py` 封装多架构 QEMU/GDB（含 64 位 `aarch64le`）包装器、TCP/UDP readiness 探针及通用 daemon 生命周期。
 
 ## 5. 协议、调查、规划与验证核心模块
 
-- **协议与重放**：`protocol.py`（6 类封闭 HTTP/UDP 协议驱动）、`http.py`、`http_multi_step.py`、`udp_protocol.py`、`plan.py`、`reproduce.py`。
+- **协议与载体**：`protocol.py`（9 类封闭 HTTP/RTSP/UDP 协议驱动）、`generic_protocols.py`（`http-generic`、`rtsp-ascii-port554`、`udp-snmp-v2c-get-port161`）、`carrier_path.py`（统一递归请求字段定位与变异）、`http.py`、`http_multi_step.py`、`udp_protocol.py`、`plan.py`、`reproduce.py`。
 - **只读调查与诊断**：`query.py`、`evidence.py`、`localization_helpers.py`、`capacity.py`、`property_probe.py`。
-- **修复规划与模板**：`repair_plan.py`、`repair_strategies.py`、`repair_graph.py`、`repair_templates.py`、`repair_analogy.py`、`template_seed.py`、`propose.py`。
-- **验证、植入与文本修补**：`verify.py`（固定检查、不变量、回滚重部署与稳定性验证）、`equivalence_cases.py`、`equivalence.py`、`semantic_oracle.py`、`format_string.py`、`tests.py`、`implant.py`、`deployment.py`、`text_patcher.py`（`text_file`/`text-policy`）、`reporting.py`。
+- **修复规划、原语与模板**：`patch_primitives.py`（声明式 `PatchPrimitive` 契约与校验）、`repair_plan.py`、`repair_strategies.py`、`repair_graph.py`、`repair_templates.py`、`repair_analogy.py`、`template_seed.py`、`propose.py`。
+- **验证、植入与文本修补**：`verify.py`（固定检查、ELF32/ELF64 不变量、回滚重部署与稳定性验证）、`equivalence_cases.py`、`equivalence.py`、`semantic_oracle.py`（含 `auth_boundary_violation`、`info_disclosure_violation`、`violation_regex`、`safe_statuses`）、`format_string.py`、`tests.py`、`implant.py`、`deployment.py`、`text_patcher.py`（`text_file`/`text-policy`）、`reporting.py`。
 
 ## 6. FirmwareWorkflow Mixin 拆分表
 
@@ -71,10 +74,10 @@ arch/                        架构注册与后端：names / platforms / registr
 ## 7. 强制架构门禁
 
 以下静态与结构门禁由 `tests/test_architecture_guards.py`、`tests/test_docs.py` 与 `scripts/audit_package.py` 自动强制执行：
-1. **单文件规模限制**：除历史特例外全包所有模块 `<= 2,000` 行；`firmware/loop.py <= 1,850` 行；
+1. **单文件规模限制**：除历史特例外全包所有模块 `<= 2,000` 行；`firmware/loop.py <= 1,850` 行，`firmware/profiles/boot_plan.py <= 1,200` 行；
 2. **零运行时循环依赖**：含函数内延迟导入，Tarjan SCC 不得存在强连通环；
 3. **零跨模块私有导入**：禁止 `from ... import _xxx`；
-4. **单向分层与架构隔离**：`workflow.py` 与 `firmware/` 互不导入，下层 `firmware/` 模块不得反向导入 `loop.py`，且 `firmware/` 不得直接导入具体 `arch.mips32*`/`arm32*`；
+4. **单向分层与架构隔离**：`workflow.py` 与 `firmware/` 互不导入，下层 `firmware/` 模块不得反向导入 `loop.py`，且 `firmware/` 不得直接导入具体 `arch.mips32*`/`arm32*`/`aarch64*`；
 5. **公开接口文档全覆盖**：所有公开类/函数/方法须带完整类型标注与 docstring（`--check-docs` 通过且 `undocumented-public.txt` 保持为空）。
 
 ## 8. 开发环境与测试约定
@@ -90,7 +93,7 @@ arch/                        架构注册与后端：names / platforms / registr
 
 ## 9. 历史重构治理状态
 
-0.3.4 架构治理已彻底拆分原 `16,173` 行的单体 `loop.py`，并清除了类级可变状态、硬编码路径、非独占临时文件写入与公共 docstring 缺口；0.4.0 阶段 0 进一步将 MIPS32 植入原语完全收口至 `arch/`。后续迭代如继续扩展 `coverage.py`、`coverage_gates.py`、`repair_stage.py`、`boot_plan.py` 等接近 `2,000` 行的模块时，应直接下沉独立纯函数或新辅助模块，避免重新膨胀。
+0.3.4 架构治理已彻底拆分原 `16,173` 行的单体 `loop.py`；0.4.0 阶段 0 将 MIPS32 植入原语收口至 `arch/`；0.5.0 阶段 3 将 `boot_plan.py` 从 `1,967` 行拆分为 `1,100` 行与规则表 `boot_plan_rules.py`，并建立统一 `MicroIR` 与 `PatchPrimitive`。后续迭代扩展接近 `2,000` 行的模块时应继续保持规则表与独立辅助模块下沉。
 
 ## 10. 状态码与错误
 

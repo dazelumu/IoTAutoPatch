@@ -35,7 +35,7 @@ def framed_delivery(client, connect_upstream, prefix, ports=None,
         response = bytearray()
         receive = "upstream_error"
         dst_ip = target[0] if isinstance(target, (tuple, list)) and target else "127.0.0.1"
-        dst_port = port or 1900
+        dst_port = port or (target[1] if isinstance(target, (tuple, list)) and len(target) > 1 else 1900)
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
                 udp.settimeout(min(0.8, max(0.05, deadline - time.monotonic())))

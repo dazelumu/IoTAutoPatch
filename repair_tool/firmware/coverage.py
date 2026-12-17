@@ -14,6 +14,7 @@ from .localization_helpers import (
 )
 from .protocol import HNAP_PATH, HTTP_ASCII_HNAP_SOAPACTION_PORT80
 from .query import EvidenceSession
+from .semantic_oracle import is_semantic_violation_outcome
 from .site_probes import STATE_STORE_CALLEE_NAMES
 from .trigger import query_address
 
@@ -101,10 +102,12 @@ class CoverageMixin:
             return confirmed
         marker = fault.get("marker")
         request = fault.get("request")
-        if (fault.get("outcome") in {"command_injection_marker", "semantic_response_violation"}
+        outcome = fault.get("outcome")
+        if ((outcome == "command_injection_marker"
+             or is_semantic_violation_outcome(outcome))
                 and isinstance(request, dict)
                 and (isinstance(marker, dict) and marker.get("created") is True
-                     or fault.get("outcome") == "semantic_response_violation")):
+                     or is_semantic_violation_outcome(outcome))):
             return [request]
         return []
 
@@ -634,8 +637,9 @@ class CoverageMixin:
         signatures = [signature for signature in
                       (cls._marker_request_signature(item)
                        for item in requests) if signature]
-        if (fault.get("outcome") not in
-                {"command_injection_marker", "semantic_response_violation", "fatal_exit"}
+        outcome = fault.get("outcome")
+        if ((outcome not in {"command_injection_marker", "fatal_exit"}
+             and not is_semantic_violation_outcome(outcome))
                 or not isinstance(answers, list)):
             return {"active": False, "handlers": []}
 
@@ -1899,8 +1903,10 @@ class CoverageMixin:
         controller obtains it itself so the nomination gate judges the real
         data flow even when the model registered without querying it.
         """
+        outcome = fault.get("outcome") if isinstance(entry, dict) else None
         if not isinstance(entry, dict) \
-                or fault.get("outcome") not in {"command_injection_marker", "semantic_response_violation"} \
+                or (outcome != "command_injection_marker"
+                    and not is_semantic_violation_outcome(outcome)) \
                 or not (cls._callee_tokens(entry.get("callee"))
                         & COMMAND_EXECUTION_CALLEE_TOKENS):
             return

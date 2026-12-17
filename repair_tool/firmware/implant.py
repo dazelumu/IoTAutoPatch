@@ -107,17 +107,25 @@ def _unused_pt_null_index(analysis: ElfAnalysis) -> int | None:
     """Return a wholly unused PT_NULL slot usable for an appended LOAD."""
     phoff = int(analysis.elf.header["e_phoff"])
     phentsize = int(analysis.elf.header["e_phentsize"])
-    if not phoff or phentsize < 32:
+    is_elf64 = getattr(analysis.elf, "elfclass", 32) == 64
+    min_size = 56 if is_elf64 else 32
+    if not phoff or phentsize < min_size:
         return None
     for index, segment in enumerate(analysis.elf.iter_segments()):
         if segment.header["p_type"] != "PT_NULL":
             continue
         start = phoff + index * phentsize + 4
-        field_order = analysis.byte_order + "6I"
-        fields = struct.unpack(field_order, analysis.data[start:start + 24])
-        align = struct.unpack(
-            analysis.byte_order + "I",
-            analysis.data[start + 24:start + 28])[0]
+        if is_elf64:
+            flags, p_off, vaddr, paddr, filesz, memsz, align = struct.unpack(
+                analysis.byte_order + "I6Q", analysis.data[start:start + 52]
+            )
+            fields = (flags, p_off, vaddr, paddr, filesz, memsz)
+        else:
+            field_order = analysis.byte_order + "6I"
+            fields = struct.unpack(field_order, analysis.data[start:start + 24])
+            align = struct.unpack(
+                analysis.byte_order + "I",
+                analysis.data[start + 24:start + 28])[0]
         if any(fields) or not (0 < align <= APPEND_SEGMENT_ALIGNMENT):
             continue
         return index
@@ -172,6 +180,8 @@ def _plan_appended_placement(analysis: ElfAnalysis,
     LOADs, so moving e_phoff into an unmapped appended page faults.  Static
     ET_EXEC images keep the older table-relocation fallback.
     """
+    is_elf64 = getattr(analysis.elf, "elfclass", 32) == 64
+    max_vaddr = (1 << 64) - 1 if is_elf64 else 0xFFFFFFFF
     index = _unused_pt_null_index(analysis)
     phentsize = int(analysis.elf.header["e_phentsize"])
     phnum = int(analysis.elf.header["e_phnum"])
@@ -212,7 +222,7 @@ def _plan_appended_placement(analysis: ElfAnalysis,
                 & ~(APPEND_SEGMENT_ALIGNMENT - 1)
             vaddr = first_load["vaddr"] + (file_offset - first_load["offset"])
             if vaddr <= mapped_end or file_offset % APPEND_SEGMENT_ALIGNMENT != \
-                    vaddr % APPEND_SEGMENT_ALIGNMENT or vaddr > 0xFFFFFFFF:
+                    vaddr % APPEND_SEGMENT_ALIGNMENT or vaddr > max_vaddr:
                 return -1, 0, 0, vaddr
             mapped_end = vaddr - 1
             phdr_size = (index + 1) * phentsize
@@ -239,7 +249,7 @@ def _plan_appended_placement(analysis: ElfAnalysis,
         vaddr = mapped_page_end + phase
     if vaddr <= mapped_end:
         vaddr += APPEND_SEGMENT_ALIGNMENT
-    if vaddr > 0xFFFFFFFF:
+    if vaddr > max_vaddr:
         return -1, 0, 0, vaddr
 
     cursor_offset = file_offset
@@ -280,22 +290,42 @@ def _write_appended_load_phdr(data: bytearray, analysis: ElfAnalysis,
             if segment.header["p_type"] == "PT_PHDR"
         ), -1)
         if phdr_index >= 0:
-            struct.pack_into(
-                analysis.byte_order + "8I", data,
-                offset + phdr_index * phentsize,
-                6, offset, vaddr, vaddr,
-                (index + 1) * phentsize, (index + 1) * phentsize,
-                4, 4,
-            )
+            if getattr(analysis.elf, "elfclass", 32) == 64:
+                struct.pack_into(
+                    analysis.byte_order + "IIQQQQQQ", data,
+                    offset + phdr_index * phentsize,
+                    6, 4, offset, vaddr, vaddr,
+                    (index + 1) * phentsize, (index + 1) * phentsize,
+                    8,
+                )
+            else:
+                struct.pack_into(
+                    analysis.byte_order + "8I", data,
+                    offset + phdr_index * phentsize,
+                    6, offset, vaddr, vaddr,
+                    (index + 1) * phentsize, (index + 1) * phentsize,
+                    4, 4,
+                )
         entry = offset + index * phentsize
+        if getattr(analysis.elf, "elfclass", 32) == 64:
+            struct.pack_into(analysis.byte_order + "Q", data, 32, offset)
+            struct.pack_into(analysis.byte_order + "H", data, 56, index + 1)
+        else:
+            struct.pack_into(
+                analysis.byte_order + "I", data, 28, offset)
+            struct.pack_into(analysis.byte_order + "H", data, 44, index + 1)
+    if getattr(analysis.elf, "elfclass", 32) == 64:
         struct.pack_into(
-            analysis.byte_order + "I", data, 28, offset)
-        struct.pack_into(analysis.byte_order + "H", data, 44, index + 1)
-    struct.pack_into(
-        analysis.byte_order + "8I", data, entry,
-        PT_LOAD, offset, vaddr, vaddr, size, size, 0x5,
-        APPEND_SEGMENT_ALIGNMENT,
-    )
+            analysis.byte_order + "IIQQQQQQ", data, entry,
+            PT_LOAD, 0x5, offset, vaddr, vaddr, size, size,
+            APPEND_SEGMENT_ALIGNMENT,
+        )
+    else:
+        struct.pack_into(
+            analysis.byte_order + "8I", data, entry,
+            PT_LOAD, offset, vaddr, vaddr, size, size, 0x5,
+            APPEND_SEGMENT_ALIGNMENT,
+        )
 
 
 def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
@@ -888,9 +918,7 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
 
 def patch_phdr(data: bytearray, analysis: ElfAnalysis, segment: dict, *,
                filesz_delta: int, memsz_delta: int) -> None:
-    """Extend one PT_LOAD header in place. Program headers live right after
-    the ELF header; each entry is 32 bytes (ELF32). The patched values must
-    stay within the containing page block (checked by the caller's bounds)."""
+    """Extend one PT_LOAD header in place (ELF32 or ELF64)."""
     phoff = analysis.elf.header["e_phoff"]
     phentsize = analysis.elf.header["e_phentsize"]
     index = 0
@@ -900,12 +928,17 @@ def patch_phdr(data: bytearray, analysis: ElfAnalysis, segment: dict, *,
             break
         index += 1
     entry = phoff + index * phentsize
-    # ELF32 Phdr layout: p_type(4) p_offset(4) p_vaddr(4) p_paddr(4)
-    #                    p_filesz(4) p_memsz(4) p_flags(4) p_align(4)
-    filesz_off = entry + 16
-    memsz_off = entry + 20
-    word_order = analysis.byte_order + "I"
-    filesz = struct.unpack(word_order, data[filesz_off:filesz_off + 4])[0]
-    memsz = struct.unpack(word_order, data[memsz_off:memsz_off + 4])[0]
-    struct.pack_into(word_order, data, filesz_off, filesz + filesz_delta)
-    struct.pack_into(word_order, data, memsz_off, memsz + memsz_delta)
+    if getattr(analysis.elf, "elfclass", 32) == 64:
+        filesz_off = entry + 32
+        memsz_off = entry + 40
+        fmt = analysis.byte_order + "Q"
+        val_size = 8
+    else:
+        filesz_off = entry + 16
+        memsz_off = entry + 20
+        fmt = analysis.byte_order + "I"
+        val_size = 4
+    filesz = struct.unpack(fmt, data[filesz_off:filesz_off + val_size])[0]
+    memsz = struct.unpack(fmt, data[memsz_off:memsz_off + val_size])[0]
+    struct.pack_into(fmt, data, filesz_off, filesz + filesz_delta)
+    struct.pack_into(fmt, data, memsz_off, memsz + memsz_delta)

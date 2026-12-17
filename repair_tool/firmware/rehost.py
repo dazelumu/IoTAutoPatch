@@ -25,7 +25,6 @@ from ..errors import RepairError
 from ..storage import sha
 from .deployment import replacement_failure, verify_replacement
 from .protocol import protocol_driver
-from .udp_protocol import UDP_ASCII_SSDP_MSEARCH_PORT1900
 
 FATAL_SIGNALS = {"SIGSEGV", "SIGBUS", "SIGILL", "SIGABRT", "SIGFPE"}
 MUTATION_RPC_TIMEOUT_SECONDS = 300.0
@@ -301,9 +300,11 @@ class SessionControl:
         if isinstance(requested_port, int) and not isinstance(requested_port, bool) \
                 and requested_port not in (0, 80) and self._transport_protocol == "raw":
             framed = True
-        udp_transport = selected_protocol == UDP_ASCII_SSDP_MSEARCH_PORT1900
+        driver_caps = protocol_driver(selected_protocol).capability_report()
+        udp_transport = driver_caps.get("transport") == "udp"
         if udp_transport:
             framed = True
+        default_port = int(driver_caps.get("default_port") or (1900 if udp_transport else 0))
         upstream_deadline = time.monotonic() + self._bounded_timeout(timeout)
         operation_deadline = upstream_deadline
         if framed:
@@ -320,7 +321,7 @@ class SessionControl:
             if framed:
                 client.sendall(b"REPAIR-TUNNEL/1\n" + json.dumps({
                     "request_hex": raw.hex(), "deadline": upstream_deadline,
-                    "port": int(request.get("port") or (1900 if udp_transport else 0)),
+                    "port": int(request.get("port") or default_port),
                     **({"transport": "udp"} if udp_transport else {}),
                 }).encode() + b"\n")
             else:

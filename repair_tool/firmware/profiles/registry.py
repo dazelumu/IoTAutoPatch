@@ -39,6 +39,8 @@ class DeviceProfile:
         items = [self.protocol, *self.protocols]
         if "http-ascii-hnap-soapaction-port80" in items:
             items.append("http-ascii-hnap-session-port80")
+        if any(str(item).startswith("http-") for item in items):
+            items.append("http-generic")
         return tuple(dict.fromkeys(items))
 
 

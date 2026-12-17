@@ -10,8 +10,8 @@ from __future__ import annotations
 from copy import deepcopy
 from types import MappingProxyType
 
-from ..arch.names import (ARCHITECTURE_CAPABILITY_SCHEMA, ARM32LE,
-                          MIPS32BE, MIPS32LE, architecture_names)
+from ..arch.names import (AARCH64LE, ARCHITECTURE_CAPABILITY_SCHEMA, ARM32LE,
+                          MIPS32BE, MIPS32LE, MIPS64N32BE, architecture_names)
 from ..errors import RepairError
 from .capabilities import (
     matches_declaration,
@@ -23,7 +23,10 @@ from .protocol import (PROTOCOL_CAPABILITY_SCHEMA, PROTOCOL_DRIVERS, HTTP_ASCII_
                        HTTP_ASCII_HNAP_SESSION_PORT80,
                        HTTP_ASCII_HNAP_SOAPACTION_PORT80,
                        HTTP_ASCII_SOAP_MULTI_PORT,
+                       HTTP_GENERIC,
+                       RTSP_ASCII_PORT554,
                        UDP_ASCII_SSDP_MSEARCH_PORT1900,
+                       UDP_SNMP_V2C_GET_PORT161,
                        protocol_names)
 
 
@@ -59,7 +62,10 @@ NATIVE_PROOT_MIPS32BE = {
                             HTTP_ASCII_HNAP_SOAPACTION_PORT80,
                             HTTP_ASCII_HNAP_SESSION_PORT80,
                             HTTP_ASCII_SOAP_MULTI_PORT,
-                            UDP_ASCII_SSDP_MSEARCH_PORT1900],
+                            UDP_ASCII_SSDP_MSEARCH_PORT1900,
+                            HTTP_GENERIC,
+                            RTSP_ASCII_PORT554,
+                            UDP_SNMP_V2C_GET_PORT161],
     "limits": {
         "http_port": 80,
         "http_ports_vendor_declared": True,
@@ -80,10 +86,22 @@ NATIVE_PROOT_MIPS32LE = {
     "supported_architectures": [MIPS32LE],
 }
 
+NATIVE_PROOT_MIPS64N32BE = {
+    **NATIVE_PROOT_MIPS32BE,
+    "runtime": "native-proot-mips64n32be",
+    "supported_architectures": [MIPS64N32BE],
+}
+
 NATIVE_PROOT_ARM32LE = {
     **NATIVE_PROOT_MIPS32BE,
     "runtime": "native-proot-arm32le",
     "supported_architectures": [ARM32LE],
+}
+
+NATIVE_PROOT_AARCH64LE = {
+    **NATIVE_PROOT_MIPS32BE,
+    "runtime": "native-proot-aarch64le",
+    "supported_architectures": [AARCH64LE],
 }
 
 FIRMAE = {
@@ -175,7 +193,9 @@ FIRMWELL = {
 _RUNTIME_DEFINITIONS = {
     NATIVE_PROOT_MIPS32BE["runtime"]: NATIVE_PROOT_MIPS32BE,
     NATIVE_PROOT_MIPS32LE["runtime"]: NATIVE_PROOT_MIPS32LE,
+    NATIVE_PROOT_MIPS64N32BE["runtime"]: NATIVE_PROOT_MIPS64N32BE,
     NATIVE_PROOT_ARM32LE["runtime"]: NATIVE_PROOT_ARM32LE,
+    NATIVE_PROOT_AARCH64LE["runtime"]: NATIVE_PROOT_AARCH64LE,
     FIRMAE["runtime"]: FIRMAE,
     GREENHOUSE["runtime"]: GREENHOUSE,
     FIRMWELL["runtime"]: FIRMWELL,

@@ -136,6 +136,7 @@ def build_auto_profile(rootfs: Path, boot_plan: dict, *,
             **({"cgi_target": "/" + target["path"]} if served_by else {}),
             **({"cwd": str(launch["cwd"])} if launch.get("cwd") else {}),
             "port": int(launch.get("port", 80)),
+            **({"transport": str(launch["transport"])} if launch.get("transport") else {}),
             "readiness_path": str(launch.get("readiness_path", "/")),
             "readiness_statuses": [200, 301, 302, 307, 401, 403, 404],
             "fault_debug": False,
@@ -290,12 +291,17 @@ def validate_auto_profile(value: Any, *, require_boot_trial: bool = True) -> dic
                             or not safe_profile_path(cwd[1:])):
         raise RepairError("preparation_failed", "Invalid daemon working directory")
     readiness = config.get("readiness_path")
-    if not isinstance(readiness, str) or not readiness.startswith("/"):
+    rtsp_asterisk = value.get("protocol") == "rtsp-ascii-port554" and readiness == "*"
+    if not isinstance(readiness, str) or (not rtsp_asterisk and not readiness.startswith("/")):
         raise RepairError("preparation_failed", "Invalid readiness path")
-    parsed = urlsplit(readiness)
-    if parsed.scheme or parsed.netloc or parsed.query or parsed.fragment or \
-            any(part in {"", ".."} for part in PurePosixPath(parsed.path).parts[1:]):
-        raise RepairError("preparation_failed", "Unsafe readiness path")
+    if not rtsp_asterisk:
+        parsed = urlsplit(readiness)
+        if parsed.scheme or parsed.netloc or parsed.query or parsed.fragment or \
+                any(part in {"", ".."} for part in PurePosixPath(parsed.path).parts[1:]):
+            raise RepairError("preparation_failed", "Unsafe readiness path")
+    transport = config.get("transport")
+    if transport is not None and transport not in {"tcp", "udp"}:
+        raise RepairError("preparation_failed", "Invalid daemon transport")
     if config.get("port") != 80:
         port = config.get("port")
         if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:

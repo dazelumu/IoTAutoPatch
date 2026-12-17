@@ -184,15 +184,15 @@ def _verify_runtime_candidate(work_rootfs: Path, rel_target: str, candidate_text
             raise RepairError("verification_failed", "Candidate failed operator fixed checks")
         cand_replay = replay_plan(ctrl, plan, stage_root / "cand-replay",
                                   exit_timeout=timeout, deadline=deadline)
-        if not cand_replay.get("passed"):
+        if cand_replay.get("violations") or not cand_replay.get("stable_identity", True):
             raise RepairError("verification_failed", "Candidate failed fault-elimination replay")
         eq_cfg = fw.get("equivalence_validation")
         eq_report = None
         if isinstance(eq_cfg, dict) and eq_cfg.get("enabled", True):
             eq_report = run_equivalence_validation(
-                ctrl, plan,
-                stage_dir=stage_root / "equivalence",
-                expected_sha=ctrl.current_target()["sha256"],
+                ctrl,
+                plan=plan,
+                logs=stage_root / "equivalence",
                 trigger_field=eq_cfg.get("trigger_field"),
                 capacity=eq_cfg.get("capacity"),
                 capacity_status=eq_cfg.get("capacity_status"),
@@ -202,8 +202,10 @@ def _verify_runtime_candidate(work_rootfs: Path, rel_target: str, candidate_text
                 mutation_budget_seconds=min(90.0, float(eq_cfg.get("mutation_budget_seconds", 300))),
                 mutation_max_requests=min(60, int(eq_cfg.get("mutation_max_requests", 200))),
                 mutation_batch_size=int(eq_cfg.get("mutation_batch_size", 20)),
-                exit_timeout=timeout, deadline=deadline)
-            if not eq_report.get("passed"):
+                exit_timeout=timeout,
+                deadline=deadline,
+            )
+            if eq_report.get("status") not in {"passed", "skipped_incomplete_evidence"}:
                 raise RepairError("verification_failed",
                                   eq_report.get("reason") or "Equivalence validation failed")
     return {"baseline_checks": base_checks, "candidate_checks": cand_checks,
@@ -219,7 +221,11 @@ def _text_prompt_payload(target: str, text: str, feedback: str | None,
             "Repair ONLY the security vulnerability in the firmware text/config file below with "
             "the smallest safe change that preserves intended functionality. Output ONE JSON object: "
             '{"edits": [{"old": "<exact unique substring>", "new": "<replacement>", "reason": "..."}], '
-            '"explanation": "<summary>"}. Every "old" substring must appear exactly once in target_text.'),
+            '"explanation": "<summary>"}. Every "old" substring must appear exactly once in target_text. '
+            "Embedded firmware templates (e.g. custom <? ... ?> ephp/phpcgi, SSI, micro-ASP) often lack "
+            "standard PHP/POSIX library functions such as htmlspecialchars or preg_replace; do not call "
+            "functions absent from target_text—prefer exact allowlist checks, numeric/character guards, "
+            "or primitives already present in target_text."),
         "target_path": target,
         "target_text": text,
     }

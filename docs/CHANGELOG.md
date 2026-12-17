@@ -2,6 +2,32 @@
 
 本文件保留压缩后的版本历史。详细历史证据和旧发布记录保存在被忽略的本机归档中，不进入团队源码树。
 
+## 0.5.0 - 2026-12-16
+
+- **Category A 通用能力升级（保持版本 `0.5.0`）**：
+  - **架构与容器扩展**：新增 `repair_tool/arch/mips64n32.py`（注册 `mips64n32be` 后端与 `native-proot-mips64n32be` 运行时，`MIPS64_N32_ABI`、`.rela.text` 重定位与 `sd`/`ld` 96B trampoline），在 `arch/platforms.py` 启用 ARM32 软浮点 OABI（`e_flags & 0x0F000000 == 0`），并在 `firmware/triage_adapters/container_fs.py` 与 `squashfs.py` 支持 CramFS LE（`7z` + 安全相对符号链接恢复）、`1QS8` tar.gz 容器解压与 `sasquatch -p 1` 失败写跳过时自动按 `-c <compressor>` 重试。
+  - **状态初始化与语义验证修复**：在 `profiles/env_synthesis.py` 新增 `seed_xmldb_default_config` 并接入 `daemon_runtime.py` 自动加载 `defaultvalue.gz`；在 `semantic_oracle.py`/`plan.py` 新增 `violation_headers_regex`；扩展 `equivalence.py` 语义 PoC 基线崩溃分诊与 `evidence.py` `getVar`/`websgetvar` 输入函数识别；修复 `text_patcher.py` 校验 `cand_replay` 失败门禁与 `run_equivalence_validation(control, plan=..., logs=...)` 参数传递；修复 `verify.py` (`run_fixed_checks`) 与 `tests.py` (`_step_identity` / `_canonical_confirmed_trigger` / `run_one_test` / `_probe_alive`) 对 `udp-snmp-v2c-get-port161` 与 `rtsp-ascii-port554` 响应解析及存活探针；仅在 RTSP 二进制包含 `-c` 参数时追加 `-c`。
+  - **实测闭环与边界确认（WSL 24.04，累计 28 例 `validated`）**：
+    - **`05_DIR-865L / CVE-2018-6529`**（`htdocs/webinc/js/bsc_sms_inbox.php`、`firmware_text`）：Run `20261217-180639-ec9be31a`（69.659s、1 次调用）与独立 `repair verify --run` 均为 `verified`，脱敏归档至 `cases/dlink/dir-865l-a1-1.00b24/cve-2018-6529/`。
+    - **`04_GO-RT-AC750 / CVE-2024-27684`**（`htdocs/cgibin`、`/seama.cgi` `REPORT` XSS）：Run `20261217-181444-8c32b5ec`（768.34s、61 次调用、第 6 轮 `0x0040708c` wrapper）与独立 `repair verify --run`（`20261217-182718-64a4c245`）均通过，脱敏归档至 `cases/dlink/go-rt-ac750-a1-1.01b03/cve-2024-27684/`。
+    - **`09_DIR-655 / CVE-2019-13562`**（`www/cgi/ssi` / `sbin/lighttpd`）：Run `20261217-183358-7d5325ff`（603.378s、7 次调用、第 1 轮 `0x00406954` `fputs` wrapper）与独立 `repair verify --run`（`20261217-184353-95fefe30`）均通过，脱敏归档至 `cases/dlink/dir-655-c1-3.02b03/cve-2019-13562/`。
+    - **`30_DAP-3520 / CVE-2016-1559`**（`usr/sbin/snmpd`）：`boot-trial`=`booted`、`repair doctor`=`ready`、`reproduce`=`confirmed` 与 `baseline-fixed-checks` 通过；Run `20261217-180749-6394068f`（190.871s、23 次调用）于 `var_usersTable` 内拒绝全部候选点后因定位预算耗尽以 `localization_failed` 收口，记录为 `poc-validated` 边界。
+    - **`14_DSR-500N` / `17_DCS-2121` / `19_DCS-6517` / `18_DCS-930L`**：完成静态分析、容器提取与在线实测，明确记录增量镜像缺根库、`/dev/norchar1` 内核 `ioctl`、启动期 `libnvram.so` 写 `/etc/passwd` 与 `checkwepkey` 阴性边界。
+- **阶段 4：统一 `MicroIR`、ARM32 EABI4、AArch64LE 后端与 ELF64 全链路**：
+  - 新增 `repair_tool/arch/ir_dataflow.py`：构建跨架构 `MicroIR`（`MicroOp` 与 `AbiSpec` 声明 `MIPS32_O32_ABI`、`ARM32_AAPCS_ABI`、`AARCH64_AAPCS64_ABI` 及栈槽/调用窗口静态分析 `ir_analyze_frame_buffers` / `ir_analyze_call_arguments`）。
+  - 在 `arch/names.py` 与 `arch/platforms.py` 启用 ARM32 EABI4（`0x04000000`，`abi="eabi4"`，仍拦截 OABI 与 hard-float）并正式注册 `aarch64le`（`EM_AARCH64=183`、`ELFCLASS64`、`aapcs64`、`qemu-aarch64`）。
+  - 新增 `repair_tool/arch/aarch64_encoding.py`、`aarch64_implant.py` 与 `aarch64.py`（17 字 AAPCS64 wrapper trampoline 与 `ADRP+ADD` 解析），在 `arch/registry.py` 与 `firmware/runtime.py` 注册 `AArch64LittleEndianBackend` 与 `native-proot-aarch64le`；同步扩展 `implant.py`、`runtimes/native_proot_mips32be/loader.py`、`propose.py` 与 `daemon_runtime.py`（64 位 `aarch64le` GDB/QEMU 寄存器解析）全面兼容 `ELFCLASS64`。
+  - `tests/test_stage4_ir_and_aarch64.py` 在 WSL 内通过 `clang --target=aarch64-linux-gnu` + `ld.lld` + `qemu-aarch64` 端到端闭环验证（基线崩溃 → MicroIR 分析 → AAPCS64 wrapper 植入 → 正常放行与超长拦截）。
+- **阶段 3：数据驱动 `BootPlan` 瘦身与按需环境合成**：
+  - 抽取规则表至 `repair_tool/firmware/profiles/boot_plan_rules.py`（将 `boot_plan.py` 由 `1,967` 行精简至 `1,096` 行，新增 `rtspd` 554 / `snmpd` UDP 161 启动证据）；打通 `generic_daemon.py` 与 `http_tunnel.py` 的 UDP/RTSP 隔离 readiness 探针并完成 `30_DAP-3520` `usr/sbin/snmpd` `boot-trial` 启动验证（`2.5s` `booted`）。
+  - 新增 `repair_tool/firmware/profiles/env_synthesis.py` 并接入 `auto_profile.py`：在隔离环境按需注入 `DT_NEEDED` 共享库目录、捕获缺失目录/默认配置并一次自动恢复重跑、识别 TeamF1 SQLite 种子，全程保持源 `rootfs` 只读零修改。
+- **阶段 2：泛化语义 Oracle 与声明式 `PatchPrimitive` 契约**：
+  - 扩展 `repair_tool/firmware/semantic_oracle.py`：支持 `auth_boundary_violation` 与 `info_disclosure_violation` 非崩溃缺陷类、`violation_regex`（上限与语法校验）及 `safe_statuses` 良性状态与防崩溃门禁，并统一多步协议表 `STEP_PROTOCOLS` 与 `http-generic` profile 继承。
+  - 新增 `repair_tool/firmware/patch_primitives.py` 并接入 `propose.py`（`branch_guard`、`argument_clamp`、`value_redact`、`zero_return`、`call_replace` 结构校验与审计元数据）。
+  - 完成 **`15_DCS-5020L / CVE-2018-18441`**（`bin/alphapd` 未授权 `/common/info.cgi` 信息泄露）真实模型闭环验证：Run `20261216-224647-6e81c33d` 达成 `validated_candidate`，独立 `repair verify --run` 返回 `verified`，脱敏归档至 `cases/dlink/dcs-5020l-a1-1.15b12/cve-2018-18441/`（累计 **25 例 `validated`**）。
+- **阶段 1：通用协议原语与统一递归 `CarrierPath`**：
+  - 新增 `repair_tool/firmware/generic_protocols.py`（`http-generic`、`rtsp-ascii-port554`、`udp-snmp-v2c-get-port161`）与 `repair_tool/firmware/carrier_path.py`（`CarrierPath` 递归载体定位与保真变异），打通协议编码、会话转发、定位提示、Equivalence 变异与隔离隧道转发。
+
 ## 0.4.0 - 2026-12-16
 
 - **文档重构精简与发布收口**：

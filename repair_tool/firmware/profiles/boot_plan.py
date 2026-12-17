@@ -9,9 +9,7 @@ from __future__ import annotations
 import os
 import re
 import stat
-from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from xml.etree import ElementTree
 
 from ...arch.platforms import (ARCHITECTURE_PLATFORMS, ELF_MACHINE_NAMES,
                                classify_elf_identity)
@@ -31,128 +29,70 @@ from .boot_plan_extensions import (
     rgdb_mathopd_cgi_map,
     rgdb_mathopd_launch_evidence,
 )
+from .boot_plan_rules import (
+    CONFIG_RULES,
+    HTTPD_INI_CANDIDATES,
+    HTTPD_USAGE,
+    INIT_CANDIDATES,
+    INIT_DIRECTORIES,
+    LIGHTTPD_MODULE_DIR,
+    MAX_SERVICE_SCRIPT_BYTES,
+    PRESTART_RULES,
+    SERVICE_SCRIPT_DIRECTORIES,
+    TARGET_RULES,
+    THHTTPD_FOREGROUND_USAGE,
+    TargetRule,
+    config_directives,
+    daemon_config_template,
+    flatten_php_string,
+    init_runtime_dirs,
+    linked_cgi_targets,
+    owned_rootfs_directory,
+    php_string_assignments,
+    regular_rootfs_file,
+    rootfs_directory,
+    rtsp_launch_evidence,
+    safe_relative_path,
+    service_script_launches,
+    snmpd_launch_evidence,
+    substitute_placeholders,
+    thttpd_config_from_template,
+    vendor_prerequisites,
+    vendor_runtime_seed,
+    vendor_service_chain,
+)
 BOOT_PLAN_SCHEMA = "candidate-boot-plan-v1"
 MAX_HINTS = 16
 MAX_INIT_FILES = 256
 MAX_INIT_FILE_BYTES = 256 * 1024
 
-
-_HTTPD_INI_CANDIDATES = ("etc/httpd.ini", "server/httpd.ini")
-_HTTPD_USAGE = re.compile(r"%s\s*\[Port\]\s*\[AuthType\]", re.IGNORECASE)
-
-
-@dataclass(frozen=True)
-class TargetRule:
-    """Describe the selection criteria for a target in a boot plan."""
-    path: str
-    service: str
-    protocol: str
-    confidence: float
-
-
-_TARGET_RULES = (
-    TargetRule("sbin/httpd", "httpd", "http-ascii-get-head-port80", 0.72),
-    TargetRule("usr/sbin/httpd", "httpd", "http-ascii-get-head-port80", 0.68),
-    TargetRule("bin/httpd", "httpd", "http-ascii-get-head-port80", 0.66),
-    TargetRule("bin/alphapd", "alphapd",
-               "http-ascii-auth-form-multi-step-port80", 0.66),
-    TargetRule("sbin/lighttpd", "lighttpd", "http-ascii-get-head-port80", 0.68),
-    TargetRule("usr/sbin/lighttpd", "lighttpd", "http-ascii-get-head-port80", 0.64),
-    TargetRule("bin/lighttpd", "lighttpd", "http-ascii-get-head-port80", 0.66),
-    TargetRule("usr/bin/lighttpd", "lighttpd", "http-ascii-get-head-port80", 0.65),
-    TargetRule("pfrm2.0/bin/lighttpd", "lighttpd", "http-ascii-get-head-port80", 0.65),
-    TargetRule("usr/sbin/mini_httpd", "mini_httpd", "http-ascii-get-head-port80", 0.66),
-    TargetRule("usr/sbin/nginx", "nginx", "http-ascii-get-head-port80", 0.64),
-    TargetRule("usr/sbin/uhttpd", "uhttpd", "http-ascii-get-head-port80", 0.64),
-    TargetRule("web/httpd", "httpd", "http-ascii-get-head-port80", 0.60),
-    TargetRule("userfs/bin/boa", "boa", "http-ascii-get-head-port80", 0.62),
-    TargetRule("bin/boa", "boa", "http-ascii-get-head-port80", 0.62),
-)
-_INIT_CANDIDATES = ("sbin/rc", "etc/init.d/rcS", "etc/init.d/rc", "etc/rc.d/rcS",
-                    "etc/init.d/boot", "etc/rc.d/boot")
-_INIT_DIRECTORIES = ("etc/init.d", "etc/rc.d")
-_CONFIG_RULES = {
-    "lighttpd": (
-        ("etc_ro/lighttpd/lighttpd.conf", "etc_ro/lighttpd/lighttpd.conf"),
-        ("etc/lighttpd_base.conf", "etc/lighttpd_base.conf"),
-        ("mnt/lighttpd/lighttpd.conf", "mnt/lighttpd/lighttpd.conf"),
-        ("etc/lighttpd/lighttpd.conf", "etc/lighttpd/lighttpd.conf"),
-        ("etc/lighttpd.conf", "tmp/lighttpd/lighttpd.conf"),
-        ("etc/lighttpd.conf", "etc/lighttpd.conf"),
-        ("ghtmp/lighttpd/lighttpd.conf", "ghtmp/lighttpd/lighttpd.conf"),
-        ("tmp/lighttpd/lighttpd.conf", "tmp/lighttpd/lighttpd.conf"),
-    ),
-}
-_LIGHTTPD_MODULE_DIR = re.compile(
-    r"^\s*(?:PATH_LIB|LIGHTTPD_LIB|MODULE_PATH|MODULE_DIR)\s*=\s*([\"']?)([\w./-]+)\1",
-    re.MULTILINE)
-_PRESTART_RULES = {
-    "bin/alphapd": ("bin/nvram_daemon",),
-}
-_SERVICE_SCRIPT_DIRECTORIES = (
-    "etc/services", "etc/scripts", "etc/init.d", "etc/rc.d",
-)
-_MAX_SERVICE_SCRIPT_BYTES = 256 * 1024
-# ``httpd -f /var/run/httpd.conf`` in a vendor start script, optionally
-# written through a PHP-style ``startcmd("...")`` or ``fwrite(..., "...")``
-# wrapper.
-_DAEMON_CONFIG_LAUNCH = re.compile(
-    r"(?<![\w./-])((?:\./|/)?[\w./-]+/)?(httpd|lighttpd|nginx|uhttpd)"
-    r"((?:\s+-{1,2}[\w-]+(?:\s+[\w./-]+)?){0,3})\s+-f\s+(\S+)")
-_GENERATED_CONFIG_TARGET = re.compile(
-    r">\s*([\w$./-]+\.conf|\$\w+)\b")
-_THHTTPD_FOREGROUND_USAGE = re.compile(
-    r"usage:\s*%s\s*\[\s*-([a-z]*)n([a-z]*)\s*\]", re.IGNORECASE)
-
-
-def _safe_relative(value: str) -> Path | None:
-    if (not isinstance(value, str) or not value.strip() or "\\" in value
-            or "\x00" in value):
-        return None
-    path = PurePosixPath(value)
-    if path.is_absolute() or not path.parts or any(
-            part in {"", ".", ".."} for part in path.parts):
-        return None
-    return Path(*path.parts)
-
-
-def _regular_file(rootfs: Path, relative: Path) -> Path | None:
-    try:
-        current = rootfs
-        for part in relative.parts[:-1]:
-            current = current / part
-            mode = current.lstat().st_mode
-            if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
-                return None
-        candidate = current / relative.parts[-1]
-        mode = candidate.lstat().st_mode
-    except OSError:
-        return None
-    if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
-        return None
-    return candidate
-
-
-def _directory(rootfs: Path, relative: Path) -> Path | None:
-    path = rootfs / relative
-    try:
-        mode = path.lstat().st_mode
-    except OSError:
-        return None
-    if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
-        return None
-    return path
-
-
-def _owned_directory(rootfs: Path, relative: Path) -> Path | None:
-    path = rootfs / relative
-    try:
-        mode = path.lstat().st_mode
-    except OSError:
-        return None
-    if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
-        return None
-    return path
+_HTTPD_INI_CANDIDATES = HTTPD_INI_CANDIDATES
+_HTTPD_USAGE = HTTPD_USAGE
+_TARGET_RULES = TARGET_RULES
+_INIT_CANDIDATES = INIT_CANDIDATES
+_INIT_DIRECTORIES = INIT_DIRECTORIES
+_CONFIG_RULES = CONFIG_RULES
+_LIGHTTPD_MODULE_DIR = LIGHTTPD_MODULE_DIR
+_PRESTART_RULES = PRESTART_RULES
+_SERVICE_SCRIPT_DIRECTORIES = SERVICE_SCRIPT_DIRECTORIES
+_MAX_SERVICE_SCRIPT_BYTES = MAX_SERVICE_SCRIPT_BYTES
+_THHTTPD_FOREGROUND_USAGE = THHTTPD_FOREGROUND_USAGE
+_safe_relative = safe_relative_path
+_regular_file = regular_rootfs_file
+_directory = rootfs_directory
+_owned_directory = owned_rootfs_directory
+_flatten_php_string = flatten_php_string
+_substitute_placeholders = substitute_placeholders
+_php_string_assignments = php_string_assignments
+_service_script_launches = service_script_launches
+_daemon_config_template = daemon_config_template
+_config_directives = config_directives
+_thttpd_config_from_template = thttpd_config_from_template
+_vendor_prerequisites = vendor_prerequisites
+_vendor_runtime_seed = vendor_runtime_seed
+_vendor_service_chain = vendor_service_chain
+_linked_cgi_targets = linked_cgi_targets
+_init_runtime_dirs = init_runtime_dirs
 
 
 def _elf_identity(path: Path) -> dict:
@@ -520,405 +460,6 @@ def _builtin_prefix_cgi_map(rootfs: Path, httpd: Path) -> dict[str, str]:
     return mapping
 
 
-_SVCHLPER_RENDER = re.compile(
-    r"xmldbc\s+-P\s+/etc/services/\$2\.php\s+-V\s+START=(\S+)")
-_XMDB_LAUNCH = re.compile(
-    r"^\s*(?:/\S+/)?xmldb\s+(-n\s+\S+(?:\s+-\w+)*)"
-    r"(?:\s*>+\s*\S+(?:\s+2>&1)?)?\s*&?\s*$")
-_IMAGE_SIGN_ASSIGN = re.compile(r"image_sign\s*=\s*`cat\s+(\S+)`")
-_DBLOAD_DEFAULT = re.compile(r"xmldbc\s+-L\s+(\S+)")
-
-
-def _rootfs_regular_or_link(rootfs: Path, relative: Path) -> bool:
-    """True for a regular file or a symlink resolving to one inside rootfs."""
-    path = rootfs / relative
-    try:
-        if path.is_symlink():
-            resolved = path.resolve()
-            root = rootfs.resolve()
-            return (resolved.is_relative_to(root) and resolved.is_file()
-                    and not resolved.is_symlink())
-        return path.is_file()
-    except OSError:
-        return False
-
-
-def _vendor_service_for_daemon(rootfs: Path, daemon: str) -> str | None:
-    """Name the vendor service whose start script launches ``daemon``.
-
-    ``/etc/services/<NAME>.php`` is rendered into a shell script; the
-    script that starts ``httpd -f ...`` is the HTTP service.  The name is
-    read from the service script itself, so ``HTTP`` (not ``httpd``) is
-    what ``service HTTP start`` expects.
-    """
-    directory = _owned_directory(rootfs, Path("etc/services"))
-    if directory is None:
-        return None
-    for entry in sorted(directory.glob("*.php")):
-        path = _regular_file(rootfs, entry.relative_to(rootfs))
-        if path is None:
-            continue
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        for raw_line in text.splitlines():
-            line = (_substitute_placeholders(
-                _flatten_php_string(raw_line), _php_string_assignments(text))
-                if '"' in raw_line else raw_line)
-            match = _DAEMON_CONFIG_LAUNCH.search(line)
-            if match is not None and match.group(2) == daemon:
-                return entry.stem
-    return None
-
-
-def _vendor_service_chain(rootfs: Path, service: str,
-                          cgis: list[Path] | None = None) -> dict | None:
-    """Describe the vendor ``service <name> start`` chain from the rootfs.
-
-    Evidence, all read from the image itself:
-
-    * ``etc/services/svchlper`` renders ``/etc/services/$2.php`` with
-      ``xmldbc -P ... -V START=<path> -V STOP=<path>`` and runs START;
-    * an init script starts ``xmldb -n <sign> -t`` where ``<sign>`` is read
-      from a file by an ``image_sign`` shell assignment;
-    * ``etc/scripts/dbload.sh`` loads the default node tree with
-      ``xmldbc -L <file>``.
-
-    Nothing here is device specific; the whole D-Link PHP service
-    framework uses the same helper.
-    """
-    helper_path = _regular_file(rootfs, Path("etc/services/svchlper"))
-    if helper_path is None:
-        return None
-    try:
-        helper_text = helper_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    if _SVCHLPER_RENDER.search(helper_text) is None:
-        return None
-    service = _vendor_service_for_daemon(rootfs, service) or service
-    if _regular_file(rootfs, Path(f"etc/services/{service}.php")) is None:
-        return None
-    if not _regular_file(rootfs, Path(f"etc/services/{service}.php")):
-        return None
-    xmldb = next((candidate for candidate in ("usr/sbin/xmldb", "sbin/xmldb")
-                  if _regular_file(rootfs, Path(candidate)) is not None), None)
-    # ``xmldbc`` is a symlink to ``xmldb``; the binary dispatches on
-    # argv[0].  Accept a link whose resolved target is a regular file
-    # inside the rootfs.
-    xmldbc = next((candidate for candidate in ("usr/sbin/xmldbc", "sbin/xmldbc")
-                   if _rootfs_regular_or_link(rootfs, Path(candidate))), None)
-    if xmldb is None or xmldbc is None:
-        return None
-    database_argv: list[str] | None = None
-    root_name_file: str | None = None
-    default_value: str | None = None
-    # rcS runs every etc/init.d/S??* script, so the database launch line
-    # lives in one of those numbered scripts rather than in rcS itself.
-    init_scripts: list[Path] = []
-    for directory_name in _INIT_DIRECTORIES:
-        directory = _owned_directory(rootfs, Path(directory_name))
-        if directory is None:
-            continue
-        init_scripts.extend(
-            entry for entry in sorted(directory.iterdir())
-            if _regular_file(rootfs, entry.relative_to(rootfs)) is not None)
-    for path in init_scripts:
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        for line in text.splitlines():
-            if database_argv is None:
-                match = _XMDB_LAUNCH.match(line)
-                if match is not None:
-                    database_argv = match.group(1).split()
-            if root_name_file is None:
-                match = _IMAGE_SIGN_ASSIGN.search(line)
-                if match is not None:
-                    root_name_file = match.group(1)
-        if root_name_file is not None and not _regular_file(
-                rootfs, Path(root_name_file.lstrip("/"))):
-            root_name_file = None
-    for relative in ("etc/scripts/dbload.sh", "etc/init.d/rcS"):
-        path = _regular_file(rootfs, Path(relative))
-        if path is None:
-            continue
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        match = _DBLOAD_DEFAULT.search(text)
-        if match is not None and _regular_file(
-                rootfs, Path(match.group(1).lstrip("/"))) is not None:
-            default_value = match.group(1)
-            break
-    if not database_argv or root_name_file is None or default_value is None:
-        return None
-    seed = _vendor_runtime_seed(rootfs)
-    interface = (seed.get("runtime_seed") or {}).get("interface")
-    return {
-        "database": {
-            "program": "/" + xmldb,
-            "argv": database_argv,
-            "root_name_file": root_name_file,
-        },
-        "default_value": default_value,
-        "name": service,
-        "start_script": f"/var/servd/{service}_start.sh",
-        "stop_script": f"/var/servd/{service}_stop.sh",
-        "console_log": "/var/servd/vendor-console.log",
-        **_vendor_prerequisites(rootfs, service, interface, cgis),
-        **seed,
-    }
-
-
-def _vendor_prerequisites(rootfs: Path, service: str,
-                          interface: str | None = None,
-                          cgis: list[Path] | None = None) -> dict:
-    """Vendor services that must start before ``service`` and re-render it.
-
-    A service such as ``UPNP.LAN-1`` registers runtime nodes and creates
-    the CGI symlinks, then ends with ``service HTTP restart`` so the
-    daemon configuration is re-rendered with a new server block.  The
-    restart line may live in the service script itself or in one helper
-    it includes (``etc/services/HTTP/httpsvcs.php``).  Only services that
-    link the target CGI into the served tree are kept: a service that
-    merely restarts the daemon (port layout, remote access) does not make
-    the target reachable.  A script that itself launches ``service``'s
-    daemon is a sibling instance, not a prerequisite.
-    """
-    directory = _owned_directory(rootfs, Path("etc/services"))
-    if directory is None:
-        return {}
-    daemon = next((rule.path for rule in _TARGET_RULES
-                   if rule.service == service
-                   and _regular_file(rootfs, Path(rule.path)) is not None), None)
-    restart = re.compile(rf"service\s+{re.escape(service)}\s+restart")
-    prerequisites: list[str] = []
-
-    def restarts_service(text: str) -> bool:
-        if restart.search(text):
-            return not cgis or _links_cgi(text, cgis)
-        for match in re.finditer(r'include\s+"(/[^"]+)"', text):
-            helper = _regular_file(rootfs, Path(match.group(1).lstrip("/")))
-            if helper is None:
-                continue
-            try:
-                helper_text = helper.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            if restart.search(helper_text):
-                return not cgis or _links_cgi(helper_text, cgis) \
-                    or _links_cgi(text, cgis)
-        return False
-
-    for entry in sorted(directory.glob("*.php")):
-        if entry.stem == service:
-            continue
-        # ``HTTP.LAN-1`` renders another server block of the same daemon;
-        # it is a sibling instance, not something that must run first.
-        if entry.stem.startswith(service + "."):
-            continue
-        if interface is not None and "." in entry.stem \
-                and entry.stem.rsplit(".", 1)[1] != interface:
-            continue
-        path = _regular_file(rootfs, entry.relative_to(rootfs))
-        if path is None:
-            continue
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        if daemon is not None and _service_script_launches_daemon(text, daemon):
-            continue
-        if restarts_service(text) and entry.stem not in prerequisites:
-            prerequisites.append(entry.stem)
-    return {"prerequisites": prerequisites} if prerequisites else {}
-
-
-def _links_cgi(text: str, cgis: list[Path]) -> bool:
-    """True when a service script links ``cgi`` into the served tree."""
-    needles = {"/" + cgi.as_posix() for cgi in cgis}
-    for raw_line in text.splitlines():
-        if "ln" not in raw_line:
-            continue
-        line = raw_line.replace('"', " ").replace("'", " ").replace(",", " ")
-        if any(needle in line for needle in needles):
-            return True
-    return False
-
-
-def _linked_cgi_targets(rootfs: Path) -> list[Path]:
-    """CGI executables that some vendor service links into the served tree."""
-    targets: list[Path] = []
-    directory = _owned_directory(rootfs, Path("etc/services"))
-    if directory is None:
-        return targets
-    for entry in sorted(directory.rglob("*.php")):
-        path = _regular_file(rootfs, entry.relative_to(rootfs))
-        if path is None:
-            continue
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        for line in text.splitlines():
-            if "ln" not in line:
-                continue
-            for word in re.findall(r"[/\w.-]+/[/\w.-]+", line):
-                relative = _safe_relative(word.lstrip("/"))
-                if relative is not None and _regular_file(rootfs, relative) is not None \
-                        and relative not in targets:
-                    targets.append(relative)
-    return targets
-
-
-def _service_script_launches_daemon(text: str, daemon: str) -> bool:
-    """True when a rendered service script would run ``daemon`` itself."""
-    name = daemon.rsplit("/", 1)[-1]
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or line.startswith("//"):
-            continue
-        words = line.replace('"', " ").replace("'", " ").split()
-        if words and (words[0] == name or words[0].endswith("/" + name)):
-            return True
-    return False
-
-
-def _vendor_runtime_seed(rootfs: Path) -> dict:
-    """Runtime nodes the vendor service scripts read but init never wrote.
-
-    ``upnpsetup`` and ``httpsetup`` query ``/runtime/inf`` and
-    ``/runtime/upnp/dev`` for the physical interface, its address and the
-    UPnP device type; on the device the interface scripts create them.
-    The static ``defaultvalue.xml`` carries the same facts under ``/inf``
-    and ``/inet``, so the seed is derived from it: the web interface that
-    declares UPnP devices and has a static IPv4 address, its ``phyinf``,
-    that address, and the UPnP entries it declares.
-    """
-    for candidate in ("etc/defnodes/defaultvalue.xml",
-                      "etc/config/defaultvalue.xml"):
-        path = _regular_file(rootfs, Path(candidate))
-        if path is None:
-            continue
-        try:
-            tree = ElementTree.parse(path)
-        except (OSError, ElementTree.ParseError):
-            continue
-        root = tree.getroot()
-        static_addresses: dict[str, str] = {}
-        for entry in root.iter("entry"):
-            uid = entry.findtext("uid")
-            address = entry.findtext("ipv4/ipaddr")
-            if uid and address and address.strip() \
-                    and entry.findtext("addrtype") == "ipv4" \
-                    and entry.findtext("ipv4/static") == "1":
-                static_addresses[uid.strip()] = address.strip()
-        templates = sorted(
-            item.name[:-len(".php")] if item.name.endswith(".php")
-            else item.name
-            for item in (rootfs / "htdocs" / "upnpdevdesc").glob("*")
-            if item.is_file() and not item.is_symlink()) \
-            if (rootfs / "htdocs" / "upnpdevdesc").is_dir() else []
-        for inf in root.iter("inf"):
-            uid = inf.findtext("uid")
-            phyinf = inf.findtext("phyinf")
-            web = inf.findtext("web")
-            upnp_count = inf.findtext("upnp/count")
-            if not uid or not phyinf or not web or not upnp_count \
-                    or not upnp_count.strip().isdigit() \
-                    or int(upnp_count.strip()) <= 0:
-                continue
-            address = static_addresses.get((inf.findtext("inet") or "").strip())
-            if not address:
-                continue
-            entries = [item.text.strip() for item in inf.iter("entry")
-                       if item.text and item.text.strip()
-                       and item.findtext("uid") is None]
-            seed = {
-                "interface": uid.strip(),
-                "phyinf": phyinf.strip(),
-                "address": address,
-                "nodes": [
-                    {"path": "/runtime/phyinf:1/uid", "value": phyinf.strip()},
-                    {"path": "/runtime/phyinf:1/valid", "value": "1"},
-                    {"path": "/runtime/phyinf:1/name", "value": "br0"},
-                    {"path": "/runtime/inf:1/uid", "value": uid.strip()},
-                    {"path": "/runtime/inf:1/phyinf", "value": phyinf.strip()},
-                    {"path": "/runtime/inf:1/inet/addrtype", "value": "ipv4"},
-                    {"path": "/runtime/inf:1/inet/ipv4/ipaddr", "value": address},
-                ],
-            }
-            for index, entry in enumerate(entries, start=1):
-                seed["nodes"].append({
-                    "path": f"/runtime/upnp/dev:{index}/deviceType",
-                    "value": entry})
-                for doc_index, template in enumerate(templates, start=1):
-                    seed["nodes"].append({
-                        "path": f"/runtime/upnp/dev:{index}/xmldoc:{doc_index}",
-                        "value": template})
-            if seed["nodes"]:
-                return {"runtime_seed": seed}
-    return {}
-
-
-_MKDIR_P_LINE = re.compile(r"^\s*mkdir\s+-p\s*(.*)$")
-
-
-def _init_runtime_dirs(rootfs: Path) -> list[str]:
-    """Directories that vendor init scripts create but the image lacks.
-
-    ``S19init.sh`` runs ``mkdir -p /var/htdocs/upnp ...`` at boot.  A
-    rehosted session does not run vendor init, so the service script that
-    later links ``soap.cgi`` under ``/var/htdocs/upnp`` would fail.  Only
-    absolute, rootfs-safe paths from an init ``mkdir -p`` line that are
-    still missing are returned; nothing outside the rootfs is touched.
-    """
-    missing: list[str] = []
-    seen: set[str] = set()
-    for relative in _INIT_CANDIDATES:
-        path = _regular_file(rootfs, Path(relative))
-        if path is None:
-            continue
-        try:
-            if path.stat().st_size > _MAX_SERVICE_SCRIPT_BYTES:
-                continue
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        # ``mkdir -p`` is routinely split across lines (``mkdir -p`` then
-        # the path on the next line), so join a dangling command first.
-        joined: list[str] = []
-        for line in text.splitlines():
-            if joined and _MKDIR_P_LINE.match(joined[-1]) \
-                    and not _MKDIR_P_LINE.match(joined[-1]).group(1).strip():
-                joined[-1] += " " + line.strip()
-                continue
-            joined.append(line)
-        for line in joined:
-            match = _MKDIR_P_LINE.match(line)
-            if match is None:
-                continue
-            for candidate in match.group(1).replace("\\", " ").split():
-                candidate = candidate.strip('"\'')
-                if not candidate.startswith("/"):
-                    continue
-                if not candidate.startswith("/"):
-                    continue
-                parts = PurePosixPath(candidate).parts[1:]
-                if (not parts or any(part in {"", ".", ".."} for part in parts)
-                        or candidate in seen):
-                    continue
-                seen.add(candidate)
-                if _owned_directory(rootfs, Path(*parts)) is None \
-                        and (rootfs.joinpath(*parts)).exists() is False:
-                    missing.append(candidate)
-    return missing
-
-
 _RUNTIME_CGI_LINK = re.compile(
     r"ln\s+-s\s+(/\S+)\s+(\S+)")
 # Interface names are runtime values (``$name``).  A fixed placeholder keeps
@@ -1069,424 +610,6 @@ def _httpd_launch_evidence(rootfs: Path, httpd: Path) -> dict:
             "started from the daemon's own directory, matching the vendor "
             "init script that runs it as ./httpd"],
     }
-
-
-def _flatten_php_string(expression: str) -> str:
-    """Flatten one PHP string expression into the text it would output.
-
-    String literals are decoded in order; every ``$variable`` reference
-    becomes a ``NUL`` placeholder so the caller can substitute it from the
-    script's own assignments.  Anything that is not a string literal or a
-    variable (function calls, operators) is dropped, which is what makes a
-    ``fwrite("a",$START, "httpd -f ".$conf."\\n")`` line readable as the
-    shell command it emits.
-    """
-    pieces: list[str] = []
-    literal = re.compile(r'"((?:[^"\\]|\\.)*)"')
-    position = 0
-    for match in literal.finditer(expression):
-        for variable in re.findall(r"\$(\w+)", expression[position:match.start()]):
-            pieces.append(f"\x00{variable}\x00")
-        pieces.append(match.group(1).replace("\\t", "\t").replace(
-            "\\n", "\n").replace('\\"', '"').replace("\\\\", "\\"))
-        position = match.end()
-    for variable in re.findall(r"\$(\w+)", expression[position:]):
-        pieces.append(f"\x00{variable}\x00")
-    return "".join(pieces)
-
-
-def _substitute_placeholders(text: str, assignments: dict[str, str]) -> str:
-    """Resolve known variables; keep unknown ones as named placeholders.
-
-    A variable built by concatenation (``$vdir = "/a/".$name``) has no
-    plain string assignment.  It must survive this pass as ``NUL name
-    NUL`` so a later, shape-specific rule can still resolve it.
-    """
-    def replace(match: re.Match) -> str:
-        value = assignments.get(match.group(1))
-        return f"\x00{match.group(1)}\x00" if value is None else value
-    return re.sub("\x00(\\w+)\x00", replace, text)
-
-
-def _render_php_text(text: str) -> str:
-    """Flatten PHP that echoes configuration into plain configuration text.
-
-    Vendor templates are PHP whose ``echo`` statements print a config file.
-    Only string literals inside ``echo`` are known statically; each PHP
-    variable is replaced by a NUL placeholder so the caller can tell
-    "runtime value" apart from a literal.  Lines outside ``echo`` are kept
-    verbatim, so a template that is plain text needs no special handling.
-    """
-    out: list[str] = []
-    index = 0
-    length = len(text)
-    while index < length:
-        echo = re.compile(r"\becho\b").search(text, index)
-        if echo is None:
-            out.append(text[index:])
-            break
-        out.append(text[index:echo.start()])
-        index = echo.end()
-        statement_end = text.find(";", index)
-        if statement_end == -1:
-            statement_end = length
-        out.append(_flatten_php_string(text[index:statement_end]))
-        index = statement_end + 1
-    return "".join(out)
-
-
-def _shell_word_value(word: str, assignments: dict[str, str]) -> str:
-    """Resolve a shell/PHP word that may be ``$var`` or ``$var."..."``."""
-    word = word.strip().strip('"\'')
-    if word.startswith("$"):
-        return assignments.get(word[1:].split(".")[0], "")
-    return word
-
-
-def _php_string_assignments(text: str) -> dict[str, str]:
-    """Collect ``$name = "value";`` pairs from a vendor start script."""
-    return {
-        match.group(1): match.group(2)
-        for match in re.finditer(
-            r'\$(\w+)\s*=\s*"([^"\n]*)"\s*;', text)}
-
-
-def _service_script_launches(rootfs: Path, service: str) -> list[dict]:
-    """Collect ``daemon -f <config>`` lines from vendor service scripts.
-
-    Vendor start scripts under ``etc/services`` and ``etc/init.d`` are the
-    authoritative record of how a web daemon is started.  Only a bounded,
-    textual scan is performed; scripts are never executed.  A config path
-    held in a PHP variable is resolved through the script's own string
-    assignments, so ``httpd -f $conf`` is understood.
-    """
-    launches: list[dict] = []
-    seen_configs: set[str] = set()
-    for directory_name in _SERVICE_SCRIPT_DIRECTORIES:
-        directory = _owned_directory(rootfs, Path(directory_name))
-        if directory is None:
-            continue
-        try:
-            entries = sorted(
-                (item for item in directory.rglob("*") if item.is_file()
-                 and not item.is_symlink()),
-                key=lambda item: item.as_posix())
-        except OSError:
-            continue
-        for entry in entries:
-            relative = entry.relative_to(rootfs)
-            if _regular_file(rootfs, relative) is None:
-                continue
-            try:
-                if entry.stat().st_size > _MAX_SERVICE_SCRIPT_BYTES:
-                    continue
-                text = entry.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            assignments = _php_string_assignments(text)
-            # Flattened text keyed by every config path it writes, so the
-            # ``-f`` line can find the line that renders its config.
-            script_text: dict[str, str] = {}
-            for raw_line in text.splitlines():
-                if '"' in raw_line:
-                    flat = _substitute_placeholders(
-                        _flatten_php_string(raw_line), assignments)
-                else:
-                    flat = raw_line
-                for written in re.findall(r">\s*(/[\w./-]+)", flat):
-                    script_text["/" + written.lstrip("/")] = flat
-            for raw_line in text.splitlines():
-                if not re.search(rf"\b{re.escape(service)}\b", raw_line):
-                    continue
-                # A plain shell line is used as written.  A PHP line that
-                # emits a shell command through string literals is
-                # flattened so it reads like the command the vendor runs.
-                if '"' in raw_line:
-                    line = _substitute_placeholders(
-                        _flatten_php_string(raw_line), assignments)
-                else:
-                    line = raw_line
-                match = _DAEMON_CONFIG_LAUNCH.search(line)
-                if match is None or match.group(2) != service:
-                    continue
-                config = _shell_word_value(match.group(4), assignments)
-                config_guest = "/" + config.lstrip("./")
-                if not config or config_guest in seen_configs:
-                    continue
-                # The config is rendered on an earlier line of the same
-                # script: ``... -P template > /var/run/httpd.conf``.
-                generated = _GENERATED_CONFIG_TARGET.search(
-                    script_text.get(config_guest, ""))
-                generated_from = (
-                    _shell_word_value(generated.group(1), assignments)
-                    if generated is not None else None)
-                launches.append({
-                    "script": relative.as_posix(),
-                    "config": config_guest,
-                    "generated_from": generated_from,
-                })
-                seen_configs.add(config_guest)
-            if len(launches) >= 8:
-                return launches
-    return launches
-
-
-def _daemon_config_template(rootfs: Path, generated_config: str | None
-                            ) -> Path | None:
-    """Locate the vendor template that produces a generated configuration.
-
-    ``HTTP.php`` renders ``/etc/services/HTTP/httpcfg.php`` into
-    ``/var/run/httpd.conf``.  The template name is derived from the script
-    line that writes the config; nothing is device specific.
-    """
-    if not generated_config:
-        return None
-    for directory_name in ("etc/services", "etc/scripts"):
-        directory = _owned_directory(rootfs, Path(directory_name))
-        if directory is None:
-            continue
-        try:
-            entries = sorted(
-                (item for item in directory.rglob("*") if item.is_file()
-                 and not item.is_symlink()),
-                key=lambda item: item.as_posix())
-        except OSError:
-            continue
-        for entry in entries:
-            try:
-                if entry.stat().st_size > _MAX_SERVICE_SCRIPT_BYTES:
-                    continue
-                text = entry.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            if generated_config not in text:
-                continue
-            for candidate in re.findall(r"xmldbc\s+-P\s+(/\S+)", text):
-                path = _regular_file(rootfs, Path(candidate.lstrip("/")))
-                if path is not None:
-                    return path
-    return None
-
-
-def _called_server_function(text: str) -> str | None:
-    """Name the server template function a config template actually calls.
-
-    A vendor ``httpcfg.php`` defines several ``*_server()`` renderers and
-    selects one at the bottom with ``if ($mode == "HTTP") http_server(...)``
-    or a fallback call.  Rendering every definition would emit duplicate
-    ``Alias /`` blocks, so only the function reached by a call is used.
-    """
-    # The dispatch lives in the last top-level ``<? ... ?>`` block, after
-    # every ``function ..._server()`` definition.  A definition is not a
-    # call, so skip it and look for an invocation in that block.
-    blocks = list(re.finditer(r"<\?(?!xml)(.*?)(?:\?>|$)", text, re.DOTALL))
-    if not blocks:
-        return None
-    # Definitions are not calls.  Among real calls the last one is the
-    # unconditional fallback the vendor uses when no mode matches, which
-    # is the plain HTTP server this runtime needs.
-    calls = [
-        match.group(1)
-        for match in re.finditer(
-            r"(?<!function\s)(?<![\w$])(\w+_server)\s*\(", blocks[-1].group(1))
-        if not re.search(r"function\s+$", blocks[-1].group(1)[:match.start(1)])
-    ]
-    return calls[-1] if calls else None
-
-
-def _function_source(text: str, name: str) -> str:
-    """Return the body of a PHP function definition by name."""
-    match = re.search(rf"function\s+{re.escape(name)}\s*\([^)]*\)\s*\{{", text)
-    if match is None:
-        return ""
-    depth = 0
-    for index in range(match.end() - 1, len(text)):
-        if text[index] == "{":
-            depth += 1
-        elif text[index] == "}":
-            depth -= 1
-            if depth == 0:
-                return text[match.end():index]
-    return ""
-
-
-def _config_directives(
-        template: Path) -> list[tuple[str, str, str, str]]:
-    """Yield ``(alias, location, external_handler, extensions)``.
-
-    The template is flattened to plain text first.  A ``Control`` block is
-    walked line by line; nested braces are tracked so the PHP ``"."``
-    concatenation noise never reaches the parser.  Only aliases whose
-    ``Location`` or ``External`` handler exists in the rootfs are returned,
-    and a NUL placeholder (a runtime-only value) makes the block unusable.
-    """
-    try:
-        source = template.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return []
-    called = _called_server_function(source)
-    if called is not None:
-        body = _function_source(source, called)
-        if body:
-            source = body
-    text = _render_php_text(source)
-    directives: list[tuple[str, str, str, str]] = []
-    lines = text.split("\n")
-    index = 0
-    while index < len(lines):
-        if not re.match(r"\s*Control\s*\{?\s*$", lines[index]):
-            index += 1
-            continue
-        block, index = _brace_block(lines, index)
-        alias = location = handler = extensions = ""
-        for line in block:
-            if "\x00" in line:
-                continue
-            stripped = line.strip()
-            if stripped.startswith("Alias "):
-                alias = stripped.split(None, 1)[1]
-            elif stripped.startswith("Location "):
-                location = stripped.split(None, 1)[1]
-            elif stripped.startswith("External"):
-                handler, extensions = _first_external_handler(block)
-        if alias and (location or handler):
-            directives.append((alias, location, handler, extensions))
-    return directives
-
-
-def _first_external_handler(block: list[str]) -> tuple[str, str]:
-    """Return ``(handler, extensions)`` named after an ``External`` keyword.
-
-    thttpd syntax is ``External { /path/handler { ext1 ext2 } }``.  An
-    empty extension list is rendered as ``*`` so every request under the
-    alias reaches the handler.
-    """
-    seen_external = False
-    for line in block:
-        if "\x00" in line:
-            continue
-        stripped = line.strip()
-        if not seen_external:
-            seen_external = stripped.startswith("External")
-            continue
-        match = re.match(r"(\S+)\s*\{([^}]*)\}", stripped)
-        if match is not None:
-            return match.group(1), " ".join(match.group(2).split())
-    return "", ""
-
-
-def _brace_block(lines: list[str], start: int) -> tuple[list[str], int]:
-    """Return the body lines of the brace block starting at ``start``."""
-    depth = 0
-    body: list[str] = []
-    index = start
-    while index < len(lines):
-        line = lines[index]
-        for char in line:
-            if char == "{":
-                depth += 1
-            elif char == "}":
-                depth -= 1
-                if depth == 0:
-                    return body, index + 1
-        body.append(line)
-        index += 1
-    return body, index
-
-
-def _global_control_block(text: str) -> list[str]:
-    """Return the file-level ``Control { ... }`` block as plain lines.
-
-    Mathopd needs the global block: it carries ``Types``, the ``Specials``
-    that map the ``cgi`` extension to CGI execution, and any ``External``
-    interpreters.  Without it a ``.cgi`` file under a ``Location`` is
-    served as a download instead of being executed.  The block is taken
-    from the top of the template, before the first PHP function, and is
-    flattened so the vendor's ``<? echo "PathInfo Off" ?>`` becomes text.
-    """
-    head_end = text.find("function ")
-    head = text if head_end == -1 else text[:head_end]
-    flat = _render_php_text(head)
-    flat_lines = flat.split("\n")
-    for index, line in enumerate(flat_lines):
-        if re.match(r"\s*Control\s*\{?\s*$", line):
-            body, _stop = _brace_block(flat_lines, index)
-            cleaned = [item for item in body
-                       if item.strip() and "\x00" not in item]
-            return ["Control", "{", *cleaned, "}"]
-    return []
-
-
-def _thttpd_config_from_template(rootfs: Path, template: Path) -> str | None:
-    """Render a bounded Mathopd/thttpd-style config from a vendor template.
-
-    The file-level part of the template (PID file, tuning, the global
-    ``Control`` with its CGI ``Specials``) is copied.  For the ``Server``
-    block only the ``*_server()`` function the template dispatches to is
-    rendered, and each ``Control`` alias is kept only when its
-    ``Location`` directory or ``External`` handler exists in the rootfs.
-    PHP is never evaluated.
-    """
-    try:
-        text = template.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    if "Tuning" not in text or "Control" not in text:
-        return None
-    lines = ["Umask 026", "PIDFile /var/run/httpd.pid"]
-    tuning = re.search(r"Tuning\s*\{[^}]*\}", text, re.DOTALL)
-    if tuning is not None:
-        lines.append(tuning.group(0))
-    global_control = _global_control_block(text)
-    if not global_control:
-        return None
-    lines.extend(["", *global_control])
-    server = [
-        "",
-        "Server",
-        "{",
-        '\tServerName "repair"',
-        '\tServerId "LAN-1"',
-        "\tFamily inet",
-        "\tAddress 0.0.0.0",
-        "\tPort 80",
-        "\tVirtual",
-        "\t{",
-        "\t\tAnyHost",
-        "\t\tPriority 1",
-    ]
-    alias_lines: list[str] = []
-    for alias, location, handler, extensions in _config_directives(template):
-        body: list[str] = []
-        if location:
-            target = Path(location.lstrip("/"))
-            if _directory(rootfs, target) is None \
-                    and _regular_file(rootfs, target) is None:
-                continue
-            body.append(f"\t\t\tLocation {location}")
-        if handler:
-            handler_path = Path(handler.lstrip("/"))
-            if _regular_file(rootfs, handler_path) is None:
-                continue
-            body.extend([
-                "\t\t\tPathInfo On",
-                "\t\t\tExternal",
-                "\t\t\t{",
-                f"\t\t\t\t{handler} {{ {extensions or '*'} }}",
-                "\t\t\t}",
-            ])
-        if not body:
-            continue
-        alias_lines.extend([
-            "\t\tControl",
-            "\t\t{",
-            f"\t\t\tAlias {alias}",
-            *body,
-            "\t\t}",
-        ])
-    if not alias_lines:
-        return None
-    return "\n".join(lines + server + alias_lines + ["\t}", "}"]) + "\n"
 
 
 def _lighttpd_module_dir(rootfs: Path) -> str | None:
@@ -1642,6 +765,16 @@ def _launch_evidence(rootfs: Path, relative: Path,
             **({"launch": {"read_only_paths": read_only_paths}}
                if read_only_paths else {}),
         }
+    if rule.service == "rtsp":
+        result = rtsp_launch_evidence(rootfs, relative)
+        if read_only_paths:
+            result["launch"]["read_only_paths"] = read_only_paths
+        return result
+    if rule.service == "snmpd":
+        result = snmpd_launch_evidence(rootfs, relative)
+        if read_only_paths:
+            result["launch"]["read_only_paths"] = read_only_paths
+        return result
     if rule.service == "httpd" and relative.as_posix() == "web/httpd":
         result = _httpd_launch_evidence(rootfs, relative)
         if read_only_paths:

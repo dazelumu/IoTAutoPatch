@@ -33,7 +33,10 @@ FATAL_COPY_CALLEE_NAMES = {
     # Firmware-local buffer APIs are common upstream copy boundaries.
     "buffer_copy_string", "buffer_copy_string_buffer",
 }
-INPUT_LOOKUP_CALLEE_NAMES = {"get_cgi", "websGetVar", "httpGetEnv", "getenv"}
+INPUT_LOOKUP_CALLEE_NAMES = {
+    "get_cgi", "websGetVar", "websgetvar", "httpGetEnv", "httpgetenv",
+    "getenv", "getVar", "getvar", "cgiGetValueByName", "cgigetvaluebyname",
+}
 
 
 class EvidenceLedger:

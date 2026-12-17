@@ -20,7 +20,9 @@ from .mips32_encoding import (
     MAX_REQUEST_SOURCE_REFERENCES,
     NOP,
     OPCODE_ADDIU,
+    OPCODE_DADDIU,
     OPCODE_JAL,
+    OPCODE_LD,
     OPCODE_LUI,
     OPCODE_LW,
     OPCODE_ORI,
@@ -288,10 +290,12 @@ class ElfDataflowMixin:
 
         def destination(word: int) -> int | None:
             opcode = word >> 26
-            if opcode in {OPCODE_LUI, OPCODE_ORI, OPCODE_ADDIU, OPCODE_LW}:
+            if opcode in {OPCODE_LUI, OPCODE_ORI, OPCODE_ADDIU, OPCODE_DADDIU,
+                          OPCODE_LW, OPCODE_LD}:
                 return (word >> 16) & 0x1F
             if opcode == OPCODE_SPECIAL and (word & 0x3F) in {
-                    0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x2A}:
+                    0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x2A,
+                    0x2C, 0x2D, 0x2E, 0x2F}:
                 return (word >> 11) & 0x1F
             return None
 
@@ -300,7 +304,7 @@ class ElfDataflowMixin:
             if opcode == OPCODE_LUI:
                 return {"kind": "partial_address", "high": word & 0xFFFF,
                         "source_vaddr": vaddr}
-            if opcode in {OPCODE_ORI, OPCODE_ADDIU}:
+            if opcode in {OPCODE_ORI, OPCODE_ADDIU, OPCODE_DADDIU}:
                 rt = (word >> 16) & 0x1F
                 rs = (word >> 21) & 0x1F
                 imm = sign_extend16(word & 0xFFFF)
@@ -319,7 +323,7 @@ class ElfDataflowMixin:
                 if isinstance(base, dict) and base.get("kind") == "gp_pointer_slot" \
                         and type(base.get("slot_value")) is int:
                     value = (base["slot_value"] + imm
-                             if opcode == OPCODE_ADDIU
+                             if opcode in {OPCODE_ADDIU, OPCODE_DADDIU}
                              else base["slot_value"] | (word & 0xFFFF))
                     return {"kind": "address", "value": value,
                             "ascii": self._ascii_at(value),
@@ -338,11 +342,11 @@ class ElfDataflowMixin:
                 return {"kind": "register_offset", "base_register": rs,
                         "base_binding": base, "offset": imm,
                         "source_vaddr": vaddr}
-            if opcode == OPCODE_LW:
+            if opcode in {OPCODE_LW, OPCODE_LD}:
                 rt = (word >> 16) & 0x1F
                 rs = (word >> 21) & 0x1F
                 offset = sign_extend16(word & 0xFFFF)
-                if rs == REG_GP:
+                if rs == REG_GP and opcode == OPCODE_LW:
                     address = self._gp_value() + offset
                     pointer = self.read_word(address)
                     return {"kind": "gp_pointer_slot", "slot_vaddr": address,
@@ -351,7 +355,8 @@ class ElfDataflowMixin:
                             "symbol": self._relocation_got_map().get(address),
                             "source_vaddr": vaddr}
                 base = bindings.get(rs)
-                if isinstance(base, dict) and type(base.get("value")) is int:
+                if isinstance(base, dict) and type(base.get("value")) is int \
+                        and opcode == OPCODE_LW:
                     address = base["value"] + offset
                     pointer = self.read_word(address)
                     return {"kind": "memory_pointer", "address": address,
@@ -362,7 +367,8 @@ class ElfDataflowMixin:
                         "base_binding": base, "offset": offset,
                         "source_vaddr": vaddr}
             if opcode == OPCODE_SPECIAL and (word & 0x3F) in {
-                    0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x2A}:
+                    0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x2A,
+                    0x2C, 0x2D, 0x2E, 0x2F}:
                 rs = (word >> 21) & 0x1F
                 rt = (word >> 16) & 0x1F
                 if rt == 0 and isinstance(bindings.get(rs), dict):

@@ -29,9 +29,11 @@ from .protocol import (HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
                        HTTP_ASCII_HNAP_SESSION_PORT80,
                        HTTP_ASCII_HNAP_SOAPACTION_PORT80,
                        HTTP_ASCII_SOAP_MULTI_PORT, HNAP_PATH,
-                       UDP_ASCII_SSDP_MSEARCH_PORT1900, protocol_driver)
-from .semantic_oracle import (SEMANTIC_RESPONSE_VIOLATION,
-                              SEMANTIC_STEP_EXPECTATION,
+                       RTSP_ASCII_PORT554, STEP_PROTOCOLS,
+                       UDP_ASCII_SSDP_MSEARCH_PORT1900,
+                       UDP_SNMP_V2C_GET_PORT161, protocol_driver)
+from .semantic_oracle import (SEMANTIC_STEP_EXPECTATION,
+                              is_semantic_violation_outcome,
                               semantic_scenario_passed)
 from .rehost import (FATAL_SIGNALS, SessionControl, deliver_request,
                      observe_exits, timeout_within_deadline)
@@ -80,7 +82,9 @@ def _step_identity(step: dict) -> dict:
     item = {key: step.get(key) for key in (
         "id", "method", "path", "host", "port", "referer", "form",
         "content_type", "capture_cookies", "capture_fields", "expect",
-        "accept_timeout", "st", "man", "mx")}
+        "accept_timeout", "st", "man", "mx",
+        "community", "oids", "cseq", "session", "transport_hdr",
+        "headers", "json_body", "raw_body")}
     # validate_steps supplies this default whenever a form is present.  A
     # model may either omit it or spell the exact default explicitly; both
     # produce identical wire bytes and must not fail verbatim matching.
@@ -100,14 +104,11 @@ def required_trigger_scenarios(reproduction: dict, plan: dict | None) -> list[di
     if not isinstance(plan, dict):
         return []
     marker_mode = reproduction.get("outcome") == "command_injection_marker"
-    semantic_mode = reproduction.get("outcome") == SEMANTIC_RESPONSE_VIOLATION
+    semantic_mode = is_semantic_violation_outcome(reproduction.get("outcome"))
     plan_protocol = plan.get("protocol", HTTP_ASCII_GET_HEAD_PORT80)
     stateful_crash_mode = (
         reproduction.get("outcome") == "fatal_exit"
-        and plan_protocol in {HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
-                                HTTP_ASCII_HNAP_SESSION_PORT80,
-                                HTTP_ASCII_SOAP_MULTI_PORT,
-                                UDP_ASCII_SSDP_MSEARCH_PORT1900})
+        and plan_protocol in STEP_PROTOCOLS)
     confirmed_ids = list(reproduction.get("confirmed_ids") or [])
     if not confirmed_ids:
         confirmed_ids = list(plan.get("confirmations") or [])
@@ -307,7 +308,12 @@ def _canonical_confirmed_trigger(steps: list[dict] | None, entry: dict,
                 and actual_final.get("method", "GET") == final.get("method", "GET")
                 and actual_final.get("path") == final.get("path")
                 and actual_final.get("form") == final.get("form")
-                and actual_final.get("st") == final.get("st")):
+                and actual_final.get("st") == final.get("st")
+                and actual_final.get("oids") == final.get("oids")
+                and actual_final.get("community") == final.get("community")
+                and actual_final.get("headers") == final.get("headers")
+                and actual_final.get("json_body") == final.get("json_body")
+                and actual_final.get("raw_body") == final.get("raw_body")):
             return list(expected_steps)
     return steps
 
@@ -436,12 +442,9 @@ def validate_tests(data, *, stage: str = "generate-tests",
                     request, required_trigger_scenarios or [])
         else:
             from .http_multi_step import validate_marker, validate_steps
-            if protocol not in {HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
-                                HTTP_ASCII_HNAP_SESSION_PORT80,
-                                HTTP_ASCII_SOAP_MULTI_PORT,
-                                UDP_ASCII_SSDP_MSEARCH_PORT1900}:
+            if protocol not in STEP_PROTOCOLS:
                 raise RepairError("model_output_invalid",
-                                  "Step tests require the form/auth, SOAP, or SSDP protocol")
+                                  "Step tests require a registered step-capable protocol")
             steps = _normalize_step_aliases(steps)
             steps = _canonical_confirmed_trigger(
                 steps, entry, required_trigger_scenarios or [])
@@ -645,7 +648,7 @@ def tests_prompt(reproduction: dict, checks_note: str,
         if isinstance(r, dict) and r.get("status") == "fault_confirmed"
     ]
     marker_mode = reproduction.get("outcome") == "command_injection_marker"
-    semantic_mode = reproduction.get("outcome") == SEMANTIC_RESPONSE_VIOLATION
+    semantic_mode = is_semantic_violation_outcome(reproduction.get("outcome"))
     if marker_mode:
         confirmed = [
             copy.deepcopy(r["request"]) for r in request_source
@@ -696,6 +699,8 @@ def tests_prompt(reproduction: dict, checks_note: str,
         protocol_example = HTTP_ASCII_HNAP_SESSION_PORT80
     elif simple_http_mode:
         protocol_example = HTTP_ASCII_GET_HEAD_PORT80
+    elif isinstance(plan, dict) and plan.get("protocol") in STEP_PROTOCOLS:
+        protocol_example = str(plan["protocol"])
     else:
         protocol_example = (HTTP_ASCII_HNAP_SOAPACTION_PORT80 if hnap_mode
                             else HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80)
@@ -913,8 +918,9 @@ def run_one_test(control: SessionControl, test: dict, *,
                           "exit not attributable to the live target fault")
     else:
         response = bytes.fromhex(delivery["response_hex"])
-        parsed = parse_response(response,
-                                test["request"].get("method", "GET"))
+        parsed = protocol_driver(
+            test.get("protocol") or HTTP_ASCII_GET_HEAD_PORT80
+        ).parse_response(response, test["request"].get("method", "GET"))
         status = parsed.status if parsed is not None else http_status(response)
         record["http_status"] = status
         if new:
@@ -944,13 +950,30 @@ _http_status = http_status
 
 
 def _probe_alive(control: SessionControl, timeout: float,
-                 deadline: float | None = None) -> bool:
-    """Cheap liveness probe: any well-formed HTTP response (even 404/500)
-    means the service is still serving. No response with no exit record
-    means hung/unresponsive -- treat as dead for restart purposes."""
+                 deadline: float | None = None, *,
+                 protocol: str | None = None) -> bool:
+    """Cheap liveness probe: any well-formed response means the service is serving."""
     try:
         probe_timeout = timeout_within_deadline(
             max(2.0, min(timeout, 6.0)), deadline)
+        if protocol == UDP_SNMP_V2C_GET_PORT161:
+            delivery = deliver_request(
+                control, {"method": "GET", "oids": ["1.3.6.1.2.1.1.1.0"], "port": 161},
+                protocol=protocol, timeout=probe_timeout)
+            return (
+                delivery_complete(delivery)
+                and protocol_driver(protocol).parse_response(
+                    bytes.fromhex(delivery.get("response_hex") or ""), "GET") is not None
+            )
+        if protocol == RTSP_ASCII_PORT554:
+            delivery = deliver_request(
+                control, {"method": "OPTIONS", "path": "*", "port": 554},
+                protocol=protocol, timeout=probe_timeout)
+            return (
+                delivery_complete(delivery)
+                and protocol_driver(protocol).parse_response(
+                    bytes.fromhex(delivery.get("response_hex") or ""), "OPTIONS") is not None
+            )
         delivery = control.deliver({"method": "GET", "path": "/"},
                                    timeout=probe_timeout)
     except RepairError:
@@ -1076,7 +1099,7 @@ def run_tests(control: SessionControl, tests: list[dict], logs: Path, *,
         if current_exits is not None and current_exits > exits_after_restart:
             alive = False          # a recorded exit happened; service is dead
         if alive:
-            alive = _probe_alive(control, exit_timeout, deadline)
+            alive = _probe_alive(control, exit_timeout, deadline, protocol=test.get("protocol"))
         if not alive or restart_between:
             control.restart(transaction=transaction)
             if baseline_sha is not None:

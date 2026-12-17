@@ -48,6 +48,10 @@
 | [dlink/dir-645/cve-2025-10689/](dlink/dir-645/cve-2025-10689/README.md) | D-Link DIR-645 A1 / CVE-2025-10689 | `validated` | `htdocs/cgibin` `popen` NULL 返回安全退避策略修复闭环 |
 | [dlink/dsr-150n-a1-3.17b901c/cve-2024-57376/](dlink/dsr-150n-a1-3.17b901c/cve-2024-57376/README.md) | D-Link DSR-150N A1 3.17B901C / CVE-2024-57376 | `validated` | `arm32le` `captivePortalLib.so` `lua_duaLogoutInfoGet` JSON 嵌入 `clientMac` 栈溢出协同双位点（`0x1900`/`0x1960`）闭环 |
 | [dlink/dsr-250n-a1-3.17b901c/cve-2024-57376/](dlink/dsr-250n-a1-3.17b901c/cve-2024-57376/README.md) | D-Link DSR-250N A1 3.17B901C / CVE-2024-57376 | `validated` | `arm32le` `captivePortalLib.so` `lua_duaLogoutInfoGet` JSON 嵌入 `clientMac` 栈溢出协同双位点（`0x1900`/`0x1960`）闭环 |
+| [dlink/dcs-5020l-a1-1.15b12/cve-2018-18441/](dlink/dcs-5020l-a1-1.15b12/cve-2018-18441/README.md) | D-Link DCS-5020L A1 1.15b12 / CVE-2018-18441 | `validated` | `bin/alphapd` `http-generic` + `info_disclosure_violation` (`violation_regex`) 未授权配置信息泄露闭环 |
+| [dlink/dir-865l-a1-1.00b24/cve-2018-6529/](dlink/dir-865l-a1-1.00b24/cve-2018-6529/README.md) | D-Link DIR-865L A1 1.00B24 / CVE-2018-6529 | `validated` | `firmware_text`（`htdocs/webinc/js/bsc_sms_inbox.php`）`Treturn` 白名单替换阻断反射型 XSS 闭环 |
+| [dlink/go-rt-ac750-a1-1.01b03/cve-2024-27684/](dlink/go-rt-ac750-a1-1.01b03/cve-2024-27684/README.md) | D-Link GO-RT-AC750 A1 1.01b03 / CVE-2024-27684 | `validated` | `mips32be` `htdocs/cgibin` `/seama.cgi` `REPORT` 字符串拼接（`sobj_add_string` `@ 0x0040708c`）反射型 XSS wrapper 闭环 |
+| [dlink/dir-655-c1-3.02b03/cve-2019-13562/](dlink/dir-655-c1-3.02b03/cve-2019-13562/README.md) | D-Link DIR-655 C1 3.02b03 / CVE-2019-13562 | `validated` | `mips32be` `www/cgi/ssi`（`sasquatch -p 1` 解包 + `sbin/lighttpd`）`/apply_sec.cgi` SSI `fputs`（`0x00406954`）反射型 XSS 闭环 |
 
 ## 标准目录结构
 

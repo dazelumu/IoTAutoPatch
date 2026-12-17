@@ -23,10 +23,12 @@ from .protocol import (HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
                        HTTP_ASCII_HNAP_SESSION_PORT80,
                        HTTP_ASCII_HNAP_SOAPACTION_PORT80,
                        HTTP_ASCII_SOAP_MULTI_PORT,
+                       STEP_PROTOCOLS,
                        UDP_ASCII_SSDP_MSEARCH_PORT1900,
                        protocol_driver)
-from .semantic_oracle import (SEMANTIC_RESPONSE_VIOLATION,
-                              SEMANTIC_STEP_EXPECTATION)
+from .semantic_oracle import (SEMANTIC_STEP_EXPECTATION,
+                              SEMANTIC_STEP_KEYS,
+                              is_semantic_violation_outcome)
 
 PLAN_KEYS = {"analysis", "requests", "confirmations", "confirmation",
              "protocol", "outcome", "marker"}
@@ -35,8 +37,9 @@ NEW_STEP_KEYS = {
     "content_type", "capture_cookies", "capture_fields", "capture_xml",
     "hmac_md5", "expect", "statuses", "contains", "accept_timeout",
     "basic_auth", "user_agent", "soap_action", "soap_action_quoted",
-    "xml_body", "st", "man", "mx", "violation_statuses", "violation_contains",
-    "violation_headers_contains", "safe_statuses",
+    "xml_body", "st", "man", "mx", "headers", "json_body", "raw_body",
+    "cseq", "session", "transport_hdr", "community", "oids", "request_id",
+    *SEMANTIC_STEP_KEYS,
 }
 MAX_REQUESTS = 30
 MAX_ANALYSIS_CHARS = 4000
@@ -116,13 +119,14 @@ def plan_prompt(poc_source: str, transport_note: str) -> dict:
             "with \"requests\": [step objects] where each step uses POST "
             "/HNAP1/ or /HNAP1/Login, soap_action, xml_body, and optional "
             "capture_xml/hmac_md5. "
-            "For a stateful semantic HTTP defect (missing authentication, XSS, "
-            "SQL injection, CSRF), set protocol to one of the multi-step "
-            "protocols, outcome to \"semantic_response_violation\", include "
+            "For a stateful semantic defect (missing authentication, "
+            "info disclosure, XSS, SQL injection, CSRF), set protocol to one of the "
+            "multi-step/generic protocols, outcome to \"semantic_response_violation\", "
+            "\"auth_boundary_violation\", or \"info_disclosure_violation\", include "
             "a benign control with expect=\"response\" and an attack/trigger "
             "step with expect=\"violation_observed\" plus explicit "
-            "violation_statuses / violation_contains / violation_headers_contains "
-            "(and optional safe_statuses); do not declare marker. "
+            "violation_statuses / violation_contains / violation_headers_contains / "
+            "violation_headers_regex / violation_regex (and optional safe_statuses); do not declare marker. "
             "Only for a known slow/streaming page, a step may set "
             "accept_timeout=true with explicit statuses and contains; the "
             "declared content must still be observed. "
@@ -149,16 +153,13 @@ def validate_plan(plan) -> dict:
             raise RepairError("model_output_invalid",
                               "HNAP plans require outcome fatal_exit")
         return _validate_hnap_fatal_plan(plan)
-    if protocol not in {HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
-                        HTTP_ASCII_SOAP_MULTI_PORT,
-                        HTTP_ASCII_HNAP_SESSION_PORT80,
-                        UDP_ASCII_SSDP_MSEARCH_PORT1900}:
+    if protocol not in STEP_PROTOCOLS:
         raise RepairError("model_output_invalid", "Unsupported reproduction protocol")
     if outcome != "command_injection_marker":
         if outcome == "fatal_exit":
             return _validate_fatal_step_plan(plan, protocol)
-        if outcome == SEMANTIC_RESPONSE_VIOLATION:
-            return _validate_semantic_plan(plan, protocol)
+        if is_semantic_violation_outcome(outcome):
+            return _validate_semantic_plan(plan, protocol, outcome=outcome)
         raise RepairError("model_output_invalid", "Unsupported reproduction outcome")
     return _validate_marker_plan(plan, protocol)
 
@@ -380,7 +381,7 @@ def _validate_fatal_step_plan(plan: dict, protocol: str) -> dict:
     }
 
 
-def _validate_semantic_plan(plan: dict, protocol: str) -> dict:
+def _validate_semantic_plan(plan: dict, protocol: str, *, outcome: str) -> dict:
     """Validate an opt-in non-crash HTTP semantic violation plan."""
     allowed = PLAN_KEYS - {"marker"}
     if set(plan) - allowed:
@@ -426,7 +427,7 @@ def _validate_semantic_plan(plan: dict, protocol: str) -> dict:
     return {
         "analysis": analysis,
         "protocol": protocol,
-        "outcome": SEMANTIC_RESPONSE_VIOLATION,
+        "outcome": outcome,
         "requests": clean_steps,
         "confirmations": confirmations,
     }

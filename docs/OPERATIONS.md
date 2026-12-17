@@ -1,4 +1,4 @@
-# Project Vuln Repair 操作手册（0.4.0）
+# Project Vuln Repair 操作手册（0.5.0）
 
 本手册面向 Ubuntu / WSL2 Linux 操作者，覆盖依赖安装、配置、固件接入、运行、验证判读、原路径升级、安全边界及常见问题排查。文档示例一律使用占位路径，严禁将本机路径、用户名或密钥提交到版本库。
 
@@ -11,18 +11,18 @@ sudo apt update
 sudo apt install -y python3 python3-venv python3-pip build-essential cmake clang llvm strace unzip qemu-user proot util-linux iproute2
 ```
 
-工具链需要 `clang` 支持 `--target=mips-linux-gnu`、`mipsel-linux-gnu` 与 `armv5te-linux-gnueabi`（配合系统 `qemu-mips`、`qemu-mipsel`、`qemu-arm`）。部分依赖内核模拟 MIPS 未对齐访存的固件可按第 1.3 节编译专用 `qemu-user-unaligned`。
+工具链需要 `clang` 支持 `--target=mips-linux-gnu`、`mipsel-linux-gnu`、`armv5te-linux-gnueabi` 与 `aarch64-linux-gnu`（配合系统 `qemu-mips`、`qemu-mipsel`、`qemu-arm`、`qemu-aarch64`）。部分依赖内核模拟 MIPS 未对齐访存的固件可按第 1.3 节编译专用 `qemu-user-unaligned`。
 
-### 1.2 安装发布包（0.4.0）
+### 1.2 安装发布包（0.5.0）
 
 默认固定安装目录为 `~/tools/project-vuln-repair/`，不要在安装目录名中附带版本号。
 
 ```bash
 cd /path/to/release-download
-sha256sum -c project-vuln-repair-0.4.0.zip.sha256
+sha256sum -c project-vuln-repair-0.5.0.zip.sha256
 
 mkdir -p ~/tools
-unzip project-vuln-repair-0.4.0.zip -d ~/tools
+unzip project-vuln-repair-0.5.0.zip -d ~/tools
 cd ~/tools/project-vuln-repair
 
 python3 -m venv .venv
@@ -33,7 +33,7 @@ python -m pip check
 python -c "import repair_tool; print(repair_tool.__version__, repair_tool.__file__)"
 ```
 
-版本检查应输出 `0.4.0` 且模块路径指向当前安装目录。
+版本检查应输出 `0.5.0` 且模块路径指向当前安装目录。
 
 ### 1.3 可选：编译未对齐访存版 `qemu-user`
 
@@ -164,7 +164,7 @@ firmware:
       statuses: [200]
 ```
 
-命令注入类 triggers 必须声明预定义 guest 绝对路径空文件 `marker` 与 `expect: marker_created`；非崩溃 HTTP 语义违规（如反射 XSS/SQLi）可声明 `outcome: semantic_response_violation`。
+命令注入类 triggers 必须声明预定义 guest 绝对路径空文件 `marker` 与 `expect: marker_created`；非崩溃 HTTP 语义违规（如反射 XSS/SQLi、越权或信息泄露）可声明 `outcome: semantic_response_violation`、`auth_boundary_violation` 或 `info_disclosure_violation`（配合 `violation_regex` 与 `safe_statuses`），通用协议请求可使用 `http-generic`、`rtsp-ascii-port554` 或 `udp-snmp-v2c-get-port161`。
 
 ## 3. 固件接入与修复流程
 
@@ -260,6 +260,6 @@ python scripts/package.py --check
 
 ## 8. 常见问题排查
 
-- **`repair doctor` 拒入**：工具对未注册的 runtime、架构、协议或 profile 拒绝静默降级。确认 `target` ELF 架构（如 ARM 仅支持 EABI5/4 小端，OABI `e_flags=0x202` 会被标记为 `registered: false`）与配置协议字段一致。
+- **`repair doctor` 拒入**：工具对未注册的 runtime、架构、协议或 profile 拒绝静默降级。确认 `target` ELF 架构（如 ARM 仅支持 EABI5/EABI4 小端与 AArch64 小端；ARM OABI `e_flags=0x202` 或 hard-float 会被标记为 `registered: false`）与配置协议字段一致。
 - **FastCGI / `pfrm2.0` 服务无法响应**：确认 `boot-plan` / `auto-profile.json` 已携带 `fastcgi.server` 或 `pfrm_lighttpd_launch_evidence` 及正确的 `library_path`（`/pfrm2.0/lib`）与 `runtime_dirs`，且 TeamF1 SQLite 默认库已正确初始化。
 - **流式传输中断报 `infrastructure_failed`**：仅当 SSE chunk 损坏且已保留 `transport-failure-*/` 现场时允许按相同参数受控重试一次；完整响应解析失败或超限不会盲目重放。

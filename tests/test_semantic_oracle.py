@@ -255,7 +255,7 @@ def test_proposal_prompt_includes_semantic_wrapper_guidance() -> None:
         "request": {"method": "GET", "path": "/common/info.cgi"},
     }
     sem_prompt = proposal_prompt(loc, sem_fault, rounds_left=4)
-    assert "Non-crash HTTP semantic violation" in sem_prompt
+    assert "Non-crash semantic violation" in sem_prompt
     assert "inplace_normalization.authorization` are NOT required" in sem_prompt
     assert "causes semantic response violation" in sem_prompt
 
@@ -266,5 +266,5 @@ def test_proposal_prompt_includes_semantic_wrapper_guidance() -> None:
         "request": {"method": "POST", "path": "/apply.cgi"},
     }
     crash_prompt = proposal_prompt(loc, crash_fault, rounds_left=4)
-    assert "Non-crash HTTP semantic violation" not in crash_prompt
+    assert "Non-crash semantic violation" not in crash_prompt
     assert "causes SIGSEGV" in crash_prompt

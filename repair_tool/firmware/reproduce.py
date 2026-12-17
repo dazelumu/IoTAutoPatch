@@ -24,8 +24,9 @@ from .protocol import (HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
                        HTTP_ASCII_HNAP_SESSION_PORT80,
                        HTTP_ASCII_HNAP_SOAPACTION_PORT80,
                        HTTP_ASCII_SOAP_MULTI_PORT,
+                       STEP_PROTOCOLS,
                        UDP_ASCII_SSDP_MSEARCH_PORT1900)
-from .semantic_oracle import (SEMANTIC_RESPONSE_VIOLATION,
+from .semantic_oracle import (is_semantic_violation_outcome,
                               semantic_scenario_passed)
 from .tests import delivery_complete
 
@@ -214,11 +215,8 @@ def execute_plan(control: SessionControl, plan: dict, *,
         return execute_hnap_fatal_plan(
             control, plan, stage_dir=stage_dir, exit_timeout=exit_timeout,
             deadline=deadline)
-    if plan.get("protocol") in {HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
-                                HTTP_ASCII_SOAP_MULTI_PORT,
-                                HTTP_ASCII_HNAP_SESSION_PORT80,
-                                UDP_ASCII_SSDP_MSEARCH_PORT1900}:
-        if plan.get("outcome") == SEMANTIC_RESPONSE_VIOLATION:
+    if plan.get("protocol") in STEP_PROTOCOLS:
+        if is_semantic_violation_outcome(plan.get("outcome")):
             return _execute_semantic_plan(
                 control, plan, stage_dir=stage_dir,
                 exit_timeout=exit_timeout, transaction=transaction,
@@ -793,11 +791,12 @@ def _execute_semantic_plan(control: SessionControl, plan: dict, *,
         item["id"] for item in execution["results"]
         if item.get("expect") == "violation_observed" and item.get("status") != "ok"
     ]
+    semantic_outcome = str(plan.get("outcome") or "semantic_response_violation")
     reproduction = {
         "confirmed": (execution["passed"]
                       and semantic_scenario_passed(execution, phase="baseline")
                       and not missing),
-        "outcome": SEMANTIC_RESPONSE_VIOLATION,
+        "outcome": semantic_outcome,
         "protocol": plan["protocol"],
         "confirmations": plan["confirmations"],
         "confirmed_ids": confirmed_ids,
@@ -841,7 +840,7 @@ def reproduce_and_report(control: SessionControl, plan: dict, stage_dir: Path,
         if reproduction["missing"] and reproduction.get("outcome") == "command_injection_marker":
             reasons.append(f"confirmed triggers did not create the declared marker: "
                            f"{reproduction['missing']}")
-        elif reproduction["missing"] and reproduction.get("outcome") == SEMANTIC_RESPONSE_VIOLATION:
+        elif reproduction["missing"] and is_semantic_violation_outcome(reproduction.get("outcome")):
             reasons.append(f"confirmed triggers did not exhibit the declared semantic violation: "
                            f"{reproduction['missing']}")
         elif reproduction["missing"]:
@@ -866,24 +865,20 @@ def reproduce_and_report(control: SessionControl, plan: dict, stage_dir: Path,
         }
         save_json(stage_dir / "fault-summary.json", summary)
         return reproduction
-    if reproduction.get("outcome") == SEMANTIC_RESPONSE_VIOLATION:
+    if is_semantic_violation_outcome(reproduction.get("outcome")):
         trigger = next(item for item in reproduction["detail"]
                        if item.get("id") in reproduction["confirmed_ids"])
         summary = {
             "request": _marker_request_view(trigger),
             "violation": trigger.get("violation_detail"),
-            "outcome": SEMANTIC_RESPONSE_VIOLATION,
+            "outcome": reproduction["outcome"],
             "protocol": reproduction["protocol"],
         }
         save_json(stage_dir / "fault-summary.json", summary)
         return reproduction
     if (reproduction.get("outcome") == "fatal_exit"
-            and reproduction.get("protocol") in {
-                HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
-                HTTP_ASCII_HNAP_SESSION_PORT80,
-                HTTP_ASCII_HNAP_SOAPACTION_PORT80,
-                HTTP_ASCII_SOAP_MULTI_PORT,
-                UDP_ASCII_SSDP_MSEARCH_PORT1900}):
+            and reproduction.get("protocol") in (
+                STEP_PROTOCOLS | {HTTP_ASCII_HNAP_SOAPACTION_PORT80})):
         trigger = next(
             (item for item in reproduction["detail"]
              if item.get("id") in reproduction["confirmed_ids"]
