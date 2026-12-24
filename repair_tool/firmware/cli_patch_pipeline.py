@@ -788,6 +788,20 @@ def run_phase2_independent_verify(
     """Run fully independent Check 3, coverage, Check 1, Check 2, and causal checks."""
     verify_dir = Path(verify_dir).resolve()
     verify_dir.mkdir(parents=True, exist_ok=True)
+    safety_trials: list[SafetyTrialRecord] = []
+    normal_trials: list[NormalTrialRecord] = []
+    causal: CausalRedeployRecord | None = None
+
+    def save_result(verdict: BinaryVerdict) -> BinaryVerdict:
+        # Keep completed trials even when a later probe or reboot failed.
+        save_json(verify_dir / "phase2_trials.json", {
+            "safety_trials": [trial.to_dict() for trial in safety_trials],
+            "normal_trials": [trial.to_dict() for trial in normal_trials],
+            "causal_redeploy": causal.to_dict() if causal is not None else None,
+        })
+        save_json(verify_dir / "verdict.json", verdict.to_dict())
+        return verdict
+
     if submission is None:
         local = LocalPreservationVerdict(
             False, "FAIL_LOCAL_EQUIV", phase0.baseline_sha256, "", (),
@@ -801,8 +815,7 @@ def run_phase2_independent_verify(
             check2=_deferred_check("check2", "FAIL_GENERATION", "No submitted candidate to test"),
             check3=local,
         )
-        save_json(verify_dir / "verdict.json", verdict.to_dict())
-        return verdict
+        return save_result(verdict)
 
     patch_record = json.loads(submission.patch_record_path.read_text(encoding="utf-8"))
     c_sources = _load_c_sources(submission.c_sources_path) if submission.c_sources_path.is_file() else None
@@ -833,8 +846,7 @@ def run_phase2_independent_verify(
             check3=local,
             coverage_verdict=coverage,
         )
-        save_json(verify_dir / "verdict.json", verdict.to_dict())
-        return verdict
+        return save_result(verdict)
 
     inventory = ExpectedTestInventory(
         safety_case_ids=tuple(probe.case_id for probe in case_spec.safety_probes),
@@ -857,7 +869,6 @@ def run_phase2_independent_verify(
             if not deployed.get("live_verified") or deployed.get("sha256") != local.candidate_sha256:
                 raise OSError("Live guest digest did not match candidate ELF")
 
-            safety_trials: list[SafetyTrialRecord] = []
             for probe in case_spec.safety_probes:
                 nvram_before = session.snapshot_nvram()
                 offset = session.serial_offset()
@@ -889,7 +900,6 @@ def run_phase2_independent_verify(
                     )
                 )
 
-            normal_trials: list[NormalTrialRecord] = []
             for probe in case_spec.normal_probes:
                 nvram_before = session.snapshot_nvram() if case_spec.require_persistent_nvram_check else None
                 offset = session.serial_offset()
@@ -919,7 +929,6 @@ def run_phase2_independent_verify(
             )
             check2 = evaluate_check2_functional_equivalence(inventory, normal_trials)
 
-            causal: CausalRedeployRecord | None = None
             if case_spec.enable_causal_redeploy and check1.passed and check2.passed:
                 first_probe = case_spec.safety_probes[0]
                 rb = session.rollback_and_reboot(
@@ -996,8 +1005,7 @@ def run_phase2_independent_verify(
             coverage_verdict=coverage,
         )
 
-    save_json(verify_dir / "verdict.json", verdict.to_dict())
-    return verdict
+    return save_result(verdict)
 
 
 def run_end_to_end_pipeline(

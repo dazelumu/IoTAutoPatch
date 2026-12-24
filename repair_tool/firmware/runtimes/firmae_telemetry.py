@@ -14,22 +14,31 @@ from pathlib import Path
 from ..runtime_observations import MarkerObservation, NvramSnapshot, parse_nvram_dump
 
 # Only emit a digest after a successful read. Keep each request on one TTY line.
+_BB = 'BB=""; [ -x /firmadyne/busybox ] && BB=/firmadyne/busybox; '
 _HASH = (
-    'if command -v sha256sum >/dev/null; then a=sha256; else a=md5; fi; '
-    'h=$("${a}sum" < "$f")'
+    'if h=$($BB sha256sum < "$f" 2>/dev/null) && [ -n "$h" ]; then a=sha256; '
+    'elif h=$($BB md5sum < "$f" 2>/dev/null) && [ -n "$h" ]; then a=md5; '
+    'else false; fi'
 )
+_SIZE = (
+    'n=$($BB wc -c < "$f" 2>/dev/null || $BB stat -c %s "$f" 2>/dev/null) '
+    '&& [ -n "$n" ]'
+)
+# Keep the entire framed request below 1 KiB for small shell line buffers.
 _NVRAM = (
-    'echo __V3_NVRAM_BEGIN__; '
-    """awk '$2=="/firmadyne/libnvram"{print "MOUNT_TYPE:"$3}' /proc/mounts; """
-    'for s in NVRAM OVERRIDE; do echo SECTION:$s; d=/firmadyne/libnvram; '
-    '[ "$s" = OVERRIDE ] && d=$d.override; '
-    'if [ ! -d "$d" ] || [ -L "$d" ] || [ ! -r "$d" ]; then '
-    '[ "$s" = OVERRIDE ] && [ ! -e "$d" ] || echo INVALID; continue; fi; '
-    'for f in "$d"/* "$d"/.[!.]* "$d"/..?*; do '
-    '[ -f "$f" ] && [ ! -L "$f" ] || continue; k=${f##*/}; '
-    'case "$k" in *[!a-zA-Z0-9._-]*) echo INVALID; continue;; esac; '
-    + _HASH + ' && n=$(wc -c < "$f") && '
-    'echo "KEY:$k:$((n)):$a:${h%% *}" || echo INVALID; done; done; '
+    _BB + 'echo __V3_NVRAM_BEGIN__;'
+    'd=/firmadyne/libnvram;'
+    'while read _ m t _;do [ "$m" = "$d" ] && echo "MOUNT_TYPE:$t";'
+    'done </proc/mounts;'
+    'for s in NVRAM OVERRIDE;do echo SECTION:$s;'
+    'if [ "$s" = OVERRIDE ];then d=$d.override;[ -e "$d" ] || continue;fi;'
+    '[ -d "$d" ] && [ ! -L "$d" ] && [ -r "$d" ] || { echo INVALID;continue; };'
+    'for f in "$d"/* "$d"/.[!.]* "$d"/..?*;do '
+    '[ -f "$f" ] && [ ! -L "$f" ] || continue;k=${f##*/};'
+    'case "$k" in *[!a-zA-Z0-9._:+@=-]*) echo INVALID;continue;;esac;'
+    + _HASH + ' && ' + _SIZE + ' && '
+    """$BB printf 'KEY\\t%s\\t%s\\t%s\\t%s\\n' "$k" "$((n))" "$a" "${h%% *}" """
+    '|| echo INVALID;done;done;'
     'echo __V3_NVRAM_END__'
 )
 
@@ -105,8 +114,8 @@ class Serial1Telemetry:
         with self._lock:
             for path in checked:
                 script = (
-                    f'f={path}; if [ -f "$f" ] && [ ! -L "$f" ]; then '
-                    'n=$(wc -c < "$f") && echo "PRESENT:$((n))"; '
+                    _BB + f'f={path}; if [ -f "$f" ] && [ ! -L "$f" ]; then '
+                    + _SIZE + ' && echo "PRESENT:$((n))"; '
                     'elif [ -e "$f" ] || [ -L "$f" ]; then echo PRESENT; else echo ABSENT; fi'
                 )
                 row = _frame(self._path, script, deadline)
@@ -121,7 +130,7 @@ class Serial1Telemetry:
 
     def measure_file_digest(self, guest_path: str, timeout: float = 10.0) -> tuple[str, str] | None:
         """Measure one regular file with the strongest available supported checksum."""
-        script = (f'f={_path(guest_path)}; [ -f "$f" ] && [ ! -L "$f" ] && '
+        script = (_BB + f'f={_path(guest_path)}; [ -f "$f" ] && [ ! -L "$f" ] && '
                   '{ ' + _HASH + ' && echo "$a:${h%% *}"; }')
         with self._lock:
             row = _frame(self._path, script, time.monotonic() + timeout) or ""
@@ -135,11 +144,18 @@ class Serial1Telemetry:
         if (not isinstance(process_name, str) or ".." in process_name
                 or not re.fullmatch(r"[A-Za-z0-9._][A-Za-z0-9._-]{0,127}", process_name)):
             raise ValueError("Invalid process name")
+        # Missing applets can also return 1. Require readable process evidence
+        # before reporting absence. Only compare argv[0], never later arguments.
         script = (
-            f'p={process_name}; if command -v pidof >/dev/null; then '
-            'pidof "$p" >/dev/null && echo ALIVE || echo ABSENT; '
-            """else ps -o comm | awk -v p="$p" '$1==p{found=1} END{if(NR) """
-            """print (found?"ALIVE":"ABSENT")}'; fi"""
+            _BB + f'p={process_name}; if $BB pidof "$p" >/dev/null 2>&1; then echo ALIVE; '
+            'else state=; for d in /proc/[0-9]*; do '
+            'if IFS= read -r name < "$d/comm"; then state=ABSENT; '
+            '[ "$name" = "$p" ] && { state=ALIVE; break; }; fi; '
+            # POSIX read lacks a NUL delimiter. Translate it on shells without read -d.
+            'if IFS= read -r -d "" arg < "$d/cmdline" 2>/dev/null || '
+            """arg=$($BB tr '\\000' '\\n' < "$d/cmdline" | { IFS= read -r x && echo "$x"; }); """
+            'then state=ABSENT; [ "${arg##*/}" = "$p" ] && { state=ALIVE; break; }; fi; '
+            'done; echo "$state"; fi'
         )
         with self._lock:
             row = _frame(self._path, script, time.monotonic() + timeout)

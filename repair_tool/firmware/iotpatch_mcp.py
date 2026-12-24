@@ -63,7 +63,7 @@ _TOOLS = {
                              vaddr_max={"anyOf": [_WORD, {"type": "null"}]}, limit=_int(500))),
     "search_strings": ("Find printable strings in file-backed loads, ignoring case.",
                        _obj("query", query=_string(), min_len=_int(1024), limit=_int(200))),
-    "disassemble_window": ("Read at most 4096 executable bytes.",
+    "disassemble_window": ("Read executable bytes. Default 1024 bytes, max 4096 bytes.",
                            _obj("start_vaddr", start_vaddr=_ADDRESS, byte_length=_int(4096))),
     "inspect_webroot": ("List, read or search static assets by relative path.",
                         _obj("action", action=_string(enum=["list", "read", "search"]),
@@ -301,7 +301,7 @@ class RepairTools:
                         return {"matches": rows}
         return {"matches": rows}
 
-    def disassemble_window(self, start_vaddr, byte_length=256):
+    def disassemble_window(self, start_vaddr, byte_length=1024):
         """Decode a file-backed executable window, stopping at its segment boundary."""
         start = _addr(start_vaddr)
         with self.backend.analyze_elf(self.target) as view:

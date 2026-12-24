@@ -25,6 +25,7 @@ from repair_tool.firmware import runtime
 from repair_tool.firmware.runtime_observations import HttpObservation, NvramSnapshot, parse_nvram_dump
 from repair_tool.firmware.runtimes import firmae_authoritative as disk
 from repair_tool.firmware.runtimes import firmae_live as live
+from repair_tool.firmware.runtimes import firmae_telemetry as telemetry
 from repair_tool.storage import sha
 
 NS = "v3_0123abcd"
@@ -389,9 +390,72 @@ def test_serial_read_only_collectors():
     assert b"/proc/mounts" in requests[0] and b"wc -c" in requests[0]
     assert b"sha256sum" in requests[0] and b"cat " not in requests[0]
     for line in requests:
+        assert b'[ -x /firmadyne/busybox ] && BB=/firmadyne/busybox' in line
+        assert not any(tool in line for tool in (b"command -v", b"awk", b"ps -o comm"))
+        assert line.count(b"\n") == 1
+        assert len(line) < 1024
         subprocess.run(["/bin/sh", "-n"], input=line, check=True)
     assert {name for name in dir(serial) if not name.startswith("_")} == {
         "snapshot_nvram", "check_markers", "check_process_alive", "measure_file_digest"}
+
+
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/dash"] if Path("/bin/dash").exists() else ["/bin/sh"])
+def test_stripped_guest_collectors(tmp_path, monkeypatch, shell):
+    """Execute the probes with an empty PATH and only the simulated guest applets."""
+    busybox = tmp_path / "busybox"
+    busybox.write_text(f"""#!/bin/sh
+echo "$1" >> applets
+case "$1" in
+    sha256sum|wc) exit 1 ;;
+    md5sum) echo '{MD5}  -' ;;
+    stat) [ "$2" = -c ] && [ "$3" = %s ] && [ -f "$4" ] && echo 5 ;;
+    printf) shift; printf "$@" ;;
+    pidof) [ "$2" = bypid ] ;;
+    tr) shift; exec /usr/bin/tr "$@" ;;
+    *) exit 127 ;;
+esac
+""")
+    busybox.chmod(0o700)
+    nvram = tmp_path / "libnvram"
+    nvram.mkdir()
+    key = "wl0:1_ssid"
+    (nvram / key).write_bytes(b"value")
+    (nvram / "a+b@c=d").write_bytes(b"value")
+    (tmp_path / "marker").write_bytes(b"value")
+    proc = tmp_path / "proc" / "42"
+    proc.mkdir(parents=True)
+    (proc.parent / "mounts").write_text("tmpfs ./libnvram tmpfs rw 0 0\n")
+    (proc / "comm").write_text("bycomm\n")
+    (proc / "cmdline").write_bytes(b"/bin/bycmdline\0argument\0")
+
+    def run(_path, script, _deadline):
+        script = script.replace("/firmadyne/", "./").replace("/tmp/", "./").replace("/proc/", "./proc/")
+        result = subprocess.run([shell, "-c", script], env={"PATH": "/nonexistent"},
+                                cwd=tmp_path, capture_output=True, text=True, check=True)
+        return result.stdout.rstrip("\n")
+
+    monkeypatch.setattr(telemetry, "_frame", run)
+    serial = live.Serial1Telemetry(tmp_path / "serial1.sock")
+    snapshot = serial.snapshot_nvram()
+    assert snapshot.complete and snapshot.is_volatile_tmpfs
+    assert set(snapshot.keys) == {key, "a+b@c=d"}
+    assert snapshot.keys[key].to_dict() == {"size": 5, "digest_alg": "md5", "digest": MD5}
+    (nvram / "invalid\tkey\n").touch()
+    assert not serial.snapshot_nvram().available
+    assert serial.measure_file_digest("/tmp/marker") == ("md5", MD5)
+    assert serial.check_markers(["/tmp/marker"]).markers["/tmp/marker"]["size"] == 5
+    assert serial.check_process_alive("bypid") is True
+    assert serial.check_process_alive("bycomm") is True
+    assert serial.check_process_alive("bycmdline") is True
+    assert serial.check_process_alive("argument") is False
+    assert {"sha256sum", "md5sum", "wc", "stat", "pidof"} <= set(
+        (tmp_path / "applets").read_text().splitlines())
+    busybox.unlink()
+    assert serial.check_process_alive("bycomm") is True
+    assert serial.check_process_alive("missing") is False
+    (proc / "comm").unlink()
+    (proc / "cmdline").unlink()
+    assert serial.check_process_alive("missing") is None
 
 
 @pytest.mark.parametrize("bad", ["..", "../etc/passwd", "name;id", "name s", "'a'", '"a"', "$a",
@@ -503,6 +567,51 @@ def test_extract_bounds_and_symlinks(guest, tmp_path):
     with pytest.raises(RepairError):
         session.extract_target_and_webroot("bin/program", trap)
     assert not (outside / "program").exists()
+
+
+@pytest.mark.parametrize("length", [103, 104])
+def test_socket_path_byte_limit(config, length):
+    prefix = Path("/tmp") / ("长" * 20)
+    padding = length - len(os.fsencode(prefix / "serial1.sock")) - 1
+    sandbox = prefix / ("x" * padding)
+    session = live.FirmAELiveSession(config, sandbox)
+    directory = session.serial1_sock.parent
+    session.close()
+    assert (directory == sandbox) == (length < 104)
+    if directory != sandbox:
+        assert not directory.exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="QEMU requires an unprivileged account")
+def test_deep_sandbox_socket_lifecycle(guest, tmp_path):
+    short, _, launch = guest
+    assert short.serial1_sock.parent == short.monitor_sock.parent == short.sandbox_dir
+    sandbox = tmp_path / ("deep" * 30)
+    session = live.FirmAELiveSession(short.config, sandbox, mount_backend="libguestfs")
+    first = session.serial1_sock.parent
+    try:
+        assert first.parent == Path(tempfile.gettempdir())
+        assert first.stat().st_mode & 0o777 == 0o700
+        assert first.stat().st_uid == os.geteuid()
+        session.start()
+        assert session.serial_log.parent == sandbox
+        for sock in (session.serial1_sock, session.monitor_sock):
+            assert sock.parent == first and len(os.fsencode(sock)) < 104
+            assert f"unix:{sock},server,nowait" in launch.call_args.args[0]
+            sock.touch()
+        session.stop()
+        assert not first.exists() and sandbox.is_dir()
+        session.start()
+        second = session.serial1_sock.parent
+        assert second.is_dir() and second != first
+        assert session.telemetry._path == session.serial1_sock
+    finally:
+        session.close()
+    assert not second.exists() and sandbox.is_dir()
+    launch.side_effect = OSError("launch")
+    with pytest.raises(OSError, match="launch"):
+        session.start()
+    assert not session.serial1_sock.parent.exists()
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="QEMU requires an unprivileged account")

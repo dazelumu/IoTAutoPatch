@@ -9,6 +9,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import tempfile
 import time
 import uuid
 from collections.abc import Mapping, Sequence
@@ -273,13 +274,26 @@ class FirmAELiveSession:
         self.images: SandboxImageManager | None = None
         self.network: PrivateNetnsTap | None = None
         self.serial_log: Path | None = None
-        self.serial1_sock = self.sandbox_dir / "serial1.sock"
-        self.monitor_sock = self.sandbox_dir / "monitor.sock"
-        self.telemetry = Serial1Telemetry(self.serial1_sock)
+        self._socket_dir: tempfile.TemporaryDirectory | None = None
+        self._configure_sockets()
         self._pidfile = self.sandbox_dir / "qemu.pid"
         self._identity: tuple[int, int] | None = None
         self._process: subprocess.Popen | None = None
         self._disk = ExitStack()
+
+    def _configure_sockets(self) -> None:
+        directory = self.sandbox_dir
+        # Both socket names have the same byte length. Keep room for the NUL.
+        if len(os.fsencode(directory / "serial1.sock")) >= 104:
+            self._socket_dir = tempfile.TemporaryDirectory(prefix="v3sock_")
+            directory = Path(self._socket_dir.name)
+            if len(os.fsencode(directory / "serial1.sock")) >= 104:
+                self._socket_dir.cleanup()
+                self._socket_dir = None
+                raise ValueError("Temporary directory path too long for Unix sockets")
+        self.serial1_sock = directory / "serial1.sock"
+        self.monitor_sock = directory / "monitor.sock"
+        self.telemetry = Serial1Telemetry(self.serial1_sock)
 
     def __enter__(self) -> FirmAELiveSession:
         """Start a fresh guest and wait for the default web endpoint."""
@@ -315,11 +329,11 @@ class FirmAELiveSession:
         """Boot a new private network and stop it on launch or readiness failure."""
         if self._process is not None or self.network is not None:
             raise RuntimeError("Stop the previous guest first")
-        if os.geteuid() == 0:
-            raise PermissionError("Run QEMU as an unprivileged user")
-        if any(len(os.fsencode(p)) >= 108 for p in (self.serial1_sock, self.monitor_sock)):
-            raise ValueError("Sandbox path too long for Linux Unix sockets")
         try:
+            if os.geteuid() == 0:
+                raise PermissionError("Run QEMU as an unprivileged user")
+            if self._socket_dir is None and self.serial1_sock.parent != self.sandbox_dir:
+                self._configure_sockets()
             images = self._images()
             self._disk.enter_context(images.reserve_disk())
             if images.base.is_symlink() or sha(images.base) != images.base_sha256:
@@ -492,6 +506,9 @@ class FirmAELiveSession:
                     self._kill_emulator()
                     process.wait(timeout=10)
                 self._process = None
+            if self._socket_dir is not None:
+                self._socket_dir.cleanup()
+                self._socket_dir = None
             self._disk.close()
         finally:
             if self.network:

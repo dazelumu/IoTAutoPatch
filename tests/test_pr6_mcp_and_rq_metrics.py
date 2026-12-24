@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import shutil
+import struct
 import subprocess
 from functools import partial
 from io import BytesIO
@@ -125,6 +126,24 @@ def test_elf_queries(server):
     assert matches == [dict(vaddr=BASE + 0x1a1, vaddr_hex=hex(BASE + 0x1a1), text="strcpy")]
     _call(server, "disassemble_window", start_vaddr=A, byte_length=4097, error="Out of range")
     _call(server, "disassemble_window", start_vaddr=BASE + 0x300, error="file-backed")
+
+
+def test_disassembly_default_window(tmp_path, monkeypatch):
+    """Use a segment large enough to distinguish the default from a clipped read."""
+    image = call_elf()
+    # Extend the fixture's ELF32 PT_LOAD p_filesz and p_memsz to cover the file.
+    struct.pack_into("<II", image, 52 + 16, len(image), len(image))
+    target = tmp_path / "target"
+    target.write_bytes(image)
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    server = RepairTools(tmp_path / "state", target, assets)
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    listed, = _exchange(server, [dict(id=1, method="tools/list")])
+    tool = next(t for t in listed["result"]["tools"] if t["name"] == "disassemble_window")
+    assert "Default 1024 bytes, max 4096 bytes." in tool["description"]
+    assert _call(server, "disassemble_window", start_vaddr=BASE)["byte_length"] == 1024
+    assert _call(server, "disassemble_window", start_vaddr=B)["byte_length"] == len(image) - (B - BASE)
 
 
 def test_section_disassembly_precedes_raw(server, monkeypatch):

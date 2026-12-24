@@ -18,6 +18,7 @@ from repair_tool.firmware.cli_patch_pipeline import (
     format_non_leaky_feedback,
     parse_env_file,
     run_end_to_end_pipeline,
+    run_phase2_independent_verify,
 )
 from repair_tool.firmware.iotpatch_mcp import RepairTools
 from repair_tool.firmware.runtime_observations import (
@@ -27,6 +28,7 @@ from repair_tool.firmware.runtime_observations import (
     ServiceLivenessObservation,
 )
 from repair_tool.firmware.runtimes.firmae_authoritative import FirmAECaseConfig
+from repair_tool.firmware.v3_verifier import CausalRedeployRecord, NormalTrialRecord, SafetyTrialRecord
 from repair_tool.storage import sha
 from test_pr4_endpoint_coverage import A, B, call_elf, freeze
 
@@ -261,3 +263,30 @@ def test_two_round_pipeline_non_leaky_feedback_and_causal_pass(tmp_path: Path):
     assert sessions[-1].rollbacks == 1 and sessions[-1].redeploys == 2
     saved = json.loads((tmp_path / "run_out" / "pipeline_result.json").read_text(encoding="utf-8"))
     assert saved["verdict"] == "PASS"
+    for index, status in [(1, 403), (2, 200)]:
+        phase2 = tmp_path / "run_out" / f"round_{index:02d}" / "phase2"
+        assert (phase2 / "verdict.json").is_file()
+        trials = json.loads((phase2 / "phase2_trials.json").read_text(encoding="utf-8"))
+        safety, = trials["safety_trials"]
+        normal, = trials["normal_trials"]
+        assert SafetyTrialRecord.from_dict(safety).nvram_after == CLEAN_NVRAM
+        pair = NormalTrialRecord.from_dict(normal)
+        assert pair.baseline_http.http_status == 200 and pair.patched_http.http_status == status
+        assert pair.liveness == ALIVE
+        if index == 1:
+            assert trials["causal_redeploy"] is None
+        else:
+            assert trials["causal_redeploy"] == CausalRedeployRecord(True, True, True, True).to_dict()
+
+    class InterruptedSession(_FakeSession):
+        def rollback_and_reboot(self, *args, **kwargs):
+            raise TimeoutError("rollback timed out")
+
+    interrupted = tmp_path / "interrupted"
+    verdict = run_phase2_independent_verify(
+        spec, result.phase0, result.rounds[-1].phase1.submission, interrupted,
+        session_factory=lambda *_: InterruptedSession(target_bytes, built_hashes[2], built_hashes[1]),
+    )
+    assert verdict.fail_tag == "FAIL_INFRA"
+    partial = json.loads((interrupted / "phase2_trials.json").read_text(encoding="utf-8"))
+    assert partial == {**trials, "causal_redeploy": None}
