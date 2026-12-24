@@ -455,25 +455,37 @@ class SandboxImageManager:
         with self._mount(image, read_only=True) as root:
             return self.guest_digest(root, target_rel)
 
-    def _reset(self) -> dict[str, str]:
+    def _prepare_staged_image(self, staged: Path,
+                              replacement: tuple[str, Path] | None = None) -> bool:
+        """Build a fresh boot disk from the sealed base, optionally patching one target."""
         if not self.base_sha256 or sha(self.base) != self.base_sha256:
             raise OSError("Base image digest mismatch")
+        if self.format == "qcow2":
+            subprocess.run(["qemu-img", "create", "-f", "qcow2", "-F", "raw",
+                            "-b", str(self.base), str(staged)], check=True, timeout=60)
+        else:
+            _copy_disk(self.base, staged)
+            if sha(staged) != self.base_sha256:
+                raise OSError("Work image copy mismatch")
+        self._prepared_digests.clear()
+        with self._mount(staged, read_only=False) as root:
+            wrapper = self.prepare_guest_image(root)
+            if replacement is not None:
+                target_rel, new_binary = replacement
+                target = resolve_under(root, target_rel)
+                if not target.is_file():
+                    raise ValueError("Expected a regular target")
+                _replace_file(target, new_binary, use_sudo=self.needs_sudo)
+        if self._prepared_digests:
+            with self._mount(staged, read_only=True) as root:
+                for name, digest in self._prepared_digests.items():
+                    if self.guest_digest(root, name) != digest:
+                        raise OSError("Prepared guest metadata digest mismatch")
+        return wrapper
+
+    def _reset(self) -> dict[str, str]:
         with self._stage() as staged:
-            if self.format == "qcow2":
-                subprocess.run(["qemu-img", "create", "-f", "qcow2", "-F", "raw",
-                                "-b", str(self.base), str(staged)], check=True, timeout=60)
-            else:
-                _copy_disk(self.base, staged)
-                if sha(staged) != self.base_sha256:
-                    raise OSError("Work image copy mismatch")
-            self._prepared_digests.clear()
-            with self._mount(staged, read_only=False) as root:
-                wrapper = self.prepare_guest_image(root)
-            if self._prepared_digests:
-                with self._mount(staged, read_only=True) as root:
-                    for name, digest in self._prepared_digests.items():
-                        if self.guest_digest(root, name) != digest:
-                            raise OSError("Prepared guest metadata digest mismatch")
+            wrapper = self._prepare_staged_image(staged)
             actual = {name: self._target_digest(staged, name) for name in self._baseline}
             if actual != self._baseline:
                 raise OSError("Restored target digest mismatch")
@@ -482,24 +494,18 @@ class SandboxImageManager:
             return actual
 
     def replace_target_in_image(self, target_rel: str, new_binary: Path) -> str:
-        """Publish a staged disk only after a fresh read-only verification."""
-        if not self.base_sha256 or sha(self.base) != self.base_sha256:
-            raise OSError("Base image digest mismatch")
+        """Publish one verified replacement, discarding all previous guest writes."""
         if not new_binary.is_file():
             raise ValueError("Expected a regular binary")
         expected = sha(new_binary)
         with self._stage() as staged:
+            wrapper = self._prepare_staged_image(staged, (target_rel, new_binary))
             original = self._target_digest(self.base, target_rel)
-            _copy_disk(self.work, staged)
-            with self._mount(staged, read_only=False) as root:
-                target = resolve_under(root, target_rel)
-                if not target.is_file():
-                    raise ValueError("Expected a regular target")
-                _replace_file(target, new_binary, use_sudo=self.needs_sudo)
             actual = self._target_digest(staged, target_rel)
             if actual != expected or sha(new_binary) != expected:
                 raise OSError("Replacement digest mismatch")
             _publish(staged, self.work)
+            self.has_wrapper_init = wrapper
             self._baseline.setdefault(target_rel, original)
             return actual
 

@@ -271,6 +271,71 @@ def test_arm_console_placement_and_idempotency(tmp_path, script, before, after):
     subprocess.run(["/bin/sh", "-n", str(target)], check=True)
 
 
+def test_arm_console_starts_once_per_boot_after_unclean_shutdown(tmp_path):
+    """Race two init hooks per boot and leave the winning lock on persistent /dev."""
+    (tmp_path / ".v3-hvc0").mkdir()  # Legacy lock left by a killed guest.
+    block = (live._HVC0_BLOCK.replace("/dev/hvc0", "/dev/null")
+             .replace("/dev/.v3-hvc0", "./.v3-hvc0")
+             .replace("/proc/sys/kernel/random/boot_id", "boot_id")
+             .replace("/firmadyne/busybox ", "")
+             .replace("/firmadyne/sh </dev/null >/dev/null 2>&1",
+                      "echo started; trap - 0; exit 0"))
+    for boot_id in (None, "first", "second"):
+        if boot_id is not None:
+            (tmp_path / "boot_id").write_text(boot_id + "\n")
+        result = subprocess.run(["/bin/sh", "-c", block * 2 + "wait\n"], cwd=tmp_path,
+                                capture_output=True, text=True, check=True, timeout=5)
+        assert result.stdout.splitlines() == ["started"]
+
+
+def test_arm_redeploy_discards_rollback_guest_writes(tmp_path, config, monkeypatch):
+    """Persist every guest file between mounts, including unrelated boot writes."""
+    config = replace(config, arch=ARM32LE)
+    config.image_path.write_text(json.dumps({
+        "bin/program": "original", "firmadyne/preInit.sh": "exec /sbin/init\n",
+        "etc/settings": "factory",
+    }))
+    manager = live._LiveImages(config, tmp_path / "box", mount_backend="libguestfs")
+
+    @contextmanager
+    def mount(image, *, read_only):
+        with tempfile.TemporaryDirectory(dir=tmp_path) as directory:
+            root = Path(directory)
+            for name, content in json.loads(image.read_text()).items():
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content)
+            yield root
+            if not read_only:
+                image.write_text(json.dumps({
+                    str(path.relative_to(root)): path.read_text()
+                    for path in root.rglob("*") if path.is_file()
+                }))
+
+    monkeypatch.setattr(manager, "_mount", mount)
+    monkeypatch.setattr(disk, "_copy_disk", shutil.copyfile)
+    manager.initialize()
+    candidate = tmp_path / "candidate"
+    candidate.write_text("patched")
+    manager.replace_target_in_image("bin/program", candidate)
+    manager.rollback("bin/program")
+    with manager.mount_work_image(read_only=False) as root:
+        lock = root / "dev/.v3-hvc0"
+        lock.mkdir(parents=True)
+        (lock / "pid").write_text("42")
+        (root / "etc/settings").write_text("dirty")
+        (root / "firmadyne/preInit.sh").unlink()
+
+    assert manager.replace_target_in_image("bin/program", candidate) == sha(candidate)
+    with manager.mount_work_image() as root:
+        assert not (root / "dev/.v3-hvc0").exists()
+        assert (root / "etc/settings").read_text() == "factory"
+        assert live._HVC0_BLOCK in (root / "firmadyne/preInit.sh").read_text()
+        assert (root / "firmadyne/network_type").read_text() == "normal\n"
+        assert sha(root / "bin/program") == sha(candidate)
+    assert sha(manager.base) == manager.base_sha256 == sha(config.image_path)
+
+
 @pytest.mark.parametrize("wrapper", [True, False])
 @pytest.mark.parametrize("arch", [ARM32LE, MIPS32LE])
 def test_live_init_script_digest(tmp_path, config, arch, wrapper):

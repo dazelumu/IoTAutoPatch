@@ -125,13 +125,16 @@ def prepare_wrapper_cold_boot(root: Path, *, use_sudo: bool = False) -> bool:
 
 
 _HVC0_MARK = "# --- V3_ARM_HVC0_CONSOLE ---"
-# A devtmpfs lock also covers repeated execution of the same init script.
+# /dev can persist across boots. Never remove another init invocation's lock.
+# Without the proc sysctl, each freshly staged disk starts with a clean fallback lock.
 _HVC0_BLOCK = _HVC0_MARK + """
 [ -c /dev/hvc0 ] || /firmadyne/busybox mknod /dev/hvc0 c 229 0 2>/dev/null || true
 if [ -c /dev/hvc0 ]; then
     (
-        /firmadyne/busybox mkdir /dev/.v3-hvc0 2>/dev/null || exit 0
-        trap '/firmadyne/busybox rmdir /dev/.v3-hvc0' EXIT
+        boot_id=$(/firmadyne/busybox cat /proc/sys/kernel/random/boot_id 2>/dev/null) || boot_id=
+        boot_id=${boot_id:-boot}
+        /firmadyne/busybox mkdir /dev/.v3-hvc0-"$boot_id" 2>/dev/null || exit 0
+        trap '/firmadyne/busybox rmdir /dev/.v3-hvc0-"$boot_id"' EXIT
         while true; do
             /firmadyne/sh </dev/hvc0 >/dev/hvc0 2>&1
             /firmadyne/busybox sleep 1
