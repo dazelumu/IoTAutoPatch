@@ -80,7 +80,7 @@ from .protocol import (HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
                        HTTP_ASCII_SOAP_MULTI_PORT,
                        HNAP_PATH, HNAP_PATHS)
 from .query import DiagnosticAccess, EvidenceSession, load_diagnostic_access
-from .profiles.registry import resolve_profile
+from .profiles.registry import DEFAULT_ADAPTER, DEFAULT_PROFILE, resolve_profile
 from .http import http_status
 from .rehost import (SessionControl, SessionLock, SessionSupervisor,
                      crash_evidence, deliver_request, observe_exits, restore)
@@ -377,11 +377,9 @@ class FirmwareWorkflow(
             return
         profile_name = str(getattr(self.profile, "name", "") or "")
         profile_aliases = tuple(getattr(self.profile, "aliases", ()) or ())
-        is_dir825 = (
-            profile_name == "dir825"
-            or "dir825" in profile_aliases
-            or profile_name.startswith("dlink/dir825"))
-        if getattr(self.profile, "source", "") != "auto" and not is_dir825:
+        is_default = (profile_name == DEFAULT_ADAPTER or DEFAULT_ADAPTER in profile_aliases
+                      or profile_name.startswith(f"{DEFAULT_PROFILE.brand}/{DEFAULT_ADAPTER}"))
+        if getattr(self.profile, "source", "") != "auto" and not is_default:
             return
         fw = getattr(self, "cfg", {}).get("firmware", {})
         proc_target = getattr(self.profile, "process_target", "") or fw.get("target")

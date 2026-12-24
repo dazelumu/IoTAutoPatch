@@ -18,6 +18,7 @@ from pathlib import Path
 
 from ..config import RepairError
 from .http_multi_step import validate_marker, validate_steps
+from .profiles.registry import HNAP_SETTINGS_ACTION
 from .protocol import (HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
                        HTTP_ASCII_GET_HEAD_PORT80,
                        HTTP_ASCII_HNAP_SESSION_PORT80,
@@ -102,11 +103,11 @@ def plan_prompt(poc_source: str, transport_note: str) -> dict:
             "header, so copy the credentials verbatim from the PoC. Include "
             "the complete safe prefix, the state-writing request, and the "
             "final crashing request with expect=fatal_exit. "
-            "For GO-RT HNAP, use protocol "
+            "For single-request HNAP, use protocol "
             "\"http-ascii-hnap-soapaction-port80\" and outcome "
             "\"fatal_exit\". Requests may contain soap_action and xml_body. "
             "A long action must use compact repetition: "
-            "{\"prefix\":\"http://purenetworks.com/HNAP1/GetDeviceSettings/\","
+            "{\"prefix\":\"" + HNAP_SETTINGS_ACTION + "/\","
             "\"text\":\"A\",\"count\":4000}; prefix plus repeat must remain "
             "prefix plus repeat must remain within 4096 bytes. Include a normal "
             "control and a long trigger with the same well-formed ASCII xml_body. "

@@ -1,7 +1,7 @@
 """Built-in local extraction backend for raw SquashFS firmware images.
 
-Many D-Link vendor images contain one or more SquashFS partitions packed after a
-vendor header (DLK, SEAMA, uImage, Broadcom, etc.).  This adapter locates valid
+Many images contain one or more SquashFS partitions packed after a
+vendor header.  This adapter locates valid
 SquashFS superblocks locally, extracts them via ``sasquatch`` or ``unsquashfs``,
 applies static second-partition mounts (for example ``/usr/www``) and
 ``usr/mv2ram`` RAM template materialization declared in vendor init scripts,

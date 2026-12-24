@@ -392,7 +392,7 @@ class SourceBoundaryMixin:
         observed ``hit_but_unfixed`` repair failure.  This is a controller-level
         search-layer switch, not a patch-site authorization.  It still requires
         two independent downstream contradictions and a redirectable confirmed
-        input lookup; all older DIR-825 paths remain unchanged.
+        input lookup.
         """
         candidates = [
             item for item in self._source_boundary_candidates()
@@ -640,7 +640,7 @@ class SourceBoundaryMixin:
     def _unprobed_crash_function_sinks(self) -> list[dict]:
         """Redirectable fatal sinks in the crash function ahead of the fault PC.
 
-        DIR-1960 overflows in ``sprintf(buf, "%s ", a2)`` two instructions
+        One observed overflow occurs in ``sprintf(buf, "%s ", a2)`` two instructions
         before the observed PC; the model registered it, but the shared
         constraint table still declared the *lookup* the only actionable
         site because the retired downstream copies belonged to other
@@ -942,9 +942,8 @@ class SourceBoundaryMixin:
             # lookup through ``function_calls`` + ``call_arguments`` and
             # registered it never produced that record, so the controller
             # had no candidate to probe and the model rejected every site
-            # for an "inconclusive" probe it could never obtain
-            # (DIR-1960 CVE-2022-31414).  Fall back to the registered sites
-            # themselves: registration already proved the exact ELF bytes
+            # for an "inconclusive" probe it could never obtain.
+            # Fall back to registered sites. Registration proved the ELF bytes
             # and the redirectable call shape.
             candidates = self._registered_lookup_candidates(source_field)
         return sorted(

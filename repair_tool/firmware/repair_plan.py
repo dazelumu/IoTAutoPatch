@@ -587,7 +587,7 @@ def property_gate(
 ) -> dict[str, Any]:
     """Derive the Phase 4 evidence requirement for a validated plan.
 
-    Compatibility strategies are the historical DIR-825 execution path and are
+    Compatibility strategies are the historical execution path and are
     exempt from the new gate.  Every new Repair IR action must have a property
     report and all four property blockers must be resolved before a plan can be
     marked deployable.

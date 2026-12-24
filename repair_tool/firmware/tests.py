@@ -24,6 +24,7 @@ from pathlib import Path
 from ..config import RepairError
 from ..storage import save_json
 from .http import http_status, parse_response
+from .profiles.registry import HNAP_SETTINGS_ACTION
 from .protocol import (HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
                        HTTP_ASCII_GET_HEAD_PORT80,
                        HTTP_ASCII_HNAP_SESSION_PORT80,
@@ -676,11 +677,11 @@ def tests_prompt(reproduction: dict, checks_note: str,
         if soap_mode else
         '"steps": [{"id": "trigger", "method": "POST", '
         '"path": "/HNAP1/", '
-        '"soap_action": "http://purenetworks.com/HNAP1/GetDeviceSettings", '
+        '"soap_action": "' + HNAP_SETTINGS_ACTION + '", '
         '"xml_body": "<GetDeviceSettings/>", "expect": "response"}]'
         if hnap_session_mode else
         '"request": {"method": "POST", "path": "/HNAP1", '
-        '"soap_action": "http://purenetworks.com/HNAP1/GetDeviceSettings", '
+        '"soap_action": "' + HNAP_SETTINGS_ACTION + '", '
         '"xml_body": "<GetDeviceSettings/>"}'
         if hnap_mode else
         '"request": {"method": "GET", "path": "/..."}'

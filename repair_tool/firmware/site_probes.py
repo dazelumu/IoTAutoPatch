@@ -89,7 +89,7 @@ class SiteProbesMixin:
         # it saw them.  This must happen before candidate deduplication: a
         # sink already present in the controller's static inventory used to
         # hit ``site in candidates`` and never enter ``model_visible_order``,
-        # so every DIR-1960 probe round spent its budget on the address
+        # so every probe round spent its budget on the address
         # ordered inventory tail and never reached the crash function.
         call_entries: list[tuple[dict, dict]] = []
         for entry in [*ledger.by_kind("model_query"),
@@ -559,7 +559,7 @@ class SiteProbesMixin:
             # A GET/HEAD plan may carry a short control request before the
             # long-path trigger; ``execute_steps`` only accepts the multi-step
             # protocols, so route through the simple-HTTP fatal executor the
-            # runtime sink probe already uses (CVE-2025-6291 regression).
+            # runtime sink probe already uses.
             execution = self._loop_attr("execute_plan", execute_plan)(
                 self.control, {**plan, "protocol": HTTP_ASCII_GET_HEAD_PORT80},
                 stage_dir=directory,

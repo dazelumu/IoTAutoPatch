@@ -52,9 +52,17 @@ arch/                        架构注册与后端：names / platforms / registr
 - **修复规划与模板**：`repair_plan.py`、`repair_strategies.py`、`repair_graph.py`、`repair_templates.py`、`repair_analogy.py`、`template_seed.py`、`propose.py`。
 - **验证、植入与文本修补**：`verify.py`（固定检查、不变量、回滚重部署与稳定性验证）、`equivalence_cases.py`、`equivalence.py`、`semantic_oracle.py`、`format_string.py`、`tests.py`、`implant.py`、`deployment.py`、`text_patcher.py`（`text_file`/`text-policy`）、`reporting.py`。
 
+### RQ2 配对实验
+
+控制器将每个调用点的 `site_vaddr`、`callee` 和已验证的语义证据交给 `endpoint_coverage.freeze_endpoint_manifest`。该函数从 ELF 读取架构、原始字节和被调函数，按输入顺序冻结全量站点。单独调用 `bind_binary_site_evidence` 时，每条记录还需给出 `vuln_class`。
+
+`build_matched_rq2_plan` 要求显式指定 `primary_site`，并通过 `endpoint_eligibility` 为整个端点计算一次资格。任一必需站点缺少证据，两组均为 `UNSUPPORTED`，不会调用模型。`managed_proposer.propose_matched_rq2_pair` 按策略名返回 `decision`、`edits` 和 `coverage`。两组使用相同的重试上限和绝对截止时间。`deterministic_gate` 仅允许 `single_site_baseline` 为指定主站点生成编辑。
+
+提案中的 `coverage` 只核对拟植入站点。构建候选文件后，两组均调用 `evaluate_endpoint_coverage(plan.manifest, implanted_sites, patch_record=built["record"])`，其中 `implanted_sites` 来自实际改动。对于有两个必需站点的端点，单站点提案即使通过生成门禁，覆盖结果仍为 `FAIL_COVERAGE`。
+
 ## 6. FirmwareWorkflow Mixin 拆分表
 
-`FirmwareWorkflow`（`firmware/loop.py`，`1,849` 行）作为公共入口保留 `_loop_attr` 以兼容既有测试桩；严禁将新增阶段实现重新写回 `loop.py`：
+`FirmwareWorkflow`（`firmware/loop.py`，`1,848` 行）作为公共入口保留 `_loop_attr` 以兼容既有测试桩；严禁将新增阶段实现重新写回 `loop.py`：
 
 | 模块 | 职责与核心类 |
 |---|---|

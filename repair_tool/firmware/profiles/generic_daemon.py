@@ -50,7 +50,7 @@ from repair_tool.firmware.runtimes.native_proot_mips32be.loader import (
 READY_TIMEOUT_SECONDS = 120.0
 READINESS_HTTP_INTERVAL_SECONDS = 1.0
 # Vendor modules may invoke slow external NVRAM helpers while handling the
-# first request.  Two seconds was shorter than a real DAP-1620 boot under
+# first request.  Two seconds was shorter than a measured boot under
 # WSL/QEMU even though the service had bound port 80 and would return HTTP 200.
 READY_HTTP_TIMEOUT_SECONDS = 5.0
 TARGET_SERVICE_NAME = "generic-resident-http-daemon"
@@ -259,7 +259,7 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
             and bool(config.get("cgi_target")))
         # ``fastcgi.server`` with ``bin-path`` keeps a resident worker pool
         # that lighttpd spawns once and reuses across requests.  Replacing the
-        # on-disk binary does not change the running workers (DIR-1960: every
+        # on-disk binary does not change the running workers (every
         # probe replay executed the baseline bytes and never produced a
         # marker).  Such a target needs the daemon restarted on every phase
         # boundary so lighttpd respawns the worker from the current bytes.
@@ -867,8 +867,8 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
         result["lifecycle"] = "resident-daemon"
         if self.cgi_lifecycle:
             # The patched file is re-executed per request; identity is the
-            # on-disk CGI plus the resident daemon that serves it (GO-RT
-            # style), so a crash can be attributed by sha rather than pid.
+            # on-disk CGI plus the resident daemon that serves it.
+            # Attribute each crash using the file digest.
             result.update({
                 "pid": 0,
                 "program": self.cgi_target,

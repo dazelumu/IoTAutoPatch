@@ -1496,7 +1496,7 @@ class CoverageMixin:
                            # The copy must live in the function that
                            # contains the fault PC; a sink in an unrelated
                            # lower-addressed function is not a crash-function
-                           # hypothesis (DIR-1960: a model-queried strncpy in
+                           # hypothesis (a model-queried strncpy in
                            # websFormHandler was mislabelled this way).
                            and in_crash_function) else {}),
                 }

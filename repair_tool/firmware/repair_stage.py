@@ -1819,8 +1819,7 @@ class RepairStageMixin:
                         break
         if capacity is None:
             # Static stack-frame capacity from the ledger: the same fact the
-            # model used to size its leaf/wrapper.  Runtime-bisected on
-            # DCS-960L CVE-2024-44589 (N<=84411 survives, 84599 crashes).
+            # model used to size its leaf/wrapper.
             capacity = self._static_destination_capacity()
             if capacity is not None:
                 capacity_status = "established_static"
@@ -1894,7 +1893,7 @@ class RepairStageMixin:
     def _call_arguments_frame_capacity(self, answer: dict) -> int | None:
         """Frame-bounded capacity of a ``call_output_buffer`` destination.
 
-        DIR-1960: the model ran ``call_arguments`` on the sprintf sink and
+        In one case the model ran ``call_arguments`` on the sprintf sink and
         saw ``$a0 = sp+284`` produced by ``memset(buf, 0, 64)``, but never
         ``argument_flow``; the sink therefore had no established capacity
         and in-place bounded normalization stayed unauthorized.  The same

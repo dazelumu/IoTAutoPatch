@@ -1,6 +1,6 @@
-"""Built-in local extraction backend for D-Link SHRS-encrypted images.
+"""Built-in local extraction backend for SHRS-encrypted images.
 
-Some D-Link images are not a filesystem the external rehost tools can open:
+Some images are not a filesystem the external rehost tools can open:
 they are an ``SHRS`` AES-128-CBC container whose plaintext is a uImage that
 wraps an LZMA-compressed kernel with the whole rootfs embedded as an LZMA
 cpio initramfs.  FirmAE, Greenhouse and Firmwell all fail on such images, so
@@ -50,7 +50,7 @@ _CPIO_NEWC = b"070701"
 _CPIO_TRAILER = b"TRAILER!!!"
 
 # Derived from the on-device ``imgdecrypt`` utility; public since the
-# 0xricksanchez/dlink-decrypt PoC and still valid for 1.11b01.
+# SHRS PoC by 0xricksanchez and still valid for 1.11b01.
 _SHRS_KEY = bytes.fromhex("C05FBF1936C99429CE2A0781F08D6AD8")
 
 MAX_IMAGE_BYTES = 256 * 1024 * 1024
@@ -186,8 +186,8 @@ class ShrsAdapter:
 
     @classmethod
     def _kernel(cls, payload: bytes) -> tuple[bytes, dict]:
-        """Return the decompressed kernel and the D-Link header if present."""
-        # D-Link prepends a 96-byte product/version block before the LZMA
+        """Return the decompressed kernel and the product header if present."""
+        # The format prepends a 96-byte product/version block before the LZMA
         # stream.  A bare LZMA-alone header (5d 00 00 ..) is accepted as-is.
         header: dict = {}
         offset = 0
@@ -356,8 +356,8 @@ class ShrsAdapter:
             del data
             payload, uimage = self._uimage_payload(plaintext)
             steps.append({"step": "uimage", **uimage})
-            kernel, dlink = self._kernel(payload)
-            steps.append({"step": "kernel", "bytes": len(kernel), **dlink})
+            kernel, header = self._kernel(payload)
+            steps.append({"step": "kernel", "bytes": len(kernel), **header})
             del payload, plaintext
             blob, offset = self._initramfs(kernel)
             steps.append({"step": "initramfs", "bytes": len(blob), "offset": hex(offset)})

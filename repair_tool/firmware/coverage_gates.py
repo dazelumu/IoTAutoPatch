@@ -404,7 +404,7 @@ class CoverageGatesMixin:
         A site-contract rejection used to leave the model with a list of
         eligible sinks but no controller-directed next action, so a model that
         had already semantically rejected the sink layer re-nominated it and
-        exhausted the localization budget (DCS-960L CVE-2024-48168).  When a
+        exhausted the localization budget.  When a
         confirmed request-source lookup is still unregistered, that exact
         registration becomes the required query.
         """
@@ -761,7 +761,7 @@ class CoverageGatesMixin:
         # the coverage gate to demand.  Falling through with an empty
         # ``uncovered`` list produced a "cover the handlers" rejection whose
         # ``required_queries`` was empty, and glm-5.3 then wandered to
-        # unrelated addresses until the budget ran out (DCS-960L 44589).
+        # unrelated addresses until the budget ran out.
         if not uncovered and query.get("op") == "localization_conclusion":
             registered = {
                 address for address in (

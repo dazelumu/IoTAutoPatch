@@ -110,7 +110,7 @@ def contains_request_field_literal(value: object, field: str, *,
     or derived branches (``callee_return.arguments``, ``clobbered_by_call.
     previous``, ``base_binding``, ``alternatives``) describe where a register
     *used to* point, not what this call receives; recursing into them made
-    ``system``/``fopen``/``lockf`` look like input lookups on GO-RT-AC750 and
+    ``system``/``fopen``/``lockf`` look like input lookups and
     starved the source-boundary probe of its real ``getenv`` candidate.
     """
     if isinstance(value, list):

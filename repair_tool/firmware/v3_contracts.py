@@ -30,12 +30,13 @@ def _text(value, field: str, *, empty=False) -> None:
              and (empty or bool(value.strip())), field)
 
 
-def _site(value) -> None:
-    _require(type(value) is int and 0 < value <= 0xffffffff and value % 4 == 0,
-             "site_vaddr")
+def is_site_vaddr(value: object) -> bool:
+    """Check a native aligned 32-bit call address without scalar coercion."""
+    return type(value) is int and 0 < value <= 0xffffffff and value % 4 == 0
 
 
-def _digest(value, field: str) -> None:
+def validate_sha256(value: object, field: str) -> None:
+    """Require a canonical lowercase SHA-256 digest for a named contract field."""
     _require(type(value) is str and re.fullmatch("[a-f0-9]{64}", value), field)
 
 
@@ -62,7 +63,7 @@ def _decode_sites(raw, decode) -> dict:
     for key, value in raw.items():
         if type(key) is str and re.fullmatch("[1-9][0-9]{0,9}", key):
             key = int(key)
-        _site(key)
+        _require(is_site_vaddr(key), "site_vaddr")
         _require(key not in result, "duplicate site")
         result[key] = decode(value)
     return result
@@ -121,7 +122,7 @@ class VerifiedSiteEvidence:
 
     def __post_init__(self):
         _identity(self)
-        _site(self.site_vaddr)
+        _require(is_site_vaddr(self.site_vaddr), "site_vaddr")
         for name in ("evidence_id", "callee", "provenance"):
             _text(getattr(self, name), name)
         _require(type(self.expected_hex) is str
@@ -184,17 +185,17 @@ class FrozenEndpointManifest:
         _identity(self)
         _text(self.case_id, "case_id")
         _text(self.endpoint, "endpoint")
-        _digest(self.firmware_sha256, "firmware_sha256")
-        _digest(self.binary_sha256, "binary_sha256")
+        validate_sha256(self.firmware_sha256, "firmware_sha256")
+        validate_sha256(self.binary_sha256, "binary_sha256")
         sites = _sequence(self.required_sites, "required_sites")
         for site in sites:
-            _site(site)
+            _require(is_site_vaddr(site), "site_vaddr")
         _require(bool(sites) and len(set(sites)) == len(sites), "required_sites")
         _require(isinstance(self.evidence_by_site, Mapping), "evidence_by_site")
         evidence = dict(self.evidence_by_site)
         ids = set()
         for site, ev in evidence.items():
-            _site(site)
+            _require(is_site_vaddr(site), "site_vaddr")
             _require(type(ev) is VerifiedSiteEvidence and ev.site_vaddr == site
                      and ev.architecture == self.architecture and ev.vuln_class == self.vuln_class
                      and ev.evidence_id not in ids, "evidence binding")
@@ -219,7 +220,7 @@ class FrozenEndpointManifest:
     def from_dict(cls, raw: dict) -> FrozenEndpointManifest:
         """Load a stored snapshot and check its digest before use."""
         data = _record(cls, raw)
-        _digest(data.get("manifest_sha256"), "manifest_sha256")
+        validate_sha256(data.get("manifest_sha256"), "manifest_sha256")
         data["evidence_by_site"] = _decode_sites(data.get("evidence_by_site"),
                                                   VerifiedSiteEvidence.from_dict)
         return cls(**data)
@@ -236,7 +237,7 @@ class EligibilityDecision:
     manifest_sha256: str
 
     def __post_init__(self):
-        _digest(self.manifest_sha256, "manifest_sha256")
+        validate_sha256(self.manifest_sha256, "manifest_sha256")
         _require(type(self.eligible) is bool and type(self.status) is str
                  and self.status == ("ELIGIBLE" if self.eligible else "UNSUPPORTED"), "status")
         reasons = _sequence(self.reasons, "reasons")
@@ -245,7 +246,7 @@ class EligibilityDecision:
         _require(isinstance(self.allowed_primitives_by_site, Mapping), "allowed_primitives_by_site")
         allowed = {}
         for site, ids in self.allowed_primitives_by_site.items():
-            _site(site)
+            _require(is_site_vaddr(site), "site_vaddr")
             ids = _sequence(ids, "primitive ids")
             for name in ids:
                 _text(name, "primitive id")

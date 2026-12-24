@@ -784,7 +784,7 @@ int main(int argc, char **argv) {
        session file only for CGI children (below): the resident daemon keeps
        the options frozen at its own launch, because a per-request lifecycle
        never restarts it and ``-d cpu`` on a resident daemon stalls every
-       request (DIR-1960 lighttpd). */
+       request (lighttpd). */
     target_list = read_session_file(
         REPAIR_SESSION_LOG "/qemu-wrapper.target",
         target_list, target_buffer, sizeof(target_buffer));

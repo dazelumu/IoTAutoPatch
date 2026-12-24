@@ -295,7 +295,7 @@ def _protocol_support(fw: dict,
 
 def _capability_diagnosis(fw: dict, target: Path, *,
                           target_elf_valid: bool) -> dict:
-    """Compose registry facts without changing the DIR-825 execution path."""
+    """Compose registry facts without changing the existing execution path."""
     try:
         from ..arch.registry import architecture_names
     except (ImportError, OSError):

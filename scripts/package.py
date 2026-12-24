@@ -12,6 +12,7 @@ def collect_files(root: Path) -> list[Path]:
     files = [root / name for name in ("AGENTS.md", "README.md", "VALIDATION.md",
                                       "pyproject.toml", "requirements.txt",
                                       ".gitignore", ".gitattributes")]
+    files.append(root / "repair_tool/firmware/profiles/builtin_profiles.toml")
     files.extend(sorted((root / "docs").glob("*.md")))
     for name in ("package-audit.json", "undocumented-public.txt"):
         audit = root / "docs" / "audit" / name

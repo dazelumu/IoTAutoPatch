@@ -1,6 +1,6 @@
-"""GO-RT-AC750 PID-1 supervisor for a per-request HNAP CGI target.
+"""PID-1 supervisor for a per-request HNAP CGI target.
 
-Unlike DIR-825, the repair target is ``htdocs/cgibin`` and exits after each
+The repair target is ``htdocs/cgibin`` and exits after each
 request.  This adapter therefore exposes a bounded CGI HTTP bridge and binds
 target identity to the on-disk target SHA plus per-request exit evidence; it
 never presents the Python bridge or ``sbin/httpd`` as the vulnerable process.
@@ -22,6 +22,7 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 from repair_tool.firmware.session.http_tunnel import isolated_http_tunnel
+from repair_tool.firmware.profiles.registry import CGI_ADAPTER, CGI_SERVER_SOFTWARE
 from repair_tool.firmware.protocol import MAX_XML_BODY_BYTES
 from repair_tool.firmware.session.processes import (
     copy_tree,
@@ -120,7 +121,7 @@ def cgi_environment(request_method: str, soap_action: str, *,
         "SERVER_PROTOCOL": "HTTP/1.1",
         "SERVER_NAME": http_host,
         "SERVER_ADDR": "192.168.0.1",
-        "SERVER_SOFTWARE": "repair-tool-gort-cgi/1",
+        "SERVER_SOFTWARE": CGI_SERVER_SOFTWARE,
         "SERVER_PORT": "80",
         "REMOTE_ADDR": "127.0.0.1",
     }
@@ -150,7 +151,7 @@ def web_cgi_environment(request_method: str, script_name: str, *,
         "SERVER_PROTOCOL": "HTTP/1.1",
         "SERVER_NAME": http_host,
         "SERVER_ADDR": "192.168.0.1",
-        "SERVER_SOFTWARE": "repair-tool-gort-cgi/1",
+        "SERVER_SOFTWARE": CGI_SERVER_SOFTWARE,
         "SERVER_PORT": "80",
         "REMOTE_ADDR": "127.0.0.1",
     }
@@ -252,7 +253,7 @@ class GoRtAc750Supervisor:
             raise RuntimeError("Supervisor must be PID 1 inside an isolated namespace")
         os.umask(0o077)
         self.trace = trace
-        self.out = session or Path(tempfile.mkdtemp(prefix="go-rt-ac750-"))
+        self.out = session or Path(tempfile.mkdtemp(prefix=CGI_ADAPTER + "-"))
         self.out.mkdir(parents=True, exist_ok=True)
         self.root = self.out / "rootfs"
         self.runtime = self.out / "runtime"
@@ -274,7 +275,7 @@ class GoRtAc750Supervisor:
         self.tunnel = None
         self.stop_requested = False
         self.launch_sequence = 0
-        self.report = {"session": str(self.out), "adapter": "go-rt-ac750",
+        self.report = {"session": str(self.out), "adapter": CGI_ADAPTER,
                        "target_rel": TARGET_REL,
                        "target_lifecycle": PER_REQUEST_CGI, "events": []}
         proot = shutil.which("proot") or "proot"
@@ -620,7 +621,7 @@ class GoRtAc750Supervisor:
         sign_path = self.root / "etc/config/image_sign"
         dbload_path = self.root / "etc/scripts/dbload.sh"
         if not sign_path.is_file() or not dbload_path.is_file():
-            raise RuntimeError("GO-RT runtime requires image_sign and dbload")
+            raise RuntimeError("CGI runtime requires image_sign and dbload")
 
         socket_path = self.runtime / "run/xmldb_sock"
         try:
@@ -796,7 +797,7 @@ class GoRtAc750Supervisor:
                     mutation_guard = self.authorize_mutation(
                         request.get("transaction"))
                 if command == "status":
-                    reply = {"ok": True, "adapter": "go-rt-ac750",
+                    reply = {"ok": True, "adapter": CGI_ADAPTER,
                              "transport_protocol": "framed-v1",
                              "target": self.public_target()}
                 elif command == "restart":

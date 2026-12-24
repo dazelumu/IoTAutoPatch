@@ -788,9 +788,12 @@ def run_firmae_intake(cfg: dict, triage_run: Path | str,
             and result_architecture != architecture):
         raise RepairError("unsupported_architecture",
                           "FirmAE architecture must be mipseb or mipsel")
-    if brand != "dlink" and cfg["firmware"]["adapter"] != "auto":
-        raise RepairError("preparation_failed",
-                          "Route-A phase 1 only supports brand dlink")
+    adapter = cfg["firmware"]["adapter"]
+    if adapter != "auto":
+        expected_brand = resolve_profile(adapter).brand
+        if brand != expected_brand:
+            raise RepairError("preparation_failed",
+                              f"Route-A phase 1 only supports brand {expected_brand}")
     if not isinstance(firmware_sha256, str) or not _SHA256.fullmatch(firmware_sha256):
         raise RepairError("preparation_failed", "FirmAE raw report lacks firmware SHA256")
     if iid != manifest["firmware_iid"]:

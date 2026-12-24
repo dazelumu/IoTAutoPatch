@@ -1,4 +1,4 @@
-"""DIR-825 PID-1 supervisor: rehost rc+httpd under PRoot+qemu-mips.
+"""Resident PID-1 supervisor: rehost rc+httpd under PRoot+qemu-mips.
 
 Runs as PID 1 inside an isolated user/net/pid/mount namespace created by
 the launcher (see firmware/rehost.py `SessionSupervisor`). Responsibilities:
@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from .wireless import WirelessControlBackend
+from repair_tool.firmware.profiles.registry import DEFAULT_ADAPTER, FALLBACK_HOSTNAME
 from repair_tool.firmware.session.http_tunnel import isolated_http_tunnel
 from repair_tool.firmware.session.processes import (
     alive as session_alive,
@@ -140,7 +141,7 @@ def default_lan_bridge(root: Path) -> str:
 
 
 def ensure_lan_bridge(bridge: str) -> None:
-    """Provide the interface expected by newer DIR-825 images in this netns."""
+    """Provide the interface expected by newer images in this netns."""
     if subprocess.run(["ip", "link", "show", "dev", bridge]).returncode != 0:
         subprocess.run(["ip", "link", "add", bridge, "type", "bridge"], check=True)
     address = subprocess.run(
@@ -165,7 +166,7 @@ class Dir825Supervisor:
             raise RuntimeError("Supervisor must be PID 1 inside an isolated namespace")
         os.umask(0o077)
         self.trace = trace
-        self.out = session or Path(tempfile.mkdtemp(prefix="dir825-"))
+        self.out = session or Path(tempfile.mkdtemp(prefix=DEFAULT_ADAPTER + "-"))
         self.out.mkdir(parents=True, exist_ok=True)
         self.root = self.out / "rootfs"
         self.runtime = self.out / "runtime"
@@ -177,7 +178,7 @@ class Dir825Supervisor:
         if not (self.root / "etc/nvram.conf").exists():
             # Runtime nvram lives in the bind-mounted runtime tree.
             default = self.root / "etc/nvram.default"
-            source = default.read_bytes() if default.exists() else b"hostname=DIR-825\n"
+            source = default.read_bytes() if default.exists() else f"hostname={FALLBACK_HOSTNAME}\n".encode("ascii")
             (self.runtime / "etc").mkdir(parents=True, exist_ok=True)
             (self.runtime / "etc/nvram.conf").write_bytes(source)
         self.original_sha = {rel: sha(self.root / rel) for rel in (TARGET_REL,)}
@@ -205,7 +206,7 @@ class Dir825Supervisor:
                        "-w", "/"]
         self.env = dict(os.environ,
                         PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
-        self.report = {"session": str(self.out), "adapter": "dir825",
+        self.report = {"session": str(self.out), "adapter": DEFAULT_ADAPTER,
                        "target_rel": TARGET_REL, "events": []}
         for name in ("rc.pid", "httpd.pid"):
             (self.runtime / "run" / name).unlink(missing_ok=True)
@@ -965,7 +966,7 @@ class Dir825Supervisor:
                             mutation_guard = self.authorize_mutation(
                                 request.get("transaction"))
                         if command == "status":
-                            reply = {"ok": True, "adapter": "dir825",
+                            reply = {"ok": True, "adapter": DEFAULT_ADAPTER,
                                      "transport_protocol": "framed-v1",
                                      "target": self.public_target()}
                         elif command == "restart":

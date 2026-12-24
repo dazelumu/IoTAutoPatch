@@ -1,0 +1,33 @@
+# Installed compatibility profiles. The first alias is the legacy adapter ID.
+[resident]
+name = "dlink/dir825b-2.03"
+aliases = ["dir825"]
+runtime = "native-proot-mips32be"
+architecture = "mips32be"
+protocol = "http-ascii-get-head-port80"
+protocols = ["http-ascii-auth-form-multi-step-port80"]
+target = "sbin/httpd"
+supervisor_module = "repair_tool.firmware.profiles.dlink.dir825b_2_03.device_supervisor"
+brand = "dlink"
+model = "dir825b"
+firmware_version = "2.03"
+
+[cgi]
+name = "dlink/go-rt-ac750-reva-1.01b03"
+aliases = ["go-rt-ac750", "gort-ac750"]
+runtime = "native-proot-mips32be"
+architecture = "mips32be"
+protocol = "http-ascii-hnap-soapaction-port80"
+protocols = ["http-ascii-auth-form-multi-step-port80", "http-ascii-get-head-port80"]
+target = "htdocs/cgibin"
+supervisor_module = "repair_tool.firmware.profiles.dlink.go_rt_ac750_1_01b03.device_supervisor"
+brand = "dlink"
+model = "go-rt-ac750"
+firmware_version = "1.01b03"
+
+[session]
+fallback_hostname = "DIR-825"
+cgi_server_software = "repair-tool-gort-cgi/1"
+
+[examples]
+hnap_settings_action = "http://purenetworks.com/HNAP1/GetDeviceSettings"

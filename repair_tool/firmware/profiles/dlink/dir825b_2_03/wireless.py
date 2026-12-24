@@ -1,4 +1,4 @@
-"""DIR-825 wireless control backend simulation (lab protocol implementation).
+"""Wireless control backend simulation (lab protocol implementation).
 
 The original httpd/wpatalk stay unmodified. This is NOT hostapd or real WPS:
 it answers the control-protocol subset httpd's CGI path depends on
@@ -17,6 +17,8 @@ import socket
 import threading
 import time
 from pathlib import Path
+
+from repair_tool.firmware.profiles.registry import DEFAULT_ADAPTER
 
 SUCCESS_EVENT = b'<2>CTRL-REQ-EAP-WPS-SUCCESS]-Complete EAP-WPS protocol '
 
@@ -74,7 +76,7 @@ class WirelessControlBackend:
             self.record("start", socket_path=str(self.socket_path),
                         guest_socket="/var/run/hostapd/ath0")
             self.save_state()
-        self.thread = threading.Thread(target=self.serve, name="dir825-wireless-control", daemon=True)
+        self.thread = threading.Thread(target=self.serve, name=f"{DEFAULT_ADAPTER}-wireless-control", daemon=True)
         self.thread.start()
 
     def reply(self, peer, data):

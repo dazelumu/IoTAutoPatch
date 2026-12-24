@@ -11,6 +11,7 @@ import yaml
 from .paths import contains_or_equals
 from .credentials import model_secret
 from .errors import RepairError
+from .firmware.profiles.registry import DEFAULT_ADAPTER
 
 
 # Every configured triage backend, in cascade order.  ``shrs`` and
@@ -22,7 +23,7 @@ DEFAULTS = {
     "project": {"path": None},
     "poc": {"path": None, "args": [], "command": None},
     "tests": {"external_path": None, "external_command": None, "project_command": None},
-    "firmware": {"mode": False, "rootfs": None, "adapter": "dir825", "target": "sbin/httpd",
+    "firmware": {"mode": False, "rootfs": None, "adapter": DEFAULT_ADAPTER, "target": "sbin/httpd",
                  "target_kind": "elf", "text_policy": None,
                  "process_target": None, "runtime_state": [],
                  "protocol": "http-ascii-get-head-port80",

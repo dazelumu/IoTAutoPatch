@@ -1,6 +1,6 @@
 """Protocol drivers for request validation and wire encoding.
 
-The registry is intentionally closed.  The original DIR-825 driver accepts
+The registry is intentionally closed.  The original driver accepts
 ASCII GET/HEAD requests without a body; the management-plane driver adds a
 bounded form POST and cookie replay contract for authenticated multi-step
 scenarios.  It still does not expose arbitrary headers or raw TCP.
@@ -70,7 +70,7 @@ class ProtocolDriver(Protocol):
 
 
 class HttpAsciiGetHeadPort80Driver:
-    """The existing DIR-825 HTTP/1.1 request encoder, unchanged."""
+    """Encode the legacy HTTP/1.1 request."""
 
     name = HTTP_ASCII_GET_HEAD_PORT80
 
@@ -332,7 +332,7 @@ HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80_DRIVER = (
 class HttpAsciiHnapSoapActionPort80Driver:
     """A closed HNAP CGI request contract.
 
-    GO-RT's vulnerable input is the SOAPAction URI.  This driver exposes only
+    This protocol carries input in the SOAPAction URI.  This driver exposes only
     that field (optionally as a compact bounded repeat) and a bounded
     well-formed XML body, never arbitrary HTTP headers or raw bodies.
     """
@@ -610,7 +610,7 @@ HTTP_ASCII_HNAP_SESSION_PORT80_DRIVER = HttpAsciiHnapSessionPort80Driver()
 class HttpAsciiSoapMultiPortDriver:
     """A closed SOAP CGI request contract for a daemon on any TCP port.
 
-    DIR-865L's ``soap.cgi`` listens on the UPnP port (49152) and reads
+    ``soap.cgi`` listens on the UPnP port (49152) and reads
     ``?service=`` from the request line plus ``SOAPAction`` from a header.
     The driver keeps the request line ASCII, requires a bounded
     ``SOAPAction`` header and a bounded well-formed XML body, and lets the

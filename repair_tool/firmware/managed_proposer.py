@@ -1,20 +1,24 @@
 """Bounded structured selection over a controller-frozen repair catalog."""
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 
 from ..errors import RepairError
 from ..model import ModelClient
 from ..storage import save_json
-from .deterministic_gate import (GateDecision, controller_params, evaluate_endpoint_eligibility,
-                                 validate_and_admit_spec)
+from .deterministic_gate import GateDecision, admit_matched_spec, validate_and_admit_spec
+from .endpoint_coverage import MatchedPairPlan, evaluate_endpoint_coverage
+from .endpoint_eligibility import controller_params, evaluate_endpoint_eligibility
 from .v3_contracts import EligibilityDecision, FrozenEndpointManifest
 
 
-def _prompt(manifest: FrozenEndpointManifest, eligibility: EligibilityDecision) -> dict:
+def _prompt(manifest: FrozenEndpointManifest, eligibility: EligibilityDecision,
+            generation_sites: tuple[int, ...]) -> dict:
     sites = []
-    for site in manifest.required_sites:
+    for site in generation_sites:
         ev = manifest.evidence_by_site[site]
         choices = []
         for name in eligibility.allowed_primitives_by_site[site]:
@@ -44,22 +48,66 @@ def propose_managed_repair(manifest: FrozenEndpointManifest, *,
     Unsupported endpoints never cause a model call. Retry only invalid model
     output. All attempts share the original manifest and absolute deadline.
     """
-    if type(max_attempts) is not int or not 1 <= max_attempts <= 3:
-        raise ValueError("max_attempts must be 1..3")
+    _check_attempts(max_attempts)
     eligibility = evaluate_endpoint_eligibility(manifest)
     if directory is not None:
         save_json(directory / "eligibility.json", eligibility.to_dict())
+    admit = partial(validate_and_admit_spec, manifest=manifest, eligibility=eligibility)
+    return _select(manifest, eligibility, manifest.required_sites, admit, client=client,
+                   directory=directory, model_caller=model_caller, max_attempts=max_attempts,
+                   deadline=deadline)
+
+
+def propose_matched_rq2_pair(plan: MatchedPairPlan, *, client: ModelClient | None = None,
+                             directory: Path | None = None,
+                             model_caller: Callable[[dict], dict] | None = None,
+                             max_attempts: int = 2, deadline: float | None = None) -> dict:
+    """Return decision, edits and proposed coverage keyed by generation policy.
+
+    Both arms use the same absolute deadline and per-arm attempt limit. Coverage
+    here describes emitted edits. Recheck actual implants with their patch record
+    after building each candidate.
+    """
+    _check_attempts(max_attempts)
+    if type(plan) is not MatchedPairPlan:
+        raise ValueError("expected a matched pair plan")
+    if directory is not None:
+        save_json(directory / "plan.json", plan.to_dict())
+    results = {}
+    for policy in plan.arm_policies:
+        arm_dir = directory / policy if directory is not None else None
+        admit = partial(admit_matched_spec, plan=plan, generation_policy=policy)
+        decision = _select(plan.manifest, plan.eligibility, plan.generation_sites(policy), admit,
+                           client=client, directory=arm_dir, model_caller=model_caller,
+                           max_attempts=max_attempts, deadline=deadline)
+        edits = decision.implant_edits(plan.manifest) if decision.admitted else []
+        coverage = evaluate_endpoint_coverage(plan.manifest, (edit["site"] for edit in edits))
+        results[policy] = dict(decision=decision, edits=edits, coverage=coverage)
+        if arm_dir is not None:
+            save_json(arm_dir / "proposed_coverage.json", coverage.to_dict())
+    return results
+
+
+def _check_attempts(max_attempts):
+    if type(max_attempts) is not int or not 1 <= max_attempts <= 3:
+        raise ValueError("max_attempts must be 1..3")
+
+
+def _select(manifest, eligibility, generation_sites, admit, *, client, directory,
+            model_caller, max_attempts, deadline):
     if not eligibility.eligible:
-        return validate_and_admit_spec({}, manifest=manifest, eligibility=eligibility)
+        return admit({})
     if (client is None) == (model_caller is None) or (client and directory is None):
         raise ValueError("supply a client and directory or one model_caller")
     feedback = None
     for attempt in range(1, max_attempts + 1):
-        payload = _prompt(manifest, eligibility)
+        payload = _prompt(manifest, eligibility, generation_sites)
         if feedback:
             payload["feedback"] = feedback
         try:
             if model_caller is not None:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise RepairError("infrastructure_failed", "Model deadline exceeded before dispatch")
                 response = model_caller(payload)
             else:
                 repair = client.cfg["repair"]
@@ -71,7 +119,7 @@ def propose_managed_repair(manifest: FrozenEndpointManifest, *,
             if exc.status != "model_output_invalid":
                 raise
             response = None
-        decision = validate_and_admit_spec(response, manifest=manifest, eligibility=eligibility)
+        decision = admit(response)
         if decision.admitted:
             return decision
         feedback = {"fail_tag": decision.fail_tag, "reasons": list(decision.reasons)}

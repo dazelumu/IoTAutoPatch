@@ -49,3 +49,23 @@ def test_no_new_god_files() -> None:
         if lines > 2000:
             oversized.append((rel, lines))
     assert oversized == [], f"New oversized modules (>2000 lines): {oversized}"
+
+
+def test_no_device_vendor_or_cve_literals() -> None:
+    """Keep built-in device identities in profile data and case identifiers in tests."""
+    import ast
+    import re
+
+    pattern = re.compile(
+        r"\b(?:CVE-\d{4}-\d+|(?:DIR|DCS|DAP)-?\d+[a-z]*|GO-?RT(?:-AC\d+)?|D-?Link|purenetworks)\b",
+        re.IGNORECASE)
+    matches = []
+    for path in sorted(PKG.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Constant) or not isinstance(node.value, (str, bytes)):
+                continue
+            literal = node.value if isinstance(node.value, str) else node.value.decode("latin1")
+            if pattern.search(literal):
+                matches.append((path.relative_to(PKG), node.lineno))
+    assert not matches, f"Device, vendor or CVE identifiers in production literals: {matches}"

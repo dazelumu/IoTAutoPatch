@@ -25,6 +25,7 @@ def test_package_manifest_includes_diagnostic_fixtures() -> None:
         "repair_tool/firmware/session/http_tunnel.py",
         "repair_tool/firmware/runtimes/native_proot_mips32be/loader.py",
         "repair_tool/firmware/profiles/registry.py",
+        "repair_tool/firmware/profiles/builtin_profiles.toml",
         "repair_tool/firmware/profiles/boot_plan.py",
         "repair_tool/firmware/profiles/dlink/dir825b_2_03/device_supervisor.py",
     } <= relative

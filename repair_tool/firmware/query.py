@@ -1506,7 +1506,7 @@ class EvidenceSession:
                     # A fatal copy is the primary crash-route fact.  The
                     # controller rebuilds its crash route from this compacted
                     # ledger answer, so dropping a redirectable sprintf here
-                    # (DIR-1960: 18-call function, page kept only the 5 direct
+                    # (in an 18-call function, a page kept only 5 direct
                     # JALs and 3 memsets) hides the real overflow from the
                     # controller even though the model saw and registered it.
                     if (item.get("redirectable") is True

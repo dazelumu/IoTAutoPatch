@@ -1,7 +1,6 @@
 """Generic Linux process identity and session cleanup helpers.
 
-These functions deliberately know nothing about DIR-825, httpd, or a device
-brand. Device profiles compose them with their own target identity policy.
+Device profiles compose these helpers with their own target identity policy.
 """
 from __future__ import annotations
 

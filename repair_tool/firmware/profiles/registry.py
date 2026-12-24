@@ -7,6 +7,7 @@ generated cases migrate to explicit profile identities.
 """
 from __future__ import annotations
 
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -42,38 +43,24 @@ class DeviceProfile:
         return tuple(dict.fromkeys(items))
 
 
-DIR825_B_2_03 = DeviceProfile(
-    name="dlink/dir825b-2.03",
-    aliases=("dir825",),
-    runtime="native-proot-mips32be",
-    architecture="mips32be",
-    protocol="http-ascii-get-head-port80",
-    protocols=("http-ascii-auth-form-multi-step-port80",),
-    target="sbin/httpd",
-    supervisor_module="repair_tool.firmware.profiles.dlink.dir825b_2_03.device_supervisor",
-    brand="dlink",
-    model="dir825b",
-    firmware_version="2.03",
-)
+def _builtin(data: dict) -> DeviceProfile:
+    return DeviceProfile(**{**data, "aliases": tuple(data["aliases"]),
+                            "protocols": tuple(data["protocols"])})
 
-GO_RT_AC750_A1_1_01B03 = DeviceProfile(
-    name="dlink/go-rt-ac750-reva-1.01b03",
-    aliases=("go-rt-ac750", "gort-ac750"),
-    runtime="native-proot-mips32be",
-    architecture="mips32be",
-    protocol="http-ascii-hnap-soapaction-port80",
-    protocols=(
-        "http-ascii-auth-form-multi-step-port80",
-        "http-ascii-get-head-port80",
-    ),
-    target="htdocs/cgibin",
-    supervisor_module="repair_tool.firmware.profiles.dlink.go_rt_ac750_1_01b03.device_supervisor",
-    brand="dlink",
-    model="go-rt-ac750",
-    firmware_version="1.01b03",
-)
 
-_PROFILES = (DIR825_B_2_03, GO_RT_AC750_A1_1_01B03)
+with Path(__file__).with_name("builtin_profiles.toml").open("rb") as _stream:
+    _catalog = tomllib.load(_stream)
+
+# Preserve the public profile constants used by installed integrations.
+DIR825_B_2_03 = DEFAULT_PROFILE = _builtin(_catalog["resident"])
+GO_RT_AC750_A1_1_01B03 = CGI_PROFILE = _builtin(_catalog["cgi"])
+DEFAULT_ADAPTER = DEFAULT_PROFILE.aliases[0]
+CGI_ADAPTER = CGI_PROFILE.aliases[0]
+FALLBACK_HOSTNAME = _catalog["session"]["fallback_hostname"]
+CGI_SERVER_SOFTWARE = _catalog["session"]["cgi_server_software"]
+HNAP_SETTINGS_ACTION = _catalog["examples"]["hnap_settings_action"]
+
+_PROFILES = (DEFAULT_PROFILE, CGI_PROFILE)
 _BY_NAME = {profile.name: profile for profile in _PROFILES}
 _BY_ALIAS = {
     alias: profile

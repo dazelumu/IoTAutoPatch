@@ -340,7 +340,7 @@ def _cgi_exec_aliases(rootfs: Path, relative: Path) -> list[str]:
 def _httpd_cgi_map(rootfs: Path) -> dict[str, str]:
     """Map CGI executables to the resident httpd that spawns them.
 
-    D-Link style ``httpd.ini`` declares ``[url]`` lines of the form
+    ``httpd.ini`` declares ``[url]`` lines of the form
     ``/HNAP1=/hnap/hnap_service``. The right side is relative to the
     directory that holds ``httpd``, and is executed per request.
 
@@ -585,8 +585,7 @@ def _vendor_service_chain(rootfs: Path, service: str,
     * ``etc/scripts/dbload.sh`` loads the default node tree with
       ``xmldbc -L <file>``.
 
-    Nothing here is device specific; the whole D-Link PHP service
-    framework uses the same helper.
+    The PHP service framework shares this helper across devices.
     """
     helper_path = _regular_file(rootfs, Path("etc/services/svchlper"))
     if helper_path is None:
@@ -930,7 +929,7 @@ _CGI_LINK_INTERFACE = "LAN-1"
 def _runtime_link_cgi_edges(rootfs: Path) -> list[tuple[str, str, str]]:
     """Return ``(cgi, daemon, link_path)`` for vendor ``ln -s`` CGI links.
 
-    DIR-865L style service scripts do not declare the CGI in the daemon
+    Some service scripts do not declare the CGI in the daemon
     config.  They create it at boot with
     ``startcmd("ln -s /htdocs/cgibin ".$vdir."/soap.cgi")`` where
     ``$vdir`` is ``/var/htdocs/upnp/<interface>``.  The target is a real

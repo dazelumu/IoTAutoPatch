@@ -24,6 +24,7 @@ from pathlib import Path
 from ..errors import RepairError
 from ..storage import sha
 from .deployment import replacement_failure, verify_replacement
+from .profiles.registry import DEFAULT_ADAPTER
 from .protocol import protocol_driver
 from .udp_protocol import UDP_ASCII_SSDP_MSEARCH_PORT1900
 
@@ -409,7 +410,7 @@ class SessionSupervisor:
     refuses replace/restart/stop without the matching transaction id.
     """
 
-    def __init__(self, rootfs: Path, session_dir: Path, adapter: str = "dir825",
+    def __init__(self, rootfs: Path, session_dir: Path, adapter: str = DEFAULT_ADAPTER,
                  trace: bool = False, activity_timeout: float = 900.0,
                  fault_debug_port: int | None = None,
                  qemu_user_dir: str | None = None):

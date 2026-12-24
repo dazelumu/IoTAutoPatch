@@ -18,6 +18,9 @@ repair = "repair_tool.cli:main"
 [tool.setuptools.packages.find]
 include = ["repair_tool*"]
 
+[tool.setuptools.package-data]
+"repair_tool.firmware.profiles" = ["builtin_profiles.toml"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
