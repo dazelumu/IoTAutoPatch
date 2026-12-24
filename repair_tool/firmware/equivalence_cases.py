@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import copy
 import json
-from pathlib import Path
 import re
+from collections.abc import Sequence
+from pathlib import Path
 from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 from xml.etree import ElementTree
 
@@ -1043,61 +1044,30 @@ def extract_co_occurring_fields(
     return found[:max(0, limit)]
 
 
-def generate_equivalence_cases(
-    plan: dict,
-    *,
-    capacity: int | None = None,
-    capacity_status: str | None = None,
-    sibling_fields: list[str] | tuple[str, ...] | None = None,
-    trigger_field: str | None = None,
-) -> dict:
-    """Derive attack and normal equivalence classes from plan, capacity, and siblings."""
-    info = extract_trigger_info(plan, trigger_field=trigger_field)
-    if info is None:
-        return {
-            "attack": [],
-            "normal": [],
-            "uncovered_classes": [
-                "boundary_length",
-                "content_transform",
-                "encoding_transform",
-                "sibling_migration",
-                "normal_boundary",
-            ],
-            "inapplicable_classes": [],
-            "evidence_complete": False,
-            "missing_reasons": ["trigger_field_not_extracted"],
-            "trigger_info": None,
-        }
+def _independent_normal_cases(info: TriggerInfo, values: Sequence[str] | None) -> list[dict]:
+    """Build requests only from the business values and the protocol carrier."""
+    normal = []
+    use_defaults = values is None
+    if values is None:
+        values = ("", "a", "1", "safe-item_1", "a" * 32)
+    if (not isinstance(values, Sequence) or isinstance(values, (str, bytes))
+            or not values or any(type(value) is not str for value in values)):
+        raise ValueError("Expected a nonempty sequence of normal strings")
+    for index, value in enumerate(values):
+        if not protocol_allows_payload(info, value):
+            if not use_defaults:
+                raise ValueError(f"Normal value {index} cannot be encoded")
+            continue
+        normal.append(build_equivalence_case(
+            f"eq-normal-business-{index}", "normal", "normal:business", info,
+            mutate_request_field(info, value=value)))
+    return normal
 
-    attack: list[dict] = []
-    normal: list[dict] = []
-    uncovered: list[str] = []
-    inapplicable: list[str] = []
-    missing_reasons: list[str] = []
 
-    field_cap = max(1, protocol_field_cap(info))
-    valid_capacity = (
-        isinstance(capacity, int)
-        and not isinstance(capacity, bool)
-        and capacity > 0
-        and capacity_status != "not_established"
-    )
-    if valid_capacity:
-        assert isinstance(capacity, int)
-        boundary_lengths = [
-            ("c_minus_1", max(1, min(field_cap, capacity - 1))),
-            ("c_exact", min(field_cap, capacity)),
-            ("c_plus_1", min(field_cap, capacity + 1)),
-            ("c_2x", min(field_cap, capacity * 2)),
-            ("c_10x", min(field_cap, capacity * 10)),
-        ]
-        for label, length in boundary_lengths:
-            req = mutate_request_field(info, value="A" * length)
-            attack.append(build_equivalence_case(
-                f"eq-attack-{label}", "attack", f"boundary:{label}", info, req,
-            ))
-
+def _legacy_normal_cases(plan, info, capacity, inapplicable):
+    normal = []
+    if capacity is not None:
+        field_cap = max(1, protocol_field_cap(info))
         trunc_len = max(1, min(field_cap, min(capacity - 1, capacity // 2) if capacity > 1 else 1))
         normal.append(build_equivalence_case(
             "eq-normal-truncated",
@@ -1118,14 +1088,127 @@ def generate_equivalence_cases(
             info,
             mutate_request_field(info, value="a" * max_valid_len),
         ))
+    if info.outcome == "command_injection_marker":
+        normal.append(build_equivalence_case(
+            "eq-normal-cmd-benign",
+            "normal",
+            "normal:cmd_benign",
+            info,
+            mutate_request_field(info, value="1"),
+        ))
+    normal.append(build_equivalence_case(
+        "eq-normal-empty",
+        "normal",
+        "normal:empty",
+        info,
+        mutate_request_field(info, value=""),
+    ))
+    if info.field_kind not in {"path_segment", "xml_tag_name"}:
+        normal.append(build_equivalence_case(
+            "eq-normal-omitted",
+            "normal",
+            "normal:omitted",
+            info,
+            mutate_request_field(info, omit=True),
+        ))
+    else:
+        inapplicable.append("normal:omitted")
+
+    benign_sym = "safe-item_1"
+    if capacity is not None and len(benign_sym) > max_valid_len:
+        benign_sym = benign_sym[:max(1, max_valid_len)]
+    if protocol_allows_payload(info, benign_sym):
+        normal.append(build_equivalence_case(
+            "eq-normal-benign-symbols",
+            "normal",
+            "normal:benign_symbols",
+            info,
+            mutate_request_field(info, value=benign_sym),
+        ))
+
+    control_val = _extract_control_field_value(plan, info)
+    if control_val and protocol_allows_payload(info, control_val):
+        normal.append(build_equivalence_case(
+            "eq-normal-control-value",
+            "normal",
+            "normal:control_value",
+            info,
+            mutate_request_field(info, value=control_val),
+        ))
+    return normal
+
+
+def generate_equivalence_cases(
+    plan: dict,
+    *,
+    capacity: int | None = None,
+    capacity_status: str | None = None,
+    sibling_fields: list[str] | tuple[str, ...] | None = None,
+    trigger_field: str | None = None,
+    decouple_normal_from_capacity: bool = False,
+    independent_normal_values: Sequence[str] | None = None,
+) -> dict:
+    """Derive attack and normal equivalence classes from plan, capacity, and siblings."""
+    if type(decouple_normal_from_capacity) is not bool:
+        raise TypeError("decouple_normal_from_capacity must be a boolean")
+    provenance = ({"normal_corpus_provenance": "independent_business_corpus"}
+                  if decouple_normal_from_capacity else {})
+    info = extract_trigger_info(plan, trigger_field=trigger_field)
+    if info is None:
+        return {
+            **provenance,
+            "attack": [],
+            "normal": [],
+            "uncovered_classes": [
+                "boundary_length",
+                "content_transform",
+                "encoding_transform",
+                "sibling_migration",
+                "normal_boundary",
+            ],
+            "inapplicable_classes": [],
+            "evidence_complete": False,
+            "missing_reasons": ["trigger_field_not_extracted"],
+            "trigger_info": None,
+        }
+
+    attack: list[dict] = []
+    uncovered: list[str] = []
+    inapplicable: list[str] = []
+    missing_reasons: list[str] = []
+
+    field_cap = max(1, protocol_field_cap(info))
+    valid_capacity = (
+        isinstance(capacity, int)
+        and not isinstance(capacity, bool)
+        and capacity > 0
+        and capacity_status != "not_established"
+    )
+    boundary_classes = ["boundary_length"]
+    if not decouple_normal_from_capacity:
+        boundary_classes.append("normal_capacity_boundary")
+    if valid_capacity:
+        assert isinstance(capacity, int)
+        boundary_lengths = [
+            ("c_minus_1", max(1, min(field_cap, capacity - 1))),
+            ("c_exact", min(field_cap, capacity)),
+            ("c_plus_1", min(field_cap, capacity + 1)),
+            ("c_2x", min(field_cap, capacity * 2)),
+            ("c_10x", min(field_cap, capacity * 10)),
+        ]
+        for label, length in boundary_lengths:
+            req = mutate_request_field(info, value="A" * length)
+            attack.append(build_equivalence_case(
+                f"eq-attack-{label}", "attack", f"boundary:{label}", info, req,
+            ))
     elif info.outcome not in {"command_injection_marker", "semantic_response_violation"}:
         if is_format_string_payload(info.original_value):
-            inapplicable.extend(["boundary_length", "normal_capacity_boundary"])
+            inapplicable.extend(boundary_classes)
         else:
-            uncovered.extend(["boundary_length", "normal_capacity_boundary"])
+            uncovered.extend(boundary_classes)
             missing_reasons.append("capacity_not_established")
     else:
-        inapplicable.extend(["boundary_length", "normal_capacity_boundary"])
+        inapplicable.extend(boundary_classes)
 
     attack_payload_len = min(
         field_cap,
@@ -1166,13 +1249,6 @@ def generate_equivalence_cases(
             attack.append(build_equivalence_case(
                 f"eq-attack-{label}", "attack", f"cmd_injection:{label}", info, req,
             ))
-        normal.append(build_equivalence_case(
-            "eq-normal-cmd-benign",
-            "normal",
-            "normal:cmd_benign",
-            info,
-            mutate_request_field(info, value="1"),
-        ))
 
     base_payload = (info.original_value or ("A" * attack_payload_len))[:field_cap]
     if info.field_kind == "xml_tag_name":
@@ -1251,47 +1327,13 @@ def generate_equivalence_cases(
         uncovered.append("sibling_migration")
         missing_reasons.append("argument_flow_empty")
 
-    normal.append(build_equivalence_case(
-        "eq-normal-empty",
-        "normal",
-        "normal:empty",
-        info,
-        mutate_request_field(info, value=""),
-    ))
-    if info.field_kind not in {"path_segment", "xml_tag_name"}:
-        normal.append(build_equivalence_case(
-            "eq-normal-omitted",
-            "normal",
-            "normal:omitted",
-            info,
-            mutate_request_field(info, omit=True),
-        ))
+    if decouple_normal_from_capacity:
+        normal = _independent_normal_cases(info, independent_normal_values)
     else:
-        inapplicable.append("normal:omitted")
-
-    benign_sym = "safe-item_1"
-    if valid_capacity and len(benign_sym) > max_valid_len:
-        benign_sym = benign_sym[:max(1, max_valid_len)]
-    if protocol_allows_payload(info, benign_sym):
-        normal.append(build_equivalence_case(
-            "eq-normal-benign-symbols",
-            "normal",
-            "normal:benign_symbols",
-            info,
-            mutate_request_field(info, value=benign_sym),
-        ))
-
-    control_val = _extract_control_field_value(plan, info)
-    if control_val and protocol_allows_payload(info, control_val):
-        normal.append(build_equivalence_case(
-            "eq-normal-control-value",
-            "normal",
-            "normal:control_value",
-            info,
-            mutate_request_field(info, value=control_val),
-        ))
+        normal = _legacy_normal_cases(plan, info, capacity if valid_capacity else None, inapplicable)
 
     return {
+        **provenance,
         "attack": attack,
         "normal": normal,
         "uncovered_classes": uncovered,

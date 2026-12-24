@@ -154,6 +154,7 @@ class Mips32Backend:
 
     def validate_repair_object(self, object_path: Path, *, mode: str = "leaf",
                                original_target: int | None = None,
+                               separate_trampoline: bool = False,
                                max_code_bytes: int | None = None) -> dict:
         """Validate a compiled repair object against this backend's relocation rules."""
         from . import mips32_implant
@@ -161,6 +162,7 @@ class Mips32Backend:
             object_path, byte_order=self.byte_order,
             little_endian=self.endianness == "little", mode=mode,
             original_target=original_target,
+            separate_trampoline=separate_trampoline,
             max_code_bytes=(mips32_implant.MAX_CODE_BYTES
                             if max_code_bytes is None else max_code_bytes))
 
@@ -199,6 +201,11 @@ class Mips32Backend:
         """Emit a controller-proven structured patch gate for a site."""
         return build_patch_trampoline(site, operation, implant_address,
                                       byte_order=self.byte_order, **kwargs)
+
+    def validate_wrapper_abi(self, tail: bytes, entry: int, repair: int, site: dict) -> None:
+        """Verify both exits of a placed wrapper against the original call site."""
+        from .wrapper_abi import check_mips_wrapper
+        check_mips_wrapper(tail, entry, repair, site, self.byte_order)
 
     def validate_trampoline_code(self, code: bytes, implant_vaddr: int) -> None:
         """Prove injected machine code satisfies the trampoline contract."""

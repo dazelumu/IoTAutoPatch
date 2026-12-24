@@ -67,6 +67,7 @@ class ArchitectureBackend(Protocol):
 
     def validate_repair_object(self, object_path, *, mode: str = "leaf",
                                original_target: int | None = None,
+                               separate_trampoline: bool = False,
                                max_code_bytes: int | None = None) -> dict:
         """Validate a compiled repair object against the relocation contract."""
         ...
@@ -90,6 +91,10 @@ class ArchitectureBackend(Protocol):
     def build_patch_trampoline(self, site: dict, operation: str,
                                implant_address: int, **kwargs) -> dict:
         """Emit a controller-proven structured patch gate."""
+        ...
+
+    def validate_wrapper_abi(self, tail: bytes, entry: int, repair: int, site: dict) -> None:
+        """Verify both exits of a placed wrapper against the original call site."""
         ...
 
     def validate_trampoline_code(self, code: bytes, implant_vaddr: int) -> None:

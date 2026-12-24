@@ -45,6 +45,7 @@ _WRAPPER_TEMPLATE_WORDS = (
 
 def validate_repair_object(object_path: Path, *, mode: str = "leaf",
                            original_target: int | None = None,
+                           separate_trampoline: bool = False,
                            max_code_bytes: int = MAX_CODE_BYTES) -> dict:
     """Validate an ARM32 LE freestanding ``.o`` for leaf or wrapper implant."""
     from elftools.elf.elffile import ELFFile
@@ -53,6 +54,11 @@ def validate_repair_object(object_path: Path, *, mode: str = "leaf",
     if mode not in {"leaf", "wrapper"}:
         raise RepairError("repair_invalid", "Unknown repair object mode")
 
+    # Direct-call wrappers append the gate after compiling repair_entry.
+    # Standalone objects must still obey all self-contained relocation rules.
+    if separate_trampoline and (mode != "wrapper" or original_target is not None):
+        raise RepairError("repair_invalid", "Invalid separate trampoline contract")
+    embedded_wrapper = mode == "wrapper" and not separate_trampoline
     with open(object_path, "rb") as stream:
         elf = ELFFile(stream)
         if elf.header["e_machine"] != "EM_ARM" or elf.elfclass != 32 \
@@ -86,12 +92,12 @@ def validate_repair_object(object_path: Path, *, mode: str = "leaf",
                         if symbol["st_shndx"] == "SHN_UNDEF" and symbol.name:
                             # Allow undefined placeholder ONLY if wrapper mode
                             # resolves it below to original_target.
-                            if not (mode == "wrapper" and original_target is not None
+                            if not (embedded_wrapper and original_target is not None
                                     and symbol.name == "__original_callee"):
                                 undefined.append(symbol.name)
                         continue
                     if symbol["st_shndx"] == "SHN_UNDEF":
-                        if not (mode == "wrapper" and original_target is not None
+                        if not (embedded_wrapper and original_target is not None
                                 and symbol.name == "__original_callee"):
                             undefined.append(symbol.name)
                     elif symbol.name:
@@ -102,7 +108,7 @@ def validate_repair_object(object_path: Path, *, mode: str = "leaf",
                             trampoline_symbol = symbol
 
         expected_functions = (
-            ["repair_entry"] if mode == "leaf"
+            ["repair_entry"] if not embedded_wrapper
             else ["repair_entry", "repair_trampoline"]
         )
         if defined_functions != expected_functions:
@@ -113,7 +119,7 @@ def validate_repair_object(object_path: Path, *, mode: str = "leaf",
             )
         if repair_entry_symbol is None:
             raise RepairError("repair_invalid", "repair_entry symbol is missing")
-        if mode == "wrapper" and trampoline_symbol is None:
+        if embedded_wrapper and trampoline_symbol is None:
             raise RepairError("repair_invalid", "repair_trampoline symbol is missing")
         if undefined:
             raise RepairError(
@@ -136,7 +142,7 @@ def validate_repair_object(object_path: Path, *, mode: str = "leaf",
                 "repair_invalid",
                 "repair_entry must start at offset 0 in .text and be word-aligned",
             )
-        if mode == "wrapper":
+        if embedded_wrapper:
             trampoline_value = int(trampoline_symbol["st_value"])
             if trampoline_value & 1:
                 raise RepairError(
@@ -180,7 +186,7 @@ def validate_repair_object(object_path: Path, *, mode: str = "leaf",
                             "repair_invalid",
                             "ARM branch relocation is not attached to B/BL",
                         )
-                    if mode == "wrapper" and original_target is not None \
+                    if embedded_wrapper and original_target is not None \
                             and symbol.name == "__original_callee" \
                             and offset >= trampoline_value:
                         external_targets[offset] = original_target
@@ -225,7 +231,7 @@ def validate_repair_object(object_path: Path, *, mode: str = "leaf",
             "entry_offset": entry_value,
             "trampoline_offset": int(trampoline_symbol["st_value"]),
             **({"external_targets": external_targets} if external_targets else {}),
-        } if mode == "wrapper" else {}),
+        } if embedded_wrapper else {}),
     }
 
 

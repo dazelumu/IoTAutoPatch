@@ -22,6 +22,7 @@ MAX_CODE_BYTES = 2048
 def validate_repair_object(object_path: Path, *, byte_order: str,
                            little_endian: bool, mode: str = "leaf",
                            original_target: int | None = None,
+                           separate_trampoline: bool = False,
                            max_code_bytes: int = MAX_CODE_BYTES) -> dict:
     """Validate a model object (leaf) or controller wrapper object.
 
@@ -33,6 +34,11 @@ def validate_repair_object(object_path: Path, *, byte_order: str,
     from elftools.elf.elffile import ELFFile
     from elftools.elf.relocation import RelocationSection
 
+    # Direct-call wrappers append the gate after compiling repair_entry.
+    # Standalone objects must still obey all self-contained relocation rules.
+    if separate_trampoline and (mode != "wrapper" or original_target is not None):
+        raise RepairError("repair_invalid", "Invalid separate trampoline contract")
+    embedded_wrapper = mode == "wrapper" and not separate_trampoline
     with open(object_path, "rb") as stream:
         elf = ELFFile(stream)
         if elf.header["e_machine"] != "EM_MIPS" or elf.elfclass != 32 \
@@ -73,7 +79,7 @@ def validate_repair_object(object_path: Path, *, byte_order: str,
         if mode not in {"leaf", "wrapper"}:
             raise RepairError("repair_invalid", "Unknown repair object mode")
         expected_functions = (["repair_entry"]
-                              if mode == "leaf" else
+                              if not embedded_wrapper else
                               ["repair_entry", "repair_trampoline"])
         if defined_functions != expected_functions:
             raise RepairError("repair_invalid",
@@ -83,7 +89,7 @@ def validate_repair_object(object_path: Path, *, byte_order: str,
         if repair_entry_symbol is None:
             raise RepairError("repair_invalid",
                               "repair_entry symbol is missing")
-        if mode == "wrapper" and trampoline_symbol is None:
+        if embedded_wrapper and trampoline_symbol is None:
             raise RepairError("repair_invalid",
                               "repair_trampoline symbol is missing")
         if undefined:
@@ -105,7 +111,7 @@ def validate_repair_object(object_path: Path, *, byte_order: str,
                 "repair_invalid",
                 "repair_entry must start at offset 0 in .text and be "
                 "word-aligned")
-        if mode == "wrapper":
+        if embedded_wrapper:
             trampoline_value = int(trampoline_symbol["st_value"])
             if trampoline_symbol["st_shndx"] != text_index \
                     or trampoline_value % 4 or trampoline_value < entry_size \
@@ -152,7 +158,7 @@ def validate_repair_object(object_path: Path, *, byte_order: str,
                     encoded_target = (word & 0x03FFFFFF) << 2
                     section_symbol = own_text and not symbol.name
                     if (original_target is not None
-                            and mode == "wrapper"
+                            and embedded_wrapper
                             and offset >= trampoline_value
                             and (encoded_target == original_target
                                  or section_symbol)):
@@ -192,7 +198,7 @@ def validate_repair_object(object_path: Path, *, byte_order: str,
                               f"Repair code exceeds {max_code_bytes} bytes")
         if len(code) % 4:
             raise RepairError("repair_invalid", "Repair code not word-aligned")
-        if original_target is not None and mode == "wrapper":
+        if original_target is not None and embedded_wrapper:
             # Clang may emit the absolute JAL as a literal word with no
             # R_MIPS_26 relocation. Recover every controller-generated
             # trampoline JAL whose link-time target equals the original call
@@ -210,7 +216,7 @@ def validate_repair_object(object_path: Path, *, byte_order: str,
                 "trampoline_offset": int(trampoline_symbol["st_value"]),
                 **({"external_targets": external_targets}
                    if external_targets else {}),
-            } if mode == "wrapper" else {})}
+            } if embedded_wrapper else {})}
 
 
 def wrapper_source(source: str, replayed_gap_hex: str = "",
