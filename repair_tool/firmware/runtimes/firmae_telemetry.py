@@ -24,23 +24,84 @@ _SIZE = (
     'n=$($BB wc -c < "$f" 2>/dev/null || $BB stat -c %s "$f" 2>/dev/null) '
     '&& [ -n "$n" ]'
 )
-# Keep the entire framed request below 1 KiB for small shell line buffers.
+# _frame redirects stderr for the whole subshell. On a failed batch (including
+# E2BIG), exit without an end marker so a partial dump cannot look complete.
 _NVRAM = (
-    _BB + 'echo __V3_NVRAM_BEGIN__;'
-    'd=/firmadyne/libnvram;'
-    'while read _ m t _;do [ "$m" = "$d" ] && echo "MOUNT_TYPE:$t";'
-    'done </proc/mounts;'
+    _BB + 'echo __V3_NVRAM_BEGIN__;d=/firmadyne/libnvram;'
+    'while read _ m t _;do [ "$m" = "$d" ]&&echo MOUNT_TYPE:$t;done </proc/mounts;'
     'for s in NVRAM OVERRIDE;do echo SECTION:$s;'
-    'if [ "$s" = OVERRIDE ];then d=$d.override;[ -e "$d" ] || continue;fi;'
-    '[ -d "$d" ] && [ ! -L "$d" ] && [ -r "$d" ] || { echo INVALID;continue; };'
-    'for f in "$d"/* "$d"/.[!.]* "$d"/..?*;do '
-    '[ -f "$f" ] && [ ! -L "$f" ] || continue;k=${f##*/};'
-    'case "$k" in *[!a-zA-Z0-9._:+@=-]*) echo INVALID;continue;;esac;'
-    + _HASH + ' && ' + _SIZE + ' && '
-    """$BB printf 'KEY\\t%s\\t%s\\t%s\\t%s\\n' "$k" "$((n))" "$a" "${h%% *}" """
-    '|| echo INVALID;done;done;'
-    'echo __V3_NVRAM_END__'
+    '[ $s = NVRAM ]||{ d=$d.override;[ -e $d ]||continue; };'
+    '[ -d $d -a -r $d -a -x $d ]&&[ ! -L $d ]||exit;'
+    'set --;for f in $d/* $d/.[!.]* $d/..?*;do '
+    '[ -f "$f" ]&&[ ! -L "$f" ]&&set -- "$@" "$f";done;'
+    '[ $# = 0 ]&&continue;echo COUNT:$#;'
+    'a=sha256;$BB sha256sum "$@"||{ a=md5;$BB md5sum "$@"||exit; };echo ALG:$a;'
+    """$BB stat -c '%s %n' "$@"||$BB wc -c "$@"||exit;done;echo __V3_NVRAM_END__"""
 )
+_KEY_NAME = r"[a-zA-Z0-9._:+@=-]{1,255}"
+_CANONICAL_KEY = re.compile(rf"KEY([:\t])({_KEY_NAME})\1[0-9]+\1(?:sha256|md5)\1[a-fA-F0-9]+")
+
+
+def _nvram_rows(directory: str, lines: list[str]) -> list[str]:
+    """Join one batch by exact path, accepting already canonical responders too."""
+    if not lines:
+        return []
+    if lines[0].startswith(("KEY:", "KEY\t")):
+        for line in lines:
+            match = _CANONICAL_KEY.fullmatch(line)
+            if not match or match[2] in (".", ".."):
+                raise ValueError("Invalid NVRAM key")
+        return lines
+
+    metadata = re.compile(
+        r"[ \t]*(?:(?P<digest>[a-fA-F0-9]{64}|[a-fA-F0-9]{32})|(?P<size>[0-9]{1,20}))[ \t]+"
+        + re.escape(directory) + rf"/(?P<name>{_KEY_NAME})"
+    )
+    hashes: dict[str, str] = {}
+    sizes: dict[str, str] = {}
+    algorithm = count = None
+    for index, line in enumerate(lines):
+        if index == 0 and re.fullmatch(r"COUNT:[0-9]{1,7}", line):
+            count = int(line[6:])
+            continue
+        if line in ("ALG:sha256", "ALG:md5") and algorithm is None:
+            algorithm = line[4:]
+            continue
+        # Multi-file wc adds an aggregate, distinct from a real key named total.
+        if index == len(lines) - 1 and len(sizes) >= 2 and re.fullmatch(r"[ \t]*[0-9]+[ \t]+total", line):
+            continue
+        match = metadata.fullmatch(line)
+        if not match or match["name"] in (".", ".."):
+            raise ValueError("Invalid NVRAM metadata")
+        name = match["name"]
+        entries = hashes if match["digest"] else sizes
+        if name in entries:
+            raise ValueError("Duplicate NVRAM metadata")
+        entries[name] = match["digest"] or match["size"]
+    if (not algorithm or not hashes or hashes.keys() != sizes.keys()
+            or count is not None and count != len(hashes)):
+        raise ValueError("Incomplete NVRAM metadata")
+    return [f"KEY\t{name}\t{sizes[name]}\t{algorithm}\t{digest}" for name, digest in hashes.items()]
+
+
+def _parse_nvram(raw: str) -> NvramSnapshot:
+    """Normalize both guest namespaces before applying the canonical dump checks."""
+    lines = raw.replace("\r\n", "\n").strip("\n").split("\n")
+    try:
+        primary = lines.index("SECTION:NVRAM")
+        override = lines.index("SECTION:OVERRIDE")
+        if (lines[0] != "__V3_NVRAM_BEGIN__" or lines[-1] != "__V3_NVRAM_END__"
+                or not 0 < primary < override
+                or any(not row.startswith(("MOUNT_TYPE:", "MOUNT:")) for row in lines[1:primary])):
+            raise ValueError("Invalid NVRAM frame")
+        rows = lines[:primary + 1]
+        rows.extend(_nvram_rows("/firmadyne/libnvram", lines[primary + 1:override]))
+        rows.append(lines[override])
+        rows.extend(_nvram_rows("/firmadyne/libnvram.override", lines[override + 1:-1]))
+        rows.append(lines[-1])
+    except ValueError:
+        return parse_nvram_dump("")
+    return parse_nvram_dump("\n".join(rows))
 
 
 def _path(value: str, *, marker: bool = False) -> str:
@@ -99,10 +160,10 @@ class Serial1Telemetry:
         self._path = serial1_sock
         self._lock = threading.Lock()
 
-    def snapshot_nvram(self, timeout: float = 15.0) -> NvramSnapshot:
+    def snapshot_nvram(self, timeout: float = 30.0) -> NvramSnapshot:
         """Collect sizes and digests from both namespaces without returning values."""
         with self._lock:
-            return parse_nvram_dump(_frame(self._path, _NVRAM, time.monotonic() + timeout) or "")
+            return _parse_nvram(_frame(self._path, _NVRAM, time.monotonic() + timeout) or "")
 
     def check_markers(self, paths: Sequence[str], timeout: float = 10.0) -> MarkerObservation:
         """Inspect only requested temporary paths and distinguish absence from failure."""

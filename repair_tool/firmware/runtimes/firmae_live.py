@@ -15,6 +15,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from pathlib import Path
+from textwrap import indent
 from typing import Literal
 
 from ...arch.names import ARM32LE
@@ -88,9 +89,11 @@ else
     /bin/sh /firmadyne/agent_fixes.sh
 fi
 """
-_FIX_LINK = """if [ -d /tmp/www ] && [ -L /tmp/www/www.eng ]; then
+# Restore the image's CGI arguments before the generic web restart can run.
+_FIX_LINK = f"""if [ -d /tmp/www ] && [ -L /tmp/www/www.eng ]; then
     if rm -rf /tmp/www && ln -s /www.eng /tmp/www; then
         /firmadyne/busybox killall mini_httpd 2>/dev/null || true
+{indent(_RUN_FIXES.rstrip(), "        ")}
     fi
 fi
 """
@@ -124,6 +127,7 @@ def prepare_wrapper_cold_boot(root: Path, *, use_sudo: bool = False) -> bool:
 _HVC0_MARK = "# --- V3_ARM_HVC0_CONSOLE ---"
 # A devtmpfs lock also covers repeated execution of the same init script.
 _HVC0_BLOCK = _HVC0_MARK + """
+[ -c /dev/hvc0 ] || /firmadyne/busybox mknod /dev/hvc0 c 229 0 2>/dev/null || true
 if [ -c /dev/hvc0 ]; then
     (
         /firmadyne/busybox mkdir /dev/.v3-hvc0 2>/dev/null || exit 0
@@ -154,8 +158,8 @@ def prepare_arm_hvc0_console(root: Path, *, use_sudo: bool = False) -> bool:
     if _HVC0_MARK in text:
         return False
     if script.name == "postFixInit.sh":
-        restart = _RESTART_WEB.search(text)
-        offset = restart.start() if restart else len(text)
+        shebang = re.match(r"#![^\n]*(?:\n|$)", text)
+        offset = shebang.end() if shebang else 0
     else:
         execute = re.search(r"(?m)^[ \t]*exec[ \t]+", text)
         offset = execute.start() if execute else len(text)
@@ -462,7 +466,7 @@ class FirmAELiveSession:
         """Send one datagram to this session's guest."""
         return deliver_udp_in_netns(*self._peer(), port, payload, timeout_seconds=timeout_seconds)
 
-    def snapshot_nvram(self, timeout: float = 15.0) -> NvramSnapshot:
+    def snapshot_nvram(self, timeout: float = 30.0) -> NvramSnapshot:
         """Read current NVRAM metadata over serial1."""
         return self.telemetry.snapshot_nvram(timeout)
 

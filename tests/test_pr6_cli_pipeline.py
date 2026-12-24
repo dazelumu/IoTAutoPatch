@@ -15,15 +15,18 @@ from repair_tool.firmware.cli_patch_pipeline import (
     CliAgentConfig,
     HttpProbeSpec,
     PipelineCaseSpec,
+    SubmissionRecord,
     build_cli_command,
     build_phase1_prompt,
     execute_probe_sequence,
     format_non_leaky_feedback,
     parse_env_file,
     run_end_to_end_pipeline,
+    run_phase0_baseline,
     run_phase2_independent_verify,
 )
 from repair_tool.firmware.iotpatch_mcp import RepairTools
+from repair_tool.firmware.local_preservation import LocalPreservationVerdict
 from repair_tool.firmware.runtime_observations import (
     HttpObservation,
     MarkerObservation,
@@ -205,6 +208,49 @@ def baseline_case(tmp_path):
         normal_probes=(HttpProbeSpec("first", "GET", "/ok"), HttpProbeSpec("second", "GET", "/next")),
         normal_corpus_provenance="independent_business_spec",
     )
+
+
+@pytest.mark.parametrize("delay", [-0.01, float("nan"), float("inf"), -float("inf"), True, "1", None])
+def test_invalid_probe_delay(delay):
+    with pytest.raises(ValueError, match="post_probe_settle_seconds"):
+        HttpProbeSpec("normal", "GET", "/ok", post_probe_settle_seconds=delay)
+
+
+def test_settle_after_each_probe_before_observations(tmp_path, baseline_case, monkeypatch):
+    assert baseline_case.normal_probes[0].post_probe_settle_seconds == 0.0
+    spec = replace(
+        baseline_case, marker_paths=("/tmp/marker",),
+        normal_probes=(replace(baseline_case.normal_probes[0], post_probe_settle_seconds=0.5,
+                               prerequisite_requests=({"path": "/token_page"},)),),
+        safety_probes=(replace(baseline_case.safety_probes[0], post_probe_settle_seconds=3),),
+    )
+    candidate = tmp_path / "candidate"
+    candidate.write_bytes(b"patched")
+    patch = tmp_path / "patch.json"
+    patch.write_text("{}")
+    submission = SubmissionRecord("test", candidate, sha(candidate), patch, tmp_path / "sources", (), "")
+    session = Mock(wraps=_FakeSession(spec.firmae_config.image_path.read_bytes(), sha(candidate), "bad"))
+    session.sleep = Mock()
+    monkeypatch.setattr("repair_tool.firmware.cli_patch_pipeline.time.sleep", session.sleep)
+    phase0 = run_phase0_baseline(spec, tmp_path / "phase0", session_factory=lambda *_: session)
+    local = LocalPreservationVerdict(True, None, phase0.baseline_sha256, sha(candidate), (), ())
+    monkeypatch.setattr("repair_tool.firmware.cli_patch_pipeline.verify_final_elf_preservation",
+                        lambda **kwargs: local)
+    verdict = run_phase2_independent_verify(
+        spec, phase0, submission, tmp_path / "phase2", session_factory=lambda *_: session,
+    )
+    assert verdict.checks["causal_redeploy"].passed
+    events = [args[1] if name == "deliver_http" else args[0] if name == "sleep" else name
+              for name, args, _ in session.method_calls
+              if name in {"deliver_http", "sleep", "check_markers", "check_service_alive", "snapshot_nvram"}]
+    normal = ["/token_page", "/ok", 0.5]
+    safety = ["/trigger", 3, "check_markers", "check_service_alive"]
+    assert events == [
+        "snapshot_nvram", *normal, *safety,  # baseline
+        "snapshot_nvram", *safety, "snapshot_nvram",
+        "snapshot_nvram", *normal, "check_service_alive", "snapshot_nvram",
+        *safety, *safety,  # rollback and redeploy
+    ]
 
 
 @pytest.mark.parametrize("second,safety", [

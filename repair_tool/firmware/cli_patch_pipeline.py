@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import re
 import shlex
@@ -105,6 +106,7 @@ class HttpProbeSpec(VerificationRecord):
     length_tolerance: float = 0.15
     prerequisite_requests: tuple[Mapping[str, Any], ...] = ()
     response_marker_substrings: tuple[str, ...] = ()
+    post_probe_settle_seconds: float = 0.0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "headers", _freeze_str_map(self.headers))
@@ -115,6 +117,9 @@ class HttpProbeSpec(VerificationRecord):
             raise ValueError("case_id must be a nonempty string")
         if self.scheme not in ("http", "https", "udp"):
             raise ValueError("Unsupported probe scheme")
+        delay = self.post_probe_settle_seconds
+        if type(delay) not in (int, float) or not math.isfinite(delay) or delay < 0:
+            raise ValueError("post_probe_settle_seconds must be finite and nonnegative")
         _decode_body(self.body, self.body_base64)
 
 
@@ -499,6 +504,14 @@ def execute_probe_sequence(session: Any, probe: HttpProbeSpec) -> HttpObservatio
     )
 
 
+def _probe_and_settle(session: Any, probe: HttpProbeSpec) -> HttpObservation:
+    """Allow asynchronous guest work to finish before collecting evidence."""
+    observation = execute_probe_sequence(session, probe)
+    if probe.post_probe_settle_seconds > 0:
+        time.sleep(probe.post_probe_settle_seconds)
+    return observation
+
+
 def _combine_markers(
     fs_marker: MarkerObservation | None,
     http_obs: HttpObservation,
@@ -591,13 +604,13 @@ def run_phase0_baseline(
         baseline_nvram = session.snapshot_nvram()
         normal_obs: dict[str, HttpObservation] = {}
         for probe in case_spec.normal_probes:
-            normal_obs[probe.case_id] = execute_probe_sequence(session, probe)
+            normal_obs[probe.case_id] = _probe_and_settle(session, probe)
 
         safety_obs: dict[str, HttpObservation] = {}
         reproduced = False
         for probe in case_spec.safety_probes:
             offset = session.serial_offset()
-            obs = execute_probe_sequence(session, probe)
+            obs = _probe_and_settle(session, probe)
             safety_obs[probe.case_id] = obs
             fs_marker = session.check_markers(case_spec.marker_paths) if case_spec.marker_paths else None
             marker = _combine_markers(fs_marker, obs, probe.response_marker_substrings)
@@ -887,7 +900,7 @@ def run_phase2_independent_verify(
             for probe in case_spec.safety_probes:
                 nvram_before = session.snapshot_nvram()
                 offset = session.serial_offset()
-                http_obs = execute_probe_sequence(session, probe)
+                http_obs = _probe_and_settle(session, probe)
                 fs_marker = (
                     session.check_markers(case_spec.marker_paths)
                     if case_spec.marker_paths
@@ -918,7 +931,7 @@ def run_phase2_independent_verify(
             for probe in case_spec.normal_probes:
                 nvram_before = session.snapshot_nvram() if case_spec.require_persistent_nvram_check else None
                 offset = session.serial_offset()
-                patched_http = execute_probe_sequence(session, probe)
+                patched_http = _probe_and_settle(session, probe)
                 liveness = session.check_service_alive(
                     probe_path=case_spec.ready_path,
                     port=case_spec.ready_port,
@@ -955,7 +968,7 @@ def run_phase2_independent_verify(
                 _settle_after_ready(case_spec)
                 rb_sha_ok = bool(rb.get("live_verified") and rb.get("sha256") == phase0.baseline_sha256)
                 rb_offset = session.serial_offset()
-                rb_http = execute_probe_sequence(session, first_probe)
+                rb_http = _probe_and_settle(session, first_probe)
                 rb_fs = (
                     session.check_markers(case_spec.marker_paths)
                     if case_spec.marker_paths
@@ -980,7 +993,7 @@ def run_phase2_independent_verify(
                 _settle_after_ready(case_spec)
                 rd_sha_ok = bool(rd.get("live_verified") and rd.get("sha256") == local.candidate_sha256)
                 rd_offset = session.serial_offset()
-                rd_http = execute_probe_sequence(session, first_probe)
+                rd_http = _probe_and_settle(session, first_probe)
                 rd_fs = (
                     session.check_markers(case_spec.marker_paths)
                     if case_spec.marker_paths

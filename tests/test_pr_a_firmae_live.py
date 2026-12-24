@@ -22,7 +22,7 @@ import pytest
 from repair_tool.arch.names import ARM32LE, MIPS32BE, MIPS32LE
 from repair_tool.errors import RepairError
 from repair_tool.firmware import runtime
-from repair_tool.firmware.runtime_observations import HttpObservation, NvramSnapshot, parse_nvram_dump
+from repair_tool.firmware.runtime_observations import HttpObservation, NvramSnapshot
 from repair_tool.firmware.runtimes import firmae_authoritative as disk
 from repair_tool.firmware.runtimes import firmae_live as live
 from repair_tool.firmware.runtimes import firmae_telemetry as telemetry
@@ -201,7 +201,7 @@ def test_live_command(tmp_path, config, arch, binary, kernel, wrapper, flag):
 
 @pytest.mark.parametrize("existing", ["", "/bin/sh /firmadyne/agent_fixes.sh\n"])
 def test_wrapper_cold_boot(tmp_path, existing):
-    """Run the fixes once with the guest shell and stop the stale server before restart."""
+    """Rerun the guest's server setup only after successful link repair."""
     directory = tmp_path / "firmadyne"
     directory.mkdir()
     post = directory / "postFixInit.sh"
@@ -212,14 +212,21 @@ def test_wrapper_cold_boot(tmp_path, existing):
     assert live.prepare_wrapper_cold_boot(tmp_path)
     text = post.read_text()
     assert text.count("V3_COLD_BOOT_FIX") == 1
-    assert text.count("agent_fixes.sh") == 2
+    assert text.count("agent_fixes.sh") == 4
     assert ("if [ -x /firmadyne/sh ]; then\n"
             "    /firmadyne/sh /firmadyne/agent_fixes.sh\n"
             "else\n    /bin/sh /firmadyne/agent_fixes.sh\nfi\n") in text
     assert "[ -d /tmp/www ] && [ -L /tmp/www/www.eng ]" in text
     link = text.index("rm -rf /tmp/www && ln -s /www.eng /tmp/www")
     stop = text.index("/firmadyne/busybox killall mini_httpd 2>/dev/null || true")
-    assert text.index("agent_fixes.sh") < link < stop < text.index("RESTART_WEB")
+    restart = text.index("# --- RESTART_WEB")
+    assert text.index("agent_fixes.sh") < link < stop < restart
+    assert text[stop:restart].endswith(
+        "        if [ -x /firmadyne/sh ]; then\n"
+        "            /firmadyne/sh /firmadyne/agent_fixes.sh\n"
+        "        else\n            /bin/sh /firmadyne/agent_fixes.sh\n"
+        "        fi\n    fi\nfi\n"
+    )
     subprocess.run(["/bin/sh", "-n", str(post)], check=True)
     assert not live.prepare_wrapper_cold_boot(tmp_path)
     assert post.read_text() == text
@@ -230,8 +237,9 @@ def test_wrapper_cold_boot(tmp_path, existing):
 
 
 @pytest.mark.parametrize("script,before,after", [
-    ("postFixInit.sh", "#!/bin/sh\n", "# --- RESTART_WEB_SERVICE ---\n"),
-    ("postFixInit.sh", "#!/bin/sh\necho boot", ""),
+    ("postFixInit.sh", "#!/bin/sh\n", "echo boot\nsleep 30\n# --- RESTART_WEB_SERVICE ---\n"),
+    ("postFixInit.sh", "#!/bin/sh\n", "echo boot"),
+    ("postFixInit.sh", "", "echo boot\n"),
     ("preInit.sh", "#!/bin/sh\n/firmadyne/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null\n",
      "echo boot\nexec /sbin/init\n"),
     ("preInit.sh", "#!/bin/sh\nmount -t devpts devpts /dev/pts\n", "exec /sbin/init\n"),
@@ -250,9 +258,10 @@ def test_arm_console_placement_and_idempotency(tmp_path, script, before, after):
     text = target.read_text()
     marker = "# --- V3_ARM_HVC0_CONSOLE ---"
     assert text.count(marker) == 1
-    assert text.startswith(before.rstrip("\n") + "\n" + marker)
+    assert text.startswith(before + marker)
     assert text.endswith("fi\n" + after)
-    assert "if [ -c /dev/hvc0 ]" in text
+    create = "[ -c /dev/hvc0 ] || /firmadyne/busybox mknod /dev/hvc0 c 229 0 2>/dev/null || true"
+    assert text.index(create) < text.index("if [ -c /dev/hvc0 ]") < text.index("mkdir /dev/.v3-hvc0")
     assert text.count("/firmadyne/sh </dev/hvc0 >/dev/hvc0 2>&1") == 1
     assert "/firmadyne/busybox sleep 1" in text
     assert not live.prepare_arm_hvc0_console(tmp_path)
@@ -446,7 +455,7 @@ def serial_server(replies):
 
 def test_serial_read_only_collectors():
     dump = ("__V3_NVRAM_BEGIN__\nMOUNT_TYPE:tmpfs\nSECTION:NVRAM\n"
-            f"KEY:example:123:sha256:{SHA}\nSECTION:OVERRIDE\nKEY:second:5:md5:{MD5}\n"
+            f"KEY:example:123:sha256:{SHA}\nSECTION:OVERRIDE\nKEY\tsecond\t5\tmd5\t{MD5}\n"
             "__V3_NVRAM_END__")
     with serial_server([dump, "PRESENT:0", "ABSENT", f"sha256:{SHA}", f"md5:{MD5}",
                         "ALIVE", "ABSENT", "sha256:bad"]) as (serial, requests):
@@ -474,6 +483,53 @@ def test_serial_read_only_collectors():
         "snapshot_nvram", "check_markers", "check_process_alive", "measure_file_digest"}
 
 
+@pytest.mark.parametrize("algorithm,width,wc", [("sha256", 64, False), ("md5", 32, True)])
+def test_nvram_batch_joins_by_path(algorithm, width, wc):
+    names = ["total", ".hidden", "wl0:1_ssid"] + [f"key{i}" for i in range(80)]
+    hashes = [f"{i:0{width}x}  /firmadyne/libnvram/{key}" for i, key in enumerate(names)]
+    sizes = [f"{i:7d} /firmadyne/libnvram/{key}" for i, key in enumerate(names)]
+    if wc:
+        hashes.append(f"ALG:{algorithm}")
+        sizes.insert(0, f"   {sum(range(len(names)))} total")
+    else:
+        hashes.insert(0, f"ALG:{algorithm}")
+    dump = "\n".join([
+        "__V3_NVRAM_BEGIN__", "MOUNT_TYPE:tmpfs", "SECTION:NVRAM", *hashes, *reversed(sizes),
+        "SECTION:OVERRIDE", f"{MD5}  /firmadyne/libnvram.override/total", "ALG:md5",
+        "17 /firmadyne/libnvram.override/total", "__V3_NVRAM_END__",
+    ])
+    with serial_server([dump]) as (serial, requests):
+        snapshot = serial.snapshot_nvram()
+    assert len(telemetry._NVRAM.encode("ascii")) < 650
+    assert len(requests) == 1 and len(requests[0]) < 768
+    assert snapshot.complete and snapshot.is_volatile_tmpfs and set(snapshot.keys) == set(names)
+    for i, key in enumerate(names):
+        assert snapshot.keys[key].to_dict() == {
+            "size": i, "digest_alg": algorithm, "digest": f"{i:0{width}x}",
+        }
+    assert snapshot.override_keys["total"].size == 17
+
+
+@pytest.mark.parametrize("rows", [
+    f"{SHA}  /firmadyne/libnvram/key\nALG:sha256",
+    "ALG:sha256\n1 /firmadyne/libnvram/key",
+    f"{SHA}  /firmadyne/libnvram/key\nALG:sha256\n1 /firmadyne/libnvram/other",
+    f"{SHA}  /firmadyne/libnvram/key\nALG:sha256\n1 /firmadyne/libnvram.override/key",
+    f"{SHA}  /firmadyne/libnvram/../x\nALG:sha256\n1 /firmadyne/libnvram/../x",
+    f"{SHA}  /firmadyne/libnvram/key\nALG:sha256\n1 /firmadyne/libnvram/key\n1 /firmadyne/libnvram/key",
+    f"COUNT:2\n{SHA}  /firmadyne/libnvram/key\nALG:sha256\n1 /firmadyne/libnvram/key",
+    f"{SHA}  /firmadyne/libnvram/key\nALG:md5\n1 /firmadyne/libnvram/key",
+    f"KEY:../x:1:sha256:{SHA}",
+    "INVALID",
+])
+def test_nvram_rejects_partial_or_malformed_batches(rows):
+    dump = f"__V3_NVRAM_BEGIN__\nSECTION:NVRAM\n{rows}\nSECTION:OVERRIDE\n__V3_NVRAM_END__"
+    with serial_server([dump]) as (serial, _):
+        snapshot = serial.snapshot_nvram()
+    assert not snapshot.available and not snapshot.complete
+    assert not snapshot.keys and not snapshot.override_keys
+
+
 @pytest.mark.parametrize("shell", ["/bin/sh", "/bin/dash"] if Path("/bin/dash").exists() else ["/bin/sh"])
 def test_stripped_guest_collectors(tmp_path, monkeypatch, shell):
     """Execute the probes with an empty PATH and only the simulated guest applets."""
@@ -482,9 +538,18 @@ def test_stripped_guest_collectors(tmp_path, monkeypatch, shell):
 echo "$1" >> applets
 case "$1" in
     sha256sum|wc) exit 1 ;;
-    md5sum) echo '{MD5}  -' ;;
-    stat) [ "$2" = -c ] && [ "$3" = %s ] && [ -f "$4" ] && echo 5 ;;
-    printf) shift; printf "$@" ;;
+    md5sum)
+        shift
+        [ ! -e fail-read ] || exit 1
+        [ "$#" -gt 0 ] || echo '{MD5}  -'
+        for f do echo "{MD5}  $f"; done ;;
+    stat)
+        [ "$2" = -c ] || exit 1
+        format=$3
+        shift 3
+        for f do
+            [ "$format" = %s ] && echo 5 || echo "5 $f"
+        done ;;
     pidof) [ "$2" = bypid ] ;;
     tr) shift; exec /usr/bin/tr "$@" ;;
     *) exit 127 ;;
@@ -493,9 +558,6 @@ esac
     busybox.chmod(0o700)
     nvram = tmp_path / "libnvram"
     nvram.mkdir()
-    key = "wl0:1_ssid"
-    (nvram / key).write_bytes(b"value")
-    (nvram / "a+b@c=d").write_bytes(b"value")
     (tmp_path / "marker").write_bytes(b"value")
     proc = tmp_path / "proc" / "42"
     proc.mkdir(parents=True)
@@ -505,16 +567,31 @@ esac
 
     def run(_path, script, _deadline):
         script = script.replace("/firmadyne/", "./").replace("/tmp/", "./").replace("/proc/", "./proc/")
-        result = subprocess.run([shell, "-c", script], env={"PATH": "/nonexistent"},
+        # As on serial1, a failed collector exits its subshell before the outer frame ends.
+        result = subprocess.run([shell, "-c", f"( {script} ); :"], env={"PATH": "/nonexistent"},
                                 cwd=tmp_path, capture_output=True, text=True, check=True)
-        return result.stdout.rstrip("\n")
+        return result.stdout.rstrip("\n").replace("./libnvram", "/firmadyne/libnvram")
 
     monkeypatch.setattr(telemetry, "_frame", run)
     serial = live.Serial1Telemetry(tmp_path / "serial1.sock")
+    overrides = tmp_path / "libnvram.override"
+    overrides.mkdir()
+    empty = serial.snapshot_nvram()
+    assert empty.complete and not empty.keys and not empty.override_keys
+    assert not (tmp_path / "applets").exists()
+    overrides.rmdir()
+    key = "wl0:1_ssid"
+    names = [key, "a+b@c=d"] + [f"setting{i}" for i in range(498)]
+    for name in names:
+        (nvram / name).write_bytes(b"value")
     snapshot = serial.snapshot_nvram()
     assert snapshot.complete and snapshot.is_volatile_tmpfs
-    assert set(snapshot.keys) == {key, "a+b@c=d"}
+    assert set(snapshot.keys) == set(names)
     assert snapshot.keys[key].to_dict() == {"size": 5, "digest_alg": "md5", "digest": MD5}
+    assert (tmp_path / "applets").read_text().splitlines() == ["sha256sum", "md5sum", "stat"]
+    (tmp_path / "fail-read").touch()
+    assert not serial.snapshot_nvram().available
+    (tmp_path / "fail-read").unlink()
     (nvram / "invalid\tkey\n").touch()
     assert not serial.snapshot_nvram().available
     assert serial.measure_file_digest("/tmp/marker") == ("md5", MD5)
@@ -791,17 +868,23 @@ def test_fixed_nvram_script_does_not_emit_values(tmp_path):
     overrides.mkdir()
     value = b"private fixture value"
     (primary / "setting").write_bytes(value)
+    (primary / "total").write_bytes(b"abc")
     (overrides / "setting").write_bytes(b"")
     (overrides / "link").symlink_to(primary / "setting")
     mounts = tmp_path / "mounts"
-    mounts.write_text("tmpfs libnvram tmpfs rw 0 0\n")
-    script = requests[0].replace(b"/firmadyne/", b"").replace(b"/proc/mounts", b"mounts")
+    mounts.write_text("tmpfs ./libnvram tmpfs rw 0 0\n")
+    script = requests[0].replace(b"/firmadyne/", b"./").replace(b"/proc/mounts", b"mounts")
+    script = b"stat() { return 1; }\n" + script  # Exercise a real multi-file wc on every platform.
     if not shutil.which("sha256sum"):
-        script = b"sha256sum() { shasum -a 256; }\n" + script
+        script = b'sha256sum() { shasum -a 256 "$@"; }\n' + script
     result = subprocess.run(["/bin/sh"], input=script, cwd=tmp_path, check=True, capture_output=True)
     assert value not in result.stdout + result.stderr
-    snapshot = parse_nvram_dump(result.stdout.decode())
+    assert re.search(rb"(?m)^\s*\d+\s+total$", result.stdout)
+    reply = "\n".join(result.stdout.decode().splitlines()[2:-1]).replace("./libnvram", "/firmadyne/libnvram")
+    with serial_server([reply]) as (serial, _):
+        snapshot = serial.snapshot_nvram()
     assert snapshot.complete and snapshot.is_volatile_tmpfs
     assert snapshot.keys["setting"].size == len(value)
     assert snapshot.keys["setting"].digest == hashlib.sha256(value).hexdigest()
+    assert snapshot.keys["total"].size == 3
     assert list(snapshot.override_keys) == ["setting"]
