@@ -1,6 +1,7 @@
 """Offline contracts for FirmAE image handling and canonical runtime records."""
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
@@ -254,7 +255,7 @@ BAD=$(touch {self.root}/executed)
 
     def test_tarball_import(self):
         manager = firmae.SandboxImageManager(replace(self.config, image_source="tarball"),
-                                             self.sandbox, disk_mib=64)
+                                             self.sandbox, disk_mib=64, mount_backend="libguestfs")
         with patch.object(firmae.subprocess, "run") as run, patch.object(manager, "_reset"):
             manager.initialize()
         cmd = run.call_args.args[0]
@@ -266,30 +267,55 @@ BAD=$(touch {self.root}/executed)
         self.assertEqual(manager.base_sha256, sha(manager.base))
         self.assertEqual(self.source.read_bytes(), b"original")
 
-    @unittest.skipUnless(sys.platform.startswith("linux") and Path("/dev/fuse").exists()
-                         and all(shutil.which(cmd) for cmd in
-                                 ("guestfish", "guestmount", "guestunmount")),
-                         "requires Linux, FUSE and libguestfs tools")
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux")
     def test_linux_ext2_round_trip(self):
-        fixture = self.root / "tree"
-        (fixture / "firmadyne").mkdir(parents=True)
-        target = fixture / "program"
+        backends = []
+        if (os.access("/dev/fuse", os.R_OK | os.W_OK)
+                and all(shutil.which(tool) for tool in ("guestfish", "guestmount", "guestunmount"))):
+            probe = self.root / "probe.raw"
+            with probe.open("xb") as stream:
+                stream.truncate(64 << 20)
+            try:
+                subprocess.run(["guestfish", "--ro", "--format=raw", "-a", str(probe), "run"],
+                               timeout=120, check=True, capture_output=True)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            else:
+                backends.append("libguestfs")
+        if (all(shutil.which(tool) for tool in ("sudo", "losetup", "mount", "umount",
+                                                "mkfs.ext2", "sfdisk"))
+                and subprocess.run(["sudo", "-n", "losetup", "-f"], capture_output=True,
+                                   timeout=10).returncode == 0):
+            backends.append("losetup")
+        if not backends:
+            self.skipTest("requires usable libguestfs or passwordless sudo losetup")
+
+        target = self.root / "program"
         target.write_bytes(b"baseline")
-        target.chmod(0o751)
         archive = self.root / "image.tar.gz"
         with tarfile.open(archive, "w:gz") as tar:
-            tar.add(fixture, arcname=".")
+            for name, kind, mode, data in (("firmadyne", tarfile.DIRTYPE, 0o755, b""),
+                                           ("program", tarfile.REGTYPE, 0o751, target.read_bytes())):
+                entry = tarfile.TarInfo(name)
+                entry.uid = entry.gid = 0
+                entry.uname = entry.gname = "root"
+                entry.type, entry.mode, entry.size = kind, mode, len(data)
+                tar.addfile(entry, io.BytesIO(data))
         original = sha(archive)
         config = replace(self.config, image_source="tarball", image_path=archive)
-        for fmt in (["raw", "qcow2"] if shutil.which("qemu-img") else ["raw"]):
-            with self.subTest(fmt=fmt):
+        variants = [(backend, "raw") for backend in backends]
+        if "libguestfs" in backends and shutil.which("qemu-img"):
+            variants.append(("libguestfs", "qcow2"))
+        for backend, fmt in variants:
+            with self.subTest(backend=backend, fmt=fmt):
                 manager = firmae.SandboxImageManager(
-                    config, self.sandbox / fmt, prefer_qcow2=fmt == "qcow2", disk_mib=64)
+                    config, self.sandbox / backend / fmt, prefer_qcow2=fmt == "qcow2",
+                    disk_mib=64, mount_backend=backend)
                 manager.initialize()
                 self.assertEqual(manager.format, fmt)
                 self.assertEqual(manager.replace_target_in_image("program", self.source), sha(self.source))
                 with manager.mount_work_image() as root:
-                    self.assertEqual(sha(root / "program"), sha(self.source))
+                    self.assertEqual(manager.guest_digest(root, "program"), sha(self.source))
                     self.assertEqual((root / "program").stat().st_mode & 0o777, 0o751)
                 self.assertEqual(manager.rollback("program"), sha(target))
                 self.assertEqual(sha(manager.base), manager.base_sha256)
@@ -344,7 +370,8 @@ BAD=$(touch {self.root}/executed)
 
     def test_qcow2_overlay(self):
         with patch.object(shutil, "which", return_value="/usr/bin/qemu-img"):
-            manager = firmae.SandboxImageManager(self.config, self.sandbox, prefer_qcow2=True)
+            manager = firmae.SandboxImageManager(self.config, self.sandbox, prefer_qcow2=True,
+                                                  mount_backend="libguestfs")
         def create(cmd, **kwargs):
             self.assertEqual(cmd[0:6], ["qemu-img", "create", "-f", "qcow2", "-F", "raw"])
             self.assertEqual(cmd[7], str(manager.base))

@@ -1,0 +1,511 @@
+"""Private, disposable FirmAE boots for local firmware regression testing."""
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import time
+import uuid
+from collections.abc import Mapping, Sequence
+from contextlib import ExitStack
+from pathlib import Path
+from typing import Literal
+
+from ...arch.names import ARM32LE
+from ...errors import RepairError
+from ...paths import resolve_under
+from ...storage import sha
+from ..runtime_observations import (
+    HttpObservation, MarkerObservation, NvramSnapshot, ServiceLivenessObservation,
+    parse_serial_crash_signals,
+)
+from .firmae_authoritative import (
+    FirmAECaseConfig, MountBackend, SandboxImageManager, derive_host_cidr,
+    firmae_boot_artifacts, write_guest_text,
+)
+from .firmae_telemetry import Serial1Telemetry
+from .firmae_transport import deliver_http_in_netns, deliver_udp_in_netns, netns_prefix
+
+
+def build_live_qemu_command(config: FirmAECaseConfig, work_image: Path, serial0_log: Path,
+                            serial1_sock: Path, monitor_sock: Path, *, tap_name: str,
+                            image_format: Literal["raw", "qcow2"] = "raw",
+                            has_wrapper_init: bool = False, use_init_flag: bool | None = None,
+                            memory_mib: int = 1024) -> list[str]:
+    """Build the architecture-specific argument vector for use only inside the private netns."""
+    if image_format not in ("raw", "qcow2") or not re.fullmatch(r"[A-Za-z0-9_-]{1,15}", tap_name):
+        raise ValueError("Invalid image format or TAP name")
+    if type(memory_mib) is not int or memory_mib <= 0:
+        raise ValueError("Invalid guest memory size")
+    binary, kernel = firmae_boot_artifacts(config.arch)
+    arm = config.arch == ARM32LE
+    root = "vda1" if arm else "sda1"
+    init = "init" if arm or has_wrapper_init or use_init_flag else "rdinit"
+    image = str(work_image.absolute()).replace(",", ",,")
+    drive = (["-drive", f"if=none,file={image},format={image_format},id=rootfs",
+              "-device", "virtio-blk-device,drive=rootfs"] if arm else
+             ["-drive", f"if=ide,format={image_format},file={image}"])
+    append = (f"root=/dev/{root} console=ttyS0 nandsim.parts=64,64,64,64,64,64,64,64,64,64 "
+              f"{init}=/firmadyne/preInit.sh rw debug ignore_loglevel print-fatal-signals=1 "
+              "FIRMAE_NET=true FIRMAE_NVRAM=true FIRMAE_KERNEL=true FIRMAE_ETC=true "
+              "user_debug=0 firmadyne.syscall=1")
+    if any("," in str(p) for p in (serial0_log, serial1_sock, monitor_sock)):
+        raise ValueError("Unsupported comma in QEMU character device path")
+    nic = "virtio-net-device" if arm else "e1000"
+    args = [
+        binary, "-m", str(memory_mib), "-M", "virt" if arm else "malta",
+        "-kernel", str(config.kernel_dir / kernel), *drive, "-append", append,
+        "-serial", f"file:{serial0_log.absolute()}",
+        "-serial", f"unix:{serial1_sock.absolute()},server,nowait",
+        "-monitor", f"unix:{monitor_sock.absolute()},server,nowait", "-display", "none",
+        "-no-reboot", "-device", f"{nic},netdev=net0",
+        "-netdev", f"tap,id=net0,ifname={tap_name},script=no",
+    ]
+    if not arm:
+        for i in range(1, 4):
+            args.extend(["-device", f"e1000,netdev=net{i}", "-netdev",
+                         f"socket,id=net{i},listen=:{2000+i}"])
+    return args
+
+
+_FIX_MARK = "# --- V3_COLD_BOOT_FIX ---"
+_FIX_LINK = """if [ -d /tmp/www ] && [ -L /tmp/www/www.eng ]; then
+    rm -rf /tmp/www && ln -s /www.eng /tmp/www
+fi
+"""
+
+
+def prepare_wrapper_cold_boot(root: Path, *, use_sudo: bool = False) -> bool:
+    """Normalize a complete wrapper installation immediately before its web restart."""
+    wrapper, post, fixes = (resolve_under(root, f"firmadyne/{name}.sh")
+                            for name in ("wrapperInit", "postFixInit", "agent_fixes"))
+    if not all(path.is_file() for path in (wrapper, post, fixes)):
+        return False
+    text = post.read_text(encoding="utf-8")
+    restart = re.search(r"(?m)^[ \t]*# --- RESTART_WEB_SERVICE", text)
+    if not restart or _FIX_MARK in text:
+        return False
+    head, tail = text[:restart.start()], text[restart.start():]
+    block = _FIX_MARK + "\n"
+    if not re.search(r"(?m)^\s*(?:(?:/bin/)?sh\s+)?/firmadyne/agent_fixes\.sh(?:\s|$)", head):
+        block += "/bin/sh /firmadyne/agent_fixes.sh\n"
+    write_guest_text(post, head + block + _FIX_LINK + tail, use_sudo=use_sudo)
+    return True
+
+
+class _LiveImages(SandboxImageManager):
+    """Perform cold boot preparation during staging, including every rollback."""
+
+    def prepare_guest_image(self, root: Path) -> bool:
+        """Apply normal metadata or the wrapper's cold boot fix."""
+        wrapper = super().prepare_guest_image(root)
+        if wrapper:
+            if prepare_wrapper_cold_boot(root, use_sudo=self.needs_sudo):
+                name = "firmadyne/postFixInit.sh"
+                self._prepared_digests[name] = self.guest_digest(root, name)
+        else:
+            for name in ("network_type", "net_bridge", "net_interface"):
+                value = getattr(self.config, name)
+                if value is not None:
+                    digest = hashlib.sha256((value + "\n").encode("ascii")).hexdigest()
+                    self._prepared_digests[f"firmadyne/{name}"] = digest
+        return wrapper
+
+
+def _ip(*args: str) -> None:
+    subprocess.run(["sudo", "-n", "ip", *args], check=True, timeout=15,
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+
+
+class PrivateNetnsTap:
+    """Own a named Linux network namespace with one unprivileged TAP and no uplink."""
+
+    def __init__(self, config: FirmAECaseConfig):
+        guest = ipaddress.IPv4Interface(config.guest_ip or "").ip
+        cidr = config.host_cidr or derive_host_cidr(config.guest_ip)
+        host = ipaddress.IPv4Interface(cidr)
+        if guest == host.ip or guest not in host.network or guest.is_loopback or guest.is_multicast:
+            raise ValueError("Guest and TAP must be distinct peers on the same subnet")
+        self.host_cidr = str(host)
+        token = uuid.uuid4().hex[:8]
+        self.ns = f"v3_{token}"
+        self.tap_name = f"tap_{token}"
+        self._identity: tuple[int, int] | None = None
+
+    def _identity_on_disk(self) -> tuple[int, int]:
+        entry = (Path("/run/netns") / self.ns).lstat()
+        return entry.st_dev, entry.st_ino
+
+    def check_owned(self) -> None:
+        """Reject missing or replaced namespaces before entering or removing them."""
+        if self._identity is None or self._identity != self._identity_on_disk():
+            raise RuntimeError("Private namespace is no longer owned")
+
+    def create(self) -> PrivateNetnsTap:
+        """Create the namespace first and perform every link operation inside it."""
+        if self._identity is not None:
+            raise RuntimeError("Namespace already created")
+        _ip("netns", "add", self.ns)
+        try:
+            self._identity = self._identity_on_disk()
+            prefix = ("-n", self.ns)
+            _ip(*prefix, "link", "set", "lo", "up")
+            _ip(*prefix, "tuntap", "add", "dev", self.tap_name, "mode", "tap",
+                "user", str(os.getuid()))
+            _ip(*prefix, "addr", "add", self.host_cidr, "dev", self.tap_name)
+            _ip(*prefix, "link", "set", self.tap_name, "up")
+        except BaseException:
+            if self._identity is None:
+                _ip("netns", "del", self.ns)
+            else:
+                self.close()
+            raise
+        return self
+
+    def close(self) -> None:
+        """Delete only the namespace created by this instance and its contained TAP."""
+        if self._identity is None:
+            return
+        try:
+            self.check_owned()
+        except FileNotFoundError:
+            self._identity = None
+            return
+        _ip("netns", "del", self.ns)
+        self._identity = None
+
+    def __enter__(self) -> PrivateNetnsTap:
+        """Provision a fresh network for the scope."""
+        return self.create()
+
+    def __exit__(self, *exc) -> None:
+        """Release the owned network."""
+        self.close()
+
+
+_WEB_SUFFIXES = {".html", ".htm", ".js", ".asp", ".cgi", ".css", ".conf", ".cfg",
+                 ".config", ".xml", ".json", ".ini", ".shtml", ".php"}
+
+
+def _copy_out(source: Path, output: Path, relative: str, limit: int, use_sudo: bool) -> Path:
+    dest = resolve_under(output, relative)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    size = source.stat().st_size
+    if size > limit:
+        raise ValueError("Extraction limit exceeded")
+    with dest.open("xb") as dst:
+        os.fchmod(dst.fileno(), 0o600)
+        if use_sudo and not os.access(source, os.R_OK):
+            subprocess.run(["sudo", "-n", "head", "-c", str(size), "--", str(source)],
+                           stdin=subprocess.DEVNULL, stdout=dst, check=True, timeout=60)
+        else:
+            with source.open("rb") as src:
+                shutil.copyfileobj(src, dst)
+        if dst.tell() != size:
+            raise OSError("Incomplete file extraction")
+    return dest
+
+
+def _extract(root: Path, target_rel: str, output: Path, count: int, limit: int,
+             use_sudo: bool) -> dict:
+    target = resolve_under(root, target_rel)
+    if not target.is_file() or target.stat().st_size > 128 << 20:
+        raise ValueError("Invalid target or target too large")
+    if output.is_symlink() or output.resolve().is_relative_to(root.resolve()):
+        raise ValueError("Expected a separate output directory")
+    output.mkdir(mode=0o700, exist_ok=True, parents=True)
+    binary = _copy_out(target, output, target_rel, 128 << 20, use_sudo)
+    files = []
+    for web in ("www", "www.eng", "htdocs", "web", "var/www", "usr/www", "usr/share/www"):
+        try:
+            directory = resolve_under(root, web)
+        except (RepairError, RuntimeError, OSError):
+            continue
+        if not directory.is_dir():
+            continue
+        for current, dirs, names in os.walk(directory, followlinks=False):
+            dirs.sort()
+            for name in sorted(names):
+                if len(files) >= count:
+                    break
+                path = Path(current) / name
+                if path == target or path.suffix.lower() not in _WEB_SUFFIXES:
+                    continue
+                info = path.lstat()
+                if stat.S_ISREG(info.st_mode) and info.st_size <= limit:
+                    rel = path.relative_to(root).as_posix()
+                    _copy_out(resolve_under(root, rel), output, rel, limit, use_sudo)
+                    files.append(rel)
+            if len(files) >= count:
+                break
+        if len(files) >= count:
+            break
+    return {"target": str(binary), "target_sha256": sha(binary), "web_files": files,
+            "web_file_count": len(files)}
+
+
+def _guest_target(relative: str) -> str:
+    if (not re.fullmatch(r"[A-Za-z0-9._/-]{1,239}", relative) or ".." in relative
+            or any(part in ("", ".") for part in relative.split("/"))):
+        raise ValueError("Invalid relative guest target")
+    return "/" + relative
+
+
+class FirmAELiveSession:
+    """Run one isolated guest at a time from a sealed, case-local disk baseline."""
+
+    def __init__(self, config: FirmAECaseConfig, sandbox_dir: Path, *,
+                 mount_backend: MountBackend = "auto", prefer_qcow2: bool = False,
+                 cleanup: bool = False, memory_mib: int = 1024, use_init_flag: bool | None = None,
+                 disk_mib: int = 1024):
+        self.config = config
+        self.sandbox_dir = sandbox_dir.absolute()
+        self.cleanup = cleanup
+        self.memory_mib = memory_mib
+        self.use_init_flag = use_init_flag
+        self._image_options = dict(mount_backend=mount_backend, prefer_qcow2=prefer_qcow2,
+                                   disk_mib=disk_mib)
+        self.images: SandboxImageManager | None = None
+        self.network: PrivateNetnsTap | None = None
+        self.serial_log: Path | None = None
+        self.serial1_sock = self.sandbox_dir / "serial1.sock"
+        self.monitor_sock = self.sandbox_dir / "monitor.sock"
+        self.telemetry = Serial1Telemetry(self.serial1_sock)
+        self._pidfile = self.sandbox_dir / "qemu.pid"
+        self._identity: tuple[int, int] | None = None
+        self._process: subprocess.Popen | None = None
+        self._disk = ExitStack()
+
+    def __enter__(self) -> FirmAELiveSession:
+        """Start a fresh guest and wait for the default web endpoint."""
+        try:
+            return self.start()
+        except BaseException:
+            self.close()
+            raise
+
+    def __exit__(self, *exc) -> None:
+        """Release the emulator, network and optional sandbox."""
+        self.close()
+
+    def _check_directory(self) -> None:
+        info = self.sandbox_dir.lstat()
+        if (self._identity != (info.st_dev, info.st_ino) or not stat.S_ISDIR(info.st_mode)
+                or info.st_mode & 0o077 or info.st_uid != os.geteuid()):
+            raise RuntimeError("Unsafe or replaced sandbox")
+
+    def _images(self) -> SandboxImageManager:
+        if self.images is None:
+            self.images = _LiveImages(self.config, self.sandbox_dir, **self._image_options)
+            info = self.sandbox_dir.lstat()
+            self._identity = info.st_dev, info.st_ino
+            self.images.initialize()
+        self._check_directory()
+        if not self.images.base_sha256 or not self.images.work.is_file() or self.images.work.is_symlink():
+            raise OSError("Missing or unsafe work image")
+        return self.images
+
+    def start(self, wait_ready: bool = True, ready_path: str = "/", ready_port: int = 80,
+              ready_timeout: float = 120.0) -> FirmAELiveSession:
+        """Boot a new private network and stop it on launch or readiness failure."""
+        if self._process is not None or self.network is not None:
+            raise RuntimeError("Stop the previous guest first")
+        if os.geteuid() == 0:
+            raise PermissionError("Run QEMU as an unprivileged user")
+        if any(len(os.fsencode(p)) >= 108 for p in (self.serial1_sock, self.monitor_sock)):
+            raise ValueError("Sandbox path too long for Linux Unix sockets")
+        try:
+            images = self._images()
+            self._disk.enter_context(images.reserve_disk())
+            if images.base.is_symlink() or sha(images.base) != images.base_sha256:
+                raise OSError("Sealed base digest mismatch")
+            self.network = PrivateNetnsTap(self.config)
+            self.network.create()
+            self.serial_log = self.sandbox_dir / f"serial0-{uuid.uuid4().hex}.log"
+            for path in (self.serial1_sock, self.monitor_sock, self._pidfile):
+                path.unlink(missing_ok=True)
+            cmd = build_live_qemu_command(
+                self.config, images.work, self.serial_log, self.serial1_sock, self.monitor_sock,
+                tap_name=self.network.tap_name, image_format=images.format,
+                has_wrapper_init=images.has_wrapper_init, memory_mib=self.memory_mib,
+                use_init_flag=self.use_init_flag)
+            self.network.check_owned()
+            self._process = subprocess.Popen(
+                [*netns_prefix(self.network.ns), *cmd, "-pidfile", str(self._pidfile)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, close_fds=True)
+            if wait_ready:
+                self.wait_for_http_ready(ready_path, ready_port, ready_timeout)
+            return self
+        except BaseException:
+            self.stop()
+            raise
+
+    def _peer(self) -> tuple[str, str]:
+        if not self._process or self._process.poll() is not None or not self.network:
+            raise RuntimeError("Guest emulator is not running")
+        self.network.check_owned()
+        return self.network.ns, str(ipaddress.IPv4Interface(self.config.guest_ip).ip)
+
+    def wait_for_http_ready(self, path: str = "/", port: int = 80, timeout_seconds: float = 120.0,
+                            poll_interval: float = 2.0) -> HttpObservation:
+        """Wait for a complete non-5xx response, stopping early if QEMU exits."""
+        deadline = time.monotonic() + timeout_seconds
+        while (remaining := deadline - time.monotonic()) > 0:
+            probe = self.deliver_http("GET", path, port=port, timeout_seconds=min(remaining, 5.0))
+            if probe.transport_ok and probe.receive == "complete":
+                return probe
+            time.sleep(max(0, min(poll_interval, deadline - time.monotonic())))
+        raise TimeoutError("Guest HTTP readiness timed out")
+
+    def deliver_http(self, method: str, path: str, *, port: int = 80,
+                     headers: Mapping[str, str] | None = None, body: bytes | str | None = None,
+                     timeout_seconds: float = 10.0,
+                     scheme: Literal["http", "https"] = "http") -> HttpObservation:
+        """Send one request to this session's guest."""
+        return deliver_http_in_netns(*self._peer(), method, path, port=port, headers=headers,
+                                     body=body, timeout_seconds=timeout_seconds, scheme=scheme)
+
+    def deliver_udp(self, port: int, payload: bytes, *, timeout_seconds: float = 5.0) -> HttpObservation:
+        """Send one datagram to this session's guest."""
+        return deliver_udp_in_netns(*self._peer(), port, payload, timeout_seconds=timeout_seconds)
+
+    def snapshot_nvram(self, timeout: float = 15.0) -> NvramSnapshot:
+        """Read current NVRAM metadata over serial1."""
+        return self.telemetry.snapshot_nvram(timeout)
+
+    def check_markers(self, paths: Sequence[str], timeout: float = 10.0) -> MarkerObservation:
+        """Check only the supplied marker paths."""
+        return self.telemetry.check_markers(paths, timeout)
+
+    def _log_text(self) -> str:
+        if not self.serial_log or not self.serial_log.is_file():
+            return ""
+        return self.serial_log.read_text(encoding="utf-8", errors="replace")
+
+    def serial_offset(self) -> int:
+        """Return a character offset compatible with the canonical crash parser."""
+        return len(self._log_text())
+
+    def serial_crash_signals(self, start_offset: int = 0) -> list[dict]:
+        """Report fatal serial events from the current boot after a saved offset."""
+        return parse_serial_crash_signals(self._log_text(), start_offset=start_offset)
+
+    def check_service_alive(self, *, probe_path: str = "/", port: int = 80,
+                            process_name: str | None = None, serial_offset: int = 0,
+                            timeout_seconds: float = 10.0) -> ServiceLivenessObservation:
+        """Require a healthy HTTP response and any explicitly requested process evidence."""
+        proc = (self.telemetry.check_process_alive(process_name, timeout_seconds)
+                if process_name is not None else None)
+        probe = self.deliver_http("GET", probe_path, port=port, timeout_seconds=timeout_seconds)
+        http = probe.transport_ok and probe.receive == "complete"
+        signals = tuple(row["signal_name"] for row in self.serial_crash_signals(serial_offset))
+        alive = http and (process_name is None or proc is True) and not signals
+        return ServiceLivenessObservation(True, http, proc, signals, alive)
+
+    def verify_live_target_digest(self, target_rel: str, expected_sha256: str,
+                                  expected_md5: str | None = None) -> bool:
+        """Match a live regular file using only a supplied digest of the same algorithm."""
+        measured = self.telemetry.measure_file_digest(_guest_target(target_rel))
+        if measured is None:
+            return False
+        algorithm, actual = measured
+        expected = {"sha256": expected_sha256, "md5": expected_md5}.get(algorithm)
+        return bool(expected and expected.lower() == actual)
+
+    def _reboot_verified(self, target_rel: str, expected: str, path: str,
+                         port: int, timeout: float) -> dict:
+        images = self._images()
+        with images.mount_work_image(read_only=True) as root:
+            if images.guest_digest(root, target_rel) != expected:
+                raise OSError("Published target digest mismatch")
+            md5 = images.guest_digest(root, target_rel, "md5")
+        self.start(wait_ready=False)
+        try:
+            ready = self.wait_for_http_ready(path, port, timeout)
+            if not self.verify_live_target_digest(target_rel, expected, md5):
+                raise OSError("Live guest digest unavailable or mismatched")
+            return {"ok": True, "target": target_rel, "sha256": expected,
+                    "live_verified": True, "ready": ready.to_dict()}
+        except BaseException:
+            self.stop()
+            raise
+
+    def replace_target_and_reboot(self, target_rel: str, candidate_binary: Path, *,
+                                  ready_path: str = "/", ready_port: int = 80,
+                                  ready_timeout: float = 120.0) -> dict:
+        """Publish a staged replacement, reboot and require a matching live digest."""
+        _guest_target(target_rel)
+        self.stop()
+        expected = self._images().replace_target_in_image(target_rel, candidate_binary)
+        return self._reboot_verified(target_rel, expected, ready_path, ready_port, ready_timeout)
+
+    def rollback_and_reboot(self, target_rel: str, *, ready_path: str = "/", ready_port: int = 80,
+                            ready_timeout: float = 120.0) -> dict:
+        """Reset from the sealed disk and verify the restored target after reboot."""
+        _guest_target(target_rel)
+        self.stop()
+        expected = self._images().rollback(target_rel)
+        return self._reboot_verified(target_rel, expected, ready_path, ready_port, ready_timeout)
+
+    def extract_target_and_webroot(self, target_rel: str, out_dir: Path, *,
+                                   max_web_files: int = 400, max_file_bytes: int = 262144) -> dict:
+        """Copy an offline target and bounded regular web assets without following links."""
+        if max_web_files < 0 or max_file_bytes < 0:
+            raise ValueError("Invalid extraction bound")
+        _guest_target(target_rel)
+        self.stop()
+        images = self._images()
+        with images.mount_work_image(read_only=True) as root:
+            return _extract(root, target_rel, out_dir, max_web_files, max_file_bytes,
+                            images.needs_sudo)
+
+    def _kill_emulator(self) -> None:
+        # sudo can be a supervising process. Escalate only against the unprivileged
+        # emulator that holds this boot's pidfile, using a stable Linux pidfd.
+        self._check_directory()
+        pid = int(self._pidfile.read_text().strip())
+        descriptor = os.pidfd_open(pid)
+        try:
+            args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+            monitor = os.fsencode(f"unix:{self.monitor_sock},server,nowait")
+            if os.fsencode(self._pidfile) not in args or monitor not in args:
+                raise RuntimeError("Refusing to signal unrelated process")
+            signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+        finally:
+            os.close(descriptor)
+
+    def stop(self) -> None:
+        """Reap the child before releasing the work disk and named network."""
+        try:
+            process = self._process
+            if process is not None:
+                if process.poll() is None:
+                    process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    self._kill_emulator()
+                    process.wait(timeout=10)
+                self._process = None
+            self._disk.close()
+        finally:
+            if self.network:
+                self.network.close()
+                self.network = None
+
+    def close(self) -> None:
+        """Stop the guest and optionally remove only the original unmounted sandbox."""
+        self.stop()
+        if self.cleanup and self.images is not None:
+            with self.images.reserve_disk():
+                self._check_directory()
+                if any(path.is_mount() for path in self.sandbox_dir.iterdir()):
+                    raise RuntimeError("Refusing to remove a mounted sandbox")
+                shutil.rmtree(self.sandbox_dir)
+            self.images = None
+            self._identity = None

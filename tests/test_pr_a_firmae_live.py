@@ -1,0 +1,623 @@
+"""Local contracts for the isolated live FirmAE regression session."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import FrozenInstanceError, replace
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+from repair_tool.arch.names import ARM32LE, MIPS32BE, MIPS32LE
+from repair_tool.errors import RepairError
+from repair_tool.firmware import runtime
+from repair_tool.firmware.runtime_observations import HttpObservation, NvramSnapshot, parse_nvram_dump
+from repair_tool.firmware.runtimes import firmae_authoritative as disk
+from repair_tool.firmware.runtimes import firmae_live as live
+from repair_tool.storage import sha
+
+NS = "v3_0123abcd"
+SHA = "a" * 64
+MD5 = "b" * 32
+
+
+@pytest.fixture
+def config(tmp_path):
+    source = tmp_path / "image.raw"
+    source.write_bytes(b"original")
+    return disk.FirmAECaseConfig(MIPS32BE, "raw_base", source, tmp_path,
+                                 "192.0.2.1", network_type="normal", net_bridge="br0",
+                                 net_interface="eth0")
+
+
+def test_mount_selection(monkeypatch, config, tmp_path):
+    monkeypatch.delenv("LIBGUESTFS_BACKEND", raising=False)
+    monkeypatch.setattr(os, "geteuid", lambda: 1001)
+    monkeypatch.setattr(shutil, "which", lambda name: name)
+    monkeypatch.setattr(Path, "glob", lambda self, pattern: [Path("/boot/vmlinuz-test")])
+    monkeypatch.setattr(os, "access", lambda *args: False)
+    assert disk.select_mount_backend() == "losetup"
+    assert disk.select_mount_backend("libguestfs") == "libguestfs"
+    manager = disk.SandboxImageManager(config, tmp_path / "box", prefer_qcow2=True)
+    assert manager.format == "raw"
+    monkeypatch.setenv("LIBGUESTFS_BACKEND", "direct")
+    assert disk.select_mount_backend() == "libguestfs"
+    monkeypatch.delenv("LIBGUESTFS_BACKEND")
+    monkeypatch.setattr(os, "access", lambda *args: True)
+    assert disk.select_mount_backend() == "libguestfs"
+    monkeypatch.setattr(os, "access", lambda *args: False)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    assert disk.select_mount_backend() == "libguestfs"
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    assert disk.select_mount_backend() == "libguestfs"
+    assert disk.select_mount_backend("losetup") == "losetup"
+    with pytest.raises(ValueError):
+        disk.select_mount_backend("bad")
+
+
+@pytest.fixture
+def loop_commands(monkeypatch):
+    recorded = []
+    exists = Path.exists
+    monkeypatch.setattr(Path, "exists", lambda p: str(p) == "/dev/loop42p1" or exists(p))
+
+    def run(cmd, **kwargs):
+        assert kwargs["check"] and kwargs["timeout"]
+        if cmd[0] == "sfdisk":
+            assert kwargs["input"] == "label: dos\n,,L\n"
+        else:
+            assert cmd[:2] == ["sudo", "-n"]
+        recorded.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "/dev/loop42\n")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    return recorded
+
+
+def test_loop_tar_and_mount(tmp_path, config, loop_commands):
+    manager = disk.SandboxImageManager(replace(config, image_source="tarball"),
+                                       tmp_path / "box", mount_backend="losetup", disk_mib=64)
+    with manager._stage() as staged:
+        manager.build_base_from_tarball(staged)
+        assert staged.stat().st_size == 64 << 20
+        assert loop_commands[0] == ["sfdisk", str(staged)]
+        calls = [cmd[2:] for cmd in loop_commands[1:]]
+        assert [cmd[0] for cmd in calls] == [
+            "losetup", "mkfs.ext2", "mount", "tar", "sync", "umount", "losetup"]
+        assert calls[0] == ["losetup", "-Pf", "--show", str(staged)]
+        assert calls[1] == ["mkfs.ext2", "-q", "/dev/loop42p1"]
+        assert calls[3] == ["tar", "--no-same-owner", "--no-overwrite-dir",
+                            "-xzf", str(config.image_path), "-C", calls[2][-1]]
+        assert calls[-1] == ["losetup", "-d", "/dev/loop42"]
+    manager.work.touch()
+    loop_commands.clear()
+    with pytest.raises(RuntimeError), manager.mount_work_image() as root:
+        assert root.parent == manager.sandbox_dir
+        raise RuntimeError("reader failed")
+    assert "--read-only" in loop_commands[0]
+    assert "ro" in loop_commands[1][4].split(",")
+    assert [cmd[2] for cmd in loop_commands] == ["losetup", "mount", "umount", "losetup"]
+    assert not root.exists()
+
+
+@pytest.mark.parametrize("failure", ["mount", "sync", "umount", "partition"])
+def test_loop_cleanup_on_errors(tmp_path, config, loop_commands, monkeypatch, failure):
+    manager = disk.SandboxImageManager(config, tmp_path / "box", mount_backend="losetup")
+    manager.work.touch()
+    run = subprocess.run
+
+    def fail(cmd, **kwargs):
+        result = run(cmd, **kwargs)
+        if cmd[2] == failure:
+            raise OSError(failure)
+        return result
+
+    monkeypatch.setattr(subprocess, "run", fail)
+    if failure == "partition":
+        exists = Path.exists
+        monkeypatch.setattr(Path, "exists", lambda p: not str(p).startswith("/dev/loop") and exists(p))
+        monkeypatch.setattr(disk.time, "monotonic", iter([0, 11]).__next__)
+    with pytest.raises(OSError), manager.mount_work_image(read_only=False):
+        pass
+    assert loop_commands[-1][2:] == ["losetup", "-d", "/dev/loop42"]
+    if failure == "sync":
+        assert loop_commands[-2][2] == "umount"
+
+
+def test_privileged_install_preserves_mode_and_metadata(tmp_path, config, loop_commands, monkeypatch):
+    manager = disk.SandboxImageManager(config, tmp_path / "box", mount_backend="losetup")
+    target = tmp_path / "program"
+    target.write_bytes(b"original")
+    target.chmod(0o751)
+    (tmp_path / "firmadyne").mkdir()
+    monkeypatch.setattr(os, "geteuid", lambda: 1001)
+    monkeypatch.setattr(os, "access", lambda *args: False)
+    disk._replace_file(target, config.image_path, use_sudo=True)
+    assert not manager.prepare_guest_image(tmp_path)
+    calls = [cmd[2:] for cmd in loop_commands]
+    assert [cmd[0] for cmd in calls] == ["install", "mv"] * 4
+    assert calls[0][1:7] == ["-m", "0751", "-o", str(target.stat().st_uid),
+                            "-g", str(target.stat().st_gid)]
+    assert calls[1] == ["mv", "-f", calls[0][-1], str(target)]
+    assert [Path(cmd[-1]).name for cmd in calls[3::2]] == ["network_type", "net_bridge", "net_interface"]
+
+
+@pytest.mark.parametrize("arch,binary,kernel", [
+    (MIPS32BE, "qemu-system-mips", "vmlinux.mipseb.4"),
+    (MIPS32LE, "qemu-system-mipsel", "vmlinux.mipsel.4"),
+    (ARM32LE, "qemu-system-arm", "zImage.armel")])
+@pytest.mark.parametrize("wrapper,flag", [(False, None), (True, False), (False, True)])
+def test_live_command(tmp_path, config, arch, binary, kernel, wrapper, flag):
+    paths = [tmp_path / name for name in ("work", "log", "s1", "mon")]
+    args = live.build_live_qemu_command(replace(config, arch=arch), *paths,
+                                       tap_name="tap_12345678", has_wrapper_init=wrapper,
+                                       use_init_flag=flag)
+    arm = arch == ARM32LE
+    assert args[:7] == [binary, "-m", "1024", "-M", "virt" if arm else "malta",
+                        "-kernel", str(tmp_path / kernel)]
+    append = args[args.index("-append") + 1].split()
+    init = "init" if arm or wrapper or flag else "rdinit"
+    assert f"{init}=/firmadyne/preInit.sh" in append
+    assert append[:2] == ["root=/dev/vda1" if arm else "root=/dev/sda1", "console=ttyS0"]
+    assert {f"FIRMAE_{name}=true" for name in ("NET", "NVRAM", "KERNEL", "ETC")} <= set(append)
+    assert {"rw", "debug", "ignore_loglevel", "print-fatal-signals=1", "user_debug=0",
+            "firmadyne.syscall=1", "nandsim.parts=" + ",".join(["64"] * 10)} <= set(append)
+    assert f"file:{paths[1]}" in args
+    assert args.count("-serial") == 2
+    assert f"unix:{paths[2]},server,nowait" in args
+    assert args[args.index("-monitor") + 1] == f"unix:{paths[3]},server,nowait"
+    assert "tap,id=net0,ifname=tap_12345678,script=no" in args
+    if arm:
+        assert "virtio-net-device,netdev=net0" in args and args.count("-netdev") == 1
+        assert f"if=none,file={paths[0]},format=raw,id=rootfs" in args
+        assert "virtio-blk-device,drive=rootfs" in args
+    else:
+        assert f"if=ide,format=raw,file={paths[0]}" in args
+        for i in range(4):
+            assert f"e1000,netdev=net{i}" in args
+            if i:
+                assert f"socket,id=net{i},listen=:{2000+i}" in args
+
+
+def test_wrapper_cold_boot(tmp_path):
+    directory = tmp_path / "firmadyne"
+    directory.mkdir()
+    post = directory / "postFixInit.sh"
+    post.write_text("#!/bin/sh\n# --- RESTART_WEB_SERVICE ---\n")
+    (directory / "wrapperInit.sh").touch()
+    assert not live.prepare_wrapper_cold_boot(tmp_path)
+    (directory / "agent_fixes.sh").touch()
+    assert live.prepare_wrapper_cold_boot(tmp_path)
+    text = post.read_text()
+    assert text.index("V3_COLD_BOOT_FIX") < text.index("agent_fixes.sh") < text.index("RESTART_WEB")
+    assert "[ -d /tmp/www ] && [ -L /tmp/www/www.eng ]" in text
+    assert "rm -rf /tmp/www && ln -s /www.eng /tmp/www" in text
+    assert not live.prepare_wrapper_cold_boot(tmp_path)
+    assert post.read_text() == text
+    post.unlink()
+    post.symlink_to(tmp_path / "outside")
+    with pytest.raises(RepairError):
+        live.prepare_wrapper_cold_boot(tmp_path)
+
+
+@pytest.fixture
+def fake_network(monkeypatch):
+    ip = Mock()
+    monkeypatch.setattr(live, "_ip", ip)
+    monkeypatch.setattr(live.PrivateNetnsTap, "_identity_on_disk", lambda self: (3, 7))
+    return ip
+
+
+def test_private_network_lifecycle(config, fake_network):
+    with live.PrivateNetnsTap(config) as network:
+        assert re.fullmatch(r"v3_[0-9a-f]{8}", network.ns)
+        assert re.fullmatch(r"tap_[0-9a-f]{8}", network.tap_name)
+        calls = [call.args for call in fake_network.call_args_list]
+        assert calls[0] == ("netns", "add", network.ns)
+        assert all(cmd[:2] == ("-n", network.ns) for cmd in calls[1:])
+        assert "192.0.2.2/24" in calls[3]
+    network.close()
+    assert fake_network.call_count == 6
+    fake_network.assert_called_with("netns", "del", network.ns)
+
+
+def test_network_ownership(config, fake_network, monkeypatch):
+    network = live.PrivateNetnsTap(config)
+    fake_network.side_effect = OSError("collision")
+    with pytest.raises(OSError):
+        network.create()
+    network.close()
+    assert fake_network.call_count == 1
+    fake_network.side_effect = [None, None, OSError("no tap"), None]
+    with pytest.raises(OSError):
+        network.create()
+    fake_network.assert_called_with("netns", "del", network.ns)
+    fake_network.side_effect = None
+    network.create()
+    monkeypatch.setattr(network, "_identity_on_disk", lambda: (5, 6))
+    with pytest.raises(RuntimeError):
+        network.close()
+    assert fake_network.call_args.args[-1] == "up"
+
+
+@pytest.fixture
+def local_worker(monkeypatch):
+    run = subprocess.run
+    monkeypatch.setattr(os, "geteuid", lambda: 1001)
+
+    @contextmanager
+    def worker(*, udp=False, error=None):
+        client, server = socket.socketpair(type=socket.SOCK_DGRAM if udp else socket.SOCK_STREAM)
+        with client, server:
+            # Run the actual worker and http.client parser with an already connected
+            # descriptor. This test needs neither bind privileges nor host routes.
+            def execute(cmd, **kwargs):
+                assert cmd[:6] == ["sudo", "-n", "ip", "netns", "exec", NS]
+                assert cmd[6] == "setpriv" and "--no-new-privs" in cmd
+                assert not kwargs.get("shell")
+                assert json.loads(kwargs["input"])["host"] == "192.0.2.1"
+                prefix = f"""import socket, http.client
+class Connected(socket.socket):
+    def connect(self, peer):
+        pass
+paired = Connected(fileno={client.fileno()})
+def connect_http(self):
+    self.sock = paired
+    paired.settimeout(self.timeout)
+http.client.HTTPConnection.connect = connect_http
+socket.socket = lambda *args: paired
+"""
+                if error:
+                    prefix += f"def fail(self): raise {error.__name__}()\n"
+                    prefix += "http.client.HTTPConnection.connect = fail\n"
+                args = cmd[cmd.index(sys.executable):]
+                args[-1] = prefix + args[-1]
+                return run(args, pass_fds=(client.fileno(),), **kwargs)
+
+            monkeypatch.setattr(subprocess, "run", execute)
+            server.settimeout(3)
+            yield server
+
+    return worker
+
+
+@pytest.mark.parametrize("status,receive", [(200, "complete"), (499, "complete"),
+                                           (503, "upstream_error"), (None, "eof_empty"),
+                                           (None, "reset"), (None, "timeout"),
+                                           (None, "connect_error")])
+def test_http_worker(local_worker, status, receive):
+    error = {"reset": ConnectionResetError, "connect_error": ConnectionRefusedError}.get(receive)
+    with local_worker(error=error) as server:
+        if status:
+            server.sendall(f"HTTP/1.1 {status} Result\r\nContent-Length: 2\r\n\r\nok".encode())
+        if receive == "eof_empty":
+            server.shutdown(socket.SHUT_WR)
+        result = live.deliver_http_in_netns(
+            NS, "192.0.2.1", "POST", "/check", headers={"X-Test": "data"},
+            body=b"a\x00b", timeout_seconds=0.15 if receive == "timeout" else 2)
+        if not error:
+            data = b""
+            while not data.endswith(b"a\x00b"):
+                data += server.recv(4096)
+            assert b"POST /check" in data and b"X-Test: data" in data
+    assert result.protocol == "http" and result.http_status == status
+    assert result.receive == receive and result.timed_out == (receive == "timeout")
+    assert result.transport_ok == bool(status)
+    if status:
+        assert result.body_text == "ok" and result.body_bytes == 2
+    with pytest.raises(FrozenInstanceError):
+        result.path = "/changed"
+
+
+def test_udp_worker(local_worker):
+    with local_worker(udp=True) as server:
+        server.send(b"ack")
+        result = live.deliver_udp_in_netns(NS, "192.0.2.1", 1900, bytes(range(256)))
+        assert server.recv(4096) == bytes(range(256))
+    assert result.protocol == "udp" and result.http_status is None
+    assert result.transport_ok and result.body_text == "ack"
+    with pytest.raises(ValueError):
+        live.deliver_udp_in_netns("default", "192.0.2.1", 80, b"")
+
+
+@contextmanager
+def serial_server(replies):
+    requests = []
+    pairs = [socket.socketpair() for _ in replies]
+
+    def respond():
+        for (_, conn), reply in zip(pairs, replies):
+            with conn:
+                conn.settimeout(2)
+                with conn.makefile("rb") as stream:
+                    line = stream.readline()
+                requests.append(line)
+                tag = re.search(rb'echo "__V3S1B""_([a-f0-9]+)__"', line)[1]
+                begin, end = (b"__V3S1" + part + b"_" + tag + b"__" for part in (b"B", b"E"))
+                assert begin not in line and end not in line
+                conn.sendall(b"# " + line + b"\r\n" + begin[:6])
+                if reply is None:
+                    time.sleep(0.15)
+                    continue
+                conn.sendall(begin[6:] + b"\r\n" + reply.encode() + b"\r\n" + end + b"\r\n# ")
+
+    clients = iter(pair[0] for pair in pairs)
+    with tempfile.TemporaryDirectory() as folder, pytest.MonkeyPatch.context() as mp:
+        path = Path(folder) / "serial1.sock"
+        mp.setattr(socket.socket, "connect", lambda self, name: None)
+        mp.setattr(socket, "socket", lambda family, kind: next(clients))
+        with ThreadPoolExecutor(1) as pool:
+            task = pool.submit(respond)
+            try:
+                yield live.Serial1Telemetry(path), requests
+                task.result()
+            finally:
+                for pair in pairs:
+                    for sock in pair:
+                        sock.close()
+
+
+def test_serial_read_only_collectors():
+    dump = ("__V3_NVRAM_BEGIN__\nMOUNT_TYPE:tmpfs\nSECTION:NVRAM\n"
+            f"KEY:example:123:sha256:{SHA}\nSECTION:OVERRIDE\nKEY:second:5:md5:{MD5}\n"
+            "__V3_NVRAM_END__")
+    with serial_server([dump, "PRESENT:0", "ABSENT", f"sha256:{SHA}", f"md5:{MD5}",
+                        "ALIVE", "ABSENT", "sha256:bad"]) as (serial, requests):
+        snap = serial.snapshot_nvram()
+        assert isinstance(snap, NvramSnapshot) and snap.complete and snap.is_volatile_tmpfs
+        assert snap.keys["example"].digest == SHA and snap.override_keys["second"].digest == MD5
+        markers = serial.check_markers(["/tmp/example", "/var/run/flag"])
+        assert markers.complete and markers.any_present
+        assert markers.markers["/tmp/example"] == {"present": True, "size": 0}
+        assert markers.markers["/var/run/flag"] == {"present": False, "size": None}
+        assert serial.measure_file_digest("/usr/bin/service") == ("sha256", SHA)
+        assert serial.measure_file_digest("/usr/bin/service") == ("md5", MD5)
+        assert serial.check_process_alive("service") is True
+        assert serial.check_process_alive("service") is False
+        assert serial.measure_file_digest("/bin/program") is None
+    assert b"/proc/mounts" in requests[0] and b"wc -c" in requests[0]
+    assert b"sha256sum" in requests[0] and b"cat " not in requests[0]
+    for line in requests:
+        subprocess.run(["/bin/sh", "-n"], input=line, check=True)
+    assert {name for name in dir(serial) if not name.startswith("_")} == {
+        "snapshot_nvram", "check_markers", "check_process_alive", "measure_file_digest"}
+
+
+@pytest.mark.parametrize("bad", ["..", "../etc/passwd", "name;id", "name s", "'a'", '"a"', "$a",
+                                 "a|b", "a\n", "a&&b", "a*", "`id`", "a(b)"])
+def test_serial_rejects_unsafe_fields(tmp_path, bad):
+    serial = live.Serial1Telemetry(tmp_path / "missing")
+    with pytest.raises(ValueError):
+        serial.check_markers(["/tmp/" + bad])
+    with pytest.raises(ValueError):
+        serial.measure_file_digest("/usr/bin/" + bad)
+    with pytest.raises(ValueError):
+        serial.check_process_alive(bad)
+
+
+def test_missing_or_timed_out_telemetry(tmp_path):
+    serial = live.Serial1Telemetry(tmp_path / "missing")
+    with pytest.raises(ValueError):
+        serial.check_markers(["/etc/file"])
+    assert not serial.snapshot_nvram().available
+    assert serial.measure_file_digest("/usr/bin/service") is None
+    assert serial.check_process_alive("service") is None
+    with serial_server([None]) as (serial, _):
+        obs = serial.check_markers(["/var/run/ok"], timeout=0.05)
+    assert not obs.available and not obs.complete and not obs.markers
+
+
+def test_live_registration():
+    report = runtime.capability_report("firmae-live")
+    assert runtime.validate_capability_report(report) == runtime.FIRMAE_LIVE
+    assert runtime.is_authoritative("firmae-live") and not runtime.is_authoritative("firmae-authoritative")
+    assert runtime.RUNTIME_ARCHITECTURE_BINDINGS["firmae-live"] == (MIPS32BE, MIPS32LE, ARM32LE)
+    assert runtime.RUNTIME_PROTOCOL_BINDINGS["firmae-live"] == (
+        runtime.HTTP_ASCII_GET_HEAD_PORT80, runtime.HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
+        runtime.HTTP_ASCII_HNAP_SOAPACTION_PORT80, runtime.HTTP_ASCII_HNAP_SESSION_PORT80,
+        runtime.HTTP_ASCII_SOAP_MULTI_PORT, runtime.UDP_ASCII_SSDP_MSEARCH_PORT1900)
+    report["capabilities"]["deliver_raw_tcp"] = True
+    with pytest.raises(RepairError):
+        runtime.validate_capability_report(report)
+
+
+@pytest.fixture
+def guest(config, monkeypatch, tmp_path, fake_network):
+    """Keep the real disk transaction and emulate only image mounts and QEMU."""
+    root = tmp_path / "guest"
+    (root / "firmadyne").mkdir(parents=True)
+    (root / "bin").mkdir()
+    target = root / "bin" / "program"
+    written = []
+
+    @contextmanager
+    def mount(self, image, *, read_only):
+        assert image != config.image_path and (read_only or image != self.base)
+        target.write_bytes(image.read_bytes())
+        target.chmod(0o755)
+        yield root
+        if not read_only:
+            written.append(image.name)
+            image.write_bytes(target.read_bytes())
+
+    monkeypatch.setattr(disk.SandboxImageManager, "_mount", mount)
+    monkeypatch.setattr(disk, "_copy_disk", shutil.copyfile)
+    child = Mock()
+    child.poll.return_value = None
+    launch = Mock(return_value=child)
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    probe = HttpObservation("GET", "/", 80, 200, 2, "ok", {}, "complete", True, False, 2, "http")
+    monkeypatch.setattr(live, "deliver_http_in_netns", Mock(return_value=probe))
+    with tempfile.TemporaryDirectory(dir="/tmp") as temp:
+        session = live.FirmAELiveSession(config, Path(temp) / "box", mount_backend="libguestfs",
+                                        cleanup=True)
+        try:
+            yield session, root, launch
+        finally:
+            session.close()
+        assert all(name == "staged.img" for name in written)
+        assert config.image_path.read_bytes() == b"original"
+
+
+def test_extract_bounds_and_symlinks(guest, tmp_path):
+    session, root, _ = guest
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "hidden.js").write_bytes(b"hidden")
+    (root / "htdocs").symlink_to(outside)
+    web = root / "www"
+    web.mkdir()
+    (web / "link.js").symlink_to(outside / "hidden.js")
+    (web / "folder").symlink_to(outside)
+    (web / "big.js").write_bytes(b"a" * 33)
+    (web / "index.html").write_bytes(b"x" * 32)
+    (web / "ui.css").touch()
+    (web / "data.bin").touch()
+    (web / "settings.conf").touch()
+    output = tmp_path / "extract"
+    result = session.extract_target_and_webroot("bin/program", output, max_file_bytes=32)
+    assert Path(result["target"]).read_bytes() == b"original"
+    assert result["web_files"] == ["www/index.html", "www/settings.conf", "www/ui.css"]
+    assert not list(output.rglob("*.js"))
+    assert not (output / "www" / "data.bin").exists()
+    result = session.extract_target_and_webroot("bin/program", tmp_path / "few", max_web_files=1)
+    assert result["web_file_count"] == 1
+    with pytest.raises(RepairError):
+        session.extract_target_and_webroot("www/link.js", tmp_path / "bad")
+    with pytest.raises(ValueError):
+        session.extract_target_and_webroot("../outside/hidden.js", tmp_path / "bad")
+    trap = tmp_path / "trap"
+    trap.mkdir()
+    (trap / "bin").symlink_to(outside)
+    with pytest.raises(RepairError):
+        session.extract_target_and_webroot("bin/program", trap)
+    assert not (outside / "program").exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="QEMU requires an unprivileged account")
+def test_session_replacement_rollback_and_liveness(guest, tmp_path, fake_network, monkeypatch):
+    session, root, launch = guest
+    candidate = tmp_path / "candidate"
+    candidate.write_bytes(b"patched")
+    digest = Mock(side_effect=[("sha256", sha(candidate)),
+                               ("md5", hashlib.md5(b"original", usedforsecurity=False).hexdigest())])
+    monkeypatch.setattr(session.telemetry, "measure_file_digest", digest)
+    monkeypatch.setattr(session.telemetry, "check_process_alive", Mock(return_value=True))
+    with session:
+        baseline = session.images.base_sha256
+        network = session.network.ns
+        cmd = launch.call_args.args[0]
+        assert cmd[:6] == ["sudo", "-n", "ip", "netns", "exec", network]
+        assert cmd.index("setpriv") < cmd.index("qemu-system-mips")
+        assert session.sandbox_dir.stat().st_mode & 0o777 == 0o700
+        with pytest.raises(RuntimeError), session.images.mount_work_image():
+            pytest.fail("mounted a running disk")
+        session.serial_log.write_text("boot SIGILL\n")
+        offset = session.serial_offset()
+        assert session.check_service_alive(process_name="service", serial_offset=offset).service_alive_after
+        session.serial_log.write_text("boot SIGILL\nSIGBUS\n")
+        evidence = session.check_service_alive(process_name="service", serial_offset=offset)
+        assert evidence.serial_crash_signals == ("SIGBUS",) and not evidence.service_alive_after
+        changed = session.replace_target_and_reboot("bin/program", candidate)
+        assert changed["live_verified"] and changed["sha256"] == sha(candidate)
+        assert session.network.ns != network
+        restored = session.rollback_and_reboot("bin/program")
+        assert restored["live_verified"] and restored["sha256"] == baseline
+        assert sha(session.images.base) == baseline and sha(session.images.work) == baseline
+        digest.assert_called_with("/bin/program")
+    assert not session.sandbox_dir.exists()
+    assert launch.return_value.terminate.call_count == launch.call_count == 3
+    assert sum(c.args[1] == "del" for c in fake_network.call_args_list) == 3
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="QEMU requires an unprivileged account")
+def test_failed_launch_and_digest_leave_no_running_guest(guest, fake_network, monkeypatch, tmp_path):
+    session, _, launch = guest
+    launch.side_effect = OSError("launch")
+    with pytest.raises(OSError, match="launch"):
+        session.start()
+    assert fake_network.call_args.args[1] == "del"
+    launch.side_effect = None
+    with pytest.raises(TimeoutError):
+        session.start(ready_timeout=0)
+    assert session.network is None
+    candidate = tmp_path / "candidate"
+    candidate.write_bytes(b"new")
+    monkeypatch.setattr(session.telemetry, "measure_file_digest", lambda path: ("sha256", SHA))
+    with pytest.raises(OSError, match="Live guest digest"):
+        session.replace_target_and_reboot("bin/program", candidate)
+    assert session.network is None
+    with session.images.reserve_disk():
+        assert sha(session.images.work) == sha(candidate)
+    assert not session.verify_live_target_digest("bin/program", MD5)
+
+
+def test_preparation_readback_before_publish(guest, monkeypatch):
+    session, _, _ = guest
+    monkeypatch.setattr(disk.SandboxImageManager, "guest_digest", lambda *args: "corrupt")
+    with pytest.raises(OSError, match="metadata digest"):
+        session.extract_target_and_webroot("bin/program", Path("unused"))
+    assert not session.images.work.exists()
+
+
+def test_reading_root_owned_executable(monkeypatch, tmp_path, config):
+    manager = disk.SandboxImageManager(config, tmp_path / "box", mount_backend="losetup")
+    root = tmp_path / "guest"
+    root.mkdir()
+    program = root / "program"
+    program.write_bytes(b"binary")
+    program.chmod(0o751)
+    monkeypatch.setattr(os, "geteuid", lambda: 1001)
+    monkeypatch.setattr(os, "access", lambda name, mode: False)
+    commands = []
+
+    def sudo(cmd, **kwargs):
+        commands.append(cmd)
+        assert cmd[:2] == ["sudo", "-n"] and cmd[-1] == str(program) and kwargs["check"]
+        if cmd[2] == "head":
+            assert cmd[3:-1] == ["-c", "6", "--"]
+            kwargs["stdout"].write(program.read_bytes())
+            return subprocess.CompletedProcess(cmd, 0)
+        return subprocess.CompletedProcess(cmd, 0, sha(program) + "  " + str(program))
+
+    monkeypatch.setattr(subprocess, "run", sudo)
+    assert manager.guest_digest(root, "program") == sha(program)
+    report = live._extract(root, "program", tmp_path / "output", 2, 12, manager.needs_sudo)
+    assert report["target_sha256"] == sha(program)
+    assert [cmd[2] for cmd in commands] == ["sha256sum", "head"]
+
+
+def test_fixed_nvram_script_does_not_emit_values(tmp_path):
+    with serial_server([""]) as (serial, requests):
+        assert not serial.snapshot_nvram().available
+    primary = tmp_path / "libnvram"
+    overrides = tmp_path / "libnvram.override"
+    primary.mkdir()
+    overrides.mkdir()
+    value = b"private fixture value"
+    (primary / "setting").write_bytes(value)
+    (overrides / "setting").write_bytes(b"")
+    (overrides / "link").symlink_to(primary / "setting")
+    mounts = tmp_path / "mounts"
+    mounts.write_text("tmpfs libnvram tmpfs rw 0 0\n")
+    script = requests[0].replace(b"/firmadyne/", b"").replace(b"/proc/mounts", b"mounts")
+    if not shutil.which("sha256sum"):
+        script = b"sha256sum() { shasum -a 256; }\n" + script
+    result = subprocess.run(["/bin/sh"], input=script, cwd=tmp_path, check=True, capture_output=True)
+    assert value not in result.stdout + result.stderr
+    snapshot = parse_nvram_dump(result.stdout.decode())
+    assert snapshot.complete and snapshot.is_volatile_tmpfs
+    assert snapshot.keys["setting"].size == len(value)
+    assert snapshot.keys["setting"].digest == hashlib.sha256(value).hexdigest()
+    assert list(snapshot.override_keys) == ["setting"]

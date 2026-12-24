@@ -107,7 +107,7 @@ def test_doctor_lists_registries_and_supports_current_dir825_case(
     assert [item["runtime"] for item in
             capabilities["registered_runtimes"]] == [
         "native-proot-mips32be", "native-proot-mips32le", "native-proot-arm32le",
-        "firmae", "firmae-authoritative", "greenhouse", "firmwell"]
+        "firmae", "firmae-authoritative", "firmae-live", "greenhouse", "firmwell"]
     assert capabilities["registered_architectures"] == [
         "mips32be", "mips32le", "arm32le"]
     assert capabilities["registered_protocols"] == [

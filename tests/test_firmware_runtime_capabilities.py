@@ -30,7 +30,8 @@ from repair_tool.firmware.runtime import (RUNTIME_CAPABILITY_SCHEMA,
 def test_registered_runtime_names() -> None:
     assert runtime_names() == ("native-proot-mips32be", "native-proot-mips32le",
                                "native-proot-arm32le",
-                               "firmae", "firmae-authoritative", "greenhouse", "firmwell")
+                               "firmae", "firmae-authoritative", "firmae-live",
+                               "greenhouse", "firmwell")
     assert architecture_names() == (MIPS32BE_BACKEND.name,
                                     MIPS32LE_BACKEND.name,
                                     ARM32LE_BACKEND.name)

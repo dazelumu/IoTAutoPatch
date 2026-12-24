@@ -140,6 +140,42 @@ FIRMAE_AUTHORITATIVE = {
     },
 }
 
+FIRMAE_LIVE = {
+    "schema": RUNTIME_CAPABILITY_SCHEMA,
+    "runtime": "firmae-live",
+    "capabilities": {
+        "boot": True,
+        "diagnostics": True,
+        "offline_image_transaction": True,
+        "deliver_http_get_head": True,
+        "deliver_http_body": True,
+        "deliver_http_form_post": True,
+        "deliver_http_hnap_soapaction": True,
+        "deliver_http_hnap_session": True,
+        "deliver_http_soap_multi_port": True,
+        "multi_step_http": True,
+        "cookie_session": True,
+        "side_effect_marker": True,
+        "deliver_raw_tcp": False,
+        "replay": True,
+        "replace_target": True,
+        "rollback": True,
+        "target_identity": True,
+        "fault_context": False,
+        "transactional_mutation": True,
+        "authoritative_verification": True,
+    },
+    "supported_architectures": [MIPS32BE, MIPS32LE, ARM32LE],
+    "supported_protocols": [HTTP_ASCII_GET_HEAD_PORT80,
+                            HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
+                            HTTP_ASCII_HNAP_SOAPACTION_PORT80,
+                            HTTP_ASCII_HNAP_SESSION_PORT80,
+                            HTTP_ASCII_SOAP_MULTI_PORT,
+                            UDP_ASCII_SSDP_MSEARCH_PORT1900],
+    "limits": {"private_netns": True, "read_only_telemetry": True,
+               "target_identity": "live_file_digest"},
+}
+
 GREENHOUSE = {
     "schema": RUNTIME_CAPABILITY_SCHEMA,
     "runtime": "greenhouse",
@@ -205,6 +241,7 @@ _RUNTIME_DEFINITIONS = {
     NATIVE_PROOT_ARM32LE["runtime"]: NATIVE_PROOT_ARM32LE,
     FIRMAE["runtime"]: FIRMAE,
     FIRMAE_AUTHORITATIVE["runtime"]: FIRMAE_AUTHORITATIVE,
+    FIRMAE_LIVE["runtime"]: FIRMAE_LIVE,
     GREENHOUSE["runtime"]: GREENHOUSE,
     FIRMWELL["runtime"]: FIRMWELL,
 }

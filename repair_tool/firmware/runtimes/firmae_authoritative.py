@@ -5,6 +5,7 @@ identity of a running guest process or authorize a verification result.
 """
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import os
@@ -29,6 +30,7 @@ from ...storage import save_json, sha
 from ..runtime_observations import parse_serial_crash_signals
 
 ImageKind = Literal["raw_verified_work", "raw_base", "raw_scratch", "tarball"]
+MountBackend = Literal["auto", "libguestfs", "losetup"]
 _ARCHES = {
     MIPS32BE: MIPS32BE, "mipseb": MIPS32BE, "mips": MIPS32BE, "mipsbe": MIPS32BE,
     MIPS32LE: MIPS32LE, "mipsel": MIPS32LE, "mipsle": MIPS32LE,
@@ -47,6 +49,11 @@ def normalize_firmae_arch(architecture: str) -> str:
         return _ARCHES[architecture.strip().lower()]
     except KeyError as exc:
         raise ValueError("Unsupported FirmAE architecture") from exc
+
+
+def firmae_boot_artifacts(architecture: str) -> tuple[str, str]:
+    """Return the QEMU executable and kernel filename for a FirmAE architecture."""
+    return _KERNELS[normalize_firmae_arch(architecture)]
 
 
 def parse_run_sh(source: Path | str) -> dict[str, str]:
@@ -174,10 +181,88 @@ def _publish(staged: Path, final: Path) -> None:
         os.close(directory)
 
 
-def _replace_file(destination: Path, source: Path) -> None:
-    original = destination.stat()
-    if not stat.S_ISREG(original.st_mode) or not source.is_file():
+def select_mount_backend(preferred: MountBackend = "auto") -> Literal["libguestfs", "losetup"]:
+    """Prefer a usable appliance, falling back to Linux loop devices for trusted disks."""
+    if preferred in ("libguestfs", "losetup"):
+        return preferred
+    if preferred != "auto":
+        raise ValueError("Unknown mount backend")
+    if all(shutil.which(tool) for tool in ("guestfish", "guestmount", "guestunmount")) and (
+            os.geteuid() == 0 or os.environ.get("LIBGUESTFS_BACKEND")
+            or any(os.access(kernel, os.R_OK) for kernel in Path("/boot").glob("vmlinuz*"))):
+        return "libguestfs"
+    if all(shutil.which(tool) for tool in ("losetup", "mount", "umount")):
+        return "losetup"
+    return "libguestfs"
+
+
+def _sudo(*args: str | Path, timeout: int = 60) -> str:
+    return subprocess.run(["sudo", "-n", *map(str, args)], check=True, timeout=timeout,
+                          stdout=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL).stdout.strip()
+
+
+@contextmanager
+def _loop_mount(image: Path, sandbox: Path, *, read_only: bool,
+                create: bool = False) -> Iterator[Path]:
+    flags = ["--read-only"] if read_only else []
+    loop = _sudo("losetup", "-Pf", "--show", *flags, image)
+    if not re.fullmatch(r"/dev/loop[0-9]+", loop):
+        raise OSError("Unexpected loop device")
+    try:
+        partition = Path(loop + "p1")
+        deadline = time.monotonic() + 10
+        while not partition.exists():
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Loop partition did not appear")
+            time.sleep(0.05)
+        if create:
+            _sudo("mkfs.ext2", "-q", partition)
+        root = Path(tempfile.mkdtemp(dir=sandbox))
+        mounted = False
+        try:
+            options = ("ro," if read_only else "") + "nodev,nosuid,noexec"
+            _sudo("mount", "-o", options, partition, root)
+            mounted = True
+            yield root
+        finally:
+            try:
+                # A timed-out mount command may have attached the partition.
+                if mounted or root.is_mount():
+                    try:
+                        if not read_only:
+                            _sudo("sync", "-f", root)
+                    finally:
+                        _sudo("umount", root)
+            finally:
+                if not root.is_mount():
+                    root.rmdir()
+    finally:
+        _sudo("losetup", "-d", loop)
+
+
+def _sudo_install(destination: Path, source: Path, original: os.stat_result | None) -> None:
+    staged = destination.with_name(f".stage-{uuid.uuid4().hex}")
+    mode, uid, gid = 0o644, 0, 0
+    if original:
+        mode, uid, gid = stat.S_IMODE(original.st_mode), original.st_uid, original.st_gid
+    try:
+        _sudo("install", "-m", f"{mode:04o}", "-o", str(uid), "-g", str(gid),
+              source.absolute(), staged)
+        _sudo("mv", "-f", staged, destination)
+    except BaseException:
+        _sudo("rm", "-f", staged)
+        raise
+
+
+def _replace_file(destination: Path, source: Path, *, use_sudo: bool = False) -> None:
+    original = destination.lstat()
+    if not stat.S_ISREG(original.st_mode) or source.is_symlink() or not source.is_file():
         raise ValueError("Expected a regular target and replacement")
+    if use_sudo and (not os.access(destination.parent, os.W_OK)
+                     or original.st_uid != os.geteuid()
+                     or original.st_gid not in {os.getegid(), *os.getgroups()}):
+        _sudo_install(destination, source, original)
+        return
     with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as stream:
         staged = Path(stream.name)
         try:
@@ -193,29 +278,50 @@ def _replace_file(destination: Path, source: Path) -> None:
             staged.unlink(missing_ok=True)
 
 
+def write_guest_text(path: Path, text: str, *, use_sudo: bool = False) -> None:
+    """Write validated metadata to a resolved path on an offline staging disk."""
+    if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
+        raise ValueError("Unsafe guest metadata file")
+    if use_sudo and not os.access(path if path.exists() else path.parent, os.W_OK):
+        with tempfile.NamedTemporaryFile() as stream:
+            stream.write(text.encode())
+            stream.flush()
+            _sudo_install(path, Path(stream.name), path.stat() if path.exists() else None)
+    else:
+        path.write_text(text, encoding="utf-8")
+
+
 class SandboxImageManager:
     """Own a new private directory containing a sealed base and disposable work disk.
 
-    Requires Linux, GNU cp and libguestfs tools. All filesystem parsing occurs
-    in a libguestfs appliance. No guest partition is mounted by the host kernel.
+    The loop backend uses the host kernel and requires trusted local images.
     """
 
     def __init__(self, config: FirmAECaseConfig, sandbox_dir: Path, *,
-                 prefer_qcow2: bool = False, disk_mib: int = 1024):
+                 prefer_qcow2: bool = False, disk_mib: int = 1024,
+                 mount_backend: MountBackend = "auto"):
         self.config = config
         self.sandbox_dir = sandbox_dir.absolute()
-        self.format = "qcow2" if prefer_qcow2 and shutil.which("qemu-img") else "raw"
+        self.mount_backend = select_mount_backend(mount_backend)
+        overlay = self.mount_backend == "libguestfs" and prefer_qcow2 and shutil.which("qemu-img")
+        self.format = "qcow2" if overlay else "raw"
         self.sandbox_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
         self.base = self.sandbox_dir / "base.raw"
         self.work = self.sandbox_dir / f"work.{self.format}"
         self.disk_mib = disk_mib
         self.base_sha256: str | None = None
         self.has_wrapper_init = False
+        self._prepared_digests: dict[str, str] = {}
         self._baseline: dict[str, str] = {}
         self._lock = threading.Lock()
 
+    @property
+    def needs_sudo(self) -> bool:
+        """Return whether guest ownership may require privileged file operations."""
+        return self.mount_backend == "losetup" and os.geteuid() != 0
+
     def build_base_from_tarball(self, destination: Path) -> None:
-        """Create an MBR disk and import the archive inside the appliance only."""
+        """Create a staged MBR disk with a single ext2 partition."""
         if (destination.parent.resolve().parent != self.sandbox_dir.resolve()
                 or destination.parent.is_symlink()
                 or destination.exists() or destination.is_symlink()):
@@ -224,6 +330,13 @@ class SandboxImageManager:
             raise ValueError("Expected a tarball and at least 64 MiB")
         with destination.open("xb") as stream:
             stream.truncate(self.disk_mib * 1024 * 1024)
+        if self.mount_backend == "losetup":
+            subprocess.run(["sfdisk", str(destination)], input="label: dos\n,,L\n",
+                           text=True, check=True, timeout=60)
+            with _loop_mount(destination, self.sandbox_dir, read_only=False, create=True) as root:
+                _sudo("tar", "--no-same-owner", "--no-overwrite-dir", "-xzf",
+                      self.config.image_path.resolve(), "-C", root, timeout=600)
+            return
         subprocess.run([
             "guestfish", "--rw", "--format=raw", "-a", str(destination),
             "run", ":", "part-disk", "/dev/sda", "mbr", ":",
@@ -281,6 +394,10 @@ class SandboxImageManager:
     def _mount(self, image: Path, *, read_only: bool) -> Iterator[Path]:
         if image.is_symlink() or not image.is_file():
             raise ValueError("Missing or unsafe sandbox disk")
+        if self.mount_backend == "losetup":
+            with _loop_mount(image, self.sandbox_dir, read_only=read_only) as root:
+                yield root
+            return
         root = Path(tempfile.mkdtemp(dir=self.sandbox_dir))
         image_format = "raw" if image == self.base else self.format
         command = ["guestmount", "--no-fork", "--ro" if read_only else "--rw",
@@ -319,17 +436,24 @@ class SandboxImageManager:
                 if not re.fullmatch(r"[a-zA-Z0-9_.:-]+", value):
                     raise ValueError("Invalid guest metadata")
                 path = resolve_under(directory, name)
-                if path.exists() and (not path.is_file() or path.stat().st_nlink != 1):
-                    raise ValueError("Unsafe guest metadata file")
-                path.write_text(value + "\n", encoding="ascii")
+                write_guest_text(path, value + "\n", use_sudo=self.needs_sudo)
         return False
+
+    def guest_digest(self, root: Path, relative: str, algorithm: Literal["sha256", "md5"] = "sha256") -> str:
+        """Measure a resolved regular guest file, including root-owned executables."""
+        target = resolve_under(root, relative)
+        if not target.is_file() or algorithm not in ("sha256", "md5"):
+            raise ValueError("Invalid digest request")
+        if self.needs_sudo and not os.access(target, os.R_OK):
+            return _sudo(algorithm + "sum", target).split()[0]
+        if algorithm == "sha256":
+            return sha(target)
+        with target.open("rb") as stream:
+            return hashlib.file_digest(stream, lambda: hashlib.md5(usedforsecurity=False)).hexdigest()
 
     def _target_digest(self, image: Path, target_rel: str) -> str:
         with self._mount(image, read_only=True) as root:
-            target = resolve_under(root, target_rel)
-            if not target.is_file():
-                raise ValueError("Expected a regular target")
-            return sha(target)
+            return self.guest_digest(root, target_rel)
 
     def _reset(self) -> dict[str, str]:
         if not self.base_sha256 or sha(self.base) != self.base_sha256:
@@ -342,8 +466,14 @@ class SandboxImageManager:
                 _copy_disk(self.base, staged)
                 if sha(staged) != self.base_sha256:
                     raise OSError("Work image copy mismatch")
+            self._prepared_digests.clear()
             with self._mount(staged, read_only=False) as root:
                 wrapper = self.prepare_guest_image(root)
+            if self._prepared_digests:
+                with self._mount(staged, read_only=True) as root:
+                    for name, digest in self._prepared_digests.items():
+                        if self.guest_digest(root, name) != digest:
+                            raise OSError("Prepared guest metadata digest mismatch")
             actual = {name: self._target_digest(staged, name) for name in self._baseline}
             if actual != self._baseline:
                 raise OSError("Restored target digest mismatch")
@@ -365,7 +495,7 @@ class SandboxImageManager:
                 target = resolve_under(root, target_rel)
                 if not target.is_file():
                     raise ValueError("Expected a regular target")
-                _replace_file(target, new_binary)
+                _replace_file(target, new_binary, use_sudo=self.needs_sudo)
             actual = self._target_digest(staged, target_rel)
             if actual != expected or sha(new_binary) != expected:
                 raise OSError("Replacement digest mismatch")
