@@ -561,8 +561,11 @@ def run_phase0_baseline(
 
     with closing(factory(case_spec, sandbox_dir)) as session:
         extracted = session.extract_target_and_webroot(case_spec.target_rel, extract_dir)
-        target_binary = Path(extracted["target_path"]).resolve()
-        webroot_dir = Path(extracted["webroot_dir"]).resolve()
+        target_raw = extracted.get("target") or extracted.get("target_path")
+        if not target_raw:
+            raise KeyError("extract_target_and_webroot missing 'target' path")
+        target_binary = Path(target_raw).resolve()
+        webroot_dir = Path(extracted.get("webroot_dir") or extract_dir).resolve()
         baseline_sha = sha(target_binary)
 
         session.start(

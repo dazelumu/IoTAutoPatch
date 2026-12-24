@@ -67,7 +67,12 @@ class _FakeSession:
         web = out_dir / "webroot"
         web.mkdir(exist_ok=True)
         (web / "index.html").write_text("<input name='item' maxlength='32'>", encoding="utf-8")
-        return {"target_path": str(target), "webroot_dir": str(web), "web_file_count": 1}
+        return {
+            "target": str(target),
+            "target_sha256": self._baseline_sha,
+            "web_files": ["webroot/index.html"],
+            "web_file_count": 1,
+        }
 
     def start(self, **_kwargs):
         return self
