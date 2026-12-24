@@ -105,6 +105,7 @@ def _runtime_hit_for_site(ledger: EvidenceLedger, site: int) -> dict | None:
 def validate_proposal(proposal, ledger: EvidenceLedger, *,
                       target_sha: str | None = None,
                       require_runtime_hit: bool = False,
+                      managed_primitives_only: bool = False,
                       authorized_effects: set[str] | None = None) -> dict:
     """Validate one model proposal against the ledger. Returns the sanitized
     proposal or raises with a machine-readable reason. Explanatory keys the
@@ -137,18 +138,21 @@ def validate_proposal(proposal, ledger: EvidenceLedger, *,
                           "Evidence ledger belongs to a different target build")
     clean = []
     for edit in edits:
+        if not isinstance(edit, dict):
+            raise RepairError("model_output_invalid", "Expected an edit object")
+        if managed_primitives_only and ("source" in edit or edit.get("effect") is None):
+            raise RepairError("model_output_invalid",
+                              "Managed repair requires a structured effect without raw source")
         misplaced_contract_fields = set(edit) & (
             set(CONTRACT_FIELDS) - {"contract"})
-        if isinstance(edit, dict) and misplaced_contract_fields:
+        if misplaced_contract_fields:
             misplaced = sorted(misplaced_contract_fields)
             raise RepairError(
                 "model_output_invalid",
                 f"contract fields {misplaced} must be placed inside "
                 "edit.contract, not at edit/proposal top level")
-        if not isinstance(edit, dict) or set(edit) - {"site", "expected_hex",
-                                                      "evidence", "contract",
-                                                      "source", "mode",
-                                                      "effect"}:
+        if set(edit) - {"site", "expected_hex", "evidence", "contract",
+                        "source", "mode", "effect"}:
             raise RepairError("model_output_invalid",
                               "Edit fields: site, expected_hex, evidence, "
                               "contract, source, mode, effect")

@@ -174,7 +174,8 @@ class FirmwareWorkflow(
         module = sys.modules.get(cls.__module__)
         return getattr(module, name, default) if module is not None else default
 
-    def __init__(self, cfg: dict, model_factory=ModelClient):
+    def __init__(self, cfg: dict, model_factory=ModelClient, *, managed_manifest=None):
+        self.managed_manifest = managed_manifest
         self.cfg = cfg
         fw = cfg["firmware"]
         self.root = Path(cfg["output"]["directory"]) / (

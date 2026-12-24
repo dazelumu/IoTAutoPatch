@@ -15,6 +15,7 @@ from .evidence import FATAL_COPY_CALLEE_NAMES, localization_view
 from .format_string import format_string_repair_guidance
 from .semantic_oracle import semantic_repair_guidance
 from .implant import build_candidate
+from .managed_proposer import managed_workflow_proposal
 from .propose import proposal_prompt, validate_proposal
 from .protocol import HTTP_ASCII_GET_HEAD_PORT80
 from .query import EvidenceSession
@@ -1329,6 +1330,8 @@ class RepairStageMixin:
                 "integrity_failed",
                 "A valid baseline localization is required before a repair "
                 "proposal; stale or missing localization was not re-derived")
+        if self.cfg["repair"].get("firmware_managed_primitives_only", False):
+            return managed_workflow_proposal(self, round_dir, deadline)
         view = localization_view(ledger, None)
         fault = self.fault_summary()
         planning_constraints = self._shared_constraint_view()

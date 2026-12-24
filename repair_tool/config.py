@@ -65,6 +65,7 @@ DEFAULTS = {
                # putting provider/runtime policy into every case file.  Source
                # mode deliberately ignores all firmware_* keys.
                "firmware_max_rounds": 5,
+               "firmware_managed_primitives_only": False,
                "firmware_test_max_attempts": 6,
                "firmware_localize_queries": 16,
                "firmware_relocalize_queries": 16,

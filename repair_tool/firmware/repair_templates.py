@@ -23,6 +23,7 @@ PLAN_STRATEGY_TEMPLATES: dict[str, Any] = {}
 MAX_NORMALIZATION_OFFSET = 64
 MAX_CAPACITY_GUARD_OFFSET = 64
 MAX_BOUNDED_COPY_BYTES = 64
+MAX_VERIFIED_BOUND = 65536
 MAX_ALLOCATION_EXPAND_BYTES = 4096
 
 
@@ -30,6 +31,21 @@ def _fail(message: str, **details: Any) -> RepairError:
     error = RepairError("repair_template_invalid", message)
     error.details = details or None
     return error
+
+
+def _check_bound(name: str, value: int, legacy_limit: int,
+                 max_verified_bound: int | None, claim: dict | None) -> None:
+    limit = legacy_limit
+    if max_verified_bound is not None:
+        if type(max_verified_bound) is not int or not 1 <= max_verified_bound <= MAX_VERIFIED_BOUND:
+            raise _fail(f"max_verified_bound must be 1..{MAX_VERIFIED_BOUND}")
+        safe_limit = claim.get("safe_write_limit") if claim else None
+        if type(safe_limit) is not int or max_verified_bound > safe_limit:
+            raise _fail("plan capacity claim does not authorize max_verified_bound",
+                        max_verified_bound=max_verified_bound, safe_write_limit=safe_limit)
+        limit = max_verified_bound
+    if type(value) is not int or not 1 <= value <= limit:
+        raise _fail(f"{name} must be 1..{limit}")
 
 
 def _report_by_site(reports: Iterable[dict[str, Any]]) -> dict[int, dict[str, Any]]:
@@ -104,6 +120,7 @@ def compile_input_boundary_normalizer(
     plan: dict[str, Any], property_reports: Iterable[dict[str, Any]], *,
     expected_hex: str, evidence: list[str], argument_index: int,
     max_offset: int, capacity_evidence: str, mode: str = "argument",
+    max_verified_bound: int | None = None,
 ) -> dict[str, Any]:
     """Compile one proven input-boundary plan to a legacy structured edit."""
     clean_plan = validate_repair_plan(plan)
@@ -167,10 +184,9 @@ def compile_input_boundary_normalizer(
             raise _fail("argument_index must be one of $a0-$a3")
     elif argument_index is not None:
         raise _fail("return-value normalization must not bind an argument index")
-    if type(max_offset) is not int or not 1 <= max_offset <= MAX_NORMALIZATION_OFFSET:
-        raise _fail(
-            f"max_offset must be 1..{MAX_NORMALIZATION_OFFSET}")
     capacity_claim = action.get("capacity_claim")
+    _check_bound("max_offset", max_offset, MAX_NORMALIZATION_OFFSET,
+                 max_verified_bound, capacity_claim)
     if capacity_claim is None or capacity_claim.get("safe_write_limit", 0) < max_offset:
         raise _fail(
             "plan capacity claim does not authorize max_offset",
@@ -285,6 +301,7 @@ def compile_capacity_aware_sink(
     plan: dict[str, Any], property_reports: Iterable[dict[str, Any]], *,
     expected_hex: str, evidence: list[str], argument_index: int,
     max_offset: int, capacity_evidence: str,
+    max_verified_bound: int | None = None,
 ) -> dict[str, Any]:
     """Compile a read-only call-site guard for a proven capacity bound."""
     clean_plan = validate_repair_plan(plan)
@@ -326,10 +343,9 @@ def compile_capacity_aware_sink(
         raise _fail("capacity_evidence is not cited by the template")
     if type(argument_index) is not int or not 0 <= argument_index <= 3:
         raise _fail("argument_index must be one of $a0-$a3")
-    if (type(max_offset) is not int
-            or not 1 <= max_offset <= MAX_CAPACITY_GUARD_OFFSET):
-        raise _fail(f"max_offset must be 1..{MAX_CAPACITY_GUARD_OFFSET}")
     capacity_claim = action.get("capacity_claim")
+    _check_bound("max_offset", max_offset, MAX_CAPACITY_GUARD_OFFSET,
+                 max_verified_bound, capacity_claim)
     if (capacity_claim is None
             or capacity_claim.get("safe_write_limit", 0) < max_offset):
         raise _fail(
@@ -407,6 +423,7 @@ def compile_bounded_copy_transform(
     plan: dict[str, Any], property_reports: Iterable[dict[str, Any]], *,
     expected_hex: str, evidence: list[str], source_index: int,
     destination_index: int, max_bytes: int, capacity_evidence: str,
+    max_verified_bound: int | None = None,
 ) -> dict[str, Any]:
     """Compile a fixed-capacity source-to-destination byte copy."""
     clean_plan = validate_repair_plan(plan)
@@ -452,9 +469,9 @@ def compile_bounded_copy_transform(
             raise _fail(f"{name} must be one of $a0-$a3")
     if source_index == destination_index:
         raise _fail("source and destination arguments must differ")
-    if type(max_bytes) is not int or not 1 <= max_bytes <= MAX_BOUNDED_COPY_BYTES:
-        raise _fail(f"max_bytes must be 1..{MAX_BOUNDED_COPY_BYTES}")
     capacity_claim = action.get("capacity_claim")
+    _check_bound("max_bytes", max_bytes, MAX_BOUNDED_COPY_BYTES,
+                 max_verified_bound, capacity_claim)
     if capacity_claim is None:
         raise _fail("bounded-copy action has no capacity claim")
     if capacity_claim.get("safe_write_limit", 0) != max_bytes:
