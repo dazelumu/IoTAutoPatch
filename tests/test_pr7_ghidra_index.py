@@ -149,10 +149,33 @@ def test_installed_headless_export(tmp_path, target):
     if launcher is None:
         pytest.skip("analyzeHeadless is unavailable")
     digest = sha(target)
-    cache = tmp_path / "cache"
+    cache = tmp_path / ".cache" / "ghidra"
     path = ensure_ghidra_index(target, cache, ghidra_headless=launcher)
     assert path == cache / digest and sha(target) == digest
     assert GhidraIndex.load(path, expected_sha256=digest).list_functions()["functions"]
+
+
+def test_export_under_hidden_cache_root(tmp_path, target, monkeypatch):
+    root = tmp_path / ".cache" / "ghidra"
+    digest = sha(target)
+    project = None
+
+    def export(cmd, timeout):
+        nonlocal project
+        project = Path(cmd[1])
+        assert project.is_dir()
+        assert not any(part.startswith(".") for part in project.parts)
+        staged = Path(cmd[-3])
+        assert staged.parent.parent == root
+        assert not staged.parent.name.startswith(".")
+        _write(staged, digest)
+        return 0
+
+    monkeypatch.setattr(ghidra, "find_analyze_headless", lambda *_: target)
+    monkeypatch.setattr(ghidra, "_run_headless", export)
+    assert ensure_ghidra_index(target, root) == root / digest
+    assert list(root.iterdir()) == [root / digest]
+    assert project is not None and not project.exists()
 
 
 @pytest.mark.parametrize("stale", [False, True])

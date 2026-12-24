@@ -232,13 +232,15 @@ def ensure_ghidra_index(target_binary: Path, cache_root: Path, *, architecture: 
                 or timeout_seconds <= 0 or decompile_budget_seconds < 0):
             return None
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        # Stage on the cache filesystem, so the published directory never contains a partial export.
-        with tempfile.TemporaryDirectory(prefix=".ghidra-", dir=root) as work:
-            project = Path(work) / "project"
+        # Stage on the cache filesystem for atomic publication. Ghidra 12.1 rejects
+        # dot-prefixed components anywhere in the project path, including a hidden cache root.
+        with (
+            tempfile.TemporaryDirectory(prefix="ghidra-stage-", dir=root) as work,
+            tempfile.TemporaryDirectory(prefix="iotpatch_ghidra_proj_") as project,
+        ):
             staged = Path(work) / "export"
-            project.mkdir()
             staged.mkdir()
-            cmd = [str(launcher), str(project), "iotpatch", "-import", str(target),
+            cmd = [str(launcher), project, "iotpatch", "-import", str(target),
                    "-readOnly", "-deleteProject", "-scriptPath", str(_SCRIPT.parent),
                    "-postScript", _SCRIPT.name, str(staged), digest, str(decompile_budget_seconds)]
             if (_run_headless(cmd, timeout_seconds) or sha(target) != digest
