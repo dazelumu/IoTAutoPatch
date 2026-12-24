@@ -141,6 +141,8 @@ class PipelineCaseSpec:
     frozen_manifest: FrozenEndpointManifest | None = None
     enable_causal_redeploy: bool = True
     mount_backend: MountBackend = "auto"
+    post_ready_settle_seconds: float = 0.0
+    require_baseline_usable: bool = True
 
     def __post_init__(self) -> None:
         if not self.safety_probes or not self.normal_probes:
@@ -551,6 +553,12 @@ def _default_session_factory(
     )
 
 
+def _settle_after_ready(case_spec: PipelineCaseSpec) -> None:
+    """Allow background init hooks to finish restarting services after readiness."""
+    if case_spec.post_ready_settle_seconds > 0:
+        time.sleep(case_spec.post_ready_settle_seconds)
+
+
 def run_phase0_baseline(
     case_spec: PipelineCaseSpec,
     workdir: Path,
@@ -579,6 +587,7 @@ def run_phase0_baseline(
             ready_port=case_spec.ready_port,
             ready_timeout=case_spec.ready_timeout,
         )
+        _settle_after_ready(case_spec)
         baseline_nvram = session.snapshot_nvram()
         normal_obs: dict[str, HttpObservation] = {}
         for probe in case_spec.normal_probes:
@@ -871,6 +880,7 @@ def run_phase2_independent_verify(
                 ready_port=case_spec.ready_port,
                 ready_timeout=case_spec.ready_timeout,
             )
+            _settle_after_ready(case_spec)
             if not deployed.get("live_verified") or deployed.get("sha256") != local.candidate_sha256:
                 raise OSError("Live guest digest did not match candidate ELF")
 
@@ -942,6 +952,7 @@ def run_phase2_independent_verify(
                     ready_port=case_spec.ready_port,
                     ready_timeout=case_spec.ready_timeout,
                 )
+                _settle_after_ready(case_spec)
                 rb_sha_ok = bool(rb.get("live_verified") and rb.get("sha256") == phase0.baseline_sha256)
                 rb_offset = session.serial_offset()
                 rb_http = execute_probe_sequence(session, first_probe)
@@ -966,6 +977,7 @@ def run_phase2_independent_verify(
                     ready_port=case_spec.ready_port,
                     ready_timeout=case_spec.ready_timeout,
                 )
+                _settle_after_ready(case_spec)
                 rd_sha_ok = bool(rd.get("live_verified") and rd.get("sha256") == local.candidate_sha256)
                 rd_offset = session.serial_offset()
                 rd_http = execute_probe_sequence(session, first_probe)
@@ -1013,6 +1025,13 @@ def run_phase2_independent_verify(
     return save_result(verdict)
 
 
+def _baseline_usable(phase0: Phase0Artifacts) -> bool:
+    return phase0.baseline_defect_reproduced and all(
+        obs.transport_ok and not obs.timed_out and obs.http_status is not None and obs.http_status < 500
+        for obs in phase0.baseline_normal_observations.values()
+    )
+
+
 def run_end_to_end_pipeline(
     case_spec: PipelineCaseSpec,
     output_dir: Path,
@@ -1021,7 +1040,7 @@ def run_end_to_end_pipeline(
     session_factory: Callable[[PipelineCaseSpec, Path], Any] | None = None,
     cli_runner: Callable[[list[str], str, dict[str, str], float, Path], Any] | None = None,
 ) -> PipelineRunResult:
-    """Run Phase 0 once, then up to cli_cfg.max_rounds of Phase 1 -> Phase 2."""
+    """Check the baseline before spending any of the CLI repair round budget."""
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
@@ -1030,10 +1049,31 @@ def run_end_to_end_pipeline(
         case_spec, output_dir / "phase0", session_factory=session_factory
     )
     rounds: list[RoundResult] = []
-    prior_feedback = ""
-    final_verdict: BinaryVerdict | None = None
-    final_submission: SubmissionRecord | None = None
 
+    def finish(verdict: Literal["PASS", "FAIL"], fail_tag: str | None,
+               fail_tags: tuple[str, ...]) -> PipelineRunResult:
+        submission = rounds[-1].phase1.submission if rounds else None
+        result = PipelineRunResult(
+            case_id=case_spec.case_id,
+            vuln_class=case_spec.vuln_class,
+            architecture=case_spec.firmae_config.arch,
+            verdict=verdict,
+            fail_tag=fail_tag,
+            fail_tags=fail_tags,
+            rounds_used=len(rounds),
+            duration_seconds=time.monotonic() - started,
+            phase0=phase0,
+            rounds=tuple(rounds),
+            final_candidate_path=submission.candidate_path if submission else None,
+            final_candidate_sha256=submission.candidate_sha256 if submission else None,
+        )
+        save_json(output_dir / "pipeline_result.json", result.to_dict())
+        return result
+
+    if case_spec.require_baseline_usable and not _baseline_usable(phase0):
+        return finish("FAIL", "FAIL_INFRA", ("FAIL_INFRA",))
+
+    prior_feedback = ""
     for round_index in range(1, cli_cfg.max_rounds + 1):
         round_dir = output_dir / f"round_{round_index:02d}"
         phase1 = run_phase1_repair_round(
@@ -1061,26 +1101,9 @@ def run_end_to_end_pipeline(
                 feedback_for_next_round=feedback,
             )
         )
-        final_verdict = verdict
-        final_submission = phase1.submission
         if verdict.verdict == "PASS":
             break
         prior_feedback = feedback or ""
 
-    assert final_verdict is not None
-    result = PipelineRunResult(
-        case_id=case_spec.case_id,
-        vuln_class=case_spec.vuln_class,
-        architecture=case_spec.firmae_config.arch,
-        verdict=final_verdict.verdict,
-        fail_tag=final_verdict.fail_tag,
-        fail_tags=final_verdict.fail_tags,
-        rounds_used=len(rounds),
-        duration_seconds=time.monotonic() - started,
-        phase0=phase0,
-        rounds=tuple(rounds),
-        final_candidate_path=final_submission.candidate_path if final_submission else None,
-        final_candidate_sha256=final_submission.candidate_sha256 if final_submission else None,
-    )
-    save_json(output_dir / "pipeline_result.json", result.to_dict())
-    return result
+    final = rounds[-1].verdict
+    return finish(final.verdict, final.fail_tag, final.fail_tags)

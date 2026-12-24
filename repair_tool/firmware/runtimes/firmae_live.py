@@ -57,12 +57,18 @@ def build_live_qemu_command(config: FirmAECaseConfig, work_image: Path, serial0_
               "user_debug=0 firmadyne.syscall=1")
     if any("," in str(p) for p in (serial0_log, serial1_sock, monitor_sock)):
         raise ValueError("Unsupported comma in QEMU character device path")
+    # The ARM virt guest has no second UART. Keep the same private telemetry socket.
+    serial1 = [
+        "-device", "virtio-serial-device",
+        "-chardev", f"socket,id=s1,path={serial1_sock.absolute()},server=on,wait=off",
+        "-device", "virtconsole,chardev=s1",
+    ] if arm else ["-serial", f"unix:{serial1_sock.absolute()},server,nowait"]
     nic = "virtio-net-device" if arm else "e1000"
     args = [
         binary, "-m", str(memory_mib), "-M", "virt" if arm else "malta",
         "-kernel", str(config.kernel_dir / kernel), *drive, "-append", append,
         "-serial", f"file:{serial0_log.absolute()}",
-        "-serial", f"unix:{serial1_sock.absolute()},server,nowait",
+        *serial1,
         "-monitor", f"unix:{monitor_sock.absolute()},server,nowait", "-display", "none",
         "-no-reboot", "-device", f"{nic},netdev=net0",
         "-netdev", f"tap,id=net0,ifname={tap_name},script=no",
@@ -74,9 +80,18 @@ def build_live_qemu_command(config: FirmAECaseConfig, work_image: Path, serial0_
     return args
 
 
+_RESTART_WEB = re.compile(r"(?m)^[ \t]*# --- RESTART_WEB_SERVICE")
 _FIX_MARK = "# --- V3_COLD_BOOT_FIX ---"
+_RUN_FIXES = """if [ -x /firmadyne/sh ]; then
+    /firmadyne/sh /firmadyne/agent_fixes.sh
+else
+    /bin/sh /firmadyne/agent_fixes.sh
+fi
+"""
 _FIX_LINK = """if [ -d /tmp/www ] && [ -L /tmp/www/www.eng ]; then
-    rm -rf /tmp/www && ln -s /www.eng /tmp/www
+    if rm -rf /tmp/www && ln -s /www.eng /tmp/www; then
+        /firmadyne/busybox killall mini_httpd 2>/dev/null || true
+    fi
 fi
 """
 
@@ -88,14 +103,69 @@ def prepare_wrapper_cold_boot(root: Path, *, use_sudo: bool = False) -> bool:
     if not all(path.is_file() for path in (wrapper, post, fixes)):
         return False
     text = post.read_text(encoding="utf-8")
-    restart = re.search(r"(?m)^[ \t]*# --- RESTART_WEB_SERVICE", text)
+    restart = _RESTART_WEB.search(text)
     if not restart or _FIX_MARK in text:
         return False
     head, tail = text[:restart.start()], text[restart.start():]
     block = _FIX_MARK + "\n"
-    if not re.search(r"(?m)^\s*(?:(?:/bin/)?sh\s+)?/firmadyne/agent_fixes\.sh(?:\s|$)", head):
-        block += "/bin/sh /firmadyne/agent_fixes.sh\n"
+    existing = re.search(
+        r"(?m)^[ \t]*(?:(?P<shell>(?:/(?:bin|firmadyne)/)?sh)[ \t]+)?"
+        r"/firmadyne/agent_fixes\.sh(?P<suffix>[ \t].*)?$", head
+    )
+    if not existing:
+        block += _RUN_FIXES
+    elif existing["shell"] in ("sh", "/bin/sh") and not (existing["suffix"] or "").strip():
+        # Replace only a standalone legacy invocation, preserving custom command lines.
+        head = head[:existing.start()] + _RUN_FIXES.rstrip() + head[existing.end():]
     write_guest_text(post, head + block + _FIX_LINK + tail, use_sudo=use_sudo)
+    return True
+
+
+_HVC0_MARK = "# --- V3_ARM_HVC0_CONSOLE ---"
+# A devtmpfs lock also covers repeated execution of the same init script.
+_HVC0_BLOCK = _HVC0_MARK + """
+if [ -c /dev/hvc0 ]; then
+    (
+        /firmadyne/busybox mkdir /dev/.v3-hvc0 2>/dev/null || exit 0
+        trap '/firmadyne/busybox rmdir /dev/.v3-hvc0' EXIT
+        while true; do
+            /firmadyne/sh </dev/hvc0 >/dev/hvc0 2>&1
+            /firmadyne/busybox sleep 1
+        done
+    ) &
+fi
+"""
+_DEV_MOUNT = re.compile(
+    r"(?m)^[ \t]*(?:\S*/)?(?:busybox[ \t]+)?mount\b[^\n#;]*[ \t]/dev/?(?=[ \t;]|$).*(?:\n|$)"
+)
+
+
+def _arm_console_script(root: Path) -> Path:
+    post = resolve_under(root, "firmadyne/postFixInit.sh")
+    return post if post.is_file() else resolve_under(root, "firmadyne/preInit.sh")
+
+
+def prepare_arm_hvc0_console(root: Path, *, use_sudo: bool = False) -> bool:
+    """Attach one guest shell loop to the private ARM virtio console during boot."""
+    script = _arm_console_script(root)
+    if not script.is_file():
+        return False
+    text = script.read_text(encoding="utf-8")
+    if _HVC0_MARK in text:
+        return False
+    if script.name == "postFixInit.sh":
+        restart = _RESTART_WEB.search(text)
+        offset = restart.start() if restart else len(text)
+    else:
+        execute = re.search(r"(?m)^[ \t]*exec[ \t]+", text)
+        offset = execute.start() if execute else len(text)
+        mount = _DEV_MOUNT.search(text, 0, offset)
+        if mount:
+            offset = mount.end()
+    head = text[:offset]
+    if head and not head.endswith("\n"):
+        head += "\n"
+    write_guest_text(script, head + _HVC0_BLOCK + text[offset:], use_sudo=use_sudo)
     return True
 
 
@@ -103,18 +173,22 @@ class _LiveImages(SandboxImageManager):
     """Perform cold boot preparation during staging, including every rollback."""
 
     def prepare_guest_image(self, root: Path) -> bool:
-        """Apply normal metadata or the wrapper's cold boot fix."""
+        """Prepare boot hooks and record the final contents for staging verification."""
         wrapper = super().prepare_guest_image(root)
+        updated = None
         if wrapper:
             if prepare_wrapper_cold_boot(root, use_sudo=self.needs_sudo):
-                name = "firmadyne/postFixInit.sh"
-                self._prepared_digests[name] = self.guest_digest(root, name)
+                updated = "firmadyne/postFixInit.sh"
         else:
             for name in ("network_type", "net_bridge", "net_interface"):
                 value = getattr(self.config, name)
                 if value is not None:
                     digest = hashlib.sha256((value + "\n").encode("ascii")).hexdigest()
                     self._prepared_digests[f"firmadyne/{name}"] = digest
+        if self.config.arch == ARM32LE and prepare_arm_hvc0_console(root, use_sudo=self.needs_sudo):
+            updated = _arm_console_script(root).relative_to(root).as_posix()
+        if updated:
+            self._prepared_digests[updated] = self.guest_digest(root, updated)
         return wrapper
 
 

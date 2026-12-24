@@ -174,16 +174,24 @@ def test_live_command(tmp_path, config, arch, binary, kernel, wrapper, flag):
     assert {f"FIRMAE_{name}=true" for name in ("NET", "NVRAM", "KERNEL", "ETC")} <= set(append)
     assert {"rw", "debug", "ignore_loglevel", "print-fatal-signals=1", "user_debug=0",
             "firmadyne.syscall=1", "nandsim.parts=" + ",".join(["64"] * 10)} <= set(append)
-    assert f"file:{paths[1]}" in args
-    assert args.count("-serial") == 2
-    assert f"unix:{paths[2]},server,nowait" in args
+    serial = args.index("-serial")
+    assert args[serial + 1] == f"file:{paths[1]}"
+    telemetry = args[serial + 2:args.index("-monitor")]
     assert args[args.index("-monitor") + 1] == f"unix:{paths[3]},server,nowait"
     assert "tap,id=net0,ifname=tap_12345678,script=no" in args
     if arm:
+        assert args.count("-serial") == 1
+        assert telemetry == [
+            "-device", "virtio-serial-device",
+            "-chardev", f"socket,id=s1,path={paths[2]},server=on,wait=off",
+            "-device", "virtconsole,chardev=s1",
+        ]
         assert "virtio-net-device,netdev=net0" in args and args.count("-netdev") == 1
         assert f"if=none,file={paths[0]},format=raw,id=rootfs" in args
         assert "virtio-blk-device,drive=rootfs" in args
     else:
+        assert args.count("-serial") == 2
+        assert telemetry == ["-serial", f"unix:{paths[2]},server,nowait"]
         assert f"if=ide,format=raw,file={paths[0]}" in args
         for i in range(4):
             assert f"e1000,netdev=net{i}" in args
@@ -191,25 +199,92 @@ def test_live_command(tmp_path, config, arch, binary, kernel, wrapper, flag):
                 assert f"socket,id=net{i},listen=:{2000+i}" in args
 
 
-def test_wrapper_cold_boot(tmp_path):
+@pytest.mark.parametrize("existing", ["", "/bin/sh /firmadyne/agent_fixes.sh\n"])
+def test_wrapper_cold_boot(tmp_path, existing):
+    """Run the fixes once with the guest shell and stop the stale server before restart."""
     directory = tmp_path / "firmadyne"
     directory.mkdir()
     post = directory / "postFixInit.sh"
-    post.write_text("#!/bin/sh\n# --- RESTART_WEB_SERVICE ---\n")
+    post.write_text("#!/bin/sh\n" + existing + "# --- RESTART_WEB_SERVICE ---\n")
     (directory / "wrapperInit.sh").touch()
     assert not live.prepare_wrapper_cold_boot(tmp_path)
     (directory / "agent_fixes.sh").touch()
     assert live.prepare_wrapper_cold_boot(tmp_path)
     text = post.read_text()
-    assert text.index("V3_COLD_BOOT_FIX") < text.index("agent_fixes.sh") < text.index("RESTART_WEB")
+    assert text.count("V3_COLD_BOOT_FIX") == 1
+    assert text.count("agent_fixes.sh") == 2
+    assert ("if [ -x /firmadyne/sh ]; then\n"
+            "    /firmadyne/sh /firmadyne/agent_fixes.sh\n"
+            "else\n    /bin/sh /firmadyne/agent_fixes.sh\nfi\n") in text
     assert "[ -d /tmp/www ] && [ -L /tmp/www/www.eng ]" in text
-    assert "rm -rf /tmp/www && ln -s /www.eng /tmp/www" in text
+    link = text.index("rm -rf /tmp/www && ln -s /www.eng /tmp/www")
+    stop = text.index("/firmadyne/busybox killall mini_httpd 2>/dev/null || true")
+    assert text.index("agent_fixes.sh") < link < stop < text.index("RESTART_WEB")
+    subprocess.run(["/bin/sh", "-n", str(post)], check=True)
     assert not live.prepare_wrapper_cold_boot(tmp_path)
     assert post.read_text() == text
     post.unlink()
     post.symlink_to(tmp_path / "outside")
     with pytest.raises(RepairError):
         live.prepare_wrapper_cold_boot(tmp_path)
+
+
+@pytest.mark.parametrize("script,before,after", [
+    ("postFixInit.sh", "#!/bin/sh\n", "# --- RESTART_WEB_SERVICE ---\n"),
+    ("postFixInit.sh", "#!/bin/sh\necho boot", ""),
+    ("preInit.sh", "#!/bin/sh\n/firmadyne/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null\n",
+     "echo boot\nexec /sbin/init\n"),
+    ("preInit.sh", "#!/bin/sh\nmount -t devpts devpts /dev/pts\n", "exec /sbin/init\n"),
+    ("preInit.sh", "#!/bin/sh\n", "exec /sbin/init\nmount -t devtmpfs none /dev\n"),
+])
+def test_arm_console_placement_and_idempotency(tmp_path, script, before, after):
+    """Insert a single console hook at a reachable point in the selected script."""
+    directory = tmp_path / "firmadyne"
+    directory.mkdir()
+    assert not live.prepare_arm_hvc0_console(tmp_path)
+    pre = directory / "preInit.sh"
+    pre.write_text("exec /sbin/init\n")
+    target = directory / script
+    target.write_text(before + after)
+    assert live.prepare_arm_hvc0_console(tmp_path)
+    text = target.read_text()
+    marker = "# --- V3_ARM_HVC0_CONSOLE ---"
+    assert text.count(marker) == 1
+    assert text.startswith(before.rstrip("\n") + "\n" + marker)
+    assert text.endswith("fi\n" + after)
+    assert "if [ -c /dev/hvc0 ]" in text
+    assert text.count("/firmadyne/sh </dev/hvc0 >/dev/hvc0 2>&1") == 1
+    assert "/firmadyne/busybox sleep 1" in text
+    assert not live.prepare_arm_hvc0_console(tmp_path)
+    assert target.read_text() == text
+    if target != pre:
+        assert pre.read_text() == "exec /sbin/init\n"
+    subprocess.run(["/bin/sh", "-n", str(target)], check=True)
+
+
+@pytest.mark.parametrize("wrapper", [True, False])
+@pytest.mark.parametrize("arch", [ARM32LE, MIPS32LE])
+def test_live_init_script_digest(tmp_path, config, arch, wrapper):
+    """Verify the final script digest after all architecture-specific edits."""
+    directory = tmp_path / "firmadyne"
+    directory.mkdir()
+    script = directory / ("postFixInit.sh" if wrapper else "preInit.sh")
+    if wrapper:
+        (directory / "wrapperInit.sh").touch()
+        (directory / "agent_fixes.sh").touch()
+        script.write_text("# --- RESTART_WEB_SERVICE ---\n")
+    else:
+        script.write_text("exec /sbin/init\n")
+    manager = live._LiveImages(replace(config, arch=arch), tmp_path / "box", mount_backend="libguestfs")
+    assert manager.prepare_guest_image(tmp_path) is wrapper
+    text = script.read_text()
+    assert ("V3_ARM_HVC0_CONSOLE" in text) is (arch == ARM32LE)
+    assert ("killall mini_httpd" in text) is wrapper
+    key = f"firmadyne/{script.name}"
+    if wrapper or arch == ARM32LE:
+        assert manager._prepared_digests[key] == sha(script)
+    else:
+        assert key not in manager._prepared_digests
 
 
 @pytest.fixture

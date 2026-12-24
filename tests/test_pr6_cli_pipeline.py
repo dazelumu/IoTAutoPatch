@@ -6,6 +6,9 @@ import shutil
 import subprocess
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
 
 from repair_tool.arch.names import ARM32LE
 from repair_tool.firmware.cli_patch_pipeline import (
@@ -188,7 +191,69 @@ def test_execute_probe_sequence_propagates_cookie_and_token():
     assert seen[1][3] == b"tok=T42&val=hello"
 
 
-def test_two_round_pipeline_non_leaky_feedback_and_causal_pass(tmp_path: Path):
+@pytest.fixture
+def baseline_case(tmp_path):
+    """Provide two normal probes so a single failed observation can block repair."""
+    image = tmp_path / "base"
+    image.write_bytes(call_elf())
+    return PipelineCaseSpec(
+        case_id="baseline", vuln_class="buffer_overflow", endpoint="/apply",
+        target_rel="bin/service", firmware_sha256="1" * 64,
+        firmae_config=FirmAECaseConfig(ARM32LE, "raw_scratch", image, tmp_path, "192.0.2.1"),
+        case_brief="Check service availability.",
+        safety_probes=(HttpProbeSpec("safety", "GET", "/trigger"),),
+        normal_probes=(HttpProbeSpec("first", "GET", "/ok"), HttpProbeSpec("second", "GET", "/next")),
+        normal_corpus_provenance="independent_business_spec",
+    )
+
+
+@pytest.mark.parametrize("second,safety", [
+    (OK_HTTP, OK_HTTP),
+    (replace(OK_HTTP, timed_out=True, receive="timeout"), EOF_HTTP),
+    (replace(OK_HTTP, transport_ok=False), EOF_HTTP),
+    (replace(OK_HTTP, http_status=None), EOF_HTTP),
+    (replace(OK_HTTP, http_status=500), EOF_HTTP),
+    (replace(OK_HTTP, http_status=503), EOF_HTTP),
+], ids=["no-reproduction", "timeout", "transport", "no-status", "500", "503"])
+def test_unusable_baseline_skips_cli(tmp_path, baseline_case, second, safety, monkeypatch):
+    """Persist the failed baseline without creating a round or starting the CLI."""
+    session = _FakeSession(baseline_case.firmae_config.image_path.read_bytes(), "good", "bad")
+    session.deliver_http = Mock(side_effect=[OK_HTTP, second, safety])
+    runner = Mock(side_effect=AssertionError("Phase 1 must not run"))
+    sleep = Mock()
+    monkeypatch.setattr("repair_tool.firmware.cli_patch_pipeline.time.sleep", sleep)
+    output = tmp_path / "run"
+    result = run_end_to_end_pipeline(
+        baseline_case, output, CliAgentConfig(), session_factory=lambda *_: session, cli_runner=runner,
+    )
+    runner.assert_not_called()
+    sleep.assert_not_called()
+    assert not (output / "round_01").exists()
+    assert result.phase0.baseline_defect_reproduced is (safety is EOF_HTTP)
+    assert result.verdict == "FAIL" and result.fail_tag == "FAIL_INFRA"
+    assert result.fail_tags == ("FAIL_INFRA",)
+    assert result.rounds_used == 0 and result.rounds == ()
+    assert result.final_candidate_path is None and result.final_candidate_sha256 is None
+    assert json.loads((output / "pipeline_result.json").read_text()) == result.to_dict()
+
+
+@pytest.mark.parametrize("required,status", [(False, 503), (True, 499)])
+def test_baseline_opt_out_and_usable_status(tmp_path, baseline_case, required, status):
+    """Allow repair for a usable 4xx response or an explicit opt-out."""
+    session = _FakeSession(baseline_case.firmae_config.image_path.read_bytes(), "good", "bad")
+    session.deliver_http = Mock(side_effect=[
+        OK_HTTP, replace(OK_HTTP, http_status=status), EOF_HTTP if required else OK_HTTP,
+    ])
+    runner = Mock(return_value=subprocess.CompletedProcess([], 0, stdout="{}", stderr=""))
+    result = run_end_to_end_pipeline(
+        replace(baseline_case, require_baseline_usable=required), tmp_path / "run",
+        CliAgentConfig(max_rounds=1), session_factory=lambda *_: session, cli_runner=runner,
+    )
+    runner.assert_called_once()
+    assert result.rounds_used == 1
+
+
+def test_two_round_pipeline_non_leaky_feedback_and_causal_pass(tmp_path: Path, monkeypatch):
     arm_clang = bool(
         shutil.which("clang")
         and "arm " in subprocess.run(["clang", "-print-targets"], capture_output=True, text=True).stdout
@@ -223,6 +288,7 @@ def test_two_round_pipeline_non_leaky_feedback_and_causal_pass(tmp_path: Path):
         normal_corpus_provenance="independent_business_spec",
         frozen_manifest=manifest,
         enable_causal_redeploy=True,
+        post_ready_settle_seconds=0.25,
     )
 
     built_hashes: dict[int, str] = {}
@@ -260,6 +326,12 @@ def test_two_round_pipeline_non_leaky_feedback_and_causal_pass(tmp_path: Path):
         sessions.append(sess)
         return sess
 
+    waits = []
+
+    def record_wait(seconds):
+        waits.append((seconds, len(sessions), sessions[-1].redeploys, sessions[-1].rollbacks))
+
+    monkeypatch.setattr("repair_tool.firmware.cli_patch_pipeline.time.sleep", record_wait)
     result = run_end_to_end_pipeline(
         spec,
         tmp_path / "run_out",
@@ -268,6 +340,13 @@ def test_two_round_pipeline_non_leaky_feedback_and_causal_pass(tmp_path: Path):
         cli_runner=fake_cli_runner,
     )
     assert result.verdict == "PASS"
+    assert waits == [
+        (0.25, 1, 0, 0),  # baseline
+        (0.25, 2, 1, 0),  # first candidate
+        (0.25, 3, 1, 0),  # second candidate
+        (0.25, 3, 1, 1),  # rollback
+        (0.25, 3, 2, 1),  # redeploy
+    ]
     assert result.fail_tag is None
     assert result.rounds_used == 2
     assert result.rounds[0].verdict.fail_tag == "FAIL_FUNCTIONAL"
