@@ -20,6 +20,7 @@ from repair_tool.firmware.protocol import HTTP_ASCII_GET_HEAD_PORT80
 from repair_tool.firmware.runtime_observations import (
     HttpObservation, MarkerObservation, NvramEntry, NvramSnapshot, ServiceLivenessObservation,
 )
+from repair_tool.firmware.source_preservation import source_violations
 from repair_tool.firmware.v3_verifier import (
     CLOSED_FAIL_TAGS, BinaryVerdict, CausalRedeployRecord, CheckResult, ExpectedTestInventory,
     NormalTrialRecord, SafetyTrialRecord, adjudicate_binary_verdict,
@@ -166,6 +167,83 @@ def test_real_object_revalidation_and_mixed_placement(tmp_path, name, monkeypatc
     artifact = args["patch_record"]["artifacts"][1]
     (args["candidate_binary"].parent / artifact["object"]).write_bytes(b"bad object")
     assert not verify_final_elf_preservation(**args).passed
+
+
+@pytest.mark.skipif(not ARM_CLANG, reason="requires ARM clang")
+def test_arm_quote_literal_pool(tmp_path):
+    """The ARMv5TE prefix literal looks like SVC only when decoded as code."""
+    primitive = emit_managed_primitive("ci_tier2_posix_quote",
+                                       {"prefix": "echo ", "buffer_capacity_bytes": 128})
+    _, args = build(tmp_path, (A,), source=primitive.source, mode=primitive.mode, compile_c=True)
+    record = args["patch_record"]
+    start = record["placements"][0]["file_off"]
+    body = args["candidate_binary"].read_bytes()[start:tail_offset(record)]
+    assert struct.pack("<I", 0x6F686365) in body
+    result = verify_final_elf_preservation(**args)
+    assert result.passed, result.violations
+
+    # Without the object there is no evidence that this word is data.
+    (args["candidate_binary"].parent / record["artifacts"][0]["object"]).unlink()
+    result = verify_final_elf_preservation(**args)
+    assert result.fail_tag == "FAIL_LOCAL_EQUIV" and "SVC" in str(result.violations)
+
+
+@pytest.mark.skipif(not ARM_CLANG, reason="requires ARM clang")
+@pytest.mark.parametrize("mode", ["leaf", "wrapper"])
+@pytest.mark.parametrize("instruction", ["svc", "bkpt"])
+def test_arm_forbidden_instruction_after_literal_pool(tmp_path, mode, instruction):
+    """Resume checking at the next $a even when object and implant agree."""
+    source = rf'''int repair_entry(void) {{
+        __asm__ volatile("b 1f\n.word 0\n1: {instruction} #0");
+        return 0;
+    }}'''
+    _, args = build(tmp_path, (A,), source=source, mode=mode, compile_c=True)
+    result = verify_final_elf_preservation(**args)
+    assert result.fail_tag == "FAIL_LOCAL_EQUIV"
+    assert f"forbidden {instruction.upper()}" in str(result.violations)
+
+
+@pytest.mark.parametrize("with_artifact", [True, False])
+def test_arm_raw_body_still_checked(tmp_path, with_artifact):
+    """Raw payloads require instruction checks even with refreshed evidence."""
+    _, args = build(tmp_path, (A,))
+    record = args["patch_record"]
+    start = record["placements"][0]["file_off"]
+    mutate(args, start + 3, delta=0xE3 ^ 0xEF)
+    if with_artifact:
+        body = args["candidate_binary"].read_bytes()[start:tail_offset(record)]
+        record["artifacts"][0]["code_sha256"] = hashlib.sha256(body).hexdigest()
+    else:
+        record.pop("artifacts")
+    result = verify_final_elf_preservation(**args)
+    assert result.fail_tag == "FAIL_LOCAL_EQUIV" and "SVC" in str(result.violations)
+
+
+def test_local_array_initialization():
+    """Only direct stores into the local scratch array are exempt."""
+    source = """int repair_entry(char *d, unsigned n) {
+        unsigned char scratch[32];
+        for (unsigned i = 0; i < 32; ++i) scratch[i] = 0;
+        return scratch[0];
+    }"""
+    assert source_violations(source) == ()
+
+
+@pytest.mark.parametrize("body", [
+    "unsigned i = 1; for (; i < 64; ++i) d[i] = 0;",
+    "char *p = d; while (n--) *p++ = 0;",
+    "char *p = d; while (n--) (*p++) = 0;",
+    "char *p = d; while (n--) p[n] = 0;",
+    "{ char d[64]; } while (n--) d[n] = 0;",
+    "while (n--) { scratch[n] = 0; d[n] = 0; }",
+    "{ char *scratch = d; while (n--) scratch[n] = 0; }",
+    "while (n--) *scratch = 0;",
+    "__builtin_strncpy(scratch, d, n);",
+])
+def test_output_padding_with_scratch_array(body):
+    """Parameters, pointer aliases, and mixed loops still count as padding."""
+    source = f"void repair_entry(char d[64], unsigned n) {{ char scratch[64]; {body} }}"
+    assert "zero-padding" in str(source_violations(source))
 
 
 @pytest.mark.parametrize("source", [

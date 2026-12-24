@@ -7,7 +7,16 @@ import re
 _LITERAL = re.compile(r'''//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*' ''', re.S | re.X)
 _ZERO = r"(?:0[xX]0+|0+)[uUlL]*\b"
 _STORE = re.compile(
-    rf"(?:\b\w+\s*\[[^\];]+\]|\*\s*\w+(?:\s*\+\+)?)\s*=\s*{_ZERO}\s*;")
+    r"(?:\b(?P<array>\w+)\s*\[[^\];]+\]|\*\s*\(?\s*\w+(?:\s*\+\+)?\s*\)?)"
+    rf"\s*=\s*{_ZERO}\s*;")
+# Start at a statement boundary so array parameters never qualify. Track
+# pointer declarations too, since an inner alias can shadow a scratch buffer.
+_SCOPE = re.compile(
+    r"[{}]|(?<=[;{}])\s*(?!(?:static|extern|typedef|return)\b)"
+    r"(?:(?:auto|register|volatile|const|signed|unsigned|short|long)\s+)*"
+    r"[A-Za-z_]\w*\s+(?P<array>[A-Za-z_]\w*)\s*"
+    r"\[\s*(?:0[xX][\da-fA-F]+|\d+)[uUlL]*\s*\]\s*(?=[;=])"
+    r"|\*\s*(?:(?:const|volatile|restrict)\s+)*(?P<pointer>[A-Za-z_]\w*)\s*(?=[;=,])")
 _LOOP = re.compile(r"\b(?:for|while)\s*\(|\bdo\b")
 _CAST = re.compile(r"\(\s*(?:(?:signed|unsigned)\s*)?(?:int|long|short|char|size_t|unsigned)\s*\)")
 _COMPARE = re.compile(r"\b([A-Za-z_]\w*)\s*(>=|<)\s*(\w+)\b")
@@ -27,18 +36,39 @@ def _end_group(text, start):
     return len(text)
 
 
+def _local_array_store(text, store):
+    """Resolve a direct indexed store in its enclosing block scopes."""
+    name = store["array"]
+    if not name or text[:store.start()].rstrip().endswith((".", "->", "*")):
+        return False
+    scopes = []
+    for token in _SCOPE.finditer(text, 0, store.start()):
+        if token[0] == "{":
+            scopes.append(scopes[-1] if scopes else False)
+        elif token[0] == "}":
+            if scopes:
+                scopes.pop()
+        elif scopes and name in token.groups():
+            scopes[-1] = token["array"] == name
+    return bool(scopes and scopes[-1])
+
+
 def _pads_tail(text):
+    text = _CAST.sub("", text)
     for match in _LOOP.finditer(text):
         start = match.end()
         if text[start-1] == "(":
             start = _end_group(text, start-1)
-        body = text[start:].lstrip()
-        if body.startswith("{"):
-            body = body[1:_end_group(body, 0)-1]
+        while start < len(text) and text[start].isspace():
+            start += 1
+        if text.startswith("{", start):
+            end = _end_group(text, start)
         else:
-            body = body[:body.find(";")+1]
-        if _STORE.search(_CAST.sub("", body)) and not re.search(r"\b(?:break|return)\b", body):
-            return True
+            end = text.find(";", start) + 1
+        if not re.search(r"\b(?:break|return)\b", text[start:end]):
+            for store in _STORE.finditer(text, start, end):
+                if not _local_array_store(text, store):
+                    return True
     return False
 
 

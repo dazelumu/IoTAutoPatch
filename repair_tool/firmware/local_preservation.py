@@ -5,11 +5,14 @@ import hashlib
 import struct
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from typing import Literal
 
 from elftools.common.exceptions import ELFError
+from elftools.elf.elffile import ELFFile
 
+from ..arch.names import ARM32LE
 from ..arch.registry import backend_for_target_bytes
 from ..errors import RepairError
 from .source_preservation import source_violations
@@ -75,25 +78,52 @@ def _executable_offset(view, address, size):
     return offsets[0]
 
 
+def _verify_arm_body(backend, object_bytes, body, base):
+    """Check placed ARM instructions, excluding only mapped .text data ranges."""
+    elf = ELFFile(BytesIO(object_bytes))
+    text_index = elf.get_section_index(".text")
+    markers = {}
+    for section in elf.iter_sections(type="SHT_SYMTAB"):
+        for symbol in section.iter_symbols():
+            if symbol["st_shndx"] != text_index:
+                continue
+            kind = symbol.name.partition(".")[0]
+            offset = symbol["st_value"]
+            if kind not in {"$a", "$d", "$t"} or offset >= len(body):
+                continue
+            if offset % 4 or kind == "$t" or offset in markers or (offset == 0 and kind == "$d"):
+                raise ValueError("Invalid ARM repair mapping symbol")
+            markers[offset] = kind
+
+    # Unmarked bytes are instructions. A data marker cannot cover repair_entry.
+    markers.setdefault(0, "$a")
+    offsets = sorted(markers)
+    for start, end in zip(offsets, offsets[1:] + [len(body)]):
+        if markers[start] == "$a":
+            backend.validate_trampoline_code(body[start:end], base + start)
+
+
 def _verify_object(backend, directory, artifact, span, mode, code, base, entry):
+    artifact = artifact or {}
     if artifact.get("mode", mode) != mode:
         raise ValueError("Artifact mode disagrees with edit")
-    if artifact.get("object") is None:
-        # Raw code injection records the body before direct gates are appended.
-        digest = artifact.get("code_sha256")
-        body = code[:entry - base] if mode == "wrapper" else code
+    body = code[:entry - base] if mode == "wrapper" else code
+    path = directory / artifact["object"] if artifact.get("object") is not None else None
+    if path is None or not path.exists():
+        # A recorded path alone provides no evidence for skipping any words.
+        backend.validate_trampoline_code(code, base)
+        # Only raw payloads record a digest of the unrelocated body as placed.
+        digest = artifact.get("code_sha256") if path is None else None
         if digest is not None and hashlib.sha256(body).hexdigest() != digest:
             raise ValueError("Implanted body differs from recorded code digest")
-        return
-    path = directory / artifact["object"]
-    if not path.exists():
         return
     if not path.is_file():
         raise ValueError("Expected a regular object file")
     separate = mode == "wrapper" and span["sequence"] in {"direct_bl", "direct_jal"}
     result = backend.validate_repair_object(path, mode=mode, separate_trampoline=separate)
     digest = artifact.get("object_sha256")
-    if digest is not None and hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+    object_bytes = path.read_bytes()
+    if digest is not None and hashlib.sha256(object_bytes).hexdigest() != digest:
         raise ValueError("Object digest mismatch")
     relocated = bytearray.fromhex(result["code_hex"])
     backend.relocate_implant(relocated, base, external_targets=result.get("external_targets", {}),
@@ -103,8 +133,10 @@ def _verify_object(backend, directory, artifact, span, mode, code, base, entry):
             raise ValueError("Object trampoline entry mismatch")
         backend.patch_original_callee_load(relocated, entry - base, len(code) - (entry - base),
                                            span["bytes_hex"])
-    if relocated != (code[:entry - base] if separate else code):
+    if relocated != (body if separate else code):
         raise ValueError("Placed bytes differ from relocated repair object")
+    if backend.name == ARM32LE:
+        _verify_arm_body(backend, object_bytes, body, base)
 
 
 def _verify_site(backend, original, final, edit, implant, artifact, directory, windows):
@@ -138,13 +170,13 @@ def _verify_site(backend, original, final, edit, implant, artifact, directory, w
             or actual.hex() != edit.get("redirect_hex", actual.hex())):
         raise ValueError(f"Incorrect redirect, predicate or delay slot at {redirect:#x}")
     code = final.bytes_at(base, size)
-    backend.validate_trampoline_code(code, base)
     if mode == "wrapper":
-        backend.validate_wrapper_abi(code[entry - base:], entry, base, span)
+        tail = code[entry - base:]
+        backend.validate_trampoline_code(tail, entry)
+        backend.validate_wrapper_abi(tail, entry, base, span)
     if any(code.hex() != implant[key] for key in ("hex", "final_hex") if key in implant):
         raise ValueError("Final implant bytes disagree with record")
-    if artifact is not None:
-        _verify_object(backend, directory, artifact, span, mode, code, base, entry)
+    _verify_object(backend, directory, artifact, span, mode, code, base, entry)
 
 
 def _headers(view):
