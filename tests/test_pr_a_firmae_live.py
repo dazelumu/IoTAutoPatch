@@ -825,6 +825,75 @@ def test_failed_launch_and_digest_leave_no_running_guest(guest, fake_network, mo
     assert not session.verify_live_target_digest("bin/program", MD5)
 
 
+@pytest.fixture
+def arm_guest(guest, monkeypatch):
+    session, _, launch = guest
+    session.config = replace(session.config, arch=ARM32LE)
+
+    def start(*, wait_ready):
+        assert not wait_ready
+        session._process = launch.return_value
+
+    monkeypatch.setattr(session, "start", start)
+    monkeypatch.setattr(session, "wait_for_http_ready", Mock())
+    measure = Mock()
+    sleep = Mock()
+    monkeypatch.setattr(session.telemetry, "measure_file_digest", measure)
+    monkeypatch.setattr(live.time, "sleep", sleep)
+    return session, launch.return_value, measure, sleep
+
+
+def test_reboot_waits_for_arm_console(arm_guest):
+    session, _, measure, sleep = arm_guest
+    expected = sha(session.config.image_path)
+    measure.side_effect = [None, ("sha256", expected)]
+
+    result = session._reboot_verified("bin/program", expected, "/", 80, 120)
+
+    assert result["live_verified"]
+    assert measure.call_count == 2
+    measure.assert_called_with("/bin/program", timeout=8.0)
+    sleep.assert_called_once_with(2.0)
+
+
+@pytest.mark.parametrize("mismatch", [("sha256", SHA), ("md5", MD5)])
+def test_reboot_rejects_mismatch_immediately(arm_guest, mismatch):
+    session, child, measure, sleep = arm_guest
+    measure.return_value = mismatch
+    with pytest.raises(OSError, match="Live guest digest"):
+        session._reboot_verified("bin/program", sha(session.config.image_path), "/", 80, 120)
+    measure.assert_called_once()
+    sleep.assert_not_called()
+    child.terminate.assert_called_once()
+
+
+def test_reboot_stops_retrying_if_guest_exits(arm_guest):
+    session, child, measure, sleep = arm_guest
+    measure.return_value = None
+    sleep.side_effect = lambda _: setattr(child.poll, "return_value", 1)
+    with pytest.raises(OSError, match="Live guest digest"):
+        session._reboot_verified("bin/program", sha(session.config.image_path), "/", 80, 120)
+    sleep.assert_called_once_with(2.0)
+    measure.assert_called_once()
+
+
+def test_reboot_limits_final_digest_timeout(arm_guest, monkeypatch):
+    session, _, measure, sleep = arm_guest
+    now = 0.0
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(live.time, "monotonic", lambda: now)
+    sleep.side_effect = advance
+    measure.side_effect = lambda path, timeout=5.0: advance(timeout)
+    with pytest.raises(OSError, match="Live guest digest"):
+        session._reboot_verified("bin/program", sha(session.config.image_path), "/", 80, 120)
+    assert now == 30.0
+    assert [call.kwargs["timeout"] for call in measure.call_args_list[1:]] == [8.0, 8.0, 3.0]
+
+
 def test_preparation_readback_before_publish(guest, monkeypatch):
     session, _, _ = guest
     monkeypatch.setattr(disk.SandboxImageManager, "guest_digest", lambda *args: "corrupt")

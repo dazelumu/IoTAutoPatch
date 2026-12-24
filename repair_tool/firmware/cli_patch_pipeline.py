@@ -1136,14 +1136,23 @@ def run_end_to_end_pipeline(
             prior_feedback=prior_feedback,
             cli_runner=cli_runner,
         )
-        verdict = run_phase2_independent_verify(
-            case_spec,
-            phase0,
-            phase1.submission,
-            round_dir / "phase2",
-            session_factory=session_factory,
-        )
-        feedback = format_non_leaky_feedback(verdict) if verdict.verdict != "PASS" else None
+        for attempt in ("phase2", "phase2_retry"):
+            verdict = run_phase2_independent_verify(
+                case_spec,
+                phase0,
+                phase1.submission,
+                round_dir / attempt,
+                session_factory=session_factory,
+            )
+            infra_only = (
+                phase1.submission is not None
+                and verdict.verdict != "PASS"
+                and verdict.fail_tags == ("FAIL_INFRA",)
+            )
+            if not infra_only:
+                break
+        stop = verdict.verdict == "PASS" or infra_only
+        feedback = None if stop else format_non_leaky_feedback(verdict)
         rounds.append(
             RoundResult(
                 round_index=round_index,
@@ -1152,7 +1161,7 @@ def run_end_to_end_pipeline(
                 feedback_for_next_round=feedback,
             )
         )
-        if verdict.verdict == "PASS":
+        if stop:
             break
         prior_feedback = feedback or ""
 

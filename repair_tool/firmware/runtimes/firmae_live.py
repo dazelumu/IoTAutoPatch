@@ -335,6 +335,15 @@ def _guest_target(relative: str) -> str:
     return "/" + relative
 
 
+def _digest_matches(measured: tuple[str, str] | None, expected_sha256: str,
+                    expected_md5: str | None) -> bool:
+    if measured is None:
+        return False
+    algorithm, actual = measured
+    expected = {"sha256": expected_sha256, "md5": expected_md5}.get(algorithm)
+    return bool(expected and expected.lower() == actual)
+
+
 class FirmAELiveSession:
     """Run one isolated guest at a time from a sealed, case-local disk baseline."""
 
@@ -503,11 +512,23 @@ class FirmAELiveSession:
                                   expected_md5: str | None = None) -> bool:
         """Match a live regular file using only a supplied digest of the same algorithm."""
         measured = self.telemetry.measure_file_digest(_guest_target(target_rel))
-        if measured is None:
-            return False
-        algorithm, actual = measured
-        expected = {"sha256": expected_sha256, "md5": expected_md5}.get(algorithm)
-        return bool(expected and expected.lower() == actual)
+        return _digest_matches(measured, expected_sha256, expected_md5)
+
+    def _wait_for_live_digest(self, target_rel: str) -> tuple[str, str] | None:
+        """HTTP can be ready before the guest opens its virtconsole."""
+        guest_path = _guest_target(target_rel)
+        deadline = time.monotonic() + 30.0
+        measured = self.telemetry.measure_file_digest(guest_path)
+        while measured is None and self._process and self._process.poll() is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 2.0:
+                break
+            time.sleep(2.0)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self._process or self._process.poll() is not None:
+                break
+            measured = self.telemetry.measure_file_digest(guest_path, timeout=min(8.0, remaining))
+        return measured
 
     def _reboot_verified(self, target_rel: str, expected: str, path: str,
                          port: int, timeout: float) -> dict:
@@ -519,7 +540,7 @@ class FirmAELiveSession:
         self.start(wait_ready=False)
         try:
             ready = self.wait_for_http_ready(path, port, timeout)
-            if not self.verify_live_target_digest(target_rel, expected, md5):
+            if not _digest_matches(self._wait_for_live_digest(target_rel), expected, md5):
                 raise OSError("Live guest digest unavailable or mismatched")
             return {"ok": True, "target": target_rel, "sha256": expected,
                     "live_verified": True, "ready": ready.to_dict()}

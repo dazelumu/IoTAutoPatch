@@ -381,6 +381,41 @@ def test_baseline_opt_out_and_usable_status(tmp_path, baseline_case, required, s
     assert result.rounds_used == 1
 
 
+@pytest.mark.parametrize("retry_passes", [True, False], ids=["recovered", "persistent"])
+def test_phase2_infra_retries_same_submission_once(
+    tmp_path, baseline_case, valid_submission, monkeypatch, retry_passes,
+):
+    runner = Mock(return_value=subprocess.CompletedProcess([], 0, stdout="{}", stderr=""))
+    monkeypatch.setattr("repair_tool.firmware.cli_patch_pipeline._load_submission",
+                        lambda _: valid_submission)
+    verify = Mock(wraps=run_phase2_independent_verify)
+    monkeypatch.setattr("repair_tool.firmware.cli_patch_pipeline.run_phase2_independent_verify", verify)
+
+    def session_factory(spec, sandbox):
+        session = _FakeSession(spec.firmae_config.image_path.read_bytes(),
+                               valid_submission.candidate_sha256, "bad")
+        if sandbox.parent.name == "phase2" or not retry_passes:
+            session.replace_target_and_reboot = Mock(side_effect=TimeoutError("boot timed out"))
+        return session
+
+    output = tmp_path / "run"
+    result = run_end_to_end_pipeline(
+        baseline_case, output, CliAgentConfig(max_rounds=3),
+        session_factory=session_factory, cli_runner=runner,
+    )
+
+    runner.assert_called_once()
+    assert result.rounds_used == 1
+    assert verify.call_count == 2
+    assert all(call.args[2] is valid_submission for call in verify.call_args_list)
+    first, retry = [output / "round_01" / name for name in ("phase2", "phase2_retry")]
+    assert json.loads((first / "verdict.json").read_text())["fail_tags"] == ["FAIL_INFRA"]
+    assert json.loads((retry / "verdict.json").read_text()) == result.rounds[0].verdict.to_dict()
+    assert result.verdict == ("PASS" if retry_passes else "FAIL")
+    assert result.fail_tag == (None if retry_passes else "FAIL_INFRA")
+    assert result.fail_tags == (() if retry_passes else ("FAIL_INFRA",))
+
+
 def test_two_round_pipeline_non_leaky_feedback_and_causal_pass(tmp_path: Path, monkeypatch):
     arm_clang = bool(
         shutil.which("clang")
