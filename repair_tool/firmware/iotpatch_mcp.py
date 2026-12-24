@@ -1,0 +1,538 @@
+"""Bounded local repair tools over JSON-RPC stdio, using only the project and stdlib."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import closing
+from itertools import islice
+from pathlib import Path
+
+from ..arch.registry import backend_for_target_bytes
+from ..errors import RepairError
+from ..paths import resolve_under
+from ..storage import save_json, sha
+from .implant import build_candidate
+from .local_preservation import verify_final_elf_preservation
+from .managed_primitives import MANAGED_PRIMITIVE_IDS, emit_managed_primitive
+from .runtimes.firmae_live import FirmAECaseConfig, FirmAELiveSession
+from .source_preservation import source_violations
+
+_MAX_FRAME = 1 << 20
+
+
+def _obj(required="", **properties):
+    return dict(type="object", properties=properties, required=required.split(),
+                additionalProperties=False)
+
+
+def _string(limit=256, minimum=1, **kwargs):
+    return dict(type="string", minLength=minimum, maxLength=limit, **kwargs)
+
+
+def _int(high, low=1):
+    return dict(type="integer", minimum=low, maximum=high)
+
+
+def _array(items, limit, minimum=1):
+    return dict(type="array", items=items, minItems=minimum, maxItems=limit)
+
+
+_WORD = _int(0xffffffff, 0)
+_ADDRESS = {"anyOf": [_WORD, _string(10, pattern=r"0[xX][0-9a-fA-F]{1,8}")]}
+_ID = _string(12, pattern=r"cand-[0-9]{3,8}")
+_EDIT = _obj("site mode source", site=_ADDRESS, mode=_string(enum=["wrapper", "leaf"]),
+             source=_string(32768), expected_hex=_string(512, pattern=r"(?:[0-9a-fA-F]{2})+"))
+_REQUEST = _obj("method path", method=_string(enum=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]),
+                path=_string(2048, pattern=r"/(?!/)[^\s]*"), port=_int(65535),
+                headers=dict(type="object", additionalProperties=_string(4096, 0)),
+                body=_string(16384, 0))
+
+# The advertised schemas also drive validation, including nested edit/request objects.
+_TOOLS = {
+    "inspect_elf_overview": ("Read target identity, executable mappings, padding and imports.", _obj()),
+    "list_call_sites": ("List redirectable calls, optionally within an inclusive address range.",
+                        _obj(callee_filter={"anyOf": [_array(_string(), 64, 0), {"type": "null"}]},
+                             vaddr_min={"anyOf": [_WORD, {"type": "null"}]},
+                             vaddr_max={"anyOf": [_WORD, {"type": "null"}]}, limit=_int(500))),
+    "search_strings": ("Find printable strings in file-backed loads, ignoring case.",
+                       _obj("query", query=_string(), min_len=_int(1024), limit=_int(200))),
+    "disassemble_window": ("Read at most 4096 executable bytes.",
+                           _obj("start_vaddr", start_vaddr=_ADDRESS, byte_length=_int(4096))),
+    "inspect_webroot": ("List, read or search static assets by relative path.",
+                        _obj("action", action=_string(enum=["list", "read", "search"]),
+                             path=_string(1024, 0), query=_string(256, 0), max_bytes=_int(65536))),
+    "emit_reference_primitive": ("Optional C examples. Use primitive_id 'list' with empty params.",
+                                 _obj("primitive_id params", primitive_id=_string(), params={"type": "object"})),
+    "compile_and_implant": ("Build a complete set of freestanding C edits and run Check 3.",
+                            _obj("edits", edits=_array(_EDIT, 32))),
+    "sandbox_smoke_test": ("Send normal HTTP self-checks to an isolated candidate guest if enabled.",
+                           _obj("candidate_id requests", candidate_id=_ID, requests=_array(_REQUEST, 8))),
+    "submit_candidate": ("Submit a verified candidate with its complete list of edited addresses.",
+                         _obj("candidate_id covered_sites summary", candidate_id=_ID,
+                              covered_sites=_array(_ADDRESS, 32), summary=_string(4096),
+                              rationale=_string(8192, 0))),
+}
+
+
+def _validate(value, schema, key="arguments"):
+    if "anyOf" in schema:
+        for option in schema["anyOf"]:
+            try:
+                _validate(value, option, key)
+                return
+            except ValueError:
+                pass
+        raise ValueError(f"Invalid {key}")
+    kind = schema["type"]
+    if type(value) is not {"integer": int, "string": str, "object": dict,
+                           "array": list, "null": type(None)}[kind]:
+        raise ValueError(f"Expected {kind} for {key}")
+    if kind == "object":
+        if len(value) > 64 or set(schema.get("required", ())) - value.keys():
+            raise ValueError(f"Invalid or missing fields in {key}")
+        for name, item in value.items():
+            subschema = schema.get("properties", {}).get(name, schema.get("additionalProperties", True))
+            if not subschema:
+                raise ValueError(f"Unexpected field in {key}")
+            if subschema is not True:
+                _validate(item, subschema, name)
+    if kind == "array":
+        if not schema["minItems"] <= len(value) <= schema["maxItems"]:
+            raise ValueError(f"Invalid item count for {key}")
+        for item in value:
+            _validate(item, schema["items"], key)
+    if kind == "integer" and not schema["minimum"] <= value <= schema["maximum"]:
+        raise ValueError(f"Out of range: {key}")
+    if kind == "string" and (
+            not schema["minLength"] <= len(value) <= schema["maxLength"]
+            or "\0" in value or ("enum" in schema and value not in schema["enum"])
+            or ("pattern" in schema and not re.fullmatch(schema["pattern"], value))):
+        raise ValueError(f"Invalid {key}")
+
+
+def _addr(value):
+    return int(value, 16) if isinstance(value, str) else value
+
+
+def _disassemble(target, backend, start, data):
+    triple, machine, endian = {
+        "mips32be": ("mips-linux-gnu", "mips", "-EB"),
+        "mips32le": ("mipsel-linux-gnu", "mips", "-EL"),
+        "arm32le": ("arm-linux-gnueabi", "arm", "-EL"),
+    }[backend.name]
+    stop = start + len(data)
+    tools = [(name, tool) for name in ("llvm-objdump-18", "llvm-objdump", "objdump")
+             if (tool := shutil.which(name))]
+
+    def decode(path, *options):
+        for name, tool in tools:
+            flags = [f"--triple={triple}"] if name.startswith("llvm") else ["-m", machine, endian]
+            try:
+                proc = subprocess.run([tool, *options, *flags, str(path)], capture_output=True,
+                                      env={**os.environ, "DEBUGINFOD_URLS": ""}, timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if proc.returncode:
+                continue
+            lines = []
+            for line in proc.stdout.decode(errors="replace").splitlines():
+                match = re.match(r"^\s*([a-fA-F0-9]+):\s*\S", line)
+                if match and start <= int(match[1], 16) < stop:
+                    lines.append(line[:256])
+            if lines:
+                return name, "\n".join(lines)
+
+    if result := decode(target, "-d", f"--start-address={start}", f"--stop-address={stop}"):
+        return result
+    # A sectionless ELF can yield a successful -d with no instructions.
+    if tools:
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                raw = Path(directory) / "window.bin"
+                raw.write_bytes(data)
+                if result := decode(raw, "-D", "-b", "binary", f"--adjust-vma={start}"):
+                    return result
+        except OSError:
+            pass
+    return "hex", "\n".join(
+        f"{start+i:#010x}: {int.from_bytes(data[i:i+4], backend.endianness):08x}"
+        for i in range(0, len(data), 4))
+
+
+def _web_files(root, path):
+    if path.is_file():
+        yield path
+        return
+    if not path.is_dir():
+        raise ValueError("Unknown asset directory")
+    remaining = 4096
+    pending = [path]
+    while pending and remaining:
+        folder = pending.pop()
+        with os.scandir(folder) as entries:
+            for entry in sorted(islice(entries, remaining), key=lambda item: item.name):
+                remaining -= 1
+                if entry.is_symlink():
+                    continue
+                child = resolve_under(root, str(Path(entry.path).relative_to(root)))
+                if child.is_dir():
+                    pending.append(child)
+                elif child.is_file():
+                    yield child
+
+
+def _source_guard(source):
+    # The compiler must not be a second file-reading API. Permit the reference
+    # templates' endian switch but no includes, token pasting or inline assembly.
+    plain = re.sub(r"(?m)^#(?:if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__|else|endif)$", "", source)
+    if (not source.strip() or re.search(
+            r"#|%:|\?\?|\\\s*[\r\n]|\b(?:_*asm_*|_Pragma|__has_include\w*)\b", plain)):
+        raise ValueError("Use self-contained freestanding C without directives or assembly")
+
+
+def _smoke(config, candidate, requests, slot):
+    metadata = dict(config["firmae_config"])
+    for key in ("image_path", "kernel_dir"):
+        metadata[key] = Path(metadata[key])
+    ready = {k: config[k] for k in ("ready_path", "ready_port", "ready_timeout") if k in config}
+    rows = []
+    with closing(FirmAELiveSession(FirmAECaseConfig(**metadata), slot, cleanup=True)) as session:
+        deployed = session.replace_target_and_reboot(config["target_rel"], candidate, **ready)
+        if not deployed["live_verified"] or deployed["sha256"] != sha(candidate):
+            raise ValueError("Smoke deployment identity mismatch")
+        for request in requests:
+            response = session.deliver_http(**request)
+            alive = session.check_service_alive(probe_path=ready.get("ready_path", "/"),
+                                                port=ready.get("ready_port", 80),
+                                                process_name=config.get("process_name"))
+            rows.append(dict(http_status=response.http_status, body_bytes=response.body_bytes,
+                             snippet=response.body_text.encode()[:512].decode(errors="ignore"),
+                             receive=response.receive, transport_ok=response.transport_ok,
+                             service_alive_after=alive.service_alive_after))
+    return {"available": True, "results": rows}
+
+
+class RepairTools:
+    """A pinned target, a read-only asset tree and an append-only set of candidate builds."""
+
+    def __init__(self, state_dir, target_binary, webroot_dir, smoke_config=None):
+        self.state = Path(state_dir).resolve()
+        self.target = Path(target_binary).resolve(strict=True)
+        self.web = Path(webroot_dir).resolve(strict=True)
+        if not self.web.is_dir() or self.state.is_relative_to(self.web) or self.web.is_relative_to(self.state):
+            raise ValueError("Separate the state and asset directories")
+        if not self.target.is_file() or self.target.stat().st_size > 128 << 20:
+            raise ValueError("Invalid target")
+        self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.digest = sha(self.target)
+        with self.target.open("rb") as stream:
+            self.backend = backend_for_target_bytes(stream.read(64))
+        self.smoke = smoke_config
+
+    def call(self, name, arguments):
+        """Validate a listed invocation before dispatching to its implementation."""
+        if not isinstance(name, str) or name not in _TOOLS:
+            raise ValueError("Unknown tool")
+        _validate(arguments, _TOOLS[name][1])
+        if sha(self.target) != self.digest:
+            raise ValueError("Target changed since initialization")
+        return getattr(self, name)(**arguments)
+
+    def inspect_elf_overview(self):
+        """Report ELF metadata without disclosing any host path."""
+        with self.backend.analyze_elf(self.target) as view:
+            names = sorted({symbol.name[:256] for section in view.elf.iter_sections()
+                            if section["sh_type"] == "SHT_DYNSYM"
+                            for symbol in section.iter_symbols()
+                            if symbol.name and symbol["st_shndx"] == "SHN_UNDEF"})
+            return dict(architecture=self.backend.name, endianness=self.backend.endianness,
+                        elf_type=view.elf.header["e_type"], file_size=len(view.data), sha256=self.digest,
+                        executable_segments=view.executable_segments()[:128],
+                        padding_regions=view.executable_padding_regions()[:128],
+                        dynamic_imports=names[:256], dynamic_import_count=len(names))
+
+    def list_call_sites(self, callee_filter=None, vaddr_min=None, vaddr_max=None, limit=200):
+        """Return bounded, backend-registered call windows."""
+        low = vaddr_min or 0
+        high = 0xffffffff if vaddr_max is None else vaddr_max
+        if low > high:
+            raise ValueError("Invalid address range")
+        rows = []
+        with self.backend.analyze_elf(self.target) as view:
+            for site in view.indirect_calls(""):
+                address = site["vaddr"]
+                if not site.get("redirectable") or not low <= address <= high:
+                    continue
+                if callee_filter is not None and site.get("callee") not in callee_filter:
+                    continue
+                span = view.indirect_call_at(address)
+                rows.append(dict(vaddr=address, vaddr_hex=hex(address), callee=span.get("callee"),
+                                 sequence=span["sequence"], redirect_vaddr=span["redirect_vaddr"],
+                                 redirect_span=span["redirect_span"], bytes_hex=span["bytes_hex"]))
+                if len(rows) == limit:
+                    break
+        return {"sites": rows}
+
+    def search_strings(self, query, min_len=4, limit=50):
+        """Search loaded ASCII runs with a bounded preview per result."""
+        needle = query.encode("ascii").lower()
+        rows = []
+        with self.backend.analyze_elf(self.target) as view:
+            for segment in view.load_segments():
+                base = segment["offset"]
+                for match in re.compile(rb"[ -~]+").finditer(view.data, base, base+segment["filesz"]):
+                    if match.end()-match.start() < min_len:
+                        continue
+                    index = match[0].lower().find(needle)
+                    if index < 0:
+                        continue
+                    address = segment["vaddr"] + match.start() - base
+                    begin = match.start() + max(0, index-128)
+                    rows.append(dict(vaddr=address, vaddr_hex=hex(address),
+                                     text=view.data[begin:min(match.end(), begin+512)].decode("ascii")))
+                    if len(rows) == limit:
+                        return {"matches": rows}
+        return {"matches": rows}
+
+    def disassemble_window(self, start_vaddr, byte_length=256):
+        """Decode a file-backed executable window, stopping at its segment boundary."""
+        start = _addr(start_vaddr)
+        with self.backend.analyze_elf(self.target) as view:
+            for seg in view.executable_segments():
+                end = seg["vaddr"] + seg["filesz"]
+                if seg["vaddr"] <= start < end:
+                    data = view.bytes_at(start, min(byte_length, end-start))
+                    tool, text = _disassemble(self.target, self.backend, start, data)
+                    return dict(start_vaddr=start, byte_length=len(data), tool=tool, disassembly=text)
+        raise ValueError("Expected a file-backed executable address")
+
+    def inspect_webroot(self, action, path="", query="", max_bytes=16384):
+        """Read regular files only, bounding both traversal and returned text."""
+        target = resolve_under(self.web, path) if path else self.web
+        if action == "read":
+            if not target.is_file():
+                raise ValueError("Expected a regular asset")
+            with target.open("rb") as stream:
+                data = stream.read(max_bytes+1)
+            return dict(content=data[:max_bytes].decode(errors="replace"), truncated=len(data) > max_bytes)
+        if action == "search" and not query.strip():
+            raise ValueError("Missing search query")
+        rows = []
+        remaining = max_bytes
+        for asset in islice(_web_files(self.web, target), 512):
+            name = str(asset.relative_to(self.web))
+            if action == "list":
+                row = name
+            else:
+                with asset.open("rb") as stream:
+                    content = stream.read(262144).decode(errors="replace")
+                index = content.lower().find(query.lower())
+                if index < 0:
+                    continue
+                row = dict(path=name, snippet=content[max(0, index-96):index+len(query)+96])
+            remaining -= len(json.dumps(row).encode())
+            if remaining < 0:
+                break
+            rows.append(row)
+        return {"files" if action == "list" else "matches": rows}
+
+    def emit_reference_primitive(self, primitive_id, params):
+        """List optional examples or emit an ABI-specific source example."""
+        if primitive_id == "list":
+            return {"primitive_ids": sorted(MANAGED_PRIMITIVE_IDS)}
+        item = emit_managed_primitive(primitive_id, params)
+        return dict(primitive_id=item.primitive_id, params=dict(item.params),
+                    mode=item.mode, source=item.source)
+
+    def _allocate(self):
+        parent = resolve_under(self.state, "candidates")
+        parent.mkdir(mode=0o700, exist_ok=True)
+        for index in range(1, 10001):
+            folder = resolve_under(parent, f"cand-{index:03d}")
+            try:
+                folder.mkdir(mode=0o700)
+            except FileExistsError:
+                continue
+            return folder
+        raise ValueError("Candidate budget exhausted")
+
+    def compile_and_implant(self, edits):
+        """Build against verified call bytes and immediately check the final machine code."""
+        folder = self._allocate()
+        result = dict(candidate_id=folder.name, built_ok=False, check3_passed=False,
+                      check3_fail_tag=None, check3_violations=[], size_delta_bytes=None,
+                      candidate_sha256=None, implanted_sites=[])
+        resolved, sources = [], {}
+        try:
+            with self.backend.analyze_elf(self.target) as view:
+                for edit in edits:
+                    address = _addr(edit["site"])
+                    _source_guard(edit["source"])
+                    span = view.indirect_call_at(address)
+                    expected = span["bytes_hex"]
+                    if edit.get("expected_hex", expected).lower() != expected.lower():
+                        raise ValueError(f"Stale expected_hex for {address:#x}")
+                    resolved.append(dict(edit, site=address, expected_hex=expected))
+                    sources[address] = edit["source"]
+            save_json(folder / "c_sources.json", sources)
+            built = build_candidate(self.target, resolved, folder, deadline=time.monotonic()+120)
+        except (RepairError, ValueError, OSError) as exc:
+            violations = [v for src in sources.values() for v in source_violations(src)]
+            result.update(diagnostics=str(exc), check3_violations=violations,
+                          check3_fail_tag="FAIL_LOCAL_EQUIV" if violations else "FAIL_GENERATION")
+            save_json(folder / "check3.json", result)
+            return result
+        record, candidate = built["record"], built["candidate"]
+        save_json(folder / "patch_record.json", record)
+        check = verify_final_elf_preservation(baseline_binary=self.target, candidate_binary=candidate,
+                                              patch_record=record, c_sources_by_site=sources)
+        save_json(folder / "check3.json", check.to_dict())
+        result.update(built_ok=True, check3_passed=check.passed, check3_fail_tag=check.fail_tag,
+                      check3_violations=list(check.violations), candidate_sha256=check.candidate_sha256,
+                      size_delta_bytes=candidate.stat().st_size-self.target.stat().st_size,
+                      implanted_sites=[row["site"] for row in record["implants"]])
+        return result
+
+    def _checked(self, candidate_id):
+        folder = resolve_under(self.state, f"candidates/{candidate_id}")
+        check = json.loads(resolve_under(folder, "check3.json").read_text())
+        if check.get("passed") is not True:
+            raise ValueError(f"Fix Check 3 before submission: {check.get('violations') or check.get('diagnostics')}")
+        path = resolve_under(folder, "candidate")
+        if sha(path) != check["candidate_sha256"] or self.digest != check["baseline_sha256"]:
+            raise ValueError("Candidate identity changed. Rebuild before submission.")
+        return path, check
+
+    def sandbox_smoke_test(self, candidate_id, requests):
+        """Exercise only a fresh private guest, never a caller-selected host."""
+        if not self.smoke:
+            return {"available": False, "reason": "smoke_runner_not_configured"}
+        for request in requests:
+            for key, value in request.get("headers", {}).items():
+                if (not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", key)
+                        or key.lower() in {"host", "transfer-encoding", "content-length"}
+                        or "\r" in value or "\n" in value):
+                    raise ValueError("Invalid smoke request header")
+        path, _ = self._checked(candidate_id)
+        return _smoke(self.smoke, path, requests, resolve_under(self.state, "smoke"))
+
+    def submit_candidate(self, candidate_id, covered_sites, summary, rationale=""):
+        """Publish a digest-bound submission only for the exact checked sites."""
+        candidate, check = self._checked(candidate_id)
+        sites = list(map(_addr, covered_sites))
+        actual = [row["site"] for row in check["per_site"]]
+        if not summary.strip() or sorted(actual) != sorted(sites):
+            raise ValueError("Supply a summary and exactly the implanted sites")
+        submission = dict(candidate_id=candidate_id, candidate_path=str(candidate),
+                          candidate_sha256=check["candidate_sha256"], covered_sites=sites,
+                          patch_record_path=str(resolve_under(candidate.parent, "patch_record.json")),
+                          c_sources_path=str(resolve_under(candidate.parent, "c_sources.json")),
+                          summary=summary, rationale=rationale)
+        save_json(resolve_under(self.state, "submission.json"), submission)
+        return dict(submitted=True, candidate_id=candidate_id, candidate_sha256=check["candidate_sha256"])
+
+
+def _error(identity, code, message):
+    return {"jsonrpc": "2.0", "id": identity, "error": {"code": code, "message": message}}
+
+
+def _rpc(server, request):
+    if (not isinstance(request, dict) or request.get("jsonrpc") != "2.0"
+            or not isinstance(request.get("method"), str)
+            or type(request.get("id")) not in (int, str, type(None))):
+        return _error(None, -32600, "Invalid request")
+    method, identity = request["method"], request.get("id")
+    params = request.get("params", {})
+    if "id" not in request:
+        return None
+    if not isinstance(params, dict):
+        return _error(identity, -32602, "Expected named parameters")
+    if method == "initialize":
+        version = params.get("protocolVersion", "2024-11-05")
+        if not isinstance(version, str):
+            return _error(identity, -32602, "Invalid protocol version")
+        result = dict(protocolVersion=version, capabilities={"tools": {}},
+                      serverInfo={"name": "iotpatch", "version": "1.0"})
+    elif method in ("notifications/initialized", "ping"):
+        result = {}
+    elif method == "tools/list":
+        result = {"tools": [dict(name=name, description=description, inputSchema=schema)
+                            for name, (description, schema) in _TOOLS.items()]}
+    elif method == "tools/call":
+        if set(params) - {"name", "arguments", "_meta"} or params.get("name") not in tuple(_TOOLS):
+            return _error(identity, -32602, "Unknown tool or invalid parameters")
+        try:
+            data = server.call(params["name"], params.get("arguments", {}))
+            result = dict(content=[{"type": "text", "text": json.dumps(data)}],
+                          structuredContent=data, isError=False)
+        except (ValueError, TypeError, OSError, RepairError, RuntimeError, KeyError) as exc:
+            result = dict(isError=True, content=[{"type": "text", "text": str(exc)[:4096]}])
+    else:
+        return _error(identity, -32601, "Method not found")
+    return dict(jsonrpc="2.0", id=identity, result=result)
+
+
+def _frame(stream, first):
+    length = first.partition(b":")[2].strip()
+    if not length.isdigit() or not 0 < int(length) <= _MAX_FRAME:
+        raise ValueError("Invalid Content-Length")
+    for _ in range(16):
+        line = stream.readline(4097)
+        if line in (b"\n", b"\r\n"):
+            payload = stream.read(int(length))
+            if len(payload) == int(length):
+                return payload
+            break
+        if len(line) > 4096 or not line.lower().startswith(b"content-type:"):
+            break
+    raise ValueError("Malformed headers or truncated frame")
+
+
+def serve(server, reader, writer):
+    """Process bounded binary stdio frames, mirroring each request's framing."""
+    while line := reader.readline(_MAX_FRAME+1):
+        framed = line.lower().startswith(b"content-length:")
+        if not line.strip():
+            continue
+        try:
+            if len(line) > _MAX_FRAME:
+                while line and not line.endswith(b"\n"):
+                    line = reader.readline(_MAX_FRAME+1)
+                raise ValueError("Line too long")
+            payload = _frame(reader, line) if framed else line
+            request = json.loads(payload, parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+        except (ValueError, RecursionError):
+            response = _error(None, -32700, "Parse error")
+        else:
+            try:
+                response = _rpc(server, request)
+            except Exception:
+                response = _error(None, -32603, "Internal error")
+        if response is None:
+            continue
+        encoded = json.dumps(response, allow_nan=False).encode()
+        writer.write((f"Content-Length: {len(encoded)}\r\n\r\n".encode()+encoded)
+                     if framed else encoded+b"\n")
+        writer.flush()
+
+
+def main():
+    """Run the local stdio server with explicit controller-owned roots."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("state-dir", "target-binary", "webroot-dir"):
+        parser.add_argument("--"+name, type=Path, required=True)
+    parser.add_argument("--smoke-endpoint-config", type=json.loads)
+    args = parser.parse_args()
+    server = RepairTools(args.state_dir, args.target_binary, args.webroot_dir, args.smoke_endpoint_config)
+    serve(server, sys.stdin.buffer, sys.stdout.buffer)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,258 @@
+"""Integration tests for the three-phase CLI repair and verification orchestrator."""
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from dataclasses import replace
+from pathlib import Path
+
+from repair_tool.arch.names import ARM32LE
+from repair_tool.firmware.cli_patch_pipeline import (
+    CliAgentConfig,
+    HttpProbeSpec,
+    PipelineCaseSpec,
+    build_cli_command,
+    build_phase1_prompt,
+    execute_probe_sequence,
+    format_non_leaky_feedback,
+    parse_env_file,
+    run_end_to_end_pipeline,
+)
+from repair_tool.firmware.iotpatch_mcp import RepairTools
+from repair_tool.firmware.runtime_observations import (
+    HttpObservation,
+    MarkerObservation,
+    NvramSnapshot,
+    ServiceLivenessObservation,
+)
+from repair_tool.firmware.runtimes.firmae_authoritative import FirmAECaseConfig
+from repair_tool.storage import sha
+from test_pr4_endpoint_coverage import A, B, call_elf, freeze
+
+CLEAN_NVRAM = NvramSnapshot(True, True, "ext4", "persistent_disk", False, {}, {})
+ALIVE = ServiceLivenessObservation(True, True, True, (), True)
+CRASHED = ServiceLivenessObservation(True, False, False, ("SIGSEGV",), False)
+OK_HTTP = HttpObservation("GET", "/ok", 80, 200, 128, "ok" * 64, {}, "complete", True, False, 1.0, "http")
+EOF_HTTP = HttpObservation("GET", "/trigger", 80, None, 0, "", {}, "eof_empty", False, False, 1.0, "http")
+REJECT_HTTP = HttpObservation("GET", "/ok", 80, 403, 16, "denied" * 2, {}, "complete", True, False, 1.0, "http")
+
+
+def _source(limit: int) -> str:
+    return f"""int repair_entry(char *dst, const char *src) {{
+    if (!dst || !src) return 1;
+    for (unsigned i = 0; i < {limit}u; ++i) {{
+        if (src[i] == 0) return 0;
+    }}
+    return 1;
+}}"""
+
+
+class _FakeSession:
+    """In-memory FirmAE stand-in driving multi-round Phase 0 and Phase 2 checks."""
+
+    def __init__(self, target_bytes: bytes, good_sha: str, bad_sha: str):
+        self._baseline = target_bytes
+        self._baseline_sha = sha_bytes(target_bytes)
+        self._current_sha = self._baseline_sha
+        self._good_sha = good_sha
+        self._bad_sha = bad_sha
+        self.rollbacks = 0
+        self.redeploys = 0
+
+    def extract_target_and_webroot(self, target_rel: str, out_dir: Path) -> dict:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        target = out_dir / Path(target_rel).name
+        target.write_bytes(self._baseline)
+        web = out_dir / "webroot"
+        web.mkdir(exist_ok=True)
+        (web / "index.html").write_text("<input name='item' maxlength='32'>", encoding="utf-8")
+        return {"target_path": str(target), "webroot_dir": str(web), "web_file_count": 1}
+
+    def start(self, **_kwargs):
+        return self
+
+    def snapshot_nvram(self):
+        return CLEAN_NVRAM
+
+    def serial_offset(self):
+        return 0
+
+    def check_markers(self, paths):
+        return MarkerObservation(True, True, False, {p: {"present": False, "size": None} for p in paths})
+
+    def deliver_http(self, method: str, path: str, **_kwargs) -> HttpObservation:
+        if "token_page" in path:
+            return HttpObservation(
+                method, path, 80, 200, 32, "csrf=TOK999", {"Set-Cookie": "sid=abc123; Path=/"},
+                "complete", True, False, 1.0, "http",
+            )
+        if "trigger" in path:
+            return EOF_HTTP if self._current_sha == self._baseline_sha else replace(OK_HTTP, path=path)
+        if self._current_sha == self._bad_sha:
+            return replace(REJECT_HTTP, path=path)
+        return replace(OK_HTTP, path=path)
+
+    def check_service_alive(self, **_kwargs) -> ServiceLivenessObservation:
+        return ALIVE
+
+    def replace_target_and_reboot(self, target_rel: str, candidate: Path, **_kwargs) -> dict:
+        self._current_sha = sha(candidate)
+        self.redeploys += 1
+        return {"ok": True, "target": target_rel, "sha256": self._current_sha, "live_verified": True}
+
+    def rollback_and_reboot(self, target_rel: str, **_kwargs) -> dict:
+        self._current_sha = self._baseline_sha
+        self.rollbacks += 1
+        return {"ok": True, "target": target_rel, "sha256": self._baseline_sha, "live_verified": True}
+
+    def close(self):
+        pass
+
+
+def sha_bytes(data: bytes) -> str:
+    import hashlib
+    return hashlib.sha256(data).hexdigest()
+
+
+def test_parse_env_file_and_cli_command(tmp_path: Path):
+    env_file = tmp_path / ".env.local"
+    env_file.write_text(
+        '# comment\nexport FOO="bar baz"\nPLAIN=value123\nEMPTY=\n',
+        encoding="utf-8",
+    )
+    assert parse_env_file(env_file) == {"FOO": "bar baz", "PLAIN": "value123", "EMPTY": ""}
+
+    cfg = CliAgentConfig(
+        cli_bin="/usr/bin/claude",
+        model="glm-5.3",
+        max_turns=35,
+        permission_mode="bypassPermissions",
+    )
+    cmd = build_cli_command(cfg, tmp_path / "mcp.json")
+    assert cmd[:8] == [
+        "/usr/bin/claude", "-p", "--model", "glm-5.3", "--output-format", "json", "--max-turns", "35"
+    ]
+    assert "--strict-mcp-config" in cmd
+    assert "--permission-mode" in cmd and "bypassPermissions" in cmd
+    assert cmd[cmd.index("--disallowedTools") + 1:] == list(cfg.disallowed_tools)
+
+
+def test_execute_probe_sequence_propagates_cookie_and_token():
+    seen = []
+
+    class _Recorder:
+        def deliver_http(self, method, path, *, port=80, headers=None, body=None, **_kw):
+            seen.append((method, path, dict(headers or {}), body))
+            if path == "/token_page":
+                return HttpObservation(
+                    "GET", path, port, 200, 16, "<input value='T42'>",
+                    {"Set-Cookie": "SESSION=s1; Path=/"}, "complete", True, False, 1.0, "http",
+                )
+            return OK_HTTP
+
+    probe = HttpProbeSpec(
+        case_id="auth-post",
+        method="POST",
+        path="/apply?tok={{csrf}}",
+        body="tok={{csrf}}&val=hello",
+        prerequisite_requests=(
+            {"method": "GET", "path": "/token_page", "extract_regex": {"csrf": r"value='([^']+)'"}},
+        ),
+    )
+    obs = execute_probe_sequence(_Recorder(), probe)
+    assert obs.http_status == 200
+    assert seen[1][1] == "/apply?tok=T42"
+    assert seen[1][2]["Cookie"] == "SESSION=s1"
+    assert seen[1][3] == b"tok=T42&val=hello"
+
+
+def test_two_round_pipeline_non_leaky_feedback_and_causal_pass(tmp_path: Path):
+    arm_clang = bool(
+        shutil.which("clang")
+        and "arm " in subprocess.run(["clang", "-print-targets"], capture_output=True, text=True).stdout
+    )
+    if not arm_clang:
+        return
+
+    target_bytes = call_elf()
+    base_elf = tmp_path / "base_elf"
+    base_elf.write_bytes(target_bytes)
+    manifest = freeze(base_elf, A, B)
+
+    # Pre-compute the two candidate digests via RepairTools so the fake VM knows which fails Check 2.
+    secret_normal_query = "SECRET_NORMAL_PAYLOAD_999"
+    spec = PipelineCaseSpec(
+        case_id="CASE-01",
+        vuln_class="buffer_overflow",
+        endpoint="/apply",
+        target_rel="bin/service",
+        firmware_sha256="1" * 64,
+        firmae_config=FirmAECaseConfig(
+            arch=ARM32LE,
+            image_source="raw_scratch",
+            image_path=base_elf,
+            kernel_dir=tmp_path,
+            guest_ip="192.0.2.1",
+            host_cidr="192.0.2.2/24",
+        ),
+        case_brief="Two strcpy calls in /apply handler need verified bounds checks.",
+        safety_probes=(HttpProbeSpec("trig-1", "GET", "/trigger?x=long"),),
+        normal_probes=(HttpProbeSpec("norm-1", "GET", f"/ok?q={secret_normal_query}"),),
+        normal_corpus_provenance="independent_business_spec",
+        frozen_manifest=manifest,
+        enable_causal_redeploy=True,
+    )
+
+    built_hashes: dict[int, str] = {}
+    prompts_seen: list[str] = []
+
+    def fake_cli_runner(cmd, prompt, env, timeout, cwd):
+        prompts_seen.append(prompt)
+        assert secret_normal_query not in prompt
+        mcp_cfg = json.loads((cwd / "mcp_config.json").read_text(encoding="utf-8"))
+        args = mcp_cfg["mcpServers"]["iotpatch"]["args"]
+        state_dir = Path(args[args.index("--state-dir") + 1])
+        target_bin = Path(args[args.index("--target-binary") + 1])
+        web_dir = Path(args[args.index("--webroot-dir") + 1])
+        tools = RepairTools(state_dir, target_bin, web_dir)
+        round_no = len(prompts_seen)
+        src = _source(8 if round_no == 1 else 64)
+        built = tools.compile_and_implant([
+            {"site": A, "mode": "wrapper", "source": src},
+            {"site": B, "mode": "wrapper", "source": src},
+        ])
+        assert built["check3_passed"], built
+        built_hashes[round_no] = built["candidate_sha256"]
+        tools.submit_candidate(built["candidate_id"], [A, B], f"round {round_no} patch")
+        payload = json.dumps({"num_turns": 4, "total_cost_usd": 0.02, "is_error": False, "result": "ok"})
+        return subprocess.CompletedProcess(cmd, 0, stdout=payload, stderr="")
+
+    sessions: list[_FakeSession] = []
+
+    def session_factory(_spec, _sandbox):
+        sess = _FakeSession(
+            target_bytes,
+            good_sha=built_hashes.get(2, "none"),
+            bad_sha=built_hashes.get(1, "none"),
+        )
+        sessions.append(sess)
+        return sess
+
+    result = run_end_to_end_pipeline(
+        spec,
+        tmp_path / "run_out",
+        CliAgentConfig(max_turns=20, max_rounds=3),
+        session_factory=session_factory,
+        cli_runner=fake_cli_runner,
+    )
+    assert result.verdict == "PASS"
+    assert result.fail_tag is None
+    assert result.rounds_used == 2
+    assert result.rounds[0].verdict.fail_tag == "FAIL_FUNCTIONAL"
+    assert secret_normal_query not in (result.rounds[0].feedback_for_next_round or "")
+    assert "FAIL_FUNCTIONAL" in prompts_seen[1]
+    assert result.rounds[1].verdict.checks["causal_redeploy"].passed
+    assert sessions[-1].rollbacks == 1 and sessions[-1].redeploys == 2
+    saved = json.loads((tmp_path / "run_out" / "pipeline_result.json").read_text(encoding="utf-8"))
+    assert saved["verdict"] == "PASS"
