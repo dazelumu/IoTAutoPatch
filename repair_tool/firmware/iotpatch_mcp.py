@@ -18,6 +18,7 @@ from ..arch.registry import backend_for_target_bytes
 from ..errors import RepairError
 from ..paths import resolve_under
 from ..storage import save_json, sha
+from .ghidra_index import GhidraIndex
 from .implant import build_candidate
 from .local_preservation import verify_final_elf_preservation
 from .managed_primitives import MANAGED_PRIMITIVE_IDS, emit_managed_primitive, managed_primitive_schema
@@ -58,6 +59,13 @@ _REQUEST = _obj("method path", method=_string(enum=["GET", "HEAD", "POST", "PUT"
 # The advertised schemas also drive validation, including nested edit/request objects.
 _TOOLS = {
     "inspect_elf_overview": ("Read target identity, executable mappings, padding and imports.", _obj()),
+    "list_functions": ("Filter optional Ghidra function entries by name and inclusive address range.",
+                       _obj(query=_string(256, 0), vaddr_min=_OPTIONAL_ADDRESS,
+                            vaddr_max=_OPTIONAL_ADDRESS, limit=_int(500))),
+    "find_xrefs": ("Read incoming references to an address or its enclosing string or function.",
+                   _obj("vaddr", vaddr=_ADDRESS, limit=_int(128))),
+    "decompile_function": ("Read the cached C view at a function entry or interior address.",
+                           _obj("vaddr", vaddr=_ADDRESS, max_chars=_int(65536))),
     "list_call_sites": ("List redirectable calls, optionally within an inclusive address range.",
                         _obj(callee_filter={"anyOf": [_array(_string(), 64, 0), {"type": "null"}]},
                              vaddr_min=_OPTIONAL_ADDRESS, vaddr_max=_OPTIONAL_ADDRESS, limit=_int(500))),
@@ -242,7 +250,8 @@ def _smoke(config, candidate, requests, slot):
 class RepairTools:
     """A pinned target, a read-only asset tree and an append-only set of candidate builds."""
 
-    def __init__(self, state_dir, target_binary, webroot_dir, smoke_config=None):
+    def __init__(self, state_dir, target_binary, webroot_dir, smoke_config=None,
+                 ghidra_index_dir: Path | None = None):
         self.state = Path(state_dir).resolve()
         self.target = Path(target_binary).resolve(strict=True)
         self.web = Path(webroot_dir).resolve(strict=True)
@@ -255,6 +264,13 @@ class RepairTools:
         with self.target.open("rb") as stream:
             self.backend = backend_for_target_bytes(stream.read(64))
         self.smoke = smoke_config
+        self.ghidra = None
+        self._ghidra_reason = "ghidra_index_not_configured"
+        if ghidra_index_dir is not None:
+            try:
+                self.ghidra = GhidraIndex.load(ghidra_index_dir, expected_sha256=self.digest)
+            except (OSError, ValueError, RepairError, RuntimeError):
+                self._ghidra_reason = "ghidra_index_invalid"
 
     def call(self, name, arguments):
         """Validate a listed invocation before dispatching to its implementation."""
@@ -299,6 +315,25 @@ class RepairTools:
                         executable_segments=view.executable_segments()[:128],
                         padding_regions=view.executable_padding_regions()[:128],
                         dynamic_imports=names[:256], dynamic_import_count=len(names))
+
+    def list_functions(self, query="", vaddr_min=None, vaddr_max=None, limit=100):
+        """List optional navigation hints for the pinned target."""
+        if self.ghidra is None:
+            return dict(available=False, reason=self._ghidra_reason)
+        return dict(available=True, **self.ghidra.list_functions(
+            query, _addr(vaddr_min), _addr(vaddr_max), limit))
+
+    def find_xrefs(self, vaddr, limit=100):
+        """Read incoming references from the verified local index."""
+        if self.ghidra is None:
+            return dict(available=False, reason=self._ghidra_reason)
+        return dict(available=True, **self.ghidra.find_xrefs(_addr(vaddr), limit))
+
+    def decompile_function(self, vaddr, max_chars=24000):
+        """Return a cached source view when the exporter completed this function."""
+        if self.ghidra is None:
+            return dict(available=False, reason=self._ghidra_reason)
+        return dict(available=True, **self.ghidra.decompile_function(_addr(vaddr), max_chars))
 
     def list_call_sites(self, callee_filter=None, vaddr_min=None, vaddr_max=None, limit=200):
         """Return bounded, backend-registered call windows."""
@@ -582,8 +617,10 @@ def main():
     for name in ("state-dir", "target-binary", "webroot-dir"):
         parser.add_argument("--"+name, type=Path, required=True)
     parser.add_argument("--smoke-endpoint-config", type=json.loads)
+    parser.add_argument("--ghidra-index-dir", type=Path)
     args = parser.parse_args()
-    server = RepairTools(args.state_dir, args.target_binary, args.webroot_dir, args.smoke_endpoint_config)
+    server = RepairTools(args.state_dir, args.target_binary, args.webroot_dir, args.smoke_endpoint_config,
+                         ghidra_index_dir=args.ghidra_index_dir)
     serve(server, sys.stdin.buffer, sys.stdout.buffer)
 
 

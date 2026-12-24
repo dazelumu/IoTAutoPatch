@@ -26,6 +26,7 @@ from typing import Any, Literal
 
 from ..storage import save_json, sha
 from .endpoint_coverage import EndpointCoverageVerdict, evaluate_endpoint_coverage
+from .ghidra_index import ensure_ghidra_index
 from .local_preservation import LocalPreservationVerdict, verify_final_elf_preservation
 from .runtime_observations import (
     HttpObservation,
@@ -170,6 +171,9 @@ class CliAgentConfig:
     enable_smoke_test: bool = False
     extra_cli_args: tuple[str, ...] = ()
     extra_env: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    ghidra_cache_dir: Path | None = None
+    ghidra_headless: Path | None = None
+    ghidra_timeout_seconds: float = 300.0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "disallowed_tools", tuple(self.disallowed_tools))
@@ -724,6 +728,13 @@ def run_phase1_repair_round(
         "--webroot-dir",
         str(phase0.webroot_dir),
     ]
+    if cli_cfg.ghidra_cache_dir is not None:
+        index_dir = ensure_ghidra_index(
+            phase0.target_binary, cli_cfg.ghidra_cache_dir, architecture=case_spec.firmae_config.arch,
+            ghidra_headless=cli_cfg.ghidra_headless, timeout_seconds=cli_cfg.ghidra_timeout_seconds,
+        )
+        if index_dir is not None:
+            mcp_args.extend(["--ghidra-index-dir", str(index_dir)])
     if cli_cfg.enable_smoke_test:
         smoke_cfg = {
             "target_rel": case_spec.target_rel,

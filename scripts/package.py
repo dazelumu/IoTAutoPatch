@@ -13,6 +13,8 @@ def collect_files(root: Path) -> list[Path]:
                                       "pyproject.toml", "requirements.txt",
                                       ".gitignore", ".gitattributes")]
     files.append(root / "repair_tool/firmware/profiles/builtin_profiles.toml")
+    files.append(root / "repair_tool/firmware/ghidra_scripts/ExportIotPatchIndex.java")
+    files.append(root / "skills/iot-patch-repair/SKILL.md")
     files.extend(sorted((root / "docs").glob("*.md")))
     for name in ("package-audit.json", "undocumented-public.txt"):
         audit = root / "docs" / "audit" / name

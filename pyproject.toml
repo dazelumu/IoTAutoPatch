@@ -19,6 +19,7 @@ repair = "repair_tool.cli:main"
 include = ["repair_tool*"]
 
 [tool.setuptools.package-data]
+"repair_tool.firmware" = ["ghidra_scripts/*.java"]
 "repair_tool.firmware.profiles" = ["builtin_profiles.toml"]
 
 [tool.pytest.ini_options]

@@ -16,11 +16,16 @@ Use only the provided MCP tools. Keep verification independent.
 2. Use `inspect_webroot` and `search_strings` to match routes, field names,
    defaults, encodings and client constraints to the supplied case. Client-side
    `maxlength` describes intended use and cannot establish object capacity.
-3. Use `list_call_sites` within the handler and `disassemble_window` around
-   each relevant call. Follow alternate branches, repeated fields, error paths
+3. When the optional index is available, use `find_xrefs` on a matching string,
+   `list_functions` to narrow the search by name or address, and
+   `decompile_function` to read the handler's C-like view. Treat these results
+   as navigation hints. If a view is missing, continue with the ELF tools.
+4. Always verify the final `site_vaddr`, ABI and exact buffer capacity `N_obj`
+   with `list_call_sites` and `disassemble_window` around each relevant call.
+   Follow alternate branches, repeated fields, error paths
    and later uses of the return value. Record the argument roles and the
    evidence for each bound. Distinguish subobjects from enclosing allocations.
-4. Repair all related instances together in one build. Leave unrelated
+5. Repair all related instances together in one build. Leave unrelated
    calls unchanged. If the evidence is insufficient, report what is missing.
 
 ## Choose the implant contract

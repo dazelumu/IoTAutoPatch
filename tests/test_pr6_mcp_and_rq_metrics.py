@@ -26,6 +26,7 @@ TOOLS = {
     "inspect_elf_overview", "list_call_sites", "search_strings", "disassemble_window",
     "inspect_webroot", "emit_reference_primitive", "compile_and_implant",
     "sandbox_smoke_test", "submit_candidate",
+    "list_functions", "find_xrefs", "decompile_function",
 }
 
 
@@ -109,7 +110,7 @@ def test_stdio_handshake_and_tools(server, framed):
     assert init["result"]["capabilities"] == {"tools": {}}
     assert ping["result"] == {}
     listed_tools = listed["result"]["tools"]
-    assert len(listed_tools) == 9 and {tool["name"] for tool in listed_tools} == TOOLS
+    assert len(listed_tools) == len(TOOLS) and {tool["name"] for tool in listed_tools} == TOOLS
     assert all(tool["inputSchema"]["additionalProperties"] is False for tool in listed_tools)
     metadata = overview["result"]["structuredContent"]
     assert metadata["architecture"] == "arm32le" and metadata["endianness"] == "little"
