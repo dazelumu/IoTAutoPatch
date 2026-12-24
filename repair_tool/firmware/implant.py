@@ -2,13 +2,12 @@
 file, and generate the patched candidate binary.
 
 Pipeline per edit:
-  1. compile with the registered MIPS32 backend's target/endianness flags
+  1. compile with the target backend's architecture and ABI flags
   2. object validation: exactly repair_entry (leaf) or repair_entry plus
      controller-generated repair_trampoline (wrapper), with no undefined symbols
   3. locate an executable PT_LOAD padding region; place the function bytes
   4. extend p_filesz/p_memsz of that segment (explicit, no implicit shifts)
-  5. replace the call site's redirect window with lui/ori/jalr redirecting
-     $t9 at the implant (original delay slot preserved)
+  5. redirect the validated call window to the implant entry
 The result is a candidate binary plus a machine-checkable patch record.
 """
 from __future__ import annotations
@@ -18,6 +17,8 @@ import struct
 import subprocess
 import hashlib
 import time
+from collections import Counter
+from itertools import pairwise
 from pathlib import Path
 
 from ..arch.compiler import CLANG, compile_c_object
@@ -134,31 +135,31 @@ def _plan_dynamic_tail_placement(analysis: ElfAnalysis,
     """
     if analysis.elf.header["e_type"] != "ET_DYN":
         return False
-    executable = analysis.executable_segments()
-    if not executable:
+    pending = [place for place in placements
+               if place.get("placement_strategy") == "appended_pt_load"]
+    executable = sorted(analysis.executable_segments(), key=lambda s: s["vaddr"])
+    if not pending or not executable:
         return False
     first = min(executable, key=lambda item: item["offset"])
-    file_offset = (len(analysis.data) + 15) & ~15
-    total_size = sum(place["size"] for place in placements)
-    vaddr = first["vaddr"] + file_offset - first["offset"]
-    end = vaddr + total_size
-    later = [segment for segment in analysis.load_segments()
-             if segment["vaddr"] > first["vaddr"]]
-    if later and end > min(item["vaddr"] for item in later):
+    if first["memsz"] != first["filesz"]:
         return False
-    segment_index = next(
-        index for index, segment in enumerate(executable)
-        if segment["offset"] == first["offset"]
-        and segment["vaddr"] == first["vaddr"])
-    cursor_offset = file_offset
-    cursor_vaddr = vaddr
-    for place in placements:
-        place["file_off"] = cursor_offset
-        place["vaddr"] = cursor_vaddr
-        place["segment_index"] = segment_index
-        place["placement_strategy"] = "dynamic_first_load_tail"
-        cursor_offset = (cursor_offset + place["size"] + 15) & ~15
-        cursor_vaddr = (cursor_vaddr + place["size"] + 15) & ~15
+    segment_index = executable.index(first)
+    limit = min((segment["vaddr"] for segment in analysis.load_segments()
+                 if segment["vaddr"] > first["vaddr"]), default=1 << 32)
+    # Plan without mutating the inputs. On failure the appended LOAD still
+    # needs every pending placement, including any that individually fit.
+    cursor = first["vaddr"] + len(analysis.data) - first["offset"]
+    addresses = []
+    for place in pending:
+        start = (cursor + 15) & ~15
+        cursor = start + place["size"]
+        if cursor > limit:
+            return False
+        addresses.append(start)
+    for place, start in zip(pending, addresses):
+        place.update(file_off=first["offset"] + start - first["vaddr"],
+                     vaddr=start, segment_index=segment_index,
+                     placement_strategy="dynamic_first_load_tail")
     return True
 
 
@@ -253,11 +254,12 @@ def _plan_appended_placement(analysis: ElfAnalysis,
         placement["file_off"] = cursor_offset
         placement["vaddr"] = cursor_vaddr
         placement["segment_index"] = -1
-        placement["segment_vaddr"] = vaddr
         cursor_offset += placement["size"]
         cursor_offset = (cursor_offset + 7) & ~7
         cursor_vaddr += placement["size"]
         cursor_vaddr = (cursor_vaddr + 7) & ~7
+    if cursor_vaddr > 1 << 32 or cursor_offset > 1 << 32:
+        return -1, 0, 0, vaddr
     return index, file_offset, cursor_vaddr - vaddr, vaddr
 
 
@@ -272,7 +274,7 @@ def _write_appended_load_phdr(data: bytearray, analysis: ElfAnalysis,
     if index >= phnum:
         # Static fallback: copy the existing table, retain its PT_PHDR, and
         # append one RX LOAD.  Dynamic DSOs never take this branch.
-        data[offset:offset + phnum * phentsize] = analysis.data[
+        data[offset:offset + phnum * phentsize] = data[
             phoff:phoff + phnum * phentsize]
         phdr_index = next((
             segment_index for segment_index, segment
@@ -298,6 +300,41 @@ def _write_appended_load_phdr(data: bytearray, analysis: ElfAnalysis,
     )
 
 
+def _validated_spans(analysis: ElfAnalysis, edits: list[dict]) -> dict[int, dict]:
+    """Resolve each site once and reject stale or conflicting edits before compilation."""
+    counts = Counter(edit["site"] for edit in edits)
+    duplicates = [site for site, count in counts.items() if count > 1]
+    if duplicates:
+        raise RepairError("repair_invalid", f"Duplicate edit site {min(duplicates):#x}")
+    spans = {}
+    for edit in edits:
+        site = edit["site"]
+        try:
+            span = analysis.indirect_call_at(site)
+            offset = analysis.vaddr_to_offset(span["redirect_vaddr"])
+            actual = analysis.bytes_at(site, len(edit["expected_hex"]) // 2)
+        except ValueError as exc:
+            raise RepairError("repair_invalid", str(exc)) from exc
+        size = span["redirect_span"]
+        if offset is None or size <= 0 or offset + size > len(analysis.data):
+            raise RepairError("repair_invalid", "Invalid redirect window")
+        if actual.hex() != edit["expected_hex"]:
+            raise RepairError("repair_invalid",
+                              f"Site {site:#x} bytes changed since evidence; "
+                              "proposal is stale")
+        spans[site] = {**span, "redirect_offset": offset}
+
+    # Disjoint virtual mappings can still alias the same file bytes.
+    for key in ("redirect_vaddr", "redirect_offset"):
+        ordered = sorted(spans, key=lambda site: (spans[site][key], site))
+        for left, right in pairwise(ordered):
+            if spans[left][key] + spans[left]["redirect_span"] > spans[right][key]:
+                raise RepairError(
+                    "repair_invalid",
+                    f"Overlapping redirect windows at {left:#x} and {right:#x}")
+    return spans
+
+
 def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                     code_hex_by_site: dict[int, str] | None = None,
                     deadline: float | None = None) -> dict:
@@ -316,17 +353,7 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
     backend = backend_for_target_bytes(target_bytes)
     architecture = backend.name
     with backend.analyze_elf(target) as analysis:
-        # Verify each edit still matches the target bytes (stale proposal guard).
-        original_span_by_site: dict[int, dict] = {}
-        for edit in edits:
-            original_span = analysis.indirect_call_at(edit["site"])
-            original_span_by_site[int(edit["site"])] = original_span
-            expected_span = len(edit["expected_hex"]) // 2
-            actual = analysis.bytes_at(edit["site"], expected_span)
-            if actual.hex() != edit["expected_hex"]:
-                raise RepairError("repair_invalid",
-                                  f"Site {edit['site']:#x} bytes changed since evidence; "
-                                  "proposal is stale")
+        original_span_by_site = _validated_spans(analysis, edits)
         codes: list[bytes] = []
         jump_tables: list[list[dict]] = []
         branch_tables: list[list[dict]] = []
@@ -334,6 +361,7 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
         entry_offsets: list[int] = []
         artifacts: list[dict] = []
         for edit_index, edit in enumerate(edits, start=1):
+            original_span = original_span_by_site[edit["site"]]
             mode = edit.get("mode", "leaf")
             if code_hex_by_site is not None:
                 code = bytes.fromhex(code_hex_by_site[edit["site"]])
@@ -342,15 +370,14 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                 branch_tables.append([])
                 external_target_tables.append({})
                 entry_offsets.append(0)
-                original_site = analysis.indirect_call_at(edit["site"])
                 artifacts.append({
                     "site": edit["site"], "source": None, "object": None,
                     "mode": mode,
-                    "original_callee": original_site.get("callee"),
-                    "original_got_vaddr": original_site.get("got_vaddr"),
-                    "replayed_gap_hex": original_site.get("replayed_gap_hex", ""),
+                    "original_callee": original_span.get("callee"),
+                    "original_got_vaddr": original_span.get("got_vaddr"),
+                    "replayed_gap_hex": original_span.get("replayed_gap_hex", ""),
                     "replayed_delay_hex": "",
-                    "preserved_delay_hex": original_site.get(
+                    "preserved_delay_hex": original_span.get(
                         "preserved_delay_hex", ""),
                     "source_sha256": hashlib.sha256(
                         edit["source"].encode("utf-8")).hexdigest(),
@@ -465,21 +492,17 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                             source,
                             replayed_gap_hex=original_span.get("replayed_gap_hex", ""),
                             replayed_delay_hex=original_span.get(
-                                "preserved_delay_hex",
-                                original_span.get("replayed_delay_hex", "")),
+                                "replayed_delay_hex", ""),
                             sequence=original_span.get("sequence", ""),
                             position_independent=(
                                 analysis.elf.header["e_type"] == "ET_DYN"),
                             redirect_vaddr=original_span.get(
                                 "redirect_vaddr"),
-                            return_vaddr=(
-                                original_span.get("jalr_vaddr", 0) + 4
-                                if original_span.get("jalr_vaddr") is not None
-                                else int(edit["site"]) + 12))
+                            return_vaddr=(edit["site"]
+                                          + len(original_span["bytes_hex"]) // 2))
                 else:
                     direct_jal_wrapper = False
                     original_target = None
-                original_site = original_span
                 if direct_jal_wrapper:
                     object_path = compile_repair_object(
                         source, workdir, deadline=deadline,
@@ -535,7 +558,7 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                 zip(edits, codes, entry_offsets)):
             effect = edit.get("effect")
             if isinstance(effect, dict):
-                site = original_span_by_site.get(int(edit["site"]))
+                site = original_span_by_site[edit["site"]]
                 operation = {
                     "bounded_normalization": "bounded_normalization_gate",
                     "capacity_guard": "capacity_guard_gate",
@@ -559,7 +582,7 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                 continue
             if edit.get("mode", "leaf") != "wrapper" or entry_offset:
                 continue
-            site = original_span_by_site.get(int(edit["site"]))
+            site = original_span_by_site[edit["site"]]
             if not isinstance(site, dict) or site.get("sequence") not in {
                     "direct_jal", "direct_bl"}:
                 continue
@@ -614,12 +637,11 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                           "next_index": cursor["next_index"]}
         appended_index = -1
         dynamic_tail = False
-        if any(place.get("placement_strategy") == "appended_pt_load"
-               for place in placements):
+        needs_append = any(place.get("placement_strategy") == "appended_pt_load"
+                           for place in placements)
+        if needs_append:
             dynamic_tail = _plan_dynamic_tail_placement(analysis, placements)
-        if not dynamic_tail and any(
-                place.get("placement_strategy") == "appended_pt_load"
-                for place in placements):
+        if needs_append and not dynamic_tail:
             appended_index, append_offset, append_size, append_vaddr = \
                 _plan_appended_placement(analysis, placements)
             if appended_index < 0 or append_size <= 0:
@@ -630,7 +652,7 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
         # must never reach the candidate.
         for index, (edit, code, place, entry_offset) in enumerate(zip(
                 edits, codes, placements, entry_offsets)):
-            site = original_span_by_site.get(int(edit["site"]))
+            site = original_span_by_site[edit["site"]]
             if isinstance(edit.get("effect"), dict):
                 effect = edit["effect"]
                 operation = {
@@ -680,18 +702,9 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
             if len(data) < required_end:
                 data.extend(b"\0" * (required_end - len(data)))
         if appended_index >= 0:
-            appended_placement = next(
-                place for place in placements
-                if place.get("placement_strategy") == "appended_pt_load")
             required_end = append_offset + append_size
             if len(data) < required_end:
                 data.extend(b"\0" * (required_end - len(data)))
-            _write_appended_load_phdr(
-                data, analysis, appended_index, append_offset,
-                appended_placement.get("segment_vaddr",
-                                       appended_placement["vaddr"]),
-                append_size,
-            )
         implants = []
         # 1. Write each implant and rebase its intra-section jumps.
         for edit, code, place, jumps, externals, entry_offset, branches in zip(
@@ -751,6 +764,10 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
             if extend_by > 0:
                 patch_phdr(data, analysis, seg, filesz_delta=extend_by,
                            memsz_delta=extend_by)
+        # A relocated table must include extensions to existing LOADs.
+        if appended_index >= 0:
+            _write_appended_load_phdr(data, analysis, appended_index,
+                                      append_offset, append_vaddr, append_size)
         # 3. Patch wrapper original-callee load offsets after placement.
         implants_by_site = {item["site"]: item for item in implants}
         for edit, place, entry_offset in zip(edits, placements, entry_offsets):
@@ -761,18 +778,18 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                 continue
             if edit.get("mode", "leaf") != "wrapper" or injected_edit:
                 continue
-            original_site = analysis.indirect_call_at(edit["site"])
-            if original_site.get("sequence") in {"direct_jal", "direct_bl"}:
+            original_span = original_span_by_site[edit["site"]]
+            if original_span.get("sequence") in {"direct_jal", "direct_bl"}:
                 implant = implants_by_site.get(edit["site"])
                 if implant is not None:
                     implant.update({
                         "entry_offset": entry_offset,
                         "trampoline_offset": entry_offset,
                         "architecture_generated_trampoline": True,
-                        "original_direct_target": original_site["target"],
-                        "original_direct_target_hex": original_site[
+                        "original_direct_target": original_span["target"],
+                        "original_direct_target_hex": original_span[
                             "target_hex"],
-                        "original_call_kind": original_site["sequence"],
+                        "original_call_kind": original_span["sequence"],
                     })
                 continue
             wrapper_off = place["file_off"] + entry_offset
@@ -782,7 +799,7 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                 raise RepairError("repair_invalid",
                                   "Wrapper trampoline is empty")
             lw_word_off, original_lw_offset = backend.patch_original_callee_load(
-                data, wrapper_off, trampoline_size, edit["expected_hex"])
+                data, wrapper_off, trampoline_size, original_span["bytes_hex"])
             implant = implants_by_site.get(edit["site"])
             if implant is not None:
                 implant.update({
@@ -797,20 +814,30 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                              place["file_off"] + implant["size"]]).hex(),
                 })
                 implant["hex"] = implant["final_hex"]
-        # 3. Redirect each call site to ITS OWN implant (edit i -> implant i).
+        # Encode and record each redirect exactly once from the validated site.
+        edit_records = []
         for edit, place, entry_offset in zip(edits, placements, entry_offsets):
-            region = analysis.redirect_region(edit["site"])
-            redirect = analysis.redirect_words(
-                edit["site"], place["vaddr"] + entry_offset,
-                position_independent=(
-                    analysis.elf.header["e_type"] == "ET_DYN"))
-            site_off = analysis.vaddr_to_offset(region["vaddr"])
-            if len(redirect) != region["span"]:
-                raise RepairError(
-                    "repair_invalid",
-                    f"Redirect size {len(redirect)} does not match "
-                    f"window span {region['span']}")
-            data[site_off:site_off + region["span"]] = redirect
+            span = original_span_by_site[edit["site"]]
+            offset, size = span["redirect_offset"], span["redirect_span"]
+            entry = place["vaddr"] + entry_offset
+            try:
+                redirect = backend.encode_redirect(span, entry)
+            except ValueError as exc:
+                raise RepairError("repair_invalid", str(exc)) from exc
+            if len(redirect) != size:
+                raise RepairError("repair_invalid", "Redirect size does not match window")
+            data[offset:offset + size] = redirect
+            edit_records.append({
+                "site": edit["site"], "expected_hex": edit["expected_hex"],
+                "mode": edit.get("mode", "leaf"),
+                "redirect_vaddr": span["redirect_vaddr"], "redirect_span": size,
+                "replayed_gap_hex": span.get("replayed_gap_hex", ""),
+                "replayed_delay_hex": span.get("replayed_delay_hex", ""),
+                "preserved_delay_hex": span.get("preserved_delay_hex", ""),
+                "redirect_hex": redirect.hex(),
+                "implant_vaddr": place["vaddr"], "entry_vaddr": entry,
+                "placement_strategy": place.get("placement_strategy", "executable_padding"),
+            })
         candidate = out_dir / "candidate"
         candidate.write_bytes(bytes(data))
         # qemu (and real firmware loaders) require the exec bit on the image;
@@ -822,28 +849,11 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
             "implants": implants,
             "trampoline_contract_version": 2 if any(
                 edit.get("mode", "leaf") == "wrapper"
-                and original_span_by_site.get(edit["site"], {}).get(
+                and original_span_by_site[edit["site"]].get(
                     "sequence") in {"direct_jal", "direct_bl"}
                 for edit in edits) else 1,
             "artifacts": artifacts,
-            "edits": [{"site": e["site"], "expected_hex": e["expected_hex"],
-                       "mode": e.get("mode", "leaf"),
-                       "redirect_vaddr": analysis.redirect_region(e["site"])["vaddr"],
-                       "redirect_span": analysis.redirect_region(e["site"])["span"],
-                       "replayed_gap_hex": analysis.indirect_call_at(e["site"]).get(
-                           "replayed_gap_hex", ""),
-                        "replayed_delay_hex": "",
-                        "preserved_delay_hex": analysis.indirect_call_at(
-                            e["site"]).get("preserved_delay_hex", ""),
-                       "redirect_hex": analysis.redirect_words(
-                           e["site"], place["vaddr"] + entry_offset,
-                           position_independent=(
-                               analysis.elf.header["e_type"] == "ET_DYN")).hex(),
-                       "implant_vaddr": place["vaddr"],
-                        "entry_vaddr": place["vaddr"] + entry_offset,
-                        "placement_strategy": place.get(
-                            "placement_strategy", "executable_padding")}
-                      for e, place, entry_offset in zip(edits, placements, entry_offsets)],
+            "edits": edit_records,
             "placements": [
                 {"vaddr": place["vaddr"],
                  "file_off": place["file_off"]}

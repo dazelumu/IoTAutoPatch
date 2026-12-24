@@ -1590,13 +1590,13 @@ def test_direct_jal_patch_ir_and_qemu_differential(tmp_path):
     pass_run = qemu_run(pass_built["candidate"])
     assert pass_run.returncode == 21, pass_run.stderr[:200]
 
-    # Nonzero skips the helper.  The inline delay slot has already changed
-    # v0 from 7 to 10, so preserving caller state means finish exits 10.
+    # Rejection skips the helper and clears the return registers, including
+    # the stale value (10) produced by the inline delay slot.
     skip_edit = {**pass_edit,
                  "source": "int repair_entry(void){return 1;}"}
     skip_built = build_candidate(target, [skip_edit], tmp_path / "skip")
     skip_run = qemu_run(skip_built["candidate"])
-    assert skip_run.returncode == 10, skip_run.stderr[:200]
+    assert skip_run.returncode == 0, skip_run.stderr[:200]
 
 
 def test_direct_jal_bounded_normalization_patch_ir(tmp_path):

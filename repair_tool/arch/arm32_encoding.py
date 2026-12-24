@@ -119,6 +119,20 @@ def encode_bl(site: int, target: int, *, cond: int = ARM_COND_ALWAYS) -> bytes:
     return _encode_branch_with_prefix((cond << 28) | 0x0B000000, site, target)
 
 
+def encode_bl_redirect(site: dict, target: int) -> bytes:
+    """Re-encode the original ARM-state BL with its predicate intact."""
+    if not isinstance(site, dict) or site.get("sequence") != "direct_bl":
+        raise ValueError("ARM32 redirect requires a direct_bl patch site")
+    vaddr = site.get("redirect_vaddr", site.get("vaddr"))
+    raw = site.get("bytes_hex", site.get("site_hex"))
+    if type(vaddr) is not int or not isinstance(raw, str) or len(raw) != 8:
+        raise ValueError("ARM32 redirect requires the original BL address and bytes")
+    original = bytes.fromhex(raw)
+    if len(original) != 4 or not is_bl(read_u32(original)):
+        raise ValueError("ARM32 redirect requires an ARM BL instruction")
+    return encode_bl(vaddr, target, cond=arm_condition(read_u32(original)))
+
+
 def is_push_lr(word: int) -> bool:
     """Return True if ``word`` saves LR onto the descending stack (function prologue)."""
     if arm_condition(word) == ARM_COND_UNCOND:

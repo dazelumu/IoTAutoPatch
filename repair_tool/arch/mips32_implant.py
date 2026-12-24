@@ -13,7 +13,8 @@ from pathlib import Path
 
 from ..errors import RepairError
 from .mips32_encoding import (OPCODE_J, OPCODE_JAL, REG_GP, REG_T9,
-                              encode_lw, encode_ori, word_to_bytes)
+                              encode_lw, encode_ori, is_safe_split_delay_word,
+                              is_safe_split_tail_word, word_to_bytes)
 
 MAX_CODE_BYTES = 2048
 
@@ -221,32 +222,38 @@ def wrapper_source(source: str, replayed_gap_hex: str = "",
                    redirect_vaddr: int | None = None,
                    return_vaddr: int | None = None) -> str:
     """Append the controller-generated MIPS o32 repair_trampoline to model C."""
+    # BAL links to PC+8. A one-word redirect keeps the original delay
+    # inline, while an early BAL must resume *after* the skipped JALR pair.
     return_skip = 0
-    if position_independent and original_target is None:
-        if redirect_vaddr is None or return_vaddr is None:
-            raise RepairError(
-                "repair_invalid",
-                "Position-independent wrapper lacks return geometry")
-        return_skip = int(return_vaddr) - (int(redirect_vaddr) + 4)
-        if return_skip not in (0, 8, 12):
-            raise RepairError(
-                "repair_invalid",
-                "Position-independent wrapper return geometry is unsupported")
-    # Split-JALR windows preserve the final delay slot inline when return_skip == 0.
-    # Whenever PIC bal skips past the original jalr delay slot (canonical 8-byte
-    # windows or 12-byte split windows), replay it before saving registers so
-    # $a0..$a3 match the original call site ABI.
-    replay_delay = (
-        sequence == "canonical_16_byte"
-        or (position_independent and original_target is None and return_skip > 0)
-    )
-    replay_hex = replayed_gap_hex + (replayed_delay_hex if replay_delay else "")
-    replay_words = [
-        int.from_bytes(
-            bytes.fromhex(replay_hex[index:index + 8]),
-            "big" if byte_order == ">" else "little")
-        for index in range(0, len(replay_hex), 8)
-    ]
+    if original_target is None and (position_independent or sequence == "split_t9_jalr"):
+        if sequence == "canonical_16_byte" and not replayed_gap_hex:
+            distance = 16
+        elif sequence == "split_t9_jalr" and len(replayed_gap_hex) in (0, 16):
+            distance = 8 + len(replayed_gap_hex) // 2
+        else:
+            raise RepairError("repair_invalid", "Unsupported wrapper replay geometry")
+        if (type(redirect_vaddr) is not int or redirect_vaddr % 4
+                or return_vaddr != redirect_vaddr + distance):
+            raise RepairError("repair_invalid", "Invalid wrapper return geometry")
+        if position_independent:
+            return_skip = distance - 8
+
+    try:
+        gap = bytes.fromhex(replayed_gap_hex)
+        delay = bytes.fromhex(replayed_delay_hex) if return_skip else b""
+    except ValueError as exc:
+        raise RepairError("repair_invalid", "Invalid wrapper replay bytes") from exc
+    if len(gap) % 4 or (return_skip and len(delay) != 4):
+        raise RepairError("repair_invalid", "Incomplete wrapper replay instruction")
+    replay_words = [word for word, in struct.iter_unpack(byte_order + "I", gap)]
+    if sequence == "split_t9_jalr" and not all(
+            is_safe_split_tail_word(word) for word in replay_words):
+        raise RepairError("repair_invalid", "Unsafe split call replay")
+    if delay:
+        word = struct.unpack(byte_order + "I", delay)[0]
+        if not is_safe_split_delay_word(word):
+            raise RepairError("repair_invalid", "Unsafe wrapper delay slot")
+        replay_words.append(word)
     replay_asm = "".join(
         f'        ".word 0x{word:08x}\\n\\t"\n'
         for word in replay_words
@@ -272,11 +279,10 @@ def wrapper_source(source: str, replayed_gap_hex: str = "",
               '        "sw $t0, 20($sp)\\n\\t"\n'
               '        "jal repair_entry\\n\\t"\n'
               '        "nop\\n\\t"\n'
-              '        "sw $v0, 0($sp)\\n\\t"\n'
+              '        "move $at, $v0\\n\\t"\n'
             + "".join(f'        "lw {reg}, {off}($sp)\\n\\t"\n'
                       for reg, off in state)
-            + '        "lw $at, 0($sp)\\n\\t"\n'
-              '        "bnez $at, 1f\\n\\t"\n'
+            + '        "bnez $at, 1f\\n\\t"\n'
               '        "addiu $sp, $sp, 56\\n\\t"\n'  # branch delay: both exits
             + direct_call_asm
             + '        "1:\\n\\t"\n'
@@ -308,9 +314,10 @@ def wrapper_source(source: str, replayed_gap_hex: str = "",
 
 __attribute__((naked, used)) void repair_trampoline(void) {
     __asm__ volatile(
-""" + replay_asm + r"""        "addiu $sp, $sp, -56\n\t"
+        ".set noreorder\n\t"
 """ + (f'        "addiu $ra, $ra, {return_skip}\\n\\t"\n'
-       if position_independent and return_skip else "") + r"""        "sw $ra, 24($sp)\n\t"
+       if return_skip else "") + replay_asm + r"""        "addiu $sp, $sp, -56\n\t"
+        "sw $ra, 24($sp)\n\t"
         "sw $gp, 28($sp)\n\t"
         "sw $v0, 32($sp)\n\t"
         "sw $v1, 36($sp)\n\t"
@@ -330,6 +337,8 @@ __attribute__((naked, used)) void repair_trampoline(void) {
         "lw $a3, 52($sp)\n\t"
         "bnez $v0, 1f\n\t"
         "nop\n\t"
+        "lw $v0, 32($sp)\n\t"
+        "lw $v1, 36($sp)\n\t"
 """ + original_call_asm + r"""        "1:\n\t"
         "move $v0, $zero\n\t"
         "move $v1, $zero\n\t"

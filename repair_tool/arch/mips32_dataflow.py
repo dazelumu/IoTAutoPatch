@@ -31,15 +31,11 @@ from .mips32_encoding import (
     REG_V0,
     REQUEST_SOURCE_LITERAL_CONSUMERS,
     contains_request_field_literal,
-    encode_jal,
-    encode_jalr,
-    encode_lui,
-    encode_ori,
+    encode_call_redirect,
     is_jalr_t9,
     request_argument_source,
     request_source_class,
     sign_extend16,
-    word_to_bytes,
 )
 
 
@@ -1699,49 +1695,11 @@ class ElfDataflowMixin:
     # -- patch encoding ----------------------------------------------------
     def redirect_words(self, site_vaddr: int, target_vaddr: int, *,
                        position_independent: bool = False) -> bytes:
-        """Encode `lui $t9,hi; ori $t9,$t9,lo; jalr $t9; <original delay>`
-        replacing its redirect window. The original delay slot word is
-        preserved verbatim: it executes before the jump both before and after
-        the redirect."""
+        """Encode the registered window using the same rules as implantation."""
         site = self.indirect_call_at(site_vaddr)
-        redirect_vaddr = site["redirect_vaddr"]
-        original = self.bytes_at(redirect_vaddr, site["redirect_span"])
         if position_independent:
-            delta = target_vaddr - (redirect_vaddr + 4)
-            if delta % 4 or not -131068 <= delta <= 131068:
-                raise ValueError(
-                    "position-independent redirect leaves branch range")
-            bal = 0x04110000 | (((delta // 4) & 0xFFFF))
-            if (site.get("sequence") != "split_t9_jalr"
-                    or site["redirect_span"] not in (4, 8, 12)):
-                if (site.get("sequence") != "canonical_16_byte"
-                        or site["redirect_span"] != 8):
-                    raise ValueError(
-                        "position-independent redirect requires an 8-byte "
-                        "canonical window or supported split call window")
-                return b"".join(word_to_bytes(word, self.byte_order)
-                                for word in (bal, 0))
-            if site["redirect_span"] == 4:
-                # Zero-gap split jalr window spans only the 4-byte jalr $t9
-                # instruction; the delay slot at redirect_vaddr + 4 remains
-                # untouched in the binary (just like direct jal).
-                return word_to_bytes(bal, self.byte_order)
-            words = [bal, 0]
-            if site["redirect_span"] == 12:
-                words.append(0)
-            return b"".join(word_to_bytes(word, self.byte_order)
-                            for word in words)
-        if site["redirect_span"] == 4:
-            return word_to_bytes(
-                encode_jal(redirect_vaddr, target_vaddr), self.byte_order)
-        delay = original[12:16]
-        hi = (target_vaddr >> 16) & 0xFFFF
-        lo = target_vaddr & 0xFFFF
-        # ori zero-extends: (hi<<16)|lo reconstructs target exactly.
-        words = [encode_lui(REG_T9, hi), encode_ori(REG_T9, REG_T9, lo),
-                 encode_jalr(REG_T9)]
-        return b"".join(
-            word_to_bytes(w, self.byte_order) for w in words) + delay
+            site = {**site, "position_independent": True}
+        return encode_call_redirect(site, target_vaddr, byte_order=self.byte_order)
 
     def redirect_region(self, site_vaddr: int) -> dict:
         """Return the exact file-backed window replaced by redirect_words."""

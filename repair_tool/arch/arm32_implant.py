@@ -11,7 +11,8 @@ import struct
 from pathlib import Path
 
 from ..errors import RepairError
-from .arm32_encoding import ARM_BX_LR, encode_b, encode_bl, is_b, is_bl, is_conditional
+from .arm32_encoding import (ARM_BX_LR, arm_condition, encode_b, encode_bl,
+                             is_b, is_bl, is_conditional)
 
 MAX_CODE_BYTES = 2048
 
@@ -275,7 +276,7 @@ def relocate_implant(implant: bytearray, implant_vaddr: int, *,
             raise RepairError(
                 "repair_invalid", "ARM wrapper original-target offset is invalid")
         word = struct.unpack_from("<I", implant, off)[0]
-        cond = (word >> 28) & 0xF
+        cond = arm_condition(word)
         encoder = encode_bl if is_bl(word) else encode_b
         try:
             implant[off:off + 4] = encoder(
@@ -287,7 +288,7 @@ def relocate_implant(implant: bytearray, implant_vaddr: int, *,
         if off < 0 or off + 4 > len(implant):
             raise RepairError("repair_invalid", "ARM branch offset out of bounds")
         word = struct.unpack_from("<I", implant, off)[0]
-        cond = (word >> 28) & 0xF
+        cond = arm_condition(word)
         target = implant_vaddr + int(branch["target"])
         # Preserve instruction class (B vs BL) and predicate while rebasing.
         encoder = encode_bl if is_bl(word) else encode_b

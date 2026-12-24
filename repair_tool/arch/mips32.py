@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 
 from elftools.elf.elffile import ELFFile
+from elftools.elf.enums import ENUM_D_TAG
 from elftools.elf.relocation import RelocationSection
 
 from .mips32_dataflow import ElfDataflowMixin
@@ -62,6 +63,7 @@ from .mips32_encoding import (
     encode_addiu,
     encode_beq,
     encode_bne,
+    encode_call_redirect,
     encode_j,
     encode_jal,
     encode_jalr,
@@ -93,6 +95,11 @@ from .names import (
     MIPS32LE,
 )
 from .platforms import ARCHITECTURE_PLATFORMS, ArchitecturePlatform
+
+_GOT_TAGS = {ENUM_D_TAG[name]: name for name in (
+    "DT_PLTGOT", "DT_SYMTAB", "DT_STRTAB", "DT_STRSZ", "DT_SYMENT",
+    "DT_MIPS_LOCAL_GOTNO", "DT_MIPS_SYMTABNO", "DT_MIPS_GOTSYM",
+)}
 
 _contains_request_field_literal = contains_request_field_literal
 _is_jalr_t9 = is_jalr_t9
@@ -238,82 +245,7 @@ class Mips32Backend:
 
     def encode_redirect(self, site: dict, implant_address: int) -> bytes:
         """Encode a redirect from a registered call-site record."""
-        if not isinstance(site, dict) or not isinstance(site.get("bytes_hex"), str):
-            raise ValueError("patch site must contain bytes_hex")
-        original = bytes.fromhex(site["bytes_hex"])
-        sequence = site.get("sequence", "canonical_16_byte")
-        if sequence == "canonical_16_byte":
-            if len(original) != self.call_sequence_span:
-                raise ValueError("patch site has the wrong call-sequence size")
-            lw, gap, jalr, _ = struct.unpack(self.byte_order + "4I", original)
-            if ((lw >> 26) != OPCODE_LW
-                    or ((lw >> 21) & 0x1F) != REG_GP
-                    or ((lw >> 16) & 0x1F) != REG_T9
-                    or gap != NOP
-                    or jalr != encode_jalr(REG_T9)):
-                raise ValueError(
-                    "patch site is not the supported MIPS32 call sequence")
-        elif sequence == "split_t9_jalr":
-            jalr_offset = int(site["jalr_vaddr"] - site["vaddr"])
-            if len(original) < jalr_offset + 8 or jalr_offset < 4:
-                raise ValueError("split patch site is malformed")
-            lw = struct.unpack_from(self.byte_order + "I", original)[0]
-            jalr = struct.unpack_from(
-                self.byte_order + "I", original, jalr_offset)[0]
-            if ((lw >> 26) != OPCODE_LW
-                    or ((lw >> 21) & 0x1F) != REG_GP
-                    or jalr != encode_jalr(REG_T9)):
-                raise ValueError(
-                    "patch site is not the supported MIPS32 split call")
-        elif sequence == "direct_jal":
-            if len(original) != 8:
-                raise ValueError("direct JAL patch site has the wrong size")
-            jal = struct.unpack_from(self.byte_order + "I", original)[0]
-            site_vaddr = site.get("vaddr")
-            original_target = site.get("target")
-            if (jal >> 26 != OPCODE_JAL
-                    or type(site_vaddr) is not int
-                    or type(original_target) is not int):
-                raise ValueError(
-                    "patch site is not the supported direct MIPS32 JAL")
-            decoded_target = ((site_vaddr + 4) & 0xF0000000) | (
-                (jal & 0x03FFFFFF) << 2)
-            if original_target != decoded_target:
-                raise ValueError("direct JAL patch site target is stale")
-            if (site.get("redirect_vaddr") != site_vaddr
-                    or site.get("redirect_span") != 4):
-                raise ValueError("direct JAL patch site has invalid geometry")
-        else:
-            raise ValueError("unknown MIPS32BE call sequence")
-        if type(implant_address) is not int or implant_address <= 0 or implant_address % 4:
-            raise ValueError("implant address must be a positive 4-byte-aligned address")
-        if sequence == "split_t9_jalr":
-            redirect_vaddr = site.get("redirect_vaddr")
-            redirect_span = site.get("redirect_span")
-            jalr_vaddr = site["jalr_vaddr"]
-            if type(redirect_vaddr) is not int or type(redirect_span) is not int:
-                raise ValueError("split patch site lacks redirect geometry")
-            if redirect_span == 4:
-                if redirect_vaddr != jalr_vaddr:
-                    raise ValueError("four-byte split redirect must replace jalr")
-                return word_to_bytes(
-                    encode_jal(redirect_vaddr, implant_address),
-                    self.byte_order)
-            if (redirect_span != SPLIT_REDIRECT_SPAN
-                    or redirect_vaddr != jalr_vaddr - 8):
-                raise ValueError("split patch site has invalid redirect geometry")
-        if sequence == "direct_jal":
-            return word_to_bytes(
-                encode_jal(int(site["vaddr"]), implant_address),
-                self.byte_order)
-        hi = (implant_address >> 16) & 0xFFFF
-        lo = implant_address & 0xFFFF
-        words = [encode_lui(REG_T9, hi), encode_ori(REG_T9, REG_T9, lo),
-                 encode_jalr(REG_T9)]
-        redirect = b"".join(
-            word_to_bytes(word, self.byte_order) for word in words)
-        return redirect + (original[12:16]
-                           if sequence == "canonical_16_byte" else b"")
+        return encode_call_redirect(site, implant_address, byte_order=self.byte_order)
 
     def find_implant_region(self, analysis: ElfAnalysis, size: int) -> dict:
         """Return a padding record fitting size bytes, or raise ValueError if none fits."""
@@ -585,12 +517,73 @@ class ElfAnalysis(ElfDataflowMixin):
         got = self.sections.get(".got")
         if got is not None and got["sh_addr"]:
             return got["sh_addr"] + 0x7FF0
-        for segment in self._elf_segments():
-            if segment.header["p_type"] == "PT_DYNAMIC":
-                for tag in segment.iter_tags():
-                    if tag.entry.d_tag == "DT_PLTGOT" and tag.entry.d_val:
-                        return tag.entry.d_val + 0x7FF0
+        got_addr = self._dynamic_got_tags().get("DT_PLTGOT")
+        if got_addr:
+            return got_addr + 0x7FF0
         raise ValueError("Cannot locate $gp base for GOT addressing")
+
+    def _dynamic_got_tags(self) -> dict[str, int]:
+        """Read bounded Elf32_Dyn entries without dereferencing string tags."""
+        dynamic = [segment.header for segment in self._elf_segments()
+                   if segment.header["p_type"] == "PT_DYNAMIC"]
+        if len(dynamic) != 1:
+            return {}
+        header = dynamic[0]
+        start, size = header["p_offset"], header["p_filesz"]
+        if size % 8 or start + size > len(self.data):
+            return {}
+        tags = {}
+        for offset in range(start, start + size, 8):
+            tag, value = struct.unpack_from(self.byte_order + "II", self.data, offset)
+            if tag == 0:
+                return tags
+            name = _GOT_TAGS.get(tag)
+            if name and tags.setdefault(name, value) != value:
+                return {}
+        return {}  # Missing DT_NULL within the segment.
+
+    def _table_offset(self, address: int, size: int) -> int:
+        """Require a complete ELF32 table in one file-backed LOAD mapping."""
+        if not address or size <= 0 or address + size > 1 << 32:
+            raise ValueError("Invalid dynamic table range")
+        offset = self.vaddr_to_offset(address)
+        if offset + size <= len(self.data):
+            for load in self.load_segments():
+                delta = address - load["vaddr"]
+                if (0 <= delta and delta + size <= min(load["filesz"], load["memsz"])
+                        and load["offset"] + delta == offset):
+                    return offset
+        raise ValueError("Dynamic table leaves its file-backed LOAD")
+
+    def _dynamic_got_map(self) -> dict[int, str]:
+        """Resolve the contiguous global part of the primary MIPS o32 GOT."""
+        tags = self._dynamic_got_tags()
+        if len(tags) != len(_GOT_TAGS) or tags["DT_SYMENT"] != 16:
+            return {}
+        got = tags["DT_PLTGOT"]
+        local = tags["DT_MIPS_LOCAL_GOTNO"]
+        first = tags["DT_MIPS_GOTSYM"]
+        count = tags["DT_MIPS_SYMTABNO"]
+        strsz = tags["DT_STRSZ"]
+        if first >= count or got % 4 or tags["DT_SYMTAB"] % 4:
+            return {}
+        try:
+            self._table_offset(got, (local + count - first) * 4)
+            symbols = self._table_offset(tags["DT_SYMTAB"], count * 16)
+            strings = self._table_offset(tags["DT_STRTAB"], strsz)
+        except ValueError:
+            return {}
+        result = {}
+        for index in range(first, count):
+            name_offset = self.word_struct.unpack_from(self.data, symbols + index * 16)[0]
+            if not 0 < name_offset < strsz:
+                continue
+            start = strings + name_offset
+            end = self.data.find(b"\0", start, strings + strsz)
+            if end > start:
+                slot = got + (local + index - first) * 4
+                result[slot] = self.data[start:end].decode("utf-8", errors="replace")
+        return result
 
     def _dynsym_by_value(self) -> dict[int, str]:
         if self._dynsym_by_value_cache is not None:
@@ -599,7 +592,7 @@ class ElfAnalysis(ElfDataflowMixin):
         for section in self.elf.iter_sections():
             # Both .dynsym and .symtab: lld-built executables keep locally
             # defined callees only in .symtab, while .MIPS.stubs-style
-            # firmware (real DIR-825 httpd) stores the stub address in the
+            # firmware stores the stub address in the
             # st_value of an UNDEF dynsym entry -- both must map.
             if section.header["sh_type"] in ("SHT_DYNSYM", "SHT_SYMTAB"):
                 for symbol in section.iter_symbols():
@@ -611,13 +604,14 @@ class ElfAnalysis(ElfDataflowMixin):
     def _relocation_got_map(self) -> dict[int, str]:
         if self._relocation_got_map_cache is not None:
             return self._relocation_got_map_cache
-        got_map: dict[int, str] = {}
+        got_map = self._dynamic_got_map()
         for section in self.elf.iter_sections():
             if isinstance(section, RelocationSection):
                 table = self.elf.get_section(section.header["sh_link"])
                 for rel in section.iter_relocations():
-                    got_map[rel["r_offset"]] = table.get_symbol(
-                        rel["r_info_sym"]).name
+                    name = table.get_symbol(rel["r_info_sym"]).name
+                    if name:
+                        got_map[rel["r_offset"]] = name
         self._relocation_got_map_cache = got_map
         return got_map
 
@@ -666,8 +660,7 @@ class ElfAnalysis(ElfDataflowMixin):
             "callee": callee,
             "delay_slot_hex": word_to_bytes(delay, self.byte_order).hex(),
             "replayed_gap_hex": "",
-            "replayed_delay_hex": (word_to_bytes(delay, self.byte_order).hex()
-                                   if is_safe_split_delay_word(delay) else ""),
+            "replayed_delay_hex": "",
             "preserved_delay_hex": word_to_bytes(delay, self.byte_order).hex(),
         }
 
@@ -728,7 +721,11 @@ class ElfAnalysis(ElfDataflowMixin):
             })
             return record
         if matching is not None and matching["sequence"] == "split_t9_jalr":
-            jalr_vaddr = matching["jalr_vaddr"]
+            jalr_vaddr = matching.get("jalr_vaddr")
+            if (type(jalr_vaddr) is not int or jalr_vaddr <= vaddr
+                    or jalr_vaddr % 4 or self.read_word(jalr_vaddr) != encode_jalr(REG_T9)
+                    or matching.get("gap_instruction_count") != (jalr_vaddr - vaddr - 4) // 4):
+                raise ValueError("split call has inconsistent JALR geometry")
             delay_word = self.read_word(jalr_vaddr + 4)
             if matching["gap_instruction_count"] in {0, 1}:
                 # Zero gaps are lw/jalr.  One non-NOP gap is argument setup
@@ -772,7 +769,8 @@ class ElfAnalysis(ElfDataflowMixin):
                     "replayed_gap_hex": b"".join(
                         word_to_bytes(word, self.byte_order)
                         for word in tail_words).hex(),
-                    "replayed_delay_hex": "",
+                    "replayed_delay_hex": (word_to_bytes(delay_word, self.byte_order).hex()
+                                           if matching.get("position_independent") else ""),
                     "preserved_delay_hex": word_to_bytes(
                         delay_word, self.byte_order).hex(),
                 })
@@ -818,6 +816,8 @@ class ElfAnalysis(ElfDataflowMixin):
                 "canonical call redirect window contains a direct branch "
                 "target after its first word")
         position_independent = self.elf.header["e_type"] == "ET_DYN"
+        if position_independent and not is_safe_split_delay_word(delay):
+            raise ValueError("canonical PIC delay slot cannot be replayed safely")
         return {"vaddr": vaddr, "bytes_hex": original.hex(),
                 "sequence": "canonical_16_byte",
                 "redirectable": True,
@@ -831,7 +831,7 @@ class ElfAnalysis(ElfDataflowMixin):
                 "replayed_gap_hex": "",
                 "replayed_delay_hex": (
                     word_to_bytes(delay, self.byte_order).hex()
-                    if is_safe_split_delay_word(delay) else ""),
+                    if position_independent else ""),
                 "preserved_delay_hex": word_to_bytes(
                     delay, self.byte_order).hex(),
                 }
@@ -935,6 +935,7 @@ class ElfAnalysis(ElfDataflowMixin):
                                            if delay is not None else None),
                         "sequence": "split_t9_jalr",
                         "call_shape": "lw_gp_move_t9_jalr",
+                        "position_independent": self.elf.header["e_type"] == "ET_DYN",
                         "loaded_register": lw_target,
                         "redirectable": redirectable,
                         "redirect_vaddr": jalr_vaddr,

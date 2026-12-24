@@ -6,7 +6,7 @@ site and the re-encoding used to redirect that call into implanted repair
 code.
 No device names, addresses or sizes appear here.
 
-Encoding reference (verified against the DIR-825 httpd binary):
+Encoding reference:
   lw  $t9, off($gp)  -> 0x8f99....  opcode 0x23, base 28, rt 25
   jalr $t9           -> 0x0320f809  SPECIAL (opcode 0) funct 0x09, rs 25, rd 31
   lui $t9, imm       -> 0x3c19....  opcode 0x0F, rs 0, rt 25
@@ -223,6 +223,63 @@ def encode_j(source_vaddr: int, target_vaddr: int) -> int:
     return ((OPCODE_J << 26) | ((target_vaddr >> 2) & 0x03FFFFFF)) & 0xFFFFFFFF
 
 
+def encode_call_redirect(site: dict, target: int, *, byte_order: str) -> bytes:
+    """Encode a registered redirect after checking the displaced instructions."""
+    if not isinstance(site, dict) or not isinstance(site.get("bytes_hex"), str):
+        raise ValueError("patch site must contain bytes_hex")
+    original = bytes.fromhex(site["bytes_hex"])
+    sequence = site.get("sequence", "canonical_16_byte")
+    start = site.get("vaddr")
+    redirect = site.get("redirect_vaddr", start)
+    span = site.get("redirect_span")
+    pic = site.get("position_independent", False)
+    if (type(target) is not int or not 0 < target < 1 << 32 or target % 4
+            or type(start) is not int or start % 4
+            or type(redirect) is not int or redirect % 4):
+        raise ValueError("redirect addresses must be word aligned")
+    if sequence == "direct_jal":
+        if len(original) != 8 or redirect != start or span != 4 or pic:
+            raise ValueError("direct JAL patch site has invalid geometry")
+        jal = struct.unpack_from(byte_order + "I", original)[0]
+        decoded = ((start + 4) & 0xF0000000) | ((jal & 0x03FFFFFF) << 2)
+        if jal >> 26 != OPCODE_JAL or site.get("target") != decoded:
+            raise ValueError("direct JAL patch site target is stale")
+    elif sequence == "canonical_16_byte":
+        if (len(original) != CALL_SEQUENCE_SPAN or redirect != start
+                or span != (8 if pic else CALL_SEQUENCE_SPAN)):
+            raise ValueError("canonical patch site has invalid redirect geometry")
+        lw, gap, jalr, _ = struct.unpack(byte_order + "4I", original)
+        if not is_lw_t9_from_gp(lw) or gap != NOP or not is_jalr_t9(jalr):
+            raise ValueError("patch site is not the supported MIPS32 call sequence")
+    elif sequence == "split_t9_jalr":
+        jalr = site.get("jalr_vaddr")
+        if (type(jalr) is not int or span not in (4, SPLIT_REDIRECT_SPAN)
+                or redirect <= start or redirect + span != jalr + 4
+                or len(original) != jalr + 8 - start):
+            raise ValueError("split patch site has invalid redirect geometry")
+        lw = struct.unpack_from(byte_order + "I", original)[0]
+        call = struct.unpack_from(byte_order + "I", original, jalr - start)[0]
+        if lw_gp_target(lw) is None or not is_jalr_t9(call):
+            raise ValueError("patch site is not the supported MIPS32 split call")
+        if site.get("replayed_gap_hex", "") != original[redirect-start:jalr-start].hex():
+            raise ValueError("split call replay does not match the displaced words")
+    else:
+        raise ValueError("unknown MIPS32 call sequence")
+
+    if pic:
+        delta = target - (redirect + 4)
+        if not -131072 <= delta <= 131068:
+            raise ValueError("position-independent redirect leaves branch range")
+        bal = 0x04110000 | ((delta // 4) & 0xFFFF)
+        return word_to_bytes(bal, byte_order) + bytes(span - 4)
+    if span == 4:
+        return word_to_bytes(encode_jal(redirect, target), byte_order)
+    words = [encode_lui(REG_T9, target >> 16), encode_ori(REG_T9, REG_T9, target),
+             encode_jalr(REG_T9)]
+    # In both absolute forms the original delay word remains at JALR + 4.
+    return struct.pack(byte_order + "3I", *words) + original[12:span]
+
+
 def _control_transfer(word: int, pc: int) -> dict | None:
     opcode = word >> 26
     if opcode in {OPCODE_J, OPCODE_JAL}:
@@ -347,7 +404,7 @@ def build_patch_trampoline(site: dict, operation: str,
                 words = _direct_jal_wrapper_words(
                     implant_vaddr + entry_offset, target,
                     implant_entry_vaddr=implant_vaddr)
-                allowed_writes = {1, 2, 3, 4, 5, 6, 7, 25, 28, 29, 31}
+                allowed_writes = {1, 2, 3, 4, 5, 6, 7, REG_T0, 25, 28, 29, 31}
             elif operation == "return_normalization_gate":
                 return_intent = _return_normalization_intent(intent)
                 words = _direct_return_normalization_words(
@@ -674,19 +731,26 @@ def _direct_jal_wrapper_words(base_vaddr: int, target: int, *,
     The entry C function is immediately before this trampoline.  The original
     JAL delay slot remains inline and has already executed on entry.
     """
-    state = [(REG_RA, 0), (REG_GP, 4), (2, 8), (3, 12),
-             (4, 16), (5, 20), (6, 24), (7, 28)]
-    words = [encode_addiu(REG_SP, REG_SP, -40)]
+    # Reserve 0..15 for the callee's register homes and 16..23 for
+    # stack arguments five and six. Restore the caller's state on allow.
+    frame = 56
+    state = [(REG_RA, 24), (REG_GP, 28), (REG_V0, 32), (REG_V1, 36),
+             (4, 40), (5, 44), (6, 48), (7, 52)]
+    words = [encode_addiu(REG_SP, REG_SP, -frame)]
     words.extend(encode_sw(reg, REG_SP, off) for reg, off in state)
-    words.extend([encode_jal(base_vaddr, implant_entry_vaddr), NOP,
-                  encode_sw(2, REG_SP, 32)])
+    for offset in (16, 20):
+        words.extend([encode_lw(REG_T0, REG_SP, frame + offset),
+                      encode_sw(REG_T0, REG_SP, offset)])
+    words.extend([encode_jal(base_vaddr + 4 * len(words), implant_entry_vaddr),
+                  NOP, encode_or(1, REG_V0, 0)])
     words.extend(encode_lw(reg, REG_SP, off) for reg, off in state)
     words.extend([
-        encode_lw(1, REG_SP, 32),
-        encode_bne(1, 0, 2),       # delay slot below restores $sp for both exits
-        encode_addiu(REG_SP, REG_SP, 40),
-        encode_j(base_vaddr, target),
+        encode_bne(1, 0, 3),  # Skip both the tail jump and its delay slot.
+        encode_addiu(REG_SP, REG_SP, frame),
+        encode_j(base_vaddr + 4 * (len(words) + 2), target),
         NOP,
+        encode_or(REG_V0, 0, 0),
+        encode_or(REG_V1, 0, 0),
         encode_jr(REG_RA),
         NOP,
     ])

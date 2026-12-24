@@ -13,6 +13,7 @@ from .arm32_encoding import (
     decode_pc_relative_ldr,
     decode_sp_adjust,
     decode_sp_buffer_ref,
+    encode_bl_redirect,
     is_bl,
     is_blx_imm,
     is_push_lr,
@@ -595,9 +596,7 @@ class Arm32DataflowMixin:
                        position_independent: bool = False) -> bytes:
         """Encode 4-byte PC-relative ``bl target_vaddr`` at ``site_vaddr``."""
         del position_independent
-        from .arm32_encoding import encode_bl
-        site = self.indirect_call_at(site_vaddr)
-        return encode_bl(int(site["redirect_vaddr"]), target_vaddr)
+        return encode_bl_redirect(self.indirect_call_at(site_vaddr), target_vaddr)
 
     def redirect_region(self, site_vaddr: int) -> dict:
         """Return exact 4-byte window replaced at ``site_vaddr``."""

@@ -17,6 +17,7 @@ from .arm32_encoding import (
     decode_data_proc,
     decode_ldr_str,
     decode_pc_relative_ldr,
+    encode_bl_redirect,
     is_bl,
     is_blx_imm,
     is_blx_reg,
@@ -138,13 +139,7 @@ class Arm32LittleEndianBackend:
 
     def encode_redirect(self, site: dict, implant_address: int) -> bytes:
         """Encode 4-byte ARM ``bl implant_address`` for a ``direct_bl`` site."""
-        from .arm32_encoding import encode_bl
-        if not isinstance(site, dict) or site.get("sequence") != "direct_bl":
-            raise ValueError("ARM32 redirect requires a direct_bl patch site")
-        vaddr = site.get("redirect_vaddr", site.get("vaddr"))
-        if not isinstance(vaddr, int):
-            raise ValueError("patch site must contain redirect_vaddr")
-        return encode_bl(vaddr, implant_address)
+        return encode_bl_redirect(site, implant_address)
 
     def find_implant_region(self, analysis: Arm32ElfAnalysis, size: int) -> dict:
         """Locate an executable padding block large enough for ``size`` bytes."""
@@ -207,6 +202,7 @@ class Arm32ElfAnalysis(Arm32DataflowMixin):
                             seen_symbols.add(identity)
                             self.symbol_records.append(record)
         self.symbol_records.sort(key=lambda item: (item["value"], item["name"]))
+        self._load_segments_cache: tuple[dict, ...] | None = None
         self._plt_stub_map_cache: dict[int, str] | None = None
         self._dynsym_by_value_cache: dict[int, str] | None = None
         self._literal_pool_cache: set[int] | None = None
@@ -227,6 +223,12 @@ class Arm32ElfAnalysis(Arm32DataflowMixin):
 
     def load_segments(self) -> list[dict]:
         """Return PT_LOAD segments matching MIPS analysis field names."""
+        return [dict(segment) for segment in self._load_segments()]
+
+    def _load_segments(self) -> tuple[dict, ...]:
+        """Keep the hot address-translation path free of parsing and copying."""
+        if self._load_segments_cache is not None:
+            return self._load_segments_cache
         segments: list[dict] = []
         for idx, seg in enumerate(self.elf.iter_segments()):
             if seg.header["p_type"] != "PT_LOAD":
@@ -241,7 +243,8 @@ class Arm32ElfAnalysis(Arm32DataflowMixin):
                 "flags": int(seg.header["p_flags"]),
                 "align": int(seg.header["p_align"]),
             })
-        return segments
+        self._load_segments_cache = tuple(segments)
+        return self._load_segments_cache
 
     def executable_segments(self) -> list[dict]:
         """Return executable PT_LOAD segments (``PF_X``)."""
@@ -249,7 +252,7 @@ class Arm32ElfAnalysis(Arm32DataflowMixin):
 
     def vaddr_to_offset(self, vaddr: int) -> int | None:
         """Translate a virtual address to file offset when file-backed."""
-        for seg in self.load_segments():
+        for seg in self._load_segments():
             start = seg["vaddr"]
             if start <= vaddr < start + seg["filesz"]:
                 return seg["offset"] + (vaddr - start)
