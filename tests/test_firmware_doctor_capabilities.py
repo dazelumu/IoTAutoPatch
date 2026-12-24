@@ -82,9 +82,13 @@ def doctor_case(tmp_path: Path, target: bytes) -> dict:
 
 
 def patch_doctor_environment(monkeypatch) -> None:
+    import platform
     import shutil
     import subprocess
 
+    # On macOS platform.platform() may invoke file(1) and expect byte output.
+    # Scope the tool mock to the doctor's probes by caching this lookup first.
+    platform.platform()
     monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(
         subprocess, "run",
@@ -103,7 +107,7 @@ def test_doctor_lists_registries_and_supports_current_dir825_case(
     assert [item["runtime"] for item in
             capabilities["registered_runtimes"]] == [
         "native-proot-mips32be", "native-proot-mips32le", "native-proot-arm32le",
-        "firmae", "greenhouse", "firmwell"]
+        "firmae", "firmae-authoritative", "greenhouse", "firmwell"]
     assert capabilities["registered_architectures"] == [
         "mips32be", "mips32le", "arm32le"]
     assert capabilities["registered_protocols"] == [

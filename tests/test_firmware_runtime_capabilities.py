@@ -30,7 +30,7 @@ from repair_tool.firmware.runtime import (RUNTIME_CAPABILITY_SCHEMA,
 def test_registered_runtime_names() -> None:
     assert runtime_names() == ("native-proot-mips32be", "native-proot-mips32le",
                                "native-proot-arm32le",
-                               "firmae", "greenhouse", "firmwell")
+                               "firmae", "firmae-authoritative", "greenhouse", "firmwell")
     assert architecture_names() == (MIPS32BE_BACKEND.name,
                                     MIPS32LE_BACKEND.name,
                                     ARM32LE_BACKEND.name)
@@ -71,7 +71,7 @@ def test_native_mips32le_runtime_is_authoritative() -> None:
     assert is_authoritative("native-proot-mips32le")
 
 
-@pytest.mark.parametrize("runtime", ["firmae", "greenhouse", "firmwell"])
+@pytest.mark.parametrize("runtime", ["firmae", "firmae-authoritative", "greenhouse", "firmwell"])
 def test_external_runtimes_are_diagnostic_only(runtime: str) -> None:
     report = capability_report(runtime)
     assert report["capabilities"]["diagnostics"] is True

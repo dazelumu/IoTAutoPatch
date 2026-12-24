@@ -1,9 +1,7 @@
 """Firmware runtime capability registry.
 
-Capabilities are factual boundaries, not aspirations.  In particular, FirmAE,
-Greenhouse and Firmwell start as diagnostic-only backends and cannot replace the current
-DIR-825 authoritative verification runtime without the full transaction and
-rollback proof described in the design document.
+Authority depends on evidence of live target identity and verified rollback.
+Offline disk transactions alone provide no live verification evidence.
 """
 from __future__ import annotations
 
@@ -113,6 +111,35 @@ FIRMAE = {
     },
 }
 
+FIRMAE_AUTHORITATIVE = {
+    "schema": RUNTIME_CAPABILITY_SCHEMA,
+    "runtime": "firmae-authoritative",
+    "capabilities": {
+        "boot": True,
+        "diagnostics": True,
+        "offline_image_transaction": True,
+        "deliver_http_get_head": False,
+        "deliver_http_body": False,
+        "deliver_http_form_post": False,
+        "deliver_raw_tcp": False,
+        "side_effect_marker": False,
+        "replay": False,
+        "replace_target": False,
+        "rollback": False,
+        "target_identity": False,
+        "fault_context": False,
+        "transactional_mutation": False,
+        "authoritative_verification": False,
+    },
+    "supported_architectures": [MIPS32BE, MIPS32LE, ARM32LE],
+    "supported_protocols": [],
+    "limits": {
+        "diagnostic_only": True,
+        "network_disabled": True,
+        "authoritative_verification": False,
+    },
+}
+
 GREENHOUSE = {
     "schema": RUNTIME_CAPABILITY_SCHEMA,
     "runtime": "greenhouse",
@@ -177,6 +204,7 @@ _RUNTIME_DEFINITIONS = {
     NATIVE_PROOT_MIPS32LE["runtime"]: NATIVE_PROOT_MIPS32LE,
     NATIVE_PROOT_ARM32LE["runtime"]: NATIVE_PROOT_ARM32LE,
     FIRMAE["runtime"]: FIRMAE,
+    FIRMAE_AUTHORITATIVE["runtime"]: FIRMAE_AUTHORITATIVE,
     GREENHOUSE["runtime"]: GREENHOUSE,
     FIRMWELL["runtime"]: FIRMWELL,
 }
