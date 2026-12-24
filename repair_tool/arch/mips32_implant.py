@@ -16,7 +16,7 @@ from .mips32_encoding import (OPCODE_J, OPCODE_JAL, REG_GP, REG_T9,
                               encode_lw, encode_ori, is_safe_split_delay_word,
                               is_safe_split_tail_word, word_to_bytes)
 
-MAX_CODE_BYTES = 2048
+MAX_CODE_BYTES = 4096
 
 
 def validate_repair_object(object_path: Path, *, byte_order: str,

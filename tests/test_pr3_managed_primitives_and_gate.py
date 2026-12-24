@@ -19,6 +19,7 @@ from repair_tool.firmware import propose, repair_templates
 from repair_tool.firmware.deterministic_gate import (
     controller_params, evaluate_endpoint_eligibility, validate_and_admit_spec,
 )
+from repair_tool.firmware.implant import MAX_CODE_BYTES
 from repair_tool.firmware.managed_primitives import (
     MANAGED_PRIMITIVE_IDS, compile_and_verify_primitive,
     compute_posix_single_quote_capacity, emit_managed_primitive,
@@ -275,7 +276,7 @@ class ObjectValidation(unittest.TestCase):
                     self.assertEqual(code.hex(), report["code_hex"])
                     self.assertEqual(len(code), report["size"])
                     self.assertGreater(len(code), 0)
-                    self.assertLessEqual(len(code), 1900 if name == QUOTE else 2048)
+                    self.assertLessEqual(len(code), 1900 if name == QUOTE else MAX_CODE_BYTES)
 
     def test_mips32be(self):
         self.check_architecture("mips32be", "mips", "EM_MIPS", False)

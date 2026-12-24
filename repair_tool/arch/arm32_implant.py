@@ -14,7 +14,7 @@ from ..errors import RepairError
 from .arm32_encoding import (ARM_BX_LR, arm_condition, encode_b, encode_bl,
                              is_b, is_bl, is_conditional)
 
-MAX_CODE_BYTES = 2048
+MAX_CODE_BYTES = 4096
 
 # Allowed ARM ELF relocation types inside self-contained .text implants.
 _R_ARM_PC24 = 1

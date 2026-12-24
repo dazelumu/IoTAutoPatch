@@ -7644,7 +7644,8 @@ def test_source_capacity_build_failure_is_diagnostic_and_keeps_source_open(
         0x4123C0: [{"status": "hit_but_unfixed"}],
     }
     def build_failure(*_args, **_kwargs):
-        raise RepairError("repair_invalid", "Repair code exceeds 2048 bytes")
+        from repair_tool.firmware.implant import MAX_CODE_BYTES
+        raise RepairError("repair_invalid", f"Repair code exceeds {MAX_CODE_BYTES} bytes")
 
     monkeypatch.setattr(flow, "_source_boundary_capacity", build_failure)
     monkeypatch.setattr(flow, "_source_boundary_candidates",

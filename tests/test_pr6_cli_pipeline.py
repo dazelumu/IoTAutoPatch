@@ -16,6 +16,7 @@ from repair_tool.firmware.cli_patch_pipeline import (
     HttpProbeSpec,
     PipelineCaseSpec,
     SubmissionRecord,
+    _apply_baseline_liveness,
     build_cli_command,
     build_phase1_prompt,
     execute_probe_sequence,
@@ -90,6 +91,9 @@ class _FakeSession:
 
     def serial_offset(self):
         return 0
+
+    def serial_crash_signals(self, start_offset=0):
+        return []
 
     def check_markers(self, paths):
         return MarkerObservation(True, True, False, {p: {"present": False, "size": None} for p in paths})
@@ -210,13 +214,29 @@ def baseline_case(tmp_path):
     )
 
 
+@pytest.fixture
+def valid_submission(tmp_path, baseline_case, monkeypatch):
+    candidate = tmp_path / "candidate"
+    candidate.write_bytes(b"patched")
+    patch = tmp_path / "patch.json"
+    patch.write_text("{}")
+    local = LocalPreservationVerdict(
+        True, None, sha(baseline_case.firmae_config.image_path), sha(candidate), (), (),
+    )
+    monkeypatch.setattr("repair_tool.firmware.cli_patch_pipeline.verify_final_elf_preservation",
+                        lambda **kwargs: local)
+    return SubmissionRecord("test", candidate, sha(candidate), patch, tmp_path / "sources", (), "")
+
+
 @pytest.mark.parametrize("delay", [-0.01, float("nan"), float("inf"), -float("inf"), True, "1", None])
 def test_invalid_probe_delay(delay):
     with pytest.raises(ValueError, match="post_probe_settle_seconds"):
         HttpProbeSpec("normal", "GET", "/ok", post_probe_settle_seconds=delay)
 
 
-def test_settle_after_each_probe_before_observations(tmp_path, baseline_case, monkeypatch):
+def test_settle_after_each_probe_before_observations(
+    tmp_path, baseline_case, valid_submission, monkeypatch,
+):
     assert baseline_case.normal_probes[0].post_probe_settle_seconds == 0.0
     spec = replace(
         baseline_case, marker_paths=("/tmp/marker",),
@@ -224,33 +244,95 @@ def test_settle_after_each_probe_before_observations(tmp_path, baseline_case, mo
                                prerequisite_requests=({"path": "/token_page"},)),),
         safety_probes=(replace(baseline_case.safety_probes[0], post_probe_settle_seconds=3),),
     )
-    candidate = tmp_path / "candidate"
-    candidate.write_bytes(b"patched")
-    patch = tmp_path / "patch.json"
-    patch.write_text("{}")
-    submission = SubmissionRecord("test", candidate, sha(candidate), patch, tmp_path / "sources", (), "")
-    session = Mock(wraps=_FakeSession(spec.firmae_config.image_path.read_bytes(), sha(candidate), "bad"))
+    session = Mock(wraps=_FakeSession(
+        spec.firmae_config.image_path.read_bytes(), valid_submission.candidate_sha256, "bad",
+    ))
     session.sleep = Mock()
     monkeypatch.setattr("repair_tool.firmware.cli_patch_pipeline.time.sleep", session.sleep)
     phase0 = run_phase0_baseline(spec, tmp_path / "phase0", session_factory=lambda *_: session)
-    local = LocalPreservationVerdict(True, None, phase0.baseline_sha256, sha(candidate), (), ())
-    monkeypatch.setattr("repair_tool.firmware.cli_patch_pipeline.verify_final_elf_preservation",
-                        lambda **kwargs: local)
     verdict = run_phase2_independent_verify(
-        spec, phase0, submission, tmp_path / "phase2", session_factory=lambda *_: session,
+        spec, phase0, valid_submission, tmp_path / "phase2", session_factory=lambda *_: session,
     )
     assert verdict.checks["causal_redeploy"].passed
     events = [args[1] if name == "deliver_http" else args[0] if name == "sleep" else name
               for name, args, _ in session.method_calls
-              if name in {"deliver_http", "sleep", "check_markers", "check_service_alive", "snapshot_nvram"}]
-    normal = ["/token_page", "/ok", 0.5]
-    safety = ["/trigger", 3, "check_markers", "check_service_alive"]
+              if name in {"deliver_http", "sleep", "check_markers", "check_service_alive",
+                          "snapshot_nvram", "serial_offset", "serial_crash_signals"}]
+    normal = ["serial_offset", "/token_page", "/ok", 0.5]
+    safety = ["serial_offset", "/trigger", 3, "check_markers", "check_service_alive"]
     assert events == [
-        "snapshot_nvram", *normal, *safety,  # baseline
+        "snapshot_nvram", *normal, "serial_crash_signals", *safety,  # baseline
         "snapshot_nvram", *safety, "snapshot_nvram",
         "snapshot_nvram", *normal, "check_service_alive", "snapshot_nvram",
         *safety, *safety,  # rollback and redeploy
     ]
+
+
+def test_baseline_learns_only_usable_normal_probe_signals(tmp_path, baseline_case):
+    session = _FakeSession(baseline_case.firmae_config.image_path.read_bytes(), "good", "bad")
+    session.serial_offset = Mock(side_effect=[10, 20, 30])
+    session.deliver_http = Mock(side_effect=[EOF_HTTP, OK_HTTP, EOF_HTTP])
+    session.serial_crash_signals = Mock(return_value=[
+        {"signal_name": name} for name in ("SIGSEGV", "SIGABRT", "SIGSEGV")
+    ])
+    phase0 = run_phase0_baseline(baseline_case, tmp_path, session_factory=lambda *_: session)
+    session.serial_crash_signals.assert_called_once_with(start_offset=20)
+    assert phase0.baseline_normal_serial_signals == ("SIGABRT", "SIGSEGV")
+    saved = json.loads((tmp_path / "phase0_artifacts.json").read_text())
+    assert saved["baseline_normal_serial_signals"] == ["SIGABRT", "SIGSEGV"]
+
+
+@pytest.mark.parametrize("vuln_class,signals,remaining", [
+    ("command_injection", ("SIGSEGV",), ()),
+    ("command_injection", ("SIGSEGV", "SIGBUS"), ("SIGBUS",)),
+    ("command_injection", ("Kernel panic",), ("Kernel panic",)),
+    ("buffer_overflow", ("SIGSEGV",), ("SIGSEGV",)),
+])
+def test_candidate_liveness_against_baseline(tmp_path, baseline_case, valid_submission,
+                                             vuln_class, signals, remaining):
+    spec = replace(baseline_case, vuln_class=vuln_class, marker_paths=("/tmp/marker",),
+                   process_name="mini_httpd")
+    session = _FakeSession(
+        spec.firmae_config.image_path.read_bytes(), valid_submission.candidate_sha256, "bad",
+    )
+    session.serial_crash_signals = Mock(return_value=[{"signal_name": "SIGSEGV"}])
+    present = MarkerObservation(True, True, True, {"/tmp/marker": {"present": True, "size": 0}})
+    absent = session.check_markers(spec.marker_paths)
+    session.check_markers = Mock(side_effect=[present, absent, present, absent])
+    phase0 = run_phase0_baseline(spec, tmp_path / "phase0", session_factory=lambda *_: session)
+    assert phase0.baseline_defect_reproduced
+    live = ServiceLivenessObservation(True, True, True, signals, False)
+    session.check_service_alive = Mock(return_value=live)
+    verdict = run_phase2_independent_verify(
+        spec, phase0, valid_submission, tmp_path / "phase2", session_factory=lambda *_: session,
+    )
+    assert verdict.verdict == ("FAIL" if remaining else "PASS")
+    assert verdict.checks["check1"].passed == verdict.checks["check2"].passed == (not remaining)
+    trials = json.loads((tmp_path / "phase2" / "phase2_trials.json").read_text())
+    for trial in trials["safety_trials"] + trials["normal_trials"]:
+        assert trial["liveness"]["serial_crash_signals"] == list(remaining)
+    if not remaining:
+        assert verdict.checks["causal_redeploy"].passed
+
+
+@pytest.mark.parametrize("signal", ["Kernel panic", "Unhandled kernel", "do_page_fault"])
+def test_kernel_faults_remain_fatal_even_in_baseline(signal):
+    live = ServiceLivenessObservation(True, True, None, (signal,), False)
+    assert _apply_baseline_liveness(
+        live, vuln_class="command_injection", baseline_normal_signals=(signal,),
+    ) == live
+
+
+@pytest.mark.parametrize("http,process,alive", [
+    (True, None, True), (False, True, False), (True, False, False),
+])
+def test_baseline_signals_cannot_override_failed_probes(http, process, alive):
+    live = ServiceLivenessObservation(True, http, process, ("SIGSEGV",), False)
+    result = _apply_baseline_liveness(
+        live, vuln_class="command_injection", baseline_normal_signals=("SIGSEGV",),
+    )
+    assert result.service_alive_after is alive
+    assert result.serial_crash_signals == (() if alive else ("SIGSEGV",))
 
 
 @pytest.mark.parametrize("second,safety", [

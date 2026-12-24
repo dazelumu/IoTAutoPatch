@@ -1924,8 +1924,8 @@ def test_return_capacity_observer_fits_implant_contract(tmp_path):
         flags=CONTROLLER_OBSERVER_COMPILE_FLAGS)
     observer = validate_repair_object(object_path, mode="leaf")
 
-    assert observer["size"] <= 2048
-    # -O1 keeps the controller observer below the 2 KiB implant limit, but it
+    assert observer["size"] <= implant_module.MAX_CODE_BYTES
+    # -O1 keeps the controller observer below the implant limit, but it
     # may emit one extra own-.text J for control-flow layout.  The validator
     # and implant builder both support rebasing every such jump.
     assert 1 <= len(observer["jumps"]) <= 2

@@ -45,7 +45,7 @@ Validate the entire input before changing any state on a rejection path.
   effects and return the value expected by each caller.
 - Compile under `-ffreestanding -fno-builtin`. No headers, libc calls, external
   helpers, assembly or mutable globals. Avoid implicit runtime calls and
-  relocations. Keep stack usage small and `.text <= 2048` bytes.
+  relocations. Keep stack usage small and `.text <= 4096` bytes.
 
 ## Buffer bounds
 

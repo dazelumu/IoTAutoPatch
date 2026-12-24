@@ -19,7 +19,7 @@ import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
@@ -191,6 +191,7 @@ class Phase0Artifacts:
     baseline_nvram: NvramSnapshot
     baseline_defect_reproduced: bool
     extracted_web_files: int
+    baseline_normal_serial_signals: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Return a detached JSON summary of Phase 0 outputs."""
@@ -207,6 +208,7 @@ class Phase0Artifacts:
             "baseline_nvram": self.baseline_nvram.to_dict(),
             "baseline_defect_reproduced": self.baseline_defect_reproduced,
             "extracted_web_files": self.extracted_web_files,
+            "baseline_normal_serial_signals": list(self.baseline_normal_serial_signals),
         }
 
 
@@ -536,6 +538,26 @@ def _combine_markers(
     )
 
 
+def _usable(obs: HttpObservation) -> bool:
+    return (obs.transport_ok and not obs.timed_out
+            and obs.http_status is not None and obs.http_status < 500)
+
+
+def _apply_baseline_liveness(
+    liveness: ServiceLivenessObservation,
+    *,
+    vuln_class: str,
+    baseline_normal_signals: tuple[str, ...],
+) -> ServiceLivenessObservation:
+    """Discount recurring user-space signals only for otherwise live non-BOF services."""
+    if (vuln_class == "buffer_overflow" or not liveness.available
+            or not liveness.http_alive or liveness.process_alive is False):
+        return liveness
+    ignored = set(baseline_normal_signals) - {"Kernel panic", "Unhandled kernel", "do_page_fault"}
+    remaining = tuple(name for name in liveness.serial_crash_signals if name not in ignored)
+    return replace(liveness, serial_crash_signals=remaining, service_alive_after=not remaining)
+
+
 def _fault_observed(
     vuln_class: str,
     http_obs: HttpObservation,
@@ -603,8 +625,15 @@ def run_phase0_baseline(
         _settle_after_ready(case_spec)
         baseline_nvram = session.snapshot_nvram()
         normal_obs: dict[str, HttpObservation] = {}
+        normal_signals: set[str] = set()
         for probe in case_spec.normal_probes:
-            normal_obs[probe.case_id] = _probe_and_settle(session, probe)
+            offset = session.serial_offset()
+            obs = _probe_and_settle(session, probe)
+            normal_obs[probe.case_id] = obs
+            if _usable(obs):
+                normal_signals.update(
+                    row["signal_name"] for row in session.serial_crash_signals(start_offset=offset)
+                )
 
         safety_obs: dict[str, HttpObservation] = {}
         reproduced = False
@@ -632,6 +661,7 @@ def run_phase0_baseline(
         baseline_nvram=baseline_nvram,
         baseline_defect_reproduced=reproduced,
         extracted_web_files=int(extracted.get("web_file_count", 0)),
+        baseline_normal_serial_signals=tuple(sorted(normal_signals)),
     )
     save_json(workdir / "phase0_artifacts.json", artifacts.to_dict())
     return artifacts
@@ -897,6 +927,19 @@ def run_phase2_independent_verify(
             if not deployed.get("live_verified") or deployed.get("sha256") != local.candidate_sha256:
                 raise OSError("Live guest digest did not match candidate ELF")
 
+            def candidate_liveness(offset: int) -> ServiceLivenessObservation:
+                liveness = session.check_service_alive(
+                    probe_path=case_spec.ready_path,
+                    port=case_spec.ready_port,
+                    process_name=case_spec.process_name,
+                    serial_offset=offset,
+                )
+                return _apply_baseline_liveness(
+                    liveness,
+                    vuln_class=case_spec.vuln_class,
+                    baseline_normal_signals=phase0.baseline_normal_serial_signals,
+                )
+
             for probe in case_spec.safety_probes:
                 nvram_before = session.snapshot_nvram()
                 offset = session.serial_offset()
@@ -907,12 +950,7 @@ def run_phase2_independent_verify(
                     else None
                 )
                 marker = _combine_markers(fs_marker, http_obs, probe.response_marker_substrings)
-                liveness = session.check_service_alive(
-                    probe_path=case_spec.ready_path,
-                    port=case_spec.ready_port,
-                    process_name=case_spec.process_name,
-                    serial_offset=offset,
-                )
+                liveness = candidate_liveness(offset)
                 nvram_after = session.snapshot_nvram()
                 safety_trials.append(
                     SafetyTrialRecord(
@@ -932,12 +970,7 @@ def run_phase2_independent_verify(
                 nvram_before = session.snapshot_nvram() if case_spec.require_persistent_nvram_check else None
                 offset = session.serial_offset()
                 patched_http = _probe_and_settle(session, probe)
-                liveness = session.check_service_alive(
-                    probe_path=case_spec.ready_path,
-                    port=case_spec.ready_port,
-                    process_name=case_spec.process_name,
-                    serial_offset=offset,
-                )
+                liveness = candidate_liveness(offset)
                 nvram_after = session.snapshot_nvram() if case_spec.require_persistent_nvram_check else None
                 normal_trials.append(
                     NormalTrialRecord(
@@ -1000,12 +1033,7 @@ def run_phase2_independent_verify(
                     else None
                 )
                 rd_marker = _combine_markers(rd_fs, rd_http, first_probe.response_marker_substrings)
-                rd_live = session.check_service_alive(
-                    probe_path=case_spec.ready_path,
-                    port=case_spec.ready_port,
-                    process_name=case_spec.process_name,
-                    serial_offset=rd_offset,
-                )
+                rd_live = candidate_liveness(rd_offset)
                 rd_ok = not _fault_observed(case_spec.vuln_class, rd_http, rd_marker, rd_live) and rd_live.service_alive_after
                 causal = CausalRedeployRecord(
                     rollback_baseline_sha_matched=rb_sha_ok,
@@ -1040,8 +1068,7 @@ def run_phase2_independent_verify(
 
 def _baseline_usable(phase0: Phase0Artifacts) -> bool:
     return phase0.baseline_defect_reproduced and all(
-        obs.transport_ok and not obs.timed_out and obs.http_status is not None and obs.http_status < 500
-        for obs in phase0.baseline_normal_observations.values()
+        _usable(obs) for obs in phase0.baseline_normal_observations.values()
     )
 
 

@@ -28,7 +28,8 @@ _SIZE = (
 # E2BIG), exit without an end marker so a partial dump cannot look complete.
 _NVRAM = (
     _BB + 'echo __V3_NVRAM_BEGIN__;d=/firmadyne/libnvram;'
-    'while read _ m t _;do [ "$m" = "$d" ]&&echo MOUNT_TYPE:$t;done </proc/mounts;'
+    'mt="";while read _ m t _;do [ "$m" = "$d" ]&&mt=$t;done </proc/mounts;'
+    '[ -n "$mt" ]&&echo MOUNT_TYPE:$mt;'
     'for s in NVRAM OVERRIDE;do echo SECTION:$s;'
     '[ $s = NVRAM ]||{ d=$d.override;[ -e $d ]||continue; };'
     '[ -d $d -a -r $d -a -x $d ]&&[ ! -L $d ]||exit;'

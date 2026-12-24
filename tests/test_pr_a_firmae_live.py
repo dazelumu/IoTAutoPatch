@@ -472,6 +472,7 @@ def test_serial_read_only_collectors():
         assert serial.check_process_alive("service") is False
         assert serial.measure_file_digest("/bin/program") is None
     assert b"/proc/mounts" in requests[0] and b"wc -c" in requests[0]
+    assert len(requests[0]) < 800
     assert b"sha256sum" in requests[0] and b"cat " not in requests[0]
     for line in requests:
         assert b'[ -x /firmadyne/busybox ] && BB=/firmadyne/busybox' in line
@@ -857,6 +858,23 @@ def test_reading_root_owned_executable(monkeypatch, tmp_path, config):
     report = live._extract(root, "program", tmp_path / "output", 2, 12, manager.needs_sudo)
     assert report["target_sha256"] == sha(program)
     assert [cmd[2] for cmd in commands] == ["sha256sum", "head"]
+
+
+@pytest.mark.parametrize("mount_types,expected", [
+    (("tmpfs", "tmpfs"), "tmpfs"),
+    (("tmpfs", "ext4"), "ext4"),
+    ((), "unknown"),
+])
+def test_nvram_script_uses_last_matching_mount(tmp_path, mount_types, expected):
+    (tmp_path / "libnvram").mkdir()
+    mounts = "".join(f"none ./libnvram {kind} rw 0 0\n" for kind in mount_types)
+    (tmp_path / "mounts").write_text(mounts + "none ./other tmpfs rw 0 0\n")
+    script = telemetry._NVRAM.replace("/firmadyne/", "./").replace("/proc/mounts", "mounts")
+    output = subprocess.run(["/bin/sh", "-c", script], cwd=tmp_path, check=True,
+                            capture_output=True, text=True).stdout
+    assert output.count("MOUNT_TYPE:") == int(bool(mount_types))
+    snapshot = telemetry._parse_nvram(output)
+    assert snapshot.complete and snapshot.mount_type == expected
 
 
 def test_fixed_nvram_script_does_not_emit_values(tmp_path):

@@ -193,6 +193,20 @@ class TestArchImplant(unittest.TestCase):
                 self.assertEqual(error.exception.status, "repair_invalid")
             compiler.assert_not_called()
 
+    def test_implant_code_size_boundary(self):
+        for arm in (False, True):
+            with self.subTest(arm=arm):
+                data = _elf("<", arm=arm)
+                self.target.write_bytes(data)
+                edits = [_edit(data, DIRECT)]
+                code = "00000000" * 1024
+                built = implant.build_candidate(self.target, edits, self.root / "exact",
+                                                code_hex_by_site={DIRECT: code})
+                self.assertEqual(built["record"]["implants"][0]["size"], 4096)
+                with self.assertRaisesRegex(RepairError, "Implant code invalid size"):
+                    implant.build_candidate(self.target, edits, self.root / "oversize",
+                                            code_hex_by_site={DIRECT: code + "00000000"})
+
     def test_mixed_placement_relocated_table_and_aligned_load(self):
         data = _elf("<", arm=True, length=0x304)
         self.target.write_bytes(data)
