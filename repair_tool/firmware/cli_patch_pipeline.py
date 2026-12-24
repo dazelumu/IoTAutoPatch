@@ -55,6 +55,11 @@ _DEFAULT_DISALLOWED = (
     "Edit",
     "Write",
     "NotebookEdit",
+    "TaskCreate",
+    "TaskUpdate",
+    "TaskList",
+    "TaskGet",
+    "TodoWrite",
 )
 _REPO_SKILL = Path(__file__).resolve().parents[2] / "skills" / "iot-patch-repair" / "SKILL.md"
 _ENV_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
@@ -150,7 +155,7 @@ class CliAgentConfig:
     model: str = "glm-5.3"
     max_turns: int = 40
     max_rounds: int = 3
-    cli_timeout_seconds: float = 900.0
+    cli_timeout_seconds: float = 1200.0
     permission_mode: str | None = "bypassPermissions"
     disallowed_tools: tuple[str, ...] = _DEFAULT_DISALLOWED
     env_file: Path | None = None

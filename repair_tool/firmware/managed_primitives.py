@@ -23,6 +23,7 @@ _BOF = {
 }
 _TIER1 = "ci_tier1_allowlist"
 _TIER2 = "ci_tier2_posix_quote"
+_QUOTING_CONTEXTS = ("unquoted", "single_quoted")
 MANAGED_PRIMITIVE_IDS = frozenset((*_BOF, _TIER1, _TIER2))
 TIER1_GRAMMARS = frozenset(("ipv4", "ipv6", "host_target", "port", "uint", "mac",
                             "iface", "enum", "safe_path", "timezone", "domain"))
@@ -52,23 +53,53 @@ def compute_posix_single_quote_capacity(plen: int, slen: int, olen: int, k: int,
     for n in (plen, slen, olen):
         _integer(n, "length", 0, 0xffffffff)
     _integer(k, "apostrophes", 0, olen)
-    if type(quoting_context) is not str or quoting_context not in ("unquoted", "single_quoted"):
+    if type(quoting_context) is not str or quoting_context not in _QUOTING_CONTEXTS:
         raise ValueError("unknown quoting context")
     return plen + slen + olen + 3 * k + (2 if quoting_context == "unquoted" else 0) + 1
 
 
-def _ci_params(name, params):
+def _parameter_layout(name):
+    """Return the required keys, defaults and all accepted optional keys."""
+    if name in _BOF:
+        required = {"n_obj"}
+        if name == "bof_sprintf_str_guard":
+            required.add("fixed_literal_bytes")
+        defaults = _BOF[name]
+        # Source-only guards accept an explicit destination without binding one by default.
+        return required, defaults, defaults.keys() | {"dst_arg"}
+
     defaults = dict(arg_idx=0, suffix="", forbid_leading_dash=True, max_operand_len=256)
-    required = {"prefix"}
     if name == _TIER1:
         defaults.update(allow_empty=False, enum_values=None)
-        required.add("grammar")
-    else:
+        required = {"prefix", "grammar"}
+    elif name == _TIER2:
         defaults.update(quoting_context="unquoted")
-        required.add("buffer_capacity_bytes")
-    if not required <= params.keys() <= required | defaults.keys():
-        raise ValueError("missing or unknown command parameter")
-    p = {**defaults, **params}
+        required = {"prefix", "buffer_capacity_bytes"}
+    else:
+        raise ValueError("unknown managed primitive")
+    return required, defaults, defaults.keys()
+
+
+def managed_primitive_schema(primitive_id: str) -> dict:
+    """Describe the JSON parameters accepted by the managed primitive normalizer."""
+    required, defaults, optional = _parameter_layout(primitive_id)
+    examples = dict(n_obj=64, fixed_literal_bytes=4, prefix="tool ", grammar="uint",
+                    buffer_capacity_bytes=512)
+    types = {int: "integer", str: "string", bool: "boolean"}
+    fields = {k: types[type(v)] for k, v in {**examples, **defaults}.items() if v is not None}
+    fields.update(dst_arg="integer", enum_values="array[string] | null")
+    schema = dict(required={k: fields[k] for k in sorted(required)},
+                  optional={k: fields[k] for k in sorted(optional)},
+                  example={k: examples[k] for k in sorted(required)})
+    if primitive_id == _TIER1:
+        schema["grammar_choices"] = sorted(TIER1_GRAMMARS)
+        schema["enum_values_rule"] = "Required for enum grammar only"
+    elif primitive_id == _TIER2:
+        schema["quoting_context_choices"] = list(_QUOTING_CONTEXTS)
+    return schema
+
+
+def _ci_params(name, p):
     _integer(p["arg_idx"], "arg_idx", 0, 3)
     limit = _integer(p["max_operand_len"], "max_operand_len", 1, 512)
     for key in ("prefix", "suffix"):
@@ -108,17 +139,13 @@ def normalize_primitive_params(primitive_id: str, params: Mapping) -> dict:
         raise ValueError("unknown managed primitive")
     if not isinstance(params, Mapping) or any(type(key) is not str for key in params):
         raise ValueError("expected parameter object")
-    if primitive_id not in _BOF:
-        return _ci_params(primitive_id, params)
-    defaults = _BOF[primitive_id]
-    required = {"n_obj"}
-    if primitive_id == "bof_sprintf_str_guard":
-        required.add("fixed_literal_bytes")
-    # Source-only guards may share evidence with a copy leaf. Bind a destination
-    # register only when the controller supplied it or the primitive requires it.
-    if not required <= params.keys() <= required | defaults.keys() | {"dst_arg"}:
-        raise ValueError("missing or unknown buffer parameter")
+    required, defaults, optional = _parameter_layout(primitive_id)
+    if not required <= params.keys() <= required | optional:
+        kind = "buffer" if primitive_id in _BOF else "command"
+        raise ValueError(f"missing or unknown {kind} parameter")
     p = {**defaults, **params}
+    if primitive_id not in _BOF:
+        return _ci_params(primitive_id, p)
     n = _integer(p["n_obj"], "n_obj")
     if "fixed_literal_bytes" in p:
         # Literal bytes exclude NUL. One byte must always remain for it.

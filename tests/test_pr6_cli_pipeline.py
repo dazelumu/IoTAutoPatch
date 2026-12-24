@@ -145,6 +145,20 @@ def test_parse_env_file_and_cli_command(tmp_path: Path):
     assert cmd[cmd.index("--disallowedTools") + 1:] == list(cfg.disallowed_tools)
 
 
+def test_headless_cli_defaults_and_overrides(tmp_path):
+    cfg = CliAgentConfig()
+    assert cfg.cli_timeout_seconds == 1200.0
+    cmd = build_cli_command(cfg, tmp_path / "mcp.json")
+    blocked = cmd[cmd.index("--disallowedTools") + 1:]
+    assert set(blocked) == {
+        "WebSearch", "WebFetch", "Bash", "Edit", "Write", "NotebookEdit",
+        "TaskCreate", "TaskUpdate", "TaskList", "TaskGet", "TodoWrite",
+    }
+    custom = replace(cfg, disallowed_tools=(), cli_timeout_seconds=60.0)
+    assert "--disallowedTools" not in build_cli_command(custom, tmp_path / "mcp.json")
+    assert custom.cli_timeout_seconds == 60.0
+
+
 def test_execute_probe_sequence_propagates_cookie_and_token():
     seen = []
 

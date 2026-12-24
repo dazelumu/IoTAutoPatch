@@ -20,7 +20,7 @@ from ..paths import resolve_under
 from ..storage import save_json, sha
 from .implant import build_candidate
 from .local_preservation import verify_final_elf_preservation
-from .managed_primitives import MANAGED_PRIMITIVE_IDS, emit_managed_primitive
+from .managed_primitives import MANAGED_PRIMITIVE_IDS, emit_managed_primitive, managed_primitive_schema
 from .runtimes.firmae_live import FirmAECaseConfig, FirmAELiveSession
 from .source_preservation import source_violations
 
@@ -46,6 +46,7 @@ def _array(items, limit, minimum=1):
 
 _WORD = _int(0xffffffff, 0)
 _ADDRESS = {"anyOf": [_WORD, _string(10, pattern=r"0[xX][0-9a-fA-F]{1,8}")]}
+_OPTIONAL_ADDRESS = {"anyOf": [*_ADDRESS["anyOf"], {"type": "null"}]}
 _ID = _string(12, pattern=r"cand-[0-9]{3,8}")
 _EDIT = _obj("site mode source", site=_ADDRESS, mode=_string(enum=["wrapper", "leaf"]),
              source=_string(32768), expected_hex=_string(512, pattern=r"(?:[0-9a-fA-F]{2})+"))
@@ -59,8 +60,7 @@ _TOOLS = {
     "inspect_elf_overview": ("Read target identity, executable mappings, padding and imports.", _obj()),
     "list_call_sites": ("List redirectable calls, optionally within an inclusive address range.",
                         _obj(callee_filter={"anyOf": [_array(_string(), 64, 0), {"type": "null"}]},
-                             vaddr_min={"anyOf": [_WORD, {"type": "null"}]},
-                             vaddr_max={"anyOf": [_WORD, {"type": "null"}]}, limit=_int(500))),
+                             vaddr_min=_OPTIONAL_ADDRESS, vaddr_max=_OPTIONAL_ADDRESS, limit=_int(500))),
     "search_strings": ("Find printable strings in file-backed loads, ignoring case.",
                        _obj("query", query=_string(), min_len=_int(1024), limit=_int(200))),
     "disassemble_window": ("Read executable bytes. Default 1024 bytes, max 4096 bytes.",
@@ -68,7 +68,7 @@ _TOOLS = {
     "inspect_webroot": ("List, read or search static assets by relative path.",
                         _obj("action", action=_string(enum=["list", "read", "search"]),
                              path=_string(1024, 0), query=_string(256, 0), max_bytes=_int(65536))),
-    "emit_reference_primitive": ("Optional C examples. Use primitive_id 'list' with empty params.",
+    "emit_reference_primitive": ("Use primitive_id 'list' with empty params for schemas and examples.",
                                  _obj("primitive_id params", primitive_id=_string(), params={"type": "object"})),
     "compile_and_implant": ("Build a complete set of freestanding C edits and run Check 3.",
                             _obj("edits", edits=_array(_EDIT, 32))),
@@ -121,7 +121,26 @@ def _addr(value):
     return int(value, 16) if isinstance(value, str) else value
 
 
-def _disassemble(target, backend, start, data):
+def _call_annotations(view, start, stop):
+    annotations = {}
+    for site in view.indirect_calls(""):
+        if not site.get("redirectable") or not site.get("callee"):
+            continue
+        address = site["vaddr"]
+        # Canonical MIPS records omit the redirect address when it is the site.
+        redirect = site.get("redirect_vaddr", address)
+        if not (start <= address < stop or start <= redirect < stop):
+            continue
+        callee = "".join(c if c.isprintable() else "?" for c in site["callee"][:256])
+        suffix = (f"  ; <call: {callee}, site={address:#x}, redirect={redirect:#x}, "
+                  f"seq={site['sequence']}>")
+        for location in {address, redirect}:
+            if start <= location < stop:
+                annotations[location] = annotations.get(location, "") + suffix
+    return annotations
+
+
+def _disassemble(target, backend, start, data, annotations):
     triple, machine, endian = {
         "mips32be": ("mips-linux-gnu", "mips", "-EB"),
         "mips32le": ("mipsel-linux-gnu", "mips", "-EL"),
@@ -143,9 +162,9 @@ def _disassemble(target, backend, start, data):
                 continue
             lines = []
             for line in proc.stdout.decode(errors="replace").splitlines():
-                match = re.match(r"^\s*([a-fA-F0-9]+):\s*\S", line)
-                if match and start <= int(match[1], 16) < stop:
-                    lines.append(line[:256])
+                match = re.match(r"^\s*((?:0[xX])?[a-fA-F0-9]+):\s*\S", line)
+                if match and start <= (address := int(match[1], 16)) < stop:
+                    lines.append(line[:256] + annotations.get(address, ""))
             if lines:
                 return name, "\n".join(lines)
 
@@ -163,6 +182,7 @@ def _disassemble(target, backend, start, data):
             pass
     return "hex", "\n".join(
         f"{start+i:#010x}: {int.from_bytes(data[i:i+4], backend.endianness):08x}"
+        + annotations.get(start+i, "")
         for i in range(0, len(data), 4))
 
 
@@ -238,12 +258,34 @@ class RepairTools:
 
     def call(self, name, arguments):
         """Validate a listed invocation before dispatching to its implementation."""
-        if not isinstance(name, str) or name not in _TOOLS:
-            raise ValueError("Unknown tool")
-        _validate(arguments, _TOOLS[name][1])
-        if sha(self.target) != self.digest:
-            raise ValueError("Target changed since initialization")
-        return getattr(self, name)(**arguments)
+        started = time.monotonic()
+        ok = False
+        tool = name if isinstance(name, str) and name in _TOOLS else None
+        try:
+            if tool is None:
+                raise ValueError("Unknown tool")
+            _validate(arguments, _TOOLS[tool][1])
+            if sha(self.target) != self.digest:
+                raise ValueError("Target changed since initialization")
+            result = getattr(self, tool)(**arguments)
+            ok = True
+            return result
+        finally:
+            self._trace(tool, arguments, ok, started)
+
+    def _trace(self, tool, arguments, ok, started):
+        # Only record declared parameter names. Even a short value can contain a secret.
+        keys = []
+        if tool and isinstance(arguments, dict):
+            keys = [key for key in _TOOLS[tool][1]["properties"] if key in arguments][:8]
+        record = dict(ts=time.time(), tool=tool or "unknown", ok=ok,
+                      elapsed_ms=round((time.monotonic() - started) * 1000, 3), args=keys)
+        try:
+            with resolve_under(self.state, "mcp_trace.jsonl").open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(record, separators=(",", ":")) + "\n")
+        except (OSError, RepairError):
+            # A trace write failure must not change a tool result or mask its error.
+            pass
 
     def inspect_elf_overview(self):
         """Report ELF metadata without disclosing any host path."""
@@ -260,8 +302,8 @@ class RepairTools:
 
     def list_call_sites(self, callee_filter=None, vaddr_min=None, vaddr_max=None, limit=200):
         """Return bounded, backend-registered call windows."""
-        low = vaddr_min or 0
-        high = 0xffffffff if vaddr_max is None else vaddr_max
+        low = 0 if vaddr_min is None else _addr(vaddr_min)
+        high = 0xffffffff if vaddr_max is None else _addr(vaddr_max)
         if low > high:
             raise ValueError("Invalid address range")
         rows = []
@@ -309,7 +351,8 @@ class RepairTools:
                 end = seg["vaddr"] + seg["filesz"]
                 if seg["vaddr"] <= start < end:
                     data = view.bytes_at(start, min(byte_length, end-start))
-                    tool, text = _disassemble(self.target, self.backend, start, data)
+                    annotations = _call_annotations(view, start, start + len(data))
+                    tool, text = _disassemble(self.target, self.backend, start, data, annotations)
                     return dict(start_vaddr=start, byte_length=len(data), tool=tool, disassembly=text)
         raise ValueError("Expected a file-backed executable address")
 
@@ -346,8 +389,18 @@ class RepairTools:
     def emit_reference_primitive(self, primitive_id, params):
         """List optional examples or emit an ABI-specific source example."""
         if primitive_id == "list":
-            return {"primitive_ids": sorted(MANAGED_PRIMITIVE_IDS)}
-        item = emit_managed_primitive(primitive_id, params)
+            ids = sorted(MANAGED_PRIMITIVE_IDS)
+            return {"primitive_ids": ids, "schemas": {key: managed_primitive_schema(key) for key in ids}}
+        try:
+            item = emit_managed_primitive(primitive_id, params)
+        except ValueError as exc:
+            if primitive_id not in MANAGED_PRIMITIVE_IDS:
+                raise ValueError(f"{exc}. Use primitive_id 'list' with empty params for valid IDs.") from exc
+            schema = managed_primitive_schema(primitive_id)
+            required = ", ".join(sorted(schema["required"]))
+            optional = ", ".join(sorted(schema["optional"]))
+            raise ValueError(f"{exc}. Expected keys for {primitive_id} (required: {required}, "
+                             f"optional: {optional})") from exc
         return dict(primitive_id=item.primitive_id, params=dict(item.params),
                     mode=item.mode, source=item.source)
 
