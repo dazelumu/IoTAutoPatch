@@ -9,36 +9,92 @@ import threading
 import time
 import uuid
 from collections.abc import Sequence
+from contextlib import suppress
 from pathlib import Path
 
 from ..runtime_observations import MarkerObservation, NvramSnapshot, parse_nvram_dump
 
-# Only emit a digest after a successful read. Keep each request on one TTY line.
-_BB = 'BB=""; [ -x /firmadyne/busybox ] && BB=/firmadyne/busybox; '
-_HASH = (
-    'if h=$($BB sha256sum < "$f" 2>/dev/null) && [ -n "$h" ]; then a=sha256; '
-    'elif h=$($BB md5sum < "$f" 2>/dev/null) && [ -n "$h" ]; then a=md5; '
-    'else false; fi'
-)
-_SIZE = (
-    'n=$($BB wc -c < "$f" 2>/dev/null || $BB stat -c %s "$f" 2>/dev/null) '
-    '&& [ -n "$n" ]'
-)
+_TX_CHUNK = 16  # One 16550A receive FIFO.
+_TX_PAUSE = 0.002  # Leave room for 64 marker requests sharing a 10s deadline.
+
+# The interactive shell edits each physical line, including heredoc input.
+_BB = """BB=""
+[ -x /firmadyne/busybox ] && BB=/firmadyne/busybox"""
+
+_HASH = '''[ -f "$f" ] && [ ! -L "$f" ] || exit
+if h=$($BB sha256sum < "$f") && [ -n "$h" ]; then
+    a=sha256
+elif h=$($BB md5sum < "$f") && [ -n "$h" ]; then
+    a=md5
+else
+    exit
+fi
+echo "$a:${h%% *}"'''
+
+_MARKER = """if [ -f "$f" ] && [ ! -L "$f" ]; then
+    n=$($BB wc -c < "$f" || $BB stat -c %s "$f") || exit
+    [ -n "$n" ] && echo "PRESENT:$((n))"
+elif [ -e "$f" ] || [ -L "$f" ]; then
+    echo PRESENT
+else
+    echo ABSENT
+fi"""
+
+# Require readable evidence before reporting absence. Compare only argv[0].
+# Use tr on shells whose read builtin lacks the NUL delimiter option.
+_PROCESS = r'''if $BB pidof "$p" >/dev/null 2>&1; then
+    echo ALIVE
+    exit
+fi
+state=
+for d in /proc/[0-9]*; do
+    if IFS= read -r name < "$d/comm"; then
+        state=ABSENT
+        [ "$name" = "$p" ] && { state=ALIVE; break; }
+    fi
+    if IFS= read -r -d "" arg < "$d/cmdline" 2>/dev/null ||
+        arg=$($BB tr '\000' '\n' < "$d/cmdline" |
+              { IFS= read -r x && echo "$x"; }); then
+        state=ABSENT
+        [ "${arg##*/}" = "$p" ] && { state=ALIVE; break; }
+    fi
+done
+echo "$state"'''
+
 # _frame redirects stderr for the whole subshell. On a failed batch (including
 # E2BIG), exit without an end marker so a partial dump cannot look complete.
-_NVRAM = (
-    _BB + 'echo __V3_NVRAM_BEGIN__;d=/firmadyne/libnvram;'
-    'mt="";while read _ m t _;do [ "$m" = "$d" ]&&mt=$t;done </proc/mounts;'
-    '[ -n "$mt" ]&&echo MOUNT_TYPE:$mt;'
-    'for s in NVRAM OVERRIDE;do echo SECTION:$s;'
-    '[ $s = NVRAM ]||{ d=$d.override;[ -e $d ]||continue; };'
-    '[ -d $d -a -r $d -a -x $d ]&&[ ! -L $d ]||exit;'
-    'set --;for f in $d/* $d/.[!.]* $d/..?*;do '
-    '[ -f "$f" ]&&[ ! -L "$f" ]&&set -- "$@" "$f";done;'
-    '[ $# = 0 ]&&continue;echo COUNT:$#;'
-    'a=sha256;$BB sha256sum "$@"||{ a=md5;$BB md5sum "$@"||exit; };echo ALG:$a;'
-    """$BB stat -c '%s %n' "$@"||$BB wc -c "$@"||exit;done;echo __V3_NVRAM_END__"""
-)
+_NVRAM = _BB + """
+echo __V3_NVRAM_BEGIN__
+d=/firmadyne/libnvram
+mt=
+while read _ m t _; do
+    [ "$m" = "$d" ] && mt=$t
+done </proc/mounts
+[ -n "$mt" ] && echo MOUNT_TYPE:$mt
+for s in NVRAM OVERRIDE; do
+    echo SECTION:$s
+    if [ "$s" = OVERRIDE ]; then
+        d=$d.override
+        [ -e "$d" ] || continue
+    fi
+    [ -d "$d" ] && [ -r "$d" ] && [ -x "$d" ] || exit
+    [ ! -L "$d" ] || exit
+    set --
+    for f in "$d"/* "$d"/.[!.]* "$d"/..?*; do
+        [ -f "$f" ] && [ ! -L "$f" ] && set -- "$@" "$f"
+    done
+    [ "$#" = 0 ] && continue
+    echo COUNT:$#
+    a=sha256
+    $BB sha256sum "$@" || {
+        a=md5
+        $BB md5sum "$@" || exit
+    }
+    echo ALG:$a
+    $BB stat -c '%s %n' "$@" || $BB wc -c "$@" || exit
+done
+echo __V3_NVRAM_END__"""
+
 _KEY_NAME = r"[a-zA-Z0-9._:+@=-]{1,255}"
 _CANONICAL_KEY = re.compile(rf"KEY([:\t])({_KEY_NAME})\1[0-9]+\1(?:sha256|md5)\1[a-fA-F0-9]+")
 
@@ -114,11 +170,65 @@ def _path(value: str, *, marker: bool = False) -> str:
     return value
 
 
+def _probe(variable: str, value: str, body: str) -> str:
+    """Assign a validated ASCII path or process name in short literal pieces."""
+    lines = [_BB, f'{variable}="{value[:48]}"']
+    for i in range(48, len(value), 48):
+        lines.append(f'{variable}="${{{variable}}}{value[i:i + 48]}"')
+    return "\n".join([*lines, body])
+
+
+def _send_request(sock: socket.socket, request: bytes, deadline: float) -> None:
+    for offset in range(0, len(request), _TX_CHUNK):
+        if offset:
+            time.sleep(min(_TX_PAUSE, max(0, deadline - time.monotonic())))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        sock.settimeout(remaining)
+        sock.sendall(request[offset:offset + _TX_CHUNK])
+
+
+def _read_frame(sock: socket.socket, start: bytes, end: bytes, deadline: float) -> str | None:
+    data = bytearray()
+    rows = None
+    remaining = 1024 * 1024
+    while remaining > 0 and time.monotonic() < deadline:
+        sock.settimeout(max(0, deadline - time.monotonic()))
+        chunk = sock.recv(min(8192, remaining))
+        if not chunk:
+            break
+        remaining -= len(chunk)
+        data.extend(chunk)
+        while b"\n" in data:
+            row, _, data = data.partition(b"\n")
+            row = row.rstrip(b"\r")
+            if row == start:
+                if rows is not None:
+                    return None
+                rows = []
+            elif rows is not None:
+                if row == end:
+                    return b"\n".join(rows).decode("ascii")
+                rows.append(row)
+    return None
+
+
 def _frame(sock_path: Path, script: str, deadline: float) -> str | None:
     tag = uuid.uuid4().hex
     start, end = (f"__V3S1{part}_{tag}__".encode() for part in "BE")
-    line = (f'echo; echo "__V3S1B""_{tag}__"; ( {script} ) 2>/dev/null; '
-            f'echo "__V3S1E""_{tag}__"\n').encode("ascii")
+    # Quote the delimiter so only the child shell expands the script. Split
+    # the markers in the source to keep the console echo out of the response.
+    delimiter = f"V3_{tag[:8]}"
+    request = (
+        f"(s=/firmadyne/sh; [ -x \"$s\" ] || s=sh; exec \"$s\")<<'{delimiter}'\n"
+        f'echo\necho "__V3S1B""_{tag}__"\n'
+        f"(\n{script}\n) 2>/dev/null\n"
+        f'echo "__V3S1E""_{tag}__"\n'
+        f"{delimiter}\n"
+    ).encode("ascii")
+    if any(len(line) > 72 for line in request.split(b"\n")):
+        raise ValueError("Serial console line exceeds 72 bytes")
     try:
         parent = sock_path.parent.lstat()
         if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.geteuid()
@@ -127,29 +237,15 @@ def _frame(sock_path: Path, script: str, deadline: float) -> str | None:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(max(0, deadline - time.monotonic()))
             sock.connect(str(sock_path))
-            sock.sendall(line)
-            data = bytearray()
-            rows = None
-            remaining = 1024 * 1024
-            while remaining > 0 and time.monotonic() < deadline:
-                sock.settimeout(max(0, deadline - time.monotonic()))
-                chunk = sock.recv(min(8192, remaining))
-                if not chunk:
-                    break
-                remaining -= len(chunk)
-                data.extend(chunk)
-                while b"\n" in data:
-                    row, _, data = data.partition(b"\n")
-                    row = row.rstrip(b"\r")
-                    if row == start:
-                        if rows is not None:
-                            return None
-                        rows = []
-                    elif rows is not None:
-                        if row == end:
-                            return b"\n".join(rows).decode("ascii")
-                        rows.append(row)
-    except (OSError, UnicodeError):
+            with suppress(OSError, UnicodeError):
+                _send_request(sock, request, deadline)
+                result = _read_frame(sock, start, end, deadline)
+                if result is not None:
+                    return result
+            # Abort a partial heredoc before the next probe, even at deadline.
+            sock.setblocking(False)
+            sock.sendall(b"\x03\n")
+    except OSError:
         return None
     return None
 
@@ -175,11 +271,7 @@ class Serial1Telemetry:
         deadline = time.monotonic() + timeout
         with self._lock:
             for path in checked:
-                script = (
-                    _BB + f'f={path}; if [ -f "$f" ] && [ ! -L "$f" ]; then '
-                    + _SIZE + ' && echo "PRESENT:$((n))"; '
-                    'elif [ -e "$f" ] || [ -L "$f" ]; then echo PRESENT; else echo ABSENT; fi'
-                )
+                script = _probe("f", path, _MARKER)
                 row = _frame(self._path, script, deadline)
                 if row is None:
                     return MarkerObservation(False, False, False, {})
@@ -192,8 +284,7 @@ class Serial1Telemetry:
 
     def measure_file_digest(self, guest_path: str, timeout: float = 10.0) -> tuple[str, str] | None:
         """Measure one regular file with the strongest available supported checksum."""
-        script = (_BB + f'f={_path(guest_path)}; [ -f "$f" ] && [ ! -L "$f" ] && '
-                  '{ ' + _HASH + ' && echo "$a:${h%% *}"; }')
+        script = _probe("f", _path(guest_path), _HASH)
         with self._lock:
             row = _frame(self._path, script, time.monotonic() + timeout) or ""
         if re.fullmatch(r"(?:sha256:[a-fA-F0-9]{64}|md5:[a-fA-F0-9]{32})", row):
@@ -206,19 +297,7 @@ class Serial1Telemetry:
         if (not isinstance(process_name, str) or ".." in process_name
                 or not re.fullmatch(r"[A-Za-z0-9._][A-Za-z0-9._-]{0,127}", process_name)):
             raise ValueError("Invalid process name")
-        # Missing applets can also return 1. Require readable process evidence
-        # before reporting absence. Only compare argv[0], never later arguments.
-        script = (
-            _BB + f'p={process_name}; if $BB pidof "$p" >/dev/null 2>&1; then echo ALIVE; '
-            'else state=; for d in /proc/[0-9]*; do '
-            'if IFS= read -r name < "$d/comm"; then state=ABSENT; '
-            '[ "$name" = "$p" ] && { state=ALIVE; break; }; fi; '
-            # POSIX read lacks a NUL delimiter. Translate it on shells without read -d.
-            'if IFS= read -r -d "" arg < "$d/cmdline" 2>/dev/null || '
-            """arg=$($BB tr '\\000' '\\n' < "$d/cmdline" | { IFS= read -r x && echo "$x"; }); """
-            'then state=ABSENT; [ "${arg##*/}" = "$p" ] && { state=ALIVE; break; }; fi; '
-            'done; echo "$state"; fi'
-        )
+        script = _probe("p", process_name, _PROCESS)
         with self._lock:
             row = _frame(self._path, script, time.monotonic() + timeout)
         return {"ALIVE": True, "ABSENT": False}.get(row)

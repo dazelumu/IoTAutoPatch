@@ -10,7 +10,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import FrozenInstanceError, replace
@@ -483,6 +482,7 @@ def test_udp_worker(local_worker):
 
 @contextmanager
 def serial_server(replies):
+    """Read one heredoc per Unix socket, without waiting for a client EOF."""
     requests = []
     pairs = [socket.socketpair() for _ in replies]
 
@@ -491,15 +491,30 @@ def serial_server(replies):
             with conn:
                 conn.settimeout(2)
                 with conn.makefile("rb") as stream:
-                    line = stream.readline()
-                requests.append(line)
-                tag = re.search(rb'echo "__V3S1B""_([a-f0-9]+)__"', line)[1]
+                    if reply is None:
+                        # Stay stuck until the client aborts, even mid-line.
+                        interrupted = stream.read()
+                        assert interrupted.endswith(b"\x03\n")
+                        requests.append(interrupted)
+                        continue
+                    header = stream.readline()
+                    delimiter = re.search(rb"<<'([^']+)'\n$", header)[1]
+                    lines = [header]
+                    while lines[-1] != delimiter + b"\n":
+                        line = stream.readline()
+                        assert line, "EOF before heredoc delimiter"
+                        lines.append(line)
+                request = b"".join(lines)
+                requests.append(request)
+                tag = re.search(rb'echo "__V3S1B""_([a-f0-9]{32})__"', request)[1]
+                assert b'echo "__V3S1E""_' + tag + b'__"' in request
                 begin, end = (b"__V3S1" + part + b"_" + tag + b"__" for part in (b"B", b"E"))
-                assert begin not in line and end not in line
-                conn.sendall(b"# " + line + b"\r\n" + begin[:6])
-                if reply is None:
-                    time.sleep(0.15)
+                assert begin not in request and end not in request
+                conn.sendall(b"# " + b"> ".join(lines))
+                if callable(reply):
+                    conn.sendall(reply(request))
                     continue
+                conn.sendall(b"\r\n" + begin[:6])
                 conn.sendall(begin[6:] + b"\r\n" + reply.encode() + b"\r\n" + end + b"\r\n# ")
 
     clients = iter(pair[0] for pair in pairs)
@@ -537,14 +552,12 @@ def test_serial_read_only_collectors():
         assert serial.check_process_alive("service") is False
         assert serial.measure_file_digest("/bin/program") is None
     assert b"/proc/mounts" in requests[0] and b"wc -c" in requests[0]
-    assert len(requests[0]) < 800
     assert b"sha256sum" in requests[0] and b"cat " not in requests[0]
-    for line in requests:
-        assert b'[ -x /firmadyne/busybox ] && BB=/firmadyne/busybox' in line
-        assert not any(tool in line for tool in (b"command -v", b"awk", b"ps -o comm"))
-        assert line.count(b"\n") == 1
-        assert len(line) < 1024
-        subprocess.run(["/bin/sh", "-n"], input=line, check=True)
+    for request in requests:
+        assert b'[ -x /firmadyne/busybox ] && BB=/firmadyne/busybox' in request
+        assert not any(tool in request for tool in (b"command -v", b"awk", b"ps -o comm"))
+        assert request.isascii() and max(map(len, request.splitlines())) <= 72
+        subprocess.run(["/bin/sh", "-n"], input=request, check=True)
     assert {name for name in dir(serial) if not name.startswith("_")} == {
         "snapshot_nvram", "check_markers", "check_process_alive", "measure_file_digest"}
 
@@ -566,8 +579,8 @@ def test_nvram_batch_joins_by_path(algorithm, width, wc):
     ])
     with serial_server([dump]) as (serial, requests):
         snapshot = serial.snapshot_nvram()
-    assert len(telemetry._NVRAM.encode("ascii")) < 650
-    assert len(requests) == 1 and len(requests[0]) < 768
+    assert len(requests) == 1
+    assert requests[0].count(b'sha256sum "$@"') == requests[0].count(b'md5sum "$@"') == 1
     assert snapshot.complete and snapshot.is_volatile_tmpfs and set(snapshot.keys) == set(names)
     for i, key in enumerate(names):
         assert snapshot.keys[key].to_dict() == {
@@ -688,16 +701,34 @@ def test_serial_rejects_unsafe_fields(tmp_path, bad):
         serial.check_process_alive(bad)
 
 
-def test_missing_or_timed_out_telemetry(tmp_path):
+def test_missing_telemetry(tmp_path):
     serial = live.Serial1Telemetry(tmp_path / "missing")
     with pytest.raises(ValueError):
         serial.check_markers(["/etc/file"])
     assert not serial.snapshot_nvram().available
     assert serial.measure_file_digest("/usr/bin/service") is None
     assert serial.check_process_alive("service") is None
-    with serial_server([None]) as (serial, _):
-        obs = serial.check_markers(["/var/run/ok"], timeout=0.05)
+
+
+def test_serial_pacing_fits_shared_marker_deadline(monkeypatch):
+    pauses = []
+    monkeypatch.setattr(telemetry.time, "sleep", pauses.append)
+    with serial_server(["ABSENT"]) as (serial, requests):
+        assert serial.check_markers(["/tmp/" + "m" * 235]).complete
+    # One pause between FIFO-sized writes. All 64 paths share ten seconds.
+    assert len(requests[0]) <= 16 * (len(pauses) + 1)
+    assert all(pause > 0 for pause in pauses)
+    assert 64 * sum(pauses) < 10
+
+
+@pytest.mark.parametrize("timeout", [0.05, 0.5])
+def test_serial_timeout_interrupts_guest_before_next_probe(timeout):
+    with serial_server([None, "PRESENT:5"]) as (serial, requests):
+        obs = serial.check_markers(["/var/run/ok"], timeout=timeout)
+        retry = serial.check_markers(["/var/run/ok"])
     assert not obs.available and not obs.complete and not obs.markers
+    assert requests[0].endswith(b"\x03\n")
+    assert retry.complete and retry.any_present
 
 
 def test_live_registration():
@@ -1011,29 +1042,87 @@ def test_nvram_script_uses_last_matching_mount(tmp_path, mount_types, expected):
     assert snapshot.complete and snapshot.mount_type == expected
 
 
-def test_fixed_nvram_script_does_not_emit_values(tmp_path):
-    with serial_server([""]) as (serial, requests):
-        assert not serial.snapshot_nvram().available
+@pytest.fixture(params=[("/bin/sh",)] + ([("busybox", "ash")] if shutil.which("busybox") else []))
+def limited_shell(tmp_path, request):
+    """Run complete wire requests with a 120-byte input limit and a local guest tree."""
+    console = request.param
+    busybox = tmp_path / "busybox"
+    busybox.write_text("""#!/bin/sh
+case "$1" in
+    stat|pidof) exit 1 ;;
+    sha256sum)
+        if ! command -v sha256sum >/dev/null; then
+            shift
+            exec shasum -a 256 "$@"
+        fi ;;
+esac
+exec "$@"
+""")
+    busybox.chmod(0o700)
+    (tmp_path / "libnvram").mkdir()
+    (tmp_path / "proc").mkdir()
+    (tmp_path / "proc/mounts").write_text("tmpfs ./libnvram tmpfs rw 0 0\n")
+
+    def respond(request):
+        assert all(len(line) <= 120 for line in request.split(b"\n")), "console line truncated"
+        script = (request.replace(b"/firmadyne/", b"./").replace(b"/tmp/", b"./")
+                  .replace(b"/proc/", b"./proc/"))
+        result = subprocess.run(console, input=script, cwd=tmp_path, check=True,
+                                capture_output=True, timeout=2)
+        assert not result.stderr
+        return result.stdout.replace(b"./libnvram", b"/firmadyne/libnvram")
+
+    return respond
+
+
+@pytest.mark.parametrize("path_len,name_len,preferred", [(200, 120, False), (240, 128, True)])
+def test_serial_short_lines_run_all_collectors(tmp_path, limited_shell, path_len, name_len, preferred):
+    if preferred:
+        shell = tmp_path / "sh"
+        shell.write_text('#!/bin/sh\necho used >> shell.log\nexec /bin/sh\n')
+        shell.chmod(0o700)
+    path = "/tmp/" + "m" * (path_len - 5)
+    name = "service" + "x" * (name_len - 7)
+    (tmp_path / Path(path).name).write_bytes(b"value")
+    (tmp_path / "libnvram/key").write_bytes(b"value")
+    proc = tmp_path / "proc/42"
+    proc.mkdir()
+    (proc / "comm").write_text(name[:15] + "\n")
+    (proc / "cmdline").write_bytes(b"/bin/" + name.encode() + b"\0arg\0")
+    digest = hashlib.sha256(b"value").hexdigest()
+    with serial_server([limited_shell] * 4) as (serial, requests):
+        snapshot = serial.snapshot_nvram()
+        measured = serial.measure_file_digest(path)
+        alive = serial.check_process_alive(name)
+        markers = serial.check_markers([path])
+    for request in requests:
+        assert request.isascii()
+        assert all(len(line) <= 72 for line in request.split(b"\n"))
+    assert snapshot.complete and snapshot.keys["key"].digest == digest
+    assert measured == ("sha256", digest)
+    assert alive is True
+    assert markers.complete and markers.markers[path] == {"present": True, "size": 5}
+    if preferred:
+        assert (tmp_path / "shell.log").read_text().splitlines() == ["used"] * 4
+
+
+def test_fixed_nvram_script_does_not_emit_values(tmp_path, limited_shell):
     primary = tmp_path / "libnvram"
     overrides = tmp_path / "libnvram.override"
-    primary.mkdir()
     overrides.mkdir()
     value = b"private fixture value"
     (primary / "setting").write_bytes(value)
     (primary / "total").write_bytes(b"abc")
     (overrides / "setting").write_bytes(b"")
     (overrides / "link").symlink_to(primary / "setting")
-    mounts = tmp_path / "mounts"
-    mounts.write_text("tmpfs ./libnvram tmpfs rw 0 0\n")
-    script = requests[0].replace(b"/firmadyne/", b"./").replace(b"/proc/mounts", b"mounts")
-    script = b"stat() { return 1; }\n" + script  # Exercise a real multi-file wc on every platform.
-    if not shutil.which("sha256sum"):
-        script = b'sha256sum() { shasum -a 256 "$@"; }\n' + script
-    result = subprocess.run(["/bin/sh"], input=script, cwd=tmp_path, check=True, capture_output=True)
-    assert value not in result.stdout + result.stderr
-    assert re.search(rb"(?m)^\s*\d+\s+total$", result.stdout)
-    reply = "\n".join(result.stdout.decode().splitlines()[2:-1]).replace("./libnvram", "/firmadyne/libnvram")
-    with serial_server([reply]) as (serial, _):
+
+    def respond(request):
+        output = limited_shell(request)
+        assert value not in output
+        assert re.search(rb"(?m)^\s*\d+\s+total$", output)
+        return output
+
+    with serial_server([respond]) as (serial, _):
         snapshot = serial.snapshot_nvram()
     assert snapshot.complete and snapshot.is_volatile_tmpfs
     assert snapshot.keys["setting"].size == len(value)
