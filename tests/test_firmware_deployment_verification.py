@@ -135,48 +135,6 @@ def test_generic_identity_reports_checks_and_exits(
     assert identity["last_target_exits"] == []
 
 
-def test_probe_infrastructure_failure_is_structured_and_fail_fast(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from repair_tool.firmware.loop import FirmwareWorkflow
-
-    flow = object.__new__(FirmwareWorkflow)
-    flow.root = tmp_path / "results"
-    flow.baseline_bytes = tmp_path / "baseline"
-    flow.baseline_bytes.parent.mkdir(parents=True, exist_ok=True)
-    flow.baseline_bytes.write_bytes(b"baseline")
-    flow.session_dir = tmp_path / "session-rootfs"
-    flow.cfg = {
-        "repair": {"firmware_patch_site_hit_gate": True,
-                   "firmware_patch_site_probe_limit": 2},
-        "firmware": {"target": "bin/app", "poc_request_timeout": 1},
-    }
-    flow.control = object()
-    flow.plan = {}
-    flow.ledger = None
-    flow.report = {}
-    monkeypatch.setattr(
-        FirmwareWorkflow, "fault_summary",
-        lambda self: {"outcome": "fatal_exit"})
-    original = RepairError("integrity_failed", "Probe target identity failed")
-    original.failure = {"kind": "rpc_target_missing", "phase": "probe"}
-
-    def fail_probe(self, edit, directory):
-        raise original
-
-    monkeypatch.setattr(
-        FirmwareWorkflow, "_patch_site_hit_probe", fail_probe)
-    with pytest.raises(RepairError) as exc:
-        flow._patch_site_runtime_reachability(
-            {"evidence": "e1"},
-            {"site": 0x1000, "bytes_hex": "00" * 8}, "localize")
-    assert exc.value.status == "infrastructure_failed"
-    assert exc.value.failure["kind"] == "rpc_target_missing"
-    ledger = flow.ledger_for_target()
-    probes = ledger.by_kind("patch_site_probe")
-    assert probes[-1]["claim_kind"] == "controller_probe_failure"
-    assert probes[-1]["failure_details"]["kind"] == "rpc_target_missing"
-
-
 def test_probe_rollback_failure_preserves_primary(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from repair_tool.firmware import loop as loop_mod
@@ -193,7 +151,7 @@ def test_probe_rollback_failure_preserves_primary(
     monkeypatch.setattr(loop_mod, "restore",
                         lambda *_args, **_kwargs: (_ for _ in ()).throw(
                             RepairError("infrastructure_failed", "disk busy")))
-    result = flow._restore_baseline_preserving_primary(
+    result = flow.restore_baseline_preserving_primary(
         tmp_path / "audit.jsonl", primary)
     assert result["status"] == "rollback_failed"
     assert (flow.report["warnings"][0]["rollback_status"] ==

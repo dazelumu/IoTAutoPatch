@@ -63,6 +63,23 @@ def main(argv=None) -> int:
     for action in ("doctor", "run"):
         command = sub.add_parser(action)
         command.add_argument("--config", required=True)
+    cve_analyze = sub.add_parser("cve-analyze", help="Aggregate CVE breadth and Checked-C root-cause depth metrics")
+    cve_analyze.add_argument("--source", action="append", required=True,
+                             help="Run directory, cases/ directory, JSON report, or CSV manifest (repeatable)")
+    cve_analyze.add_argument("--output", help="Optional output path (.json or .md)")
+    skills_cmd = sub.add_parser("skills", help="List or distill CWE/Checked-C expert SKILL.md playbooks")
+    skills_cmd.add_argument("--cwe", help="Optional CWE filter (e.g. CWE-787)")
+    skills_cmd.add_argument("--layer", choices=("L1_discovery", "L2_remediation", "L3_verification"),
+                            help="Optional skill tier filter")
+    skills_cmd.add_argument("--custom-dir", help="Optional custom YAML/SKILL.md directory")
+    skills_cmd.add_argument("--distill-out", help="Directory to write a newly distilled SKILL.md card")
+    skills_cmd.add_argument("--skill-id", help="Skill ID for --distill-out")
+    skills_cmd.add_argument("--title", help="Skill title for --distill-out")
+    skills_cmd.add_argument("--pattern", default="custom_endpoint_root_cause",
+                            help="Root-cause pattern slug for --distill-out")
+    skills_cmd.add_argument("--primitive", action="append", default=[],
+                            help="Allowed patch primitive for --distill-out (repeatable)")
+    skills_cmd.add_argument("--lesson", help="Lessons-learned Markdown body for --distill-out")
     triage = sub.add_parser("triage")
     triage.add_argument("--config", required=True)
     triage.add_argument("--import-only", action="store_true",
@@ -120,12 +137,28 @@ def main(argv=None) -> int:
                        help="Optional compatibility check; omitted means read the exact baseline site bytes")
     probe.add_argument("--plan", required=True,
                        help="plan.json from a run whose fault reproduction was confirmed")
-    source_probe = sub.add_parser("probe-source")
-    source_probe.add_argument("--config", required=True)
-    source_probe.add_argument("--plan", required=True,
-                              help="plan.json from a run whose fault reproduction was confirmed")
-    source_probe.add_argument("--evidence",
-                              help="historical evidence-ledger.json; defaults to the ledger beside --plan's run")
+    export_sig = sub.add_parser("export-signature")
+    export_sig.add_argument("--source", required=True,
+                            help="Validated repair run directory or archived case directory")
+    export_sig.add_argument("--output",
+                            help="Optional output path for vuln-signature-v1 JSON")
+    impact = sub.add_parser("impact")
+    impact.add_argument("--signature", required=True,
+                        help="vuln-signature.json, validated run directory, or archived case directory")
+    impact.add_argument("--target-rootfs", action="append", default=[],
+                        help="Candidate rootfs directory (PATH or ID=PATH); repeatable")
+    impact.add_argument("--firmware", action="append", default=[],
+                        help="Candidate firmware .bin/.zip image (PATH or ID=PATH); repeatable")
+    impact.add_argument("--manifest",
+                        help="YAML/JSON manifest listing candidate firmware targets")
+    impact.add_argument("--brand", default="generic",
+                        help="Firmware brand hint for image extraction")
+    impact.add_argument("--case-config",
+                        help="Optional case config path for single-target hybrid dynamic checks")
+    impact.add_argument("--mode", choices=("static", "hybrid"), default="static",
+                        help="Assessment mode: static L0-L2 or hybrid L0-L3")
+    impact.add_argument("--output",
+                        help="Optional directory to persist vuln-signature.json and impact-report.json")
     args = parser.parse_args(argv)
     try:
         if args.action == "triage":
@@ -187,6 +220,50 @@ def main(argv=None) -> int:
             return 0 if report["status"] in {
                 "diagnostics_generated", "diagnostics_only", "rehost_selected"} \
                 else exit_code(report["status"])
+        if args.action == "skills":
+            from .firmware.managed_skills import (
+                distill_skill_markdown,
+                load_skill_registry,
+                match_skill_for_cwe,
+            )
+            if args.distill_out:
+                if not args.skill_id or not args.title or not args.cwe or not args.lesson:
+                    raise RepairError(
+                        "preparation_failed",
+                        "--distill-out requires --skill-id, --title, --cwe, and --lesson",
+                    )
+                out_path = distill_skill_markdown(
+                    skill_id=args.skill_id,
+                    title=args.title,
+                    layer=args.layer or "L2_remediation",
+                    applicable_cwes=[args.cwe],
+                    root_cause_pattern=args.pattern,
+                    allowed_primitives=args.primitive or ["bounds_guard", "bounded_copy"],
+                    lessons_learned=args.lesson,
+                    output_dir=args.distill_out,
+                )
+                print(json.dumps({"status": "distilled", "path": str(out_path)}, ensure_ascii=False, indent=2))
+                return 0
+            registry = load_skill_registry(args.custom_dir, layer=args.layer)
+            if args.cwe:
+                matched = match_skill_for_cwe(args.cwe, registry, layer=args.layer or "L2_remediation")
+                payload = {"cwe": args.cwe.upper(), "skills": [matched.payload()] if matched else []}
+            else:
+                payload = {"skills": [skill.payload() for skill in registry.values()]}
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+        if args.action == "cve-analyze":
+            from .firmware.cve_attribution import analyze_cve_dataset, format_cve_dataset_markdown
+            from .storage import save_json
+            report = analyze_cve_dataset([Path(src) for src in args.source])
+            if args.output:
+                out_path = Path(args.output)
+                if out_path.suffix.lower() == ".md":
+                    out_path.write_text(format_cve_dataset_markdown(report), encoding="utf-8")
+                else:
+                    save_json(out_path, report)
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0
         if args.action in {"doctor", "run"}:
             cfg = load_config(args.config)
             if cfg["firmware"]["mode"]:
@@ -207,10 +284,10 @@ def main(argv=None) -> int:
                     from .firmware.text_patcher import run_text_firmware_repair
                     report = run_text_firmware_repair(cfg)
                     return exit_code(report["status"])
-                print("Firmware repair: model API receives target evidence, PoC source and logs. "
+                print("Firmware autonomous repair: multi-turn Agent + deterministic toolbox + 3D verification. "
                       "Original rootfs is preserved; the session runs on a private copy.", flush=True)
-                from .firmware.loop import FirmwareWorkflow
-                report = FirmwareWorkflow(cfg).run()
+                from .firmware.agent_workflow import AgenticFirmwareWorkflow
+                report = AgenticFirmwareWorkflow(cfg).run()
                 return exit_code(report["status"])
             from .workflow import Workflow
             print("Source upload: configured model API receives relevant source/PoC/logs. "
@@ -313,19 +390,73 @@ def main(argv=None) -> int:
                 plan_path=Path(args.plan))
             print(json.dumps(report, ensure_ascii=False, indent=2))
             return 0
-        if args.action == "probe-source":
-            cfg = load_config(args.config)
-            if not cfg["firmware"]["mode"]:
-                raise RepairError("preparation_failed", "probe-source requires firmware.mode=true")
-            from .firmware.case import firmware_doctor
-            from .firmware.loop import run_firmware_source_boundary_probe
-            checks = firmware_doctor(cfg)
-            if checks["status"] != "ready":
-                print(json.dumps(checks, ensure_ascii=False, indent=2))
-                return 2
-            report = run_firmware_source_boundary_probe(
-                cfg, plan_path=Path(args.plan),
-                evidence_path=Path(args.evidence) if args.evidence else None)
+        if args.action == "export-signature":
+            from .firmware.vuln_signature import load_or_extract_signature
+            from .storage import save_json
+            signature = load_or_extract_signature(args.source)
+            if args.output:
+                save_json(Path(args.output), signature)
+            print(json.dumps(signature, ensure_ascii=False, indent=2))
+            return 0
+        if args.action == "impact":
+            from .firmware.version_impact import (
+                assess_version_impact, load_impact_targets_manifest,
+            )
+            targets = (
+                load_impact_targets_manifest(args.manifest)
+                if args.manifest
+                else []
+            )
+            for idx, spec in enumerate(args.target_rootfs, start=1):
+                tid, _, raw_path = spec.partition("=")
+                path_val = raw_path if _ else tid
+                entry_id = tid if _ else f"rootfs-{idx}"
+                targets.append({
+                    "id": entry_id, "brand": args.brand,
+                    "rootfs": str(Path(path_val).resolve()),
+                    **({"case_config": str(Path(args.case_config).resolve())}
+                       if args.case_config else {}),
+                })
+            for idx, spec in enumerate(args.firmware, start=1):
+                tid, _, raw_path = spec.partition("=")
+                path_val = raw_path if _ else tid
+                entry_id = tid if _ else f"firmware-{idx}"
+                targets.append({
+                    "id": entry_id, "brand": args.brand,
+                    "firmware": str(Path(path_val).resolve()),
+                    **({"case_config": str(Path(args.case_config).resolve())}
+                       if args.case_config else {}),
+                })
+            if not targets:
+                raise RepairError(
+                    "preparation_failed",
+                    "impact requires --manifest, --target-rootfs, or --firmware",
+                )
+            site_hit_probe_fn = None
+            if args.mode == "hybrid":
+                def _cli_site_hit_probe(case_cfg, site_vaddr: int, work_dir: Path, poc_plan: dict) -> dict:
+                    if not case_cfg:
+                        return {"outcome": "not_observed", "reason": "missing_case_config"}
+                    loaded = load_config(case_cfg) if isinstance(case_cfg, (str, Path)) else case_cfg
+                    from .firmware.loop import FirmwareWorkflow
+                    flow = FirmwareWorkflow(loaded)
+                    try:
+                        flow.prepare()
+                        flow.plan = poc_plan
+                        expected_hex = flow.architecture_backend.analyze_elf(
+                            flow.baseline_bytes
+                        ).indirect_call_at(site_vaddr)["bytes_hex"]
+                        return flow.patch_site_hit_probe(
+                            {"site": site_vaddr, "expected_hex": expected_hex, "evidence": []},
+                            work_dir,
+                        )
+                    finally:
+                        flow.finish()
+                site_hit_probe_fn = _cli_site_hit_probe
+            report = assess_version_impact(
+                args.signature, targets, mode=args.mode,
+                output_dir=args.output, site_hit_probe_fn=site_hit_probe_fn,
+            )
             print(json.dumps(report, ensure_ascii=False, indent=2))
             return 0
         root = resolve_run(args.run, args.output)

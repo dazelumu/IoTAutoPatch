@@ -46,9 +46,13 @@ from .boot_plan_rules import (
     daemon_config_template,
     flatten_php_string,
     init_runtime_dirs,
+    l2tpd_launch_evidence,
     linked_cgi_targets,
+    miniupnpd_launch_evidence,
+    nmbd_launch_evidence,
     owned_rootfs_directory,
     php_string_assignments,
+    pppd_l2tp_launch_evidence,
     regular_rootfs_file,
     rootfs_directory,
     rtsp_launch_evidence,
@@ -57,6 +61,7 @@ from .boot_plan_rules import (
     snmpd_launch_evidence,
     substitute_placeholders,
     thttpd_config_from_template,
+    udhcpd_launch_evidence,
     vendor_prerequisites,
     vendor_runtime_seed,
     vendor_service_chain,
@@ -191,6 +196,13 @@ def _target_candidate(rootfs: Path, relative: Path, source: str,
     identity = _elf_identity(path)
     if not identity["valid"]:
         return None
+    if rule is not None and rule.service == "pppd_l2tp":
+        try:
+            binary_bytes = path.read_bytes()
+        except OSError:
+            return None
+        if b"l2tp_peer" not in binary_bytes and b"module_l2tp_init" not in binary_bytes:
+            return None
     reasons = [f"source: {source}"]
     confidence = 0.30 if source == "explicit-hint" else 0.22
     if rule is not None:
@@ -772,6 +784,31 @@ def _launch_evidence(rootfs: Path, relative: Path,
         return result
     if rule.service == "snmpd":
         result = snmpd_launch_evidence(rootfs, relative)
+        if read_only_paths:
+            result["launch"]["read_only_paths"] = read_only_paths
+        return result
+    if rule.service == "miniupnpd":
+        result = miniupnpd_launch_evidence(rootfs, relative)
+        if read_only_paths:
+            result["launch"]["read_only_paths"] = read_only_paths
+        return result
+    if rule.service == "nmbd":
+        result = nmbd_launch_evidence(rootfs, relative)
+        if read_only_paths:
+            result["launch"]["read_only_paths"] = read_only_paths
+        return result
+    if rule.service == "udhcpd":
+        result = udhcpd_launch_evidence(rootfs, relative)
+        if read_only_paths:
+            result["launch"]["read_only_paths"] = read_only_paths
+        return result
+    if rule.service == "l2tpd":
+        result = l2tpd_launch_evidence(rootfs, relative)
+        if read_only_paths:
+            result["launch"]["read_only_paths"] = read_only_paths
+        return result
+    if rule.service == "pppd_l2tp":
+        result = pppd_l2tp_launch_evidence(rootfs, relative)
         if read_only_paths:
             result["launch"]["read_only_paths"] = read_only_paths
         return result

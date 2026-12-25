@@ -1729,7 +1729,7 @@ class EvidenceSession:
                     and call.get("kind") == "direct_jal"
                     and call.get("redirectable") is True
                     for call in answer.get("calls", []))
-            return answer.get("op") == "inline_copy_sequence"
+            return answer.get("op") in {"inline_copy_sequence", "callers"}
 
         # Registration records are the model's own durable conclusions.  Drop
         # older ordinary facts first so a long investigation cannot erase them.

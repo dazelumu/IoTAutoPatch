@@ -153,6 +153,11 @@ def build_auto_profile(rootfs: Path, boot_plan: dict, *,
             **({"nvram_shim": True} if launch.get("nvram_shim") else {}),
             **({"csman_shim": True} if launch.get("csman_shim") else {}),
             **({"sched_shim": True} if launch.get("sched_shim") else {}),
+            **({"nor_shim": True} if launch.get("nor_shim") else {}),
+            **({"ipv6_disable_shim": True} if launch.get("ipv6_disable_shim") else {}),
+            **({"ppp_shim": True} if launch.get("ppp_shim") else {}),
+            **({"client_mode": True} if launch.get("client_mode") else {}),
+            **({"base_rootfs": str(launch["base_rootfs"])} if launch.get("base_rootfs") else {}),
             **({"runtime_config": launch["runtime_config"]}
                if launch.get("runtime_config") else {}),
             **({"runtime_state": [
@@ -340,6 +345,26 @@ def validate_auto_profile(value: Any, *, require_boot_trial: bool = True) -> dic
     if not isinstance(sched_shim, bool):
         raise RepairError("preparation_failed",
                           "Invalid sched_shim configuration")
+    nor_shim = config.get("nor_shim", False)
+    if not isinstance(nor_shim, bool):
+        raise RepairError("preparation_failed",
+                          "Invalid nor_shim configuration")
+    ipv6_disable_shim = config.get("ipv6_disable_shim", False)
+    if not isinstance(ipv6_disable_shim, bool):
+        raise RepairError("preparation_failed",
+                          "Invalid ipv6_disable_shim configuration")
+    ppp_shim = config.get("ppp_shim", False)
+    if not isinstance(ppp_shim, bool):
+        raise RepairError("preparation_failed",
+                          "Invalid ppp_shim configuration")
+    client_mode = config.get("client_mode", False)
+    if not isinstance(client_mode, bool):
+        raise RepairError("preparation_failed",
+                          "Invalid client_mode configuration")
+    base_rootfs = config.get("base_rootfs")
+    if base_rootfs is not None and (not isinstance(base_rootfs, str) or not base_rootfs.strip()):
+        raise RepairError("preparation_failed",
+                          "Invalid base_rootfs configuration")
     fault_debug = config.get("fault_debug", True)
     if not isinstance(fault_debug, bool):
         raise RepairError("preparation_failed",

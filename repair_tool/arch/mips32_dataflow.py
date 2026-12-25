@@ -791,7 +791,82 @@ class ElfDataflowMixin:
                 capacity.get("bytes") if isinstance(capacity, dict) else None)
             if downstream_buf is not None:
                 result["downstream_callee_stack_buffer"] = downstream_buf
+        pre_zeroed_args = [
+            idx for idx, arg in enumerate(arguments[:4])
+            if any(
+                any(
+                    item.get("register") == 5
+                    and item.get("kind") == "immediate"
+                    and item.get("value") == 0
+                    for item in call
+                )
+                and any(
+                    item.get("register") == 4 and same_buffer(item, arg)
+                    for item in call
+                )
+                for call in recent_calls
+                if any(
+                    str(item.get("producer_callee") or "").lower() == "memset"
+                    for item in call
+                )
+            )
+        ]
+        result["return_value_usage"] = self._post_call_return_usage(
+            function, call_vaddr, pre_zeroed_args=pre_zeroed_args)
         return result
+
+    def _post_call_return_usage(
+        self,
+        function: dict,
+        call_vaddr: int,
+        *,
+        pre_zeroed_args: list[int] | None = None,
+    ) -> dict:
+        """Inspect whether MIPS ``$v0`` is overwritten unread on the post-call fallthrough path."""
+        start = call_vaddr + 8
+        stop = min(function["end"], start + 48)
+        dead_on_fallthrough = False
+        read_before_overwrite = False
+        overwrite_vaddr: int | None = None
+        for vaddr in range(start, stop, 4):
+            word = self.read_word(vaddr)
+            if word is None:
+                continue
+            opcode = (word >> 26) & 0x3F
+            rs = (word >> 21) & 0x1F
+            rt = (word >> 16) & 0x1F
+            rd = (word >> 11) & 0x1F
+            funct = word & 0x3F
+            if opcode in {0x02, 0x03} or (opcode == 0x00 and funct in {0x08, 0x09}):
+                break
+            reads_v0 = (
+                (opcode == 0x00 and (rs == 2 or rt == 2))
+                or (opcode in {0x01, 0x06, 0x07} and rs == 2)
+                or (opcode in {0x04, 0x05} and (rs == 2 or rt == 2))
+                or (opcode in {0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E} and rs == 2)
+                or (opcode in {0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26} and rs == 2)
+                or (opcode in {0x28, 0x29, 0x2A, 0x2B, 0x2E} and (rs == 2 or rt == 2))
+            )
+            if reads_v0:
+                read_before_overwrite = True
+                break
+            writes_v0 = (
+                (opcode == 0x00 and rd == 2 and funct not in {0x08, 0x09, 0x0C, 0x0D})
+                or (opcode in {0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
+                               0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26} and rt == 2)
+            )
+            if writes_v0:
+                dead_on_fallthrough = True
+                overwrite_vaddr = vaddr
+                break
+        return {
+            "return_reg": "$v0",
+            "dead_on_fallthrough": dead_on_fallthrough,
+            "read_before_overwrite": read_before_overwrite,
+            "overwrite_vaddr_hex": f"0x{overwrite_vaddr:08x}" if overwrite_vaddr is not None else None,
+            "pre_zeroed_buffer_args": list(pre_zeroed_args or []),
+            "skip_with_zero_return_safe": bool(dead_on_fallthrough),
+        }
 
     def request_source_dataflow(self, field: str) -> dict:
         """Resolve a request field using bounded, protocol-shaped aliases.
@@ -1108,6 +1183,7 @@ class ElfDataflowMixin:
                     "static evidence has no bounded allocation or observed "
                     "destination capacity"),
             }),
+            "return_value_usage": arguments_answer.get("return_value_usage"),
             **({"wrapper_guard_evidence": {
                 "request_source_decision": source_answer["decision"],
                 "destination_capacity": destination_capacity,

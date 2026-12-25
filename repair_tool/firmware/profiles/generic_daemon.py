@@ -24,11 +24,15 @@ from typing import BinaryIO
 
 from .boot_plan_extensions import filter_writable_target_read_only_paths, stage_init_mnt_copy
 from .csman_shim import compile_csman_shim
+from .env_synthesis import graft_readonly_base_rootfs
+from .nor_shim import compile_nor_shim, ensure_nor_backing_files, seed_tinydb_runtime
 from .daemon_config import (fastcgi_subpath_routing, lighttpd_config,
                             lighttpd_vendor_config, mathopd_server_blocks,
                             resolve_guest_file)
 _mathopd_server_blocks = mathopd_server_blocks
-from .daemon_toolchain import (compile_nvram_shim as compile_nvram_shim_source,
+from .daemon_toolchain import (compile_ipv6_disable_shim,
+                               compile_nvram_shim as compile_nvram_shim_source,
+                               compile_ppp_shim,
                                compile_runtime_nvram_wrapper,
                                compile_sched_shim)
 
@@ -37,6 +41,8 @@ from repair_tool.firmware.profiles.vendor_service import run_vendor_service_chai
 from repair_tool.firmware.session.http_tunnel import isolated_http_tunnel
 from repair_tool.firmware.session.processes import (
     copy_tree,
+    descendant_pids,
+    listener_pids,
     process_start_id,
     remove_socket_path,
     sha,
@@ -212,6 +218,10 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
         self.root = self.out / "rootfs"
         self.runtime = self.out / "runtime"
         copy_tree(Path(rootfs), self.root)
+        graft_src = config.get("base_rootfs") or self.profile.get("base_rootfs")
+        self._graft_result: dict | None = None
+        if isinstance(graft_src, str) and graft_src.strip():
+            self._graft_result = graft_readonly_base_rootfs(self.root, Path(graft_src))
         stage_init_mnt_copy(self.root)
         # The vendor image ships ``tmp -> var/tmp``.  proot resolves a
         # binding target through the rootfs, so ``-b runtime:/tmp`` would
@@ -306,6 +316,8 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
         self.monitor = None
         self.fault_socket: socket.socket | None = None
         self.fault_debug_context: dict | None = None
+        self._minissdpd_sock: socket.socket | None = None
+        self._minissdpd_sock_path: Path | None = None
         self.read_only_mounted = False
         self.report = {
             "session": str(self.out),
@@ -329,6 +341,8 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
         if self.prestart_skipped_for_shim:
             self.event("prestart_skipped_for_nvram_shim",
                        programs=self.prestart_skipped_for_shim)
+        if self._graft_result is not None:
+            self.event("base_rootfs_grafted", **self._graft_result)
         self._install_runtime_nvram_wrapper(config.get("runtime_state", []))
         proot = shutil.which("proot") or "proot"
         architecture = self.profile.get("architecture")
@@ -397,34 +411,85 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
             if not compile_csman_shim(
                     self.profile.get("architecture"), self.root, c_shim):
                 raise RuntimeError("Cannot compile the guest CSMan shim")
-            guest_lib_dir = self.root / "lib"
-            guest_lib_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(c_shim, guest_lib_dir / "librepair-csman.so")
-            existing = self.env.get("QEMU_SET_ENV", "")
-            if "LD_PRELOAD=" in existing:
-                self.env["QEMU_SET_ENV"] = existing.replace(
-                    "LD_PRELOAD=", "LD_PRELOAD=/lib/librepair-csman.so:", 1)
-            else:
-                self.env["QEMU_SET_ENV"] = (
-                    (existing + "," if existing else "")
-                    + "LD_PRELOAD=/lib/librepair-csman.so"
-                )
+            self._install_preload_shim(c_shim, "librepair-csman.so")
         if config.get("sched_shim"):
             s_shim = self.runtime / "librepair-sched.so"
             if not compile_sched_shim(self.profile.get("architecture"), s_shim):
                 raise RuntimeError("Cannot compile the guest sched shim")
-            guest_lib_dir = self.root / "lib"
-            guest_lib_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(s_shim, guest_lib_dir / "librepair-sched.so")
-            existing = self.env.get("QEMU_SET_ENV", "")
-            if "LD_PRELOAD=" in existing:
-                self.env["QEMU_SET_ENV"] = existing.replace(
-                    "LD_PRELOAD=", "LD_PRELOAD=/lib/librepair-sched.so:", 1)
+            self._install_preload_shim(s_shim, "librepair-sched.so")
+        self._nor_shim_enabled = bool(config.get("nor_shim"))
+        if self._nor_shim_enabled:
+            ensure_nor_backing_files(self.runtime)
+            n_shim = self.runtime / "librepair-nor.so"
+            if not compile_nor_shim(self.profile.get("architecture"), n_shim):
+                raise RuntimeError("Cannot compile the guest NOR/TinyDB shim")
+            self._install_preload_shim(n_shim, "librepair-nor.so")
+        if config.get("ipv6_disable_shim"):
+            v6_shim = self.runtime / "librepair-ipv6.so"
+            if not compile_ipv6_disable_shim(self.profile.get("architecture"), v6_shim):
+                raise RuntimeError("Cannot compile the guest IPv6 disable shim")
+            self._install_preload_shim(v6_shim, "librepair-ipv6.so")
+            self._start_minissdpd_stub()
+        if config.get("ppp_shim"):
+            p_shim = self.runtime / "librepair-ppp.so"
+            if not compile_ppp_shim(self.profile.get("architecture"), p_shim):
+                raise RuntimeError("Cannot compile the guest PPP shim")
+            self._install_preload_shim(p_shim, "librepair-ppp.so")
+            (self.root / "dev" / "pts").mkdir(parents=True, exist_ok=True)
+            (self.root / "dev" / "ptmx").touch(exist_ok=True)
+            pty_binds = ["-b", "/dev/ptmx:/dev/ptmx", "-b", "/dev/pts:/dev/pts"]
+            if "-w" in self.prefix:
+                idx = self.prefix.index("-w")
+                self.prefix[idx:idx] = pty_binds
             else:
-                self.env["QEMU_SET_ENV"] = (
-                    (existing + "," if existing else "")
-                    + "LD_PRELOAD=/lib/librepair-sched.so"
-                )
+                self.prefix.extend(pty_binds)
+        self.client_mode = bool(config.get("client_mode", False))
+
+    def _install_preload_shim(self, shim_path: Path, lib_name: str) -> None:
+        guest_lib_dir = self.root / "lib"
+        guest_lib_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(shim_path, guest_lib_dir / lib_name)
+        existing = self.env.get("QEMU_SET_ENV", "")
+        if "LD_PRELOAD=" in existing:
+            self.env["QEMU_SET_ENV"] = existing.replace(
+                "LD_PRELOAD=", f"LD_PRELOAD=/lib/{lib_name}:", 1)
+        else:
+            self.env["QEMU_SET_ENV"] = (
+                (existing + "," if existing else "")
+                + f"LD_PRELOAD=/lib/{lib_name}"
+            )
+
+    def _start_minissdpd_stub(self) -> None:
+        sock_path = Path(f"/tmp/repair-minissdpd-{os.getpid()}.sock")
+        remove_socket_path(sock_path)
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(str(sock_path))
+        server.listen(4)
+        self._minissdpd_sock = server
+        self._minissdpd_sock_path = sock_path
+        bind_args = ["-b", f"{sock_path}:/var/run/minissdpd.sock"]
+        if "-w" in self.prefix:
+            idx = self.prefix.index("-w")
+            self.prefix[idx:idx] = bind_args
+        else:
+            self.prefix.extend(bind_args)
+
+        def _serve_stub() -> None:
+            while True:
+                try:
+                    conn, _ = server.accept()
+                except OSError:
+                    break
+                with conn:
+                    while True:
+                        try:
+                            if not conn.recv(4096):
+                                break
+                        except OSError:
+                            break
+
+        threading.Thread(target=_serve_stub, name="minissdpd-stub",
+                         daemon=True).start()
 
     def event(self, name: str, **details) -> None:
         """Append a timestamped event to the session report."""
@@ -674,9 +739,7 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
                 fault_log_path = Path(fault_log_ref)
                 if not fault_log_path.is_absolute():
                     fault_log_path = self.out / fault_log_path
-                attempts = (
-                    3 if returncode != 0
-                    and not self.target.get("intentional_stop") else 1)
+                attempts = 3 if not self.target.get("intentional_stop") else 1
                 for attempt in range(attempts):
                     try:
                         signals = QEMU_TARGET_SIGNAL.findall(
@@ -819,6 +882,10 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
         self._cgi_log_signal_offset = 0
         self._cgi_exit_offset = 0
         self._start_prestart_daemons()
+        if getattr(self, "_nor_shim_enabled", False):
+            nor_seed = seed_tinydb_runtime(self.root, self.runtime, self.prefix, self.env)
+            if nor_seed is not None:
+                self.event("nor_tinydb_seeded", **nor_seed)
         self._run_vendor_service_chain()
         if (getattr(self, "vendor_service", None) is None
                 and os.getpid() == 1
@@ -857,7 +924,8 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
             "fault_log": fault_log,
             "intentional_stop": False,
         }
-        deadline = time.monotonic() + READY_TIMEOUT_SECONDS
+        start_time = time.monotonic()
+        deadline = start_time + READY_TIMEOUT_SECONDS
         next_readiness_event = 0.0
         next_readiness_http = 0.0
         while time.monotonic() < deadline:
@@ -868,12 +936,16 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
                     "kind": "target_start_failed",
                     "reason": "target exited before readiness",
                     "exit_code": process.returncode})
-            listener = self._listener_exists()
-            http_ready = False
             now = time.monotonic()
-            if listener and now >= next_readiness_http:
-                http_ready = self._readiness_ok()
-                next_readiness_http = now + READINESS_HTTP_INTERVAL_SECONDS
+            if getattr(self, "client_mode", False):
+                listener = now >= start_time + 0.5
+                http_ready = listener
+            else:
+                listener = self._listener_exists()
+                http_ready = False
+                if listener and now >= next_readiness_http:
+                    http_ready = self._readiness_ok()
+                    next_readiness_http = now + READINESS_HTTP_INTERVAL_SECONDS
             if (http_ready or listener) and now >= next_readiness_event:
                 self.event("readiness_probe", http_ready=http_ready,
                            listener_exists=listener)
@@ -1125,6 +1197,31 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
         except ProcessLookupError:
             pass
 
+    @staticmethod
+    def _signal_pids(pids: set[int], signum: int) -> None:
+        """Signal each valid process ID safely, ignoring already-exited PIDs."""
+        self_pid = os.getpid()
+        for pid in pids:
+            if not pid or pid <= 1 or pid == self_pid:
+                continue
+            try:
+                os.kill(pid, signum)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+    @staticmethod
+    def _reap_zombies() -> None:
+        """Reap any daemonized child zombies adopted by PID 1 without blocking."""
+        if os.getpid() != 1:
+            return
+        while True:
+            try:
+                reaped, _ = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                break
+            if reaped <= 0:
+                break
+
     def stop_target(self) -> None:
         """Stop the target process and release its associated resources."""
         self._stop_prestart_daemons()
@@ -1140,20 +1237,39 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
             return
         if self.target is not None:
             self.target["intentional_stop"] = True
+        descendants = descendant_pids(process.pid)
         try:
             if process.poll() is None:
                 self._signal_process_group(process, signal.SIGTERM)
+                self._signal_pids(descendants, signal.SIGTERM)
                 try:
                     process.wait(timeout=CLEANUP_TERM_SECONDS)
                 except subprocess.TimeoutExpired:
+                    descendants.update(descendant_pids(process.pid))
                     self._signal_process_group(process, signal.SIGKILL)
+                    self._signal_pids(descendants, signal.SIGKILL)
                     process.wait(timeout=CLEANUP_KILL_SECONDS)
                 else:
                     # PRoot can exit before its QEMU child has consumed the
                     # group signal. A short follow-up group kill closes that
                     # race without touching the caller's process group.
                     time.sleep(0.05)
+                    descendants.update(descendant_pids(process.pid))
                     self._signal_process_group(process, signal.SIGKILL)
+                    self._signal_pids(descendants, signal.SIGKILL)
+            else:
+                self._signal_pids(descendants, signal.SIGKILL)
+            transport = getattr(self, "transport", "tcp")
+            orphans = {pid for pid in listener_pids(self.port, transport=transport)
+                       if pid > 1 and pid != os.getpid()}
+            if orphans:
+                self._signal_pids(orphans, signal.SIGTERM)
+                time.sleep(0.05)
+                self._signal_pids(orphans, signal.SIGKILL)
+                deadline = time.monotonic() + 1.0
+                while self._listener_exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+            self._reap_zombies()
         finally:
             if process.poll() is not None and self.target is not None:
                 self._record_exit(process.returncode)
@@ -1167,6 +1283,18 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
             subprocess.run(["ip", "addr", "add", "192.168.0.1/24", "dev", "lo"],
                            check=False, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL)
+        if self.profile.get("supervisor_config", {}).get("ipv6_disable_shim"):
+            for ip_cmd in (
+                ["ip", "-6", "addr", "add", "fd00::1/64", "dev", "lo"],
+                ["ip", "-6", "route", "add", "ff02::/16", "dev", "lo"],
+                ["ip", "link", "add", "dummy0", "type", "dummy"],
+                ["ip", "addr", "add", "192.168.0.1/24", "dev", "dummy0"],
+                ["ip", "-6", "addr", "add", "fd00:1::1/64", "dev", "dummy0"],
+                ["ip", "link", "set", "dummy0", "up"],
+            ):
+                subprocess.run(ip_cmd, check=False,
+                               stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
         self.start_target()
         self.event("session_ready", target_pid=self.target["pid"],
                    transport_protocol="raw", port=self.port)
@@ -1291,6 +1419,15 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
             json.dumps(self.report, indent=2), encoding="utf-8")
         for socket_path in (self.out / "http.sock", self.out / "admin.sock"):
             remove_socket_path(socket_path)
+        if getattr(self, "_minissdpd_sock", None) is not None:
+            try:
+                self._minissdpd_sock.close()
+            except OSError:
+                pass
+            self._minissdpd_sock = None
+        if getattr(self, "_minissdpd_sock_path", None) is not None:
+            remove_socket_path(self._minissdpd_sock_path)
+            self._minissdpd_sock_path = None
 
 
 def main() -> None:

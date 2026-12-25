@@ -24,7 +24,7 @@ from .equivalence_cases import (
 )
 from .http import http_status, parse_response
 from .http_multi_step import execute_steps
-from .protocol import HTTP_ASCII_GET_HEAD_PORT80
+from .protocol import HTTP_ASCII_GET_HEAD_PORT80, protocol_driver
 from .semantic_oracle import is_semantic_violation_outcome
 from .rehost import FATAL_SIGNALS, SessionControl, deliver_request, observe_exits, restore
 from .tests import delivery_complete
@@ -358,6 +358,22 @@ def _restart_and_verify_sha(
         )
 
 
+def _ensure_live_target(
+    control: SessionControl,
+    expected_sha: str,
+    *,
+    transaction: str | None = None,
+) -> None:
+    """Restart the target once if a prior probe left no valid live instance."""
+    try:
+        control.current_target()
+    except RepairError as exc:
+        if (exc.status != "infrastructure_failed"
+                or "no valid target instance" not in str(exc).lower()):
+            raise
+        _restart_and_verify_sha(control, expected_sha, transaction=transaction)
+
+
 @contextmanager
 def _baseline_phase(
     control: SessionControl,
@@ -418,6 +434,7 @@ def minimize_trigger_request(
     def still_crashes(value: str) -> bool:
         nonlocal probes
         probes += 1
+        _ensure_live_target(control, expected_sha, transaction=transaction)
         req = mutate_request_field(
             info,
             field_name=failing_field,
@@ -428,7 +445,10 @@ def minimize_trigger_request(
         res = _execute_case(
             control, case, phase="candidate", exit_timeout=exit_timeout, deadline=deadline,
         )
-        return bool(res["crashed"] or res["marker_created"])
+        hit = bool(res["crashed"] or res["marker_created"])
+        if not hit and res.get("target_exited"):
+            _restart_and_verify_sha(control, expected_sha, transaction=transaction)
+        return hit
 
     low = 1
     high = len(failing_value)
@@ -607,6 +627,18 @@ def _extract_case_field_and_value(case: dict, info: TriggerInfo) -> tuple[str, s
         if info.value_prefix and st_val.startswith(info.value_prefix):
             return target_field, st_val[len(info.value_prefix):]
         return target_field, st_val
+    if info.field_kind == "dhcp_hostname":
+        return target_field, str(req.get("hostname", ""))
+    if info.field_kind == "netbios_extra_payload":
+        raw_hex = str(req.get("extra_payload_hex", ""))
+        if not raw_hex or len(raw_hex) % 2 != 0:
+            return target_field, ""
+        try:
+            return target_field, bytes.fromhex(raw_hex).decode("latin-1")
+        except ValueError:
+            return target_field, ""
+    if info.field_kind == "l2tp_avp":
+        return target_field, str(req.get(info.field_name, ""))
     if info.field_kind == "form_dict":
         form = req.get("form") or {}
         if info.json_key:
@@ -677,10 +709,36 @@ def _triage_candidate_failure(
         min_val = failing_value or info.original_value
         min_case = fallback_case
 
+    def _encoded_wire_len(raw_req: dict) -> int | None:
+        try:
+            wire_req = _wire_request(raw_req, info.protocol)
+            if info.protocol.startswith("udp-"):
+                for drop_k in ("form", "capture_fields", "capture_cookies",
+                               "capture_xml", "accept_timeout", "statuses", "contains"):
+                    wire_req.pop(drop_k, None)
+            return len(protocol_driver(info.protocol).encode_request(wire_req))
+        except (RepairError, KeyError, TypeError, ValueError):
+            return None
+
+    raw_min_req = min_case.get("trigger_request") or min_case.get("request") or {}
+    minimized_wire_bytes = _encoded_wire_len(raw_min_req)
+    control_wire_bytes: int | None = None
+    for pre_step in (info.pre_steps or ()):
+        if isinstance(pre_step, dict) and pre_step.get("expect") == "response":
+            control_wire_bytes = _encoded_wire_len(pre_step)
+            if control_wire_bytes is not None:
+                break
+    wire_meta: dict = {"minimized_length_scope": "extracted_field_only"}
+    if isinstance(minimized_wire_bytes, int):
+        wire_meta["minimized_wire_bytes"] = minimized_wire_bytes
+    if isinstance(control_wire_bytes, int):
+        wire_meta["control_wire_bytes"] = control_wire_bytes
+
     archived_entry = {
         "equivalence_class": eq_class,
         "field": failing_field,
         "minimized_length": len(min_val),
+        **wire_meta,
         "minimized_request": min_case.get("trigger_request"),
     }
     save_json(logs / archive_filename, [archived_entry])
@@ -711,6 +769,7 @@ def _triage_candidate_failure(
         "equivalence_class": eq_class,
         "minimized_request": min_case.get("trigger_request"),
         "minimized_length": len(min_val),
+        **wire_meta,
         "baseline_check": baseline_check,
     }
     if extra_report:
@@ -725,6 +784,7 @@ def _triage_candidate_failure(
             "equivalence_class": eq_class,
             "minimized_request": min_case.get("trigger_request"),
             "minimized_length": len(min_val),
+            **wire_meta,
             "baseline_check": baseline_check,
         },
     )
@@ -846,6 +906,7 @@ def run_bounded_mutation(
                 mutated = candidate_mut
         elif op == "sibling_shift" and siblings and info.field_kind not in {
             "xml_tag_name", "path_segment", "ssdp_st",
+            "dhcp_hostname", "netbios_extra_payload", "l2tp_avp",
         }:
             target_field = rng.choice(siblings)
             if info.outcome == "command_injection_marker":
@@ -1001,7 +1062,10 @@ def _probe_co_occurring_fields(
     exit_timeout: float,
     deadline: float | None,
 ) -> tuple[list[dict], list[dict]]:
-    if info is None or info.field_kind in {"xml_tag_name", "path_segment", "ssdp_st"}:
+    if info is None or info.field_kind in {
+        "xml_tag_name", "path_segment", "ssdp_st",
+        "dhcp_hostname", "netbios_extra_payload", "l2tp_avp",
+    }:
         return [], []
     co_fields = extract_co_occurring_fields(
         info,
@@ -1117,6 +1181,7 @@ def run_equivalence_validation(
     invalid_request_count = 0
     save_json(logs / "equivalence-progress.json", {"stage": "attack", "total": len(bundle["attack"])})
     for case in bundle["attack"]:
+        _ensure_live_target(control, candidate_sha, transaction=transaction)
         res = _execute_case(
             control, case, phase="candidate", exit_timeout=exit_timeout, deadline=deadline,
         )
@@ -1254,6 +1319,7 @@ def run_equivalence_validation(
     baseline_crashed_cases: set[str] = set()
     if bundle["normal"]:
         for case in bundle["normal"]:
+            _ensure_live_target(control, candidate_sha, transaction=transaction)
             res = _execute_case(
                 control, case, phase="candidate", exit_timeout=exit_timeout, deadline=deadline,
             )

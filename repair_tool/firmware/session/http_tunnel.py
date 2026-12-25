@@ -9,11 +9,50 @@ from __future__ import annotations
 import selectors
 import json
 import socket
+import struct
 import threading
 import time
 
 TUNNEL_MAGIC = b"REPAIR-TUNNEL/1\n"
 MAX_RESPONSE = 65536
+
+
+def patch_l2tp_peer_reply(request_datagram: bytes, template_reply: bytes) -> bytes:
+    """Patch tunnel_id and Nr in an L2TPv2 SCCRP reply from a captured SCCRQ."""
+    if len(request_datagram) < 12 or len(template_reply) < 12:
+        return template_reply
+    if not (request_datagram[0] & 0x80) or (request_datagram[1] & 0x0F) != 2:
+        return template_reply
+    has_len = bool(request_datagram[0] & 0x40)
+    has_seq = bool(request_datagram[0] & 0x08)
+    offset = 2
+    if has_len:
+        offset += 2
+    offset += 4  # tunnel_id + session_id
+    peer_ns = 0
+    if has_seq:
+        if offset + 4 > len(request_datagram):
+            return template_reply
+        peer_ns = struct.unpack_from(">H", request_datagram, offset)[0]
+        offset += 4
+    assigned_tid = None
+    pos = offset
+    while pos + 6 <= len(request_datagram):
+        flags_len = struct.unpack_from(">H", request_datagram, pos)[0]
+        avp_len = flags_len & 0x03FF
+        if avp_len < 6 or pos + avp_len > len(request_datagram):
+            break
+        vendor_id, attr_type = struct.unpack_from(">HH", request_datagram, pos + 2)
+        if vendor_id == 0 and attr_type == 9 and avp_len >= 8:
+            assigned_tid = struct.unpack_from(">H", request_datagram, pos + 6)[0]
+            break
+        pos += avp_len
+    patched = bytearray(template_reply)
+    if assigned_tid is not None:
+        struct.pack_into(">H", patched, 4, assigned_tid)
+    if has_seq:
+        struct.pack_into(">H", patched, 10, (peer_ns + 1) & 0xFFFF)
+    return bytes(patched)
 
 
 def framed_delivery(client, connect_upstream, prefix, ports=None,
@@ -36,24 +75,40 @@ def framed_delivery(client, connect_upstream, prefix, ports=None,
         receive = "upstream_error"
         dst_ip = target[0] if isinstance(target, (tuple, list)) and target else "127.0.0.1"
         dst_port = port or (target[1] if isinstance(target, (tuple, list)) and len(target) > 1 else 1900)
+        udp_mode = envelope.get("udp_mode")
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
-                udp.settimeout(min(0.8, max(0.05, deadline - time.monotonic())))
-                udp.sendto(raw, (dst_ip, dst_port))
-                try:
-                    datagram, _ = udp.recvfrom(MAX_RESPONSE)
-                    receive = "eof"
-                    if datagram.startswith(b"HTTP/"):
-                        response.extend(datagram)
-                    else:
+                if udp_mode == "l2tp_peer_reply":
+                    udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    udp.bind((dst_ip, dst_port))
+                    udp.settimeout(min(5.0, max(0.2, deadline - time.monotonic())))
+                    try:
+                        datagram, peer_addr = udp.recvfrom(MAX_RESPONSE)
+                        reply_bytes = patch_l2tp_peer_reply(datagram, raw)
+                        udp.sendto(reply_bytes, peer_addr)
+                        receive = "eof"
                         response.extend(
                             f"HTTP/1.1 200 OK\r\nContent-Length: {len(datagram)}\r\n\r\n".encode("ascii")
                             + datagram)
-                except socket.timeout:
-                    # Fire-and-forget UDP triggers such as SSDP M-SEARCH may
-                    # dispatch an external CGI without echoing a UDP reply.
-                    receive = "eof"
-                    response.extend(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    except socket.timeout:
+                        receive = "timeout"
+                else:
+                    udp.settimeout(min(0.8, max(0.05, deadline - time.monotonic())))
+                    udp.sendto(raw, (dst_ip, dst_port))
+                    try:
+                        datagram, _ = udp.recvfrom(MAX_RESPONSE)
+                        receive = "eof"
+                        if datagram.startswith(b"HTTP/"):
+                            response.extend(datagram)
+                        else:
+                            response.extend(
+                                f"HTTP/1.1 200 OK\r\nContent-Length: {len(datagram)}\r\n\r\n".encode("ascii")
+                                + datagram)
+                    except socket.timeout:
+                        # Fire-and-forget UDP triggers such as SSDP M-SEARCH may
+                        # dispatch an external CGI without echoing a UDP reply.
+                        receive = "eof"
+                        response.extend(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
         except OSError as exc:
             receive = "timeout" if isinstance(exc, TimeoutError) else "upstream_error"
         client.settimeout(1)

@@ -84,6 +84,11 @@ def test_package_manifest_includes_curated_documentation() -> None:
                    for path in relative)
     forbidden = {
         path for path in relative
-        if "/archive/" in f"/{path}/" or path.endswith((".ZIP", ".bin", ".tar.gz"))
+        if "/archive/" in f"/{path}/"
+        or "/source/" in f"/{path}/"
+        or "__pycache__" in path
+        or path.endswith((".ZIP", ".bin", ".tar.gz"))
     }
     assert not forbidden
+    assert "scripts/glm_reset_cards.py" not in relative
+    assert "scripts/repair_planning_replay.py" not in relative

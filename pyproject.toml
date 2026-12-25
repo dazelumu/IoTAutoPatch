@@ -4,19 +4,23 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "project-vuln-repair"
-version = "0.5.0"
+version = "0.6.0"
 description = "Model-assisted automatic vulnerability repair for rehosted IoT firmware"
 requires-python = ">=3.11"
-dependencies = ["PyYAML>=6,<7", "pyelftools>=0.32,<1", "tree-sitter>=0.24,<0.26", "tree-sitter-c>=0.23,<0.25", "tree-sitter-cpp>=0.23,<0.24", "pycryptodome>=3.10,<4"]
+dependencies = ["PyYAML>=6,<7", "pyelftools>=0.32,<1", "tree-sitter>=0.24,<0.26", "tree-sitter-c>=0.23,<0.25", "tree-sitter-cpp>=0.23,<0.24", "pycryptodome>=3.10,<4", "z3-solver>=4.12,<6"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<10"]
+symbolic = ["angr>=9.2,<11"]
 
 [project.scripts]
 repair = "repair_tool.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["repair_tool*"]
+
+[tool.setuptools.package-data]
+repair_tool = ["firmware/skills/**/*.md", "firmware/skills/**/*.yaml", "firmware/skills/**/*.yml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

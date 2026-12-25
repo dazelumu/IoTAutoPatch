@@ -10,10 +10,7 @@ from pathlib import Path
 import pytest
 
 from repair_tool.arch.registry import architecture_backend
-from repair_tool.firmware.capacity_planner import CapacityPlannerMixin
-from repair_tool.firmware.coverage import CoverageMixin
-from repair_tool.firmware.propose import _site_hex, proposal_prompt
-from repair_tool.firmware.source_boundary import SourceBoundaryMixin
+from repair_tool.firmware.site_probe import SiteProbeMixin
 
 from repair_tool.firmware.profiles.auto_profile_schema import (
     build_auto_profile,
@@ -186,72 +183,14 @@ def test_arm32_diagnostic_syscall_probes_compile(tmp_path: Path) -> None:
     baseline = tmp_path / "target.elf"
     baseline.write_bytes(_arm32_eabi5_elf32())
     edit = {"site": 0x1000, "expected_hex": "00000000", "_baseline_path": str(baseline)}
-    hit = CapacityPlannerMixin._patch_site_hit_proposal(edit, architecture="arm32le")
-    cap = CapacityPlannerMixin._runtime_capacity_proposal(edit, 0, 128, architecture="arm32le")
+    hit = SiteProbeMixin._patch_site_hit_proposal(edit, architecture="arm32le")
     backend = architecture_backend("arm32le")
-    for idx, proposal in enumerate((hit, cap)):
-        src = proposal["edits"][0]["source"]
-        assert "svc #0" in src
-        assert "__asm__ volatile" in src
-        assert "0x441" in src and "0x41" in src
-        obj = backend.compile_repair(src, tmp_path / f"probe_{idx}")
-        assert obj.is_file() and obj.stat().st_size > 0
-
-
-def test_arm32_proposal_site_hex_and_target_label() -> None:
-    assert _site_hex("92feffeb") is True
-    assert _site_hex("1234") is False
-    prompt = proposal_prompt(
-        {"target_sha256": "a" * 64, "model_code_sites": []},
-        {"signal": "SIGSEGV"},
-        rounds_left=3,
-        architecture="arm32le",
-    )
-    assert "Target: ARM32 little-endian ELF" in prompt
-
-
-def test_coverage_recognizes_direct_bl_argument_flow() -> None:
-    cov = CoverageMixin._marker_handler_coverage(
-        {"outcome": "fatal_exit", "signal": "SIGSEGV"},
-        None,
-        None,
-        [
-            {
-                "query": {"op": "argument_flow", "site": 6496, "field": "externalCpResult"},
-                "answer": {
-                    "op": "argument_flow",
-                    "address": 6496,
-                    "site": 6496,
-                    "callee": "strcpy",
-                    "call_sequence": "direct_bl",
-                    "arguments": [],
-                },
-            }
-        ],
-    )
-    assert 6496 in cov["model_inspected_fatal_calls"]
-
-
-def test_shared_constraint_view_empty_hypotheses_allows_sink_guards() -> None:
-    obj = object.__new__(SourceBoundaryMixin)
-    obj._runtime_retired_sites = set()
-    obj._source_boundary_probe_state = {}
-    obj.ledger_for_target = lambda: (_ for _ in ()).throw(OSError("no ledger"))
-    obj._unprobed_crash_function_sinks = lambda: []
-    view = obj._shared_constraint_view(source_candidates=[], retired_downstream=[])
-    assert view["hypotheses"] == []
-    assert "do not nominate another downstream copy" not in view["controller_inference"]
-    assert "evaluate and guard the selected buffer-copy sink site(s)" in view["controller_inference"]
-
-    obj._semantically_rejected_sites = {0x18F4}
-    obj._source_boundary_probe_state = {"0x000018f4": {"outcome": "inconclusive"}}
-    view2 = obj._shared_constraint_view(
-        source_candidates=[{"site": 0x18F4, "source_field": "externalCpResult", "source_evidence": "e8"}],
-        retired_downstream=[],
-    )
-    assert view2["hypotheses"][0]["actionable"] is False
-    assert view2["hypotheses"][0]["status"] == "rejected_or_inconclusive"
-    assert "do not nominate another downstream copy" not in view2["controller_inference"]
+    src = hit["edits"][0]["source"]
+    assert "svc #0" in src
+    assert "__asm__ volatile" in src
+    assert "0x441" in src and "0x41" in src
+    obj = backend.compile_repair(src, tmp_path / "probe_hit")
+    assert obj.is_file() and obj.stat().st_size > 0
 
 
 def test_json_in_form_dict_equivalence_extraction_and_mutation() -> None:
@@ -342,40 +281,6 @@ def test_json_in_form_dict_equivalence_extraction_and_mutation() -> None:
         mutate_request_field(info, field_name="clientIp", value="C" * 80, replace_original_with_sibling=True),
     )
     assert _extract_case_field_and_value(sib_case, info) == ("clientIp", "C" * 80)
-
-
-def test_reset_feedback_after_relocalize_drops_stale_site_errors(tmp_path: Path) -> None:
-    import json
-    from repair_tool.firmware.repair_stage import RepairStageMixin
-
-    reloc = tmp_path / "relocalize"
-    reloc.mkdir(parents=True)
-    (reloc / "result.json").write_text(
-        json.dumps({"selected_sites": [{"site": 6496, "bytes_hex": "7afeffeb"}]}),
-        encoding="utf-8",
-    )
-    stale_feedback = {
-        "stage": "repair-round-1",
-        "error": "Candidate failed verification; preserve the nominated site and correct the repair behavior",
-        "failure_triage": {"category": "trigger_still_crashes", "retry_scope": "relocalize"},
-        "retry_scope": "relocalize",
-        "rule": "A runtime marker hit proves execution, not repair.",
-        "previous_attempts": [{"category": "verification_failed", "error": "The submitted model output was invalid"}],
-        "internal_previous_patch_context": {"site": 6400, "callee": "strcpy"},
-    }
-    assert RepairStageMixin._reset_feedback_after_relocalize(tmp_path, stale_feedback) is None
-
-    stale_same_site = {**stale_feedback, "internal_previous_patch_context": {"site": 6496}}
-    assert RepairStageMixin._reset_feedback_after_relocalize(tmp_path, stale_same_site) == stale_same_site
-
-    with_auth = {
-        **stale_feedback,
-        "controller_authorized_effect": {"site": 6496, "kind": "bounded_normalization"},
-    }
-    assert RepairStageMixin._reset_feedback_after_relocalize(tmp_path, with_auth) == {
-        "stage": "relocalize",
-        "controller_authorized_effect": {"site": 6496, "kind": "bounded_normalization"},
-    }
 
 
 def test_renamed_field_extraction_and_omitted_baseline_oracle(
@@ -503,82 +408,45 @@ def test_renamed_field_extraction_and_omitted_baseline_oracle(
     assert ctrl.target_sha() == cand_sha
 
 
-def test_equivalence_relocalize_allows_multisite_copatch_and_keeps_feedback(
-    tmp_path: Path,
-) -> None:
-    import json
-    from repair_tool.firmware.repair_stage import RepairStageMixin
-    from repair_tool.firmware.source_boundary import SourceBoundaryMixin
+def test_arm32_pic_gotoff_string_xref_resolution(tmp_path: Path) -> None:
+    # Build minimal ARM32LE ELF with .text containing:
+    #   0x1000: ldr r1, [pc, #0x10]  (loads 0x9000 -> pool at 0x1018)
+    #   0x1004: add r1, pc, r1       (r1 = 0x100c + 0x9000 = 0xa00c GOT base)
+    #   0x1008: ldr r3, [pc, #0x0c]  (loads -0x8000 -> pool at 0x101c)
+    #   0x100c: add r6, r1, r3       (r6 = 0xa00c - 0x8000 = 0x200c target string)
+    #   0x1010: bx lr
+    #   0x1014: nop
+    #   0x1018: .word 0x00009000
+    #   0x101c: .word 0xffff8000
+    def _ldr_pc(rd: int, imm: int) -> int:
+        return 0xE59F0000 | (rd << 12) | imm
 
-    class _DummyReloc(SourceBoundaryMixin):
-        def __init__(self) -> None:
-            self._semantically_rejected_sites = {0x9999}
-            self._runtime_not_observed_sites = {0x19B8}
-            self._runtime_retired_sites = {0x1900}
+    def _add_reg(rd: int, rn: int, rm: int) -> int:
+        return 0xE0800000 | (rn << 16) | (rd << 12) | rm
 
-        @staticmethod
-        def _query_address(value):
-            if isinstance(value, int) and not isinstance(value, bool):
-                return value
-            if isinstance(value, str):
-                try:
-                    return int(value, 0)
-                except ValueError:
-                    return None
-            return None
-
-        @staticmethod
-        def _neutral_fault_context(ctx):
-            return ctx
-
-    dummy = _DummyReloc()
-    eq_fb = {
-        "verification_class": "validation_failed_equivalence",
-        "equivalence_class": "mutation:power_len",
-        "minimized_length": 512,
-    }
-    fb = {
-        "stage": "repair-round-3",
-        "category": "validation_failed_equivalence",
-        "failure_triage": {"category": "validation_failed_equivalence", "retry_scope": "relocalize"},
-        "equivalence_feedback": eq_fb,
-        "partially_effective_sites": ["0x00001960"],
-        "stacked_overflow_guidance": "Pair upstream and downstream sites.",
-        "internal_previous_patch_context": {"site": 0x1960},
-    }
-    safe = dummy._safe_relocalization_feedback(fb)
-    assert 0x1900 not in safe["rejected_sites"]
-    assert 0x1960 not in safe["rejected_sites"]
-    assert safe["rejected_sites"] == [0x19B8, 0x9999]
-    assert safe["equivalence_feedback"] == eq_fb
-    assert safe["partially_effective_sites"] == ["0x00001960"]
-    assert "multiple call sites" in safe["relocalization_rule"]
-
-    reloc = tmp_path / "relocalize"
-    reloc.mkdir(parents=True)
-    (reloc / "result.json").write_text(
-        json.dumps({"selected_sites": [{"site": 0x1900}, {"site": 0x1960}]}),
-        encoding="utf-8",
+    code_words = [
+        _ldr_pc(1, 0x10),        # 0x1000
+        _add_reg(1, 15, 1),      # 0x1004: r1 = 0x100c + 0x9000 = 0xa00c
+        _ldr_pc(3, 0x0C),        # 0x1008
+        _add_reg(6, 1, 3),       # 0x100c: r6 = 0xa00c + (-0x8000) = 0x200c
+        0xE12FFF1E,              # 0x1010: bx lr
+        0xE1A00000,              # 0x1014: nop
+        0x00009000,              # 0x1018: literal
+        0xFFFF8000,              # 0x101c: literal
+    ]
+    code_bytes = b"".join(struct.pack("<I", w) for w in code_words)
+    e_ehsize, e_phentsize, e_phnum = 52, 32, 1
+    phoff = e_ehsize
+    text_off = phoff + e_phentsize
+    ident = b"\x7fELF" + bytes((1, 1, 1)) + b"\x00" * 9
+    header = struct.pack(
+        "<HHIIIIIHHHHHH",
+        3, 40, 1, 0x1000, phoff, 0, 0x05000002, e_ehsize, e_phentsize, e_phnum, 40, 0, 0,
     )
-    next_fb = RepairStageMixin._reset_feedback_after_relocalize(tmp_path, fb)
-    assert next_fb == {
-        "stage": "relocalize",
-        "equivalence_feedback": eq_fb,
-        "note": (
-            "Relocalized to a multi-site set after equivalence failure; "
-            "propose coordinated wrappers covering every selected site."
-        ),
-    }
-
-
-def test_release_runtime_solo_rejections_preserves_true_semantic_rejections() -> None:
-    from repair_tool.firmware.repair_stage import RepairStageMixin
-
-    obj = object.__new__(RepairStageMixin)
-    obj._semantically_rejected_sites = {0x1900, 0x2000}
-    obj._runtime_solo_rejected_sites = {0x1900}
-    obj._release_runtime_solo_rejections()
-    assert obj._semantically_rejected_sites == {0x2000}
-    assert obj._runtime_solo_rejected_sites == set()
-
+    ph = struct.pack("<IIIIIIII", 1, text_off, 0x1000, 0x1000, len(code_bytes), len(code_bytes), 5, 0x1000)
+    elf_path = tmp_path / "pic_gotoff.so"
+    elf_path.write_bytes(ident + header + ph + code_bytes)
+    with architecture_backend("arm32le").analyze_elf(elf_path) as analysis:
+        refs = analysis.data_references(0x200C)
+    assert any(r["kind"] == "pic_gotoff_add" and r["vaddr"] == 0x100C for r in refs)
 

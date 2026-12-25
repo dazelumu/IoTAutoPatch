@@ -17,7 +17,7 @@ from repair_tool.firmware.implant import (build_candidate,
                                           compile_repair_object,
                                           validate_repair_object)
 from repair_tool.firmware.implant import APPEND_SEGMENT_ALIGNMENT as APPEND_ALIGNMENT
-from repair_tool.firmware.propose import (candidate_payload, proposal_prompt,
+from repair_tool.firmware.propose import (candidate_payload,
                                           validate_proposal)
 from repair_tool.firmware import implant as implant_module
 
@@ -682,106 +682,6 @@ def test_candidate_payload_keeps_argument_flow_facts(ledger):
         "bytes"] == 32596
 
 
-def test_proposal_prompt_states_measured_trigger_size(ledger):
-    book, _sites = ledger
-    prompt = proposal_prompt(
-        {"target_sha256": "a" * 64,
-         "model_code_sites": [candidate_payload(book.get("e1"))],
-         "anomalous_request_fields": [{
-             "field": "Action", "location": "xml_body",
-             "trigger_length_bytes": 84600,
-             "baseline_length_bytes": None}]},
-        {"outcome": "fatal_exit"},
-        rounds_left=1)
-
-    assert "xml_body field 'Action' measured 84600 bytes" in prompt
-    assert "absent on the normal control request" in prompt
-    assert "compare each with the statically recovered destination capacity" \
-        in prompt
-
-
-def test_proposal_prompt_explains_controller_authorized_effect(ledger):
-    book, sites = ledger
-    prompt = proposal_prompt(
-        {"target_sha256": "a" * 64,
-         "model_code_sites": [candidate_payload(book.get("e1"))]},
-        {"outcome": "fatal_exit"},
-        rounds_left=1,
-        feedback={"controller_authorized_effect": {
-            "kind": "capacity_guard", "plan_id": "b" * 64,
-            "site_hex": f"0x{sites[0]['vaddr']:08x}",
-            "argument": 0, "max_offset": 32,
-            "fallback": "skip_original",
-        }},
-    )
-
-    assert "authorizes exactly one capacity_guard" in prompt
-    assert "Copy the supplied plan_id" in prompt
-    assert "Omit C source" in prompt
-    assert "Do not choose another site" in prompt
-
-
-def test_proposal_prompt_carries_source_constraints_to_repair_round(ledger):
-    book, _sites = ledger
-    prompt = proposal_prompt(
-        {"target_sha256": "a" * 64,
-         "model_code_sites": [candidate_payload(book.get("e1"))]},
-        {"outcome": "fatal_exit"},
-        rounds_left=1,
-        feedback={
-            "repair_shared_constraints": {
-                "schema": "repair-shared-constraints-v1",
-                "hypotheses": [{
-                    "hypothesis": "block downstream copy at 0x004121c4",
-                    "status": "contradicted_by_runtime",
-                    "runtime_state": "hit_but_unfixed",
-                    "evidence": "e-runtime",
-                    "meaning": "the site executed, but the fault remained",
-                }],
-            },
-            "source_first_escalation": {
-                "schema": "source-first-escalation-v1",
-                "required_exact_site": {
-                    "site_hex": "0x00411f8c",
-                    "expected_hex": "dd" * 4,
-                },
-            },
-            "repair_analogies": {
-                "schema": "repair-analogy-index-v1",
-                "analogies": [{
-                    "lesson": "Long headers may need an input boundary.",
-                    "preferred_layer": "input_lookup_return",
-                    "avoid": ["downstream_copy_noop"],
-                }],
-            },
-        },
-    )
-
-    assert "contradicted_by_runtime" in prompt
-    assert "0x00411f8c" in prompt
-    assert "preserve its return value" in prompt
-    assert "not treat the lookup as a downstream copy" in prompt
-    assert "prior-case patterns" in prompt
-    assert "input_lookup_return" in prompt
-
-
-def test_proposal_prompt_accepts_controller_supplied_constraint_payload(ledger):
-    book, _sites = ledger
-    prompt = proposal_prompt(
-        {"target_sha256": "a" * 64,
-         "model_code_sites": [candidate_payload(book.get("e1"))]},
-        {"outcome": "fatal_exit"},
-        rounds_left=1,
-        feedback={"repair_shared_constraints": {
-            "schema": "repair-shared-constraints-v1",
-            "hypotheses": [{"hypothesis": "source lookup",
-                             "status": "highest_priority_untested"}],
-        }},
-    )
-
-    assert "highest_priority_untested" in prompt
-
-
 def test_top_level_contract_fields_get_structural_feedback(ledger):
     book, sites = ledger
     edit = make_edit(sites[0], source="int repair_entry(int x){return x;}")
@@ -883,82 +783,6 @@ def test_model_code_site_authorizes_only_model_selected_site(runner, tmp_path):
         validate_proposal({"edits": [edit]}, book)
 
 
-def test_proposal_prompt_exposes_only_model_selected_site():
-    selected_site = 0x401000
-    legacy_site = 0x402000
-    prompt = proposal_prompt({
-        "target_sha256": "a" * 64,
-        "model_code_sites": [{
-            "evidence": "e7", "site": selected_site,
-            "bytes_hex": "11" * 16,
-            "runtime_probe": {
-                "evidence": "e8", "site": selected_site,
-                "site_hex": "0x00401000", "outcome": "hit",
-                "guest_path": "/SENSITIVE_MARKER",
-            },
-            "callee": "SENSITIVE_SELECTED_CALLEE",
-            "function": {"name": "SENSITIVE_SELECTED_FUNCTION"},
-        }],
-        # Even if a caller still carries the old broad candidate list, it must
-        # not reach the repair prompt.
-        "static_candidates": [{
-            "evidence": "e1", "site": legacy_site,
-            "bytes_hex": "22" * 16,
-            "callee": "SENSITIVE_LEGACY_CALLEE",
-            "function": {"name": "SENSITIVE_LEGACY_FUNCTION"},
-        }],
-    }, {
-        "request": {"method": "POST", "path": "/probe"},
-        "signal": "SIGSEGV", "exit_record": {"pid": 321},
-    }, rounds_left=2)
-
-    assert f'"site":{selected_site}' in prompt
-    assert '"evidence":"e7"' in prompt
-    assert "11" * 16 in prompt
-    assert '"runtime_probe":{"evidence":"e8"' in prompt
-    assert '"outcome":"hit"' in prompt
-    assert "/SENSITIVE_MARKER" not in prompt
-    assert "with outcome=hit only proves" in prompt
-    assert str(legacy_site) not in prompt
-    for secret in ("SENSITIVE_SELECTED_CALLEE", "SENSITIVE_SELECTED_FUNCTION",
-                   "SENSITIVE_LEGACY_CALLEE", "SENSITIVE_LEGACY_FUNCTION"):
-        assert secret not in prompt
-    assert '"callee"' not in prompt
-    assert '"function"' not in prompt
-    assert "int repair_entry(" not in prompt
-    assert "char *dst" not in prompt
-    assert "$a0" not in prompt
-    assert "bounded copy" not in prompt.lower()
-    assert "exactly one function named `repair_entry`" in prompt
-    assert "external effect" in prompt
-    assert "attacker-controlled fragment" in prompt
-    assert "Do not reject merely" in prompt
-    assert "metacharacter occurs anywhere" in prompt
-    assert "controller_required_edits" in prompt
-    assert "Do not use string literals" in prompt
-
-
-def test_proposal_prompt_accepts_marker_fault_without_single_request_path():
-    prompt = proposal_prompt({
-        "target_sha256": "a" * 64,
-        "model_code_sites": [{
-            "evidence": "e7", "site": 0x401000,
-            "bytes_hex": "11" * 16,
-        }],
-    }, {
-        "request": {"capture_fields": ["nonce"]},
-        "marker": {"guest_path": "/Q", "created": True, "empty": True},
-        "outcome": "command_injection_marker",
-        "protocol": "http-ascii-auth-form-multi-step-port80",
-    }, rounds_left=1)
-
-    assert "outcome command_injection_marker" in prompt
-    assert "http-ascii-auth-form-multi-step-port80" in prompt
-    assert "confirmed marker is '/Q'" in prompt
-    assert "stable target identity and no fatal exit" in prompt
-    assert "Traceback" not in prompt
-
-
 @pytest.mark.parametrize("mutate,reason", [
     (lambda e: e.update(site=e["site"] + 4), "misaligned or invented site"),
     (lambda e: e.update(expected_hex="00" * 16), "fabricated bytes"),
@@ -1022,18 +846,6 @@ def test_compiler_interface_uses_registered_mips32le_target(monkeypatch, tmp_pat
         "clang", "--target=mipsel-linux-gnu", "-march=mips32",
         "-mabi=32", "-EL", "-G0",
     ]
-
-
-def test_proposal_prompt_uses_registered_mips32le_compiler():
-    prompt = proposal_prompt(
-        {"model_code_sites": [], "target_sha256": "a" * 64},
-        {"signal": "SIGSEGV"},
-        rounds_left=1, architecture="mips32le")
-
-    assert "MIPS32 little-endian ELF" in prompt
-    assert "--target=mipsel-linux-gnu" in prompt
-    assert "-EL" in prompt
-    assert "--target=mips-linux-gnu" not in prompt
 
 
 def test_compile_and_validate_repair_object(tmp_path):
@@ -1276,6 +1088,10 @@ def test_code_hex_injection_produces_real_candidate(runner, ledger, tmp_path):
         "site": edit["site"],
         "vaddr": record["implants"][0]["vaddr"],
         "entry_vaddr": record["implants"][0]["vaddr"],
+        "repair_entry_vaddr": record["implants"][0]["vaddr"],
+        "redirect_vaddr": edit["site"],
+        "redirect_span": 16,
+        "post_call_vaddr": edit["site"] + 16,
         "size": 8,
         "hex": code,
         "rebased_jumps": 0,
@@ -1882,234 +1698,6 @@ def test_direct_jal_return_normalization_qemu_behavior(tmp_path):
     assert qemu_run(terminated_built["candidate"]).returncode == 20
 
 
-def test_direct_jal_return_capacity_gate_observes_after_original_call(
-        tmp_path):
-    if not _tool_ok():
-        pytest.skip("clang/qemu-mips not available")
-    from repair_tool.firmware.loop import FirmwareWorkflow
-
-    target, registered = build_executable_direct_jal_target(
-        tmp_path, source_asm=RETURN_CAPACITY_DIRECT_EXEC_ASM)
-    assert qemu_run(target).returncode == 20
-    proposal = FirmwareWorkflow._return_capacity_proposal(
-        {"site": registered["vaddr"],
-         "expected_hex": registered["bytes_hex"],
-         "evidence": ["test"]}, 8)
-    built = build_candidate(
-        target, proposal["edits"], tmp_path / "return-capacity")
-    implant = built["record"]["implants"][0]
-    assert implant["patch_ir"]["operation"] == "return_capacity_gate"
-    # The static binary here has no /proc, so the observer's read-only
-    # syscall path cannot complete.  Architectural behavior is intentionally
-    # not asserted with QEMU until a runtime fixture supplies /proc.
-    assert implant["patch_ir"]["original_target"] == registered["target"]
-    assert implant["entry_vaddr"] > implant["vaddr"]
-
-
-def test_return_capacity_observer_fits_implant_contract(tmp_path):
-    if not _tool_ok():
-        pytest.skip("clang/qemu-mips not available")
-    from repair_tool.firmware.implant import (
-        CONTROLLER_OBSERVER_COMPILE_FLAGS, compile_repair_object,
-        validate_repair_object,
-    )
-    from repair_tool.firmware.loop import FirmwareWorkflow
-
-    proposal = FirmwareWorkflow._runtime_capacity_proposal(
-        {"site": 0x411F8C,
-         "expected_hex": "8f9983b40320f80900409021",
-         "evidence": ["test"]}, -1, 64)
-    object_path = compile_repair_object(
-        proposal["edits"][0]["source"], tmp_path / "observer",
-        flags=CONTROLLER_OBSERVER_COMPILE_FLAGS)
-    observer = validate_repair_object(object_path, mode="leaf")
-
-    assert observer["size"] <= 2048
-    # -O1 keeps the controller observer below the 2 KiB implant limit, but it
-    # may emit one extra own-.text J for control-flow layout.  The validator
-    # and implant builder both support rebasing every such jump.
-    assert 1 <= len(observer["jumps"]) <= 2
-
-
-def test_direct_capacity_observer_writes_real_syscall_markers(tmp_path):
-    if not _tool_ok():
-        pytest.skip("clang/qemu-mips not available")
-    from repair_tool.firmware.implant import (
-        CONTROLLER_OBSERVER_COMPILE_FLAGS, compile_repair_object,
-    )
-    from repair_tool.firmware.loop import FirmwareWorkflow
-
-    site = 0x12345678
-    proposal = FirmwareWorkflow._runtime_capacity_proposal(
-        {"site": site, "expected_hex": "00" * 12,
-         "evidence": ["test"]}, -1, 64)
-    workdir = tmp_path / "observer-runtime"
-    observer_path = compile_repair_object(
-        proposal["edits"][0]["source"], workdir,
-        flags=CONTROLLER_OBSERVER_COMPILE_FLAGS)
-    wrapper = workdir / "wrapper.s"
-    wrapper.write_text(r"""
-        .set noreorder
-        .set noat
-        .set nomicromips
-        .set nomacro
-        .text
-        .globl __start
-    __start:
-        lui $sp, %hi(stack_top)
-        addiu $sp, $sp, %lo(stack_top)
-        lui $a0, %hi(normal_payload)
-        addiu $a0, $a0, %lo(normal_payload)
-        jal repair_entry
-         nop
-        lui $a0, %hi(trigger_payload)
-        addiu $a0, $a0, %lo(trigger_payload)
-        jal repair_entry
-         nop
-        move $a0, $zero
-        li $v0, 4001
-        syscall
-         nop
-    1:
-        b 1b
-         nop
-    normal_payload:
-        .asciz "http://purenetworks.com/HNAP1/GetDeviceSettings"
-    trigger_payload:
-        .ascii "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-        .section .bss,"aw",@nobits
-        .align 4
-    stack:
-        .space 16384
-    stack_top:
-    """, encoding="ascii")
-    binary = workdir / "observer-runner"
-    build = subprocess.run(
-        ["clang", "--target=mips-linux-gnu", "-march=mips32", "-mabi=32",
-         "-mno-abicalls", "-EB", "-fuse-ld=lld", "-nostdlib", "-static",
-         "-no-pie",
-         "-Wl,-e,__start", str(wrapper), str(observer_path),
-         "-o", str(binary)],
-        capture_output=True, text=True)
-    assert build.returncode == 0, build.stderr
-
-    marker_paths = [
-        Path(f"/tmp/PSE{site:08x}"),
-        Path(f"/tmp/PSF{site:08x}"),
-        Path(f"/tmp/PSC{site:08x}"),
-    ]
-    for path in marker_paths:
-        path.unlink(missing_ok=True)
-    try:
-        result = qemu_run(binary, timeout=10)
-        assert result.returncode == 0, result.stderr
-        stage_marker = f"PATCH_SITE_HIT:{site:08x}\n".encode("ascii")
-        assert marker_paths[0].read_bytes().startswith(stage_marker)
-        assert marker_paths[1].read_bytes().startswith(stage_marker)
-        capacity = marker_paths[2].read_bytes()
-        marker = stage_marker
-        start = capacity.find(marker)
-        assert start >= 0
-        prefix_start = start + len(marker) + 8
-        assert capacity[prefix_start:prefix_start + 48] == (
-            b"http://purenetworks.com/HNAP1/GetDeviceSettings" + b"\x00")
-        parsed = FirmwareWorkflow._parse_runtime_capacity_records(
-            capacity, site, 64)
-        assert len(parsed) == 2
-        assert [item["read_length"] for item in parsed] == [64, 64]
-        assert parsed[0]["nul_offsets"] == [47]
-        assert parsed[1]["nul_offsets"] == []
-        assert bytes.fromhex(parsed[0]["argument_prefix_hex"]).startswith(
-            b"http://purenetworks.com/HNAP1/GetDeviceSettings\x00"
-        )
-        assert bytes.fromhex(parsed[1]["argument_prefix_hex"]) == b"A" * 64
-    finally:
-        for path in marker_paths:
-            path.unlink(missing_ok=True)
-
-
-@pytest.mark.parametrize("argument_index", [-1, 0])
-def test_capacity_observers_bind_mips_o32_syscall_registers(argument_index):
-    from repair_tool.firmware.loop import FirmwareWorkflow
-
-    proposal = FirmwareWorkflow._runtime_capacity_proposal(
-        {"site": 0x411F8C,
-         "expected_hex": "8f9983b40320f80900409021",
-         "evidence": ["test"]}, argument_index, 64)
-    source = proposal["edits"][0]["source"]
-    register_lines = [
-        line.strip() for line in source.splitlines()
-        if line.lstrip().startswith("register long")
-    ]
-    assert register_lines
-    assert all("asm(" in line for line in register_lines)
-    # Linux MIPS o32 syscall ABI: number in $v0, arguments in $a0-$a3.
-    assert 'asm("$2")' in source
-    assert 'asm("$4")' in source
-    assert 'asm("$5")' in source
-    assert 'asm("$6")' in source
-    assert 'asm("$7")' in source
-    assert "/proc/self/mem" not in source
-    assert "maps_path[0] = '/';" in source
-    if argument_index == -1:
-        assert "entry_path[0] = '/';" in source
-        # Controller-owned paths must be explicit C strings.  A literal
-        # backslash-zero pair in generated C is not a NUL terminator and makes
-        # openat() target an invalid filename.
-        site = 0x411F8C
-        entry_length = len(f"/tmp/PSE{site:08x}") + 1
-        complete_length = len(f"/tmp/PSF{site:08x}") + 1
-        output_length = len(f"/tmp/PSC{site:08x}") + 1
-        assert f"entry_path[{entry_length - 1}] = 0;" in source
-        assert f"complete_path[{complete_length - 1}] = 0;" in source
-        assert f"output_path[{output_length - 1}] = 0;" in source
-        assert "output_path[16] = '\\\\';" not in source
-        assert "output_path[17] = '0';" not in source
-    assert "#define REPAIR_SYS_WRITE 4004" in source
-    assert "result = REPAIR_SYSCALL3(REPAIR_SYS_WRITE, output_fd," in source
-    assert "(long) pointer, 64);" in source
-    if argument_index == -1:
-        assert proposal["edits"][0]["effect"][
-            "observation_method"] == "direct_bounded_write"
-
-
-def test_split_jalr_return_capacity_gate_preserves_callee_saved_registers(
-        tmp_path):
-    if not _tool_ok():
-        pytest.skip("clang/qemu-mips not available")
-    from repair_tool.firmware.loop import FirmwareWorkflow
-
-    target, registered = build_executable_split_jalr_target(
-        tmp_path, source_asm=RETURN_NORMALIZATION_EXEC_ASM)
-    proposal = FirmwareWorkflow._return_capacity_proposal(
-        {"site": registered["vaddr"],
-         "expected_hex": registered["bytes_hex"],
-         "evidence": ["test"]}, 8)
-    built = build_candidate(
-        target, proposal["edits"], tmp_path / "return-capacity-split")
-    implant = built["record"]["implants"][0]
-    assert implant["patch_ir"]["operation"] == "return_capacity_gate"
-    assert set(range(16, 24)) <= set(implant["patch_ir"]["proof"]["writes"])
-    code = bytes.fromhex(implant["hex"])
-    entry_offset = int(implant["entry_vaddr"] - implant["vaddr"])
-    trampoline = code[entry_offset:]
-    # A split-site gate first replays the displaced gap instruction(s), then
-    # saves state.  The fixture has one replay word, followed by the 80-byte
-    # frame reservation and 16 sequential stores (ra, gp, a0-a3, t8/t9, then
-    # $t0/$t1 and $s0-$s7).  The replayed gap itself contains a NOP.
-    words = [int.from_bytes(trampoline[i:i + 4], "big")
-             for i in range(0, 76, 4)]
-    assert words[0] == 0x24A5024C
-    assert words[1] == 0
-    assert words[2] == 0x27BDFFA8
-    stores = words[3:19]
-    assert len(stores) == 16
-    assert all((word >> 26) == 0x2B and ((word >> 21) & 31) == 29
-               for word in stores)
-    assert all((word & 0xFFFF) == 16 + index * 4
-               for index, word in enumerate(stores, start=0))
-
-
 def test_split_jalr_bounded_normalization_patch_ir_and_qemu_behavior(tmp_path):
     if not _tool_ok():
         pytest.skip("clang/qemu-mips not available")
@@ -2202,7 +1790,7 @@ def test_direct_jal_diagnostic_marker_restores_original_target(tmp_path):
         **edit, "_baseline_path": target})
     diagnostic = marker["edits"][0]
     assert diagnostic["mode"] == "wrapper"
-    assert "direct-JAL" in diagnostic["contract"]["abi"]
+    assert "direct-call" in diagnostic["contract"]["abi"]
     assert "original direct helper" in diagnostic["contract"]["preserve"]
     built = build_candidate(target, marker["edits"],
                             tmp_path / "marker-build")
@@ -2616,3 +2204,60 @@ def test_pic_redirect_passthrough_uses_gp_got_load_instead_of_absolute_target(
     }
     with pytest.raises(RepairError, match="non-PIC"):
         build_candidate(runner, [edit], tmp_path / "pic-structured-reject")
+
+
+def test_validate_proposal_uses_redirect_window_overlap(tmp_path):
+    """4-byte direct_bl/direct_jal sites 8 bytes apart are valid; 16-byte canonical sites overlap."""
+    dummy = tmp_path / "dummy.elf"
+    dummy.write_bytes(b"\x7fELFdummy")
+    book = EvidenceLedger(tmp_path / "overlap-ledger", dummy)
+    e1 = book.add("model_code_site", {
+        "site": 0x2000,
+        "bytes_hex": "eb000001",
+        "redirect_vaddr": 0x2000,
+        "redirect_span": 4,
+    })
+    e2 = book.add("model_code_site", {
+        "site": 0x2008,
+        "bytes_hex": "eb000002",
+        "redirect_vaddr": 0x2008,
+        "redirect_span": 4,
+    })
+    src = "int repair_entry(int a, int b) { return a == b; }"
+    contract = {"abi": "arm", "bounds": "ok", "preserve": "ok", "invalid": "skip"}
+    clean = validate_proposal({"edits": [
+        {"site": 0x2000, "expected_hex": "eb000001", "evidence": [e1], "mode": "wrapper", "source": src, "contract": contract},
+        {"site": 0x2008, "expected_hex": "eb000002", "evidence": [e2], "mode": "wrapper", "source": src, "contract": contract},
+    ]}, book)
+    assert [e["site"] for e in clean["edits"]] == [0x2000, 0x2008]
+
+    c1 = book.add("model_code_site", {
+        "site": 0x3000,
+        "bytes_hex": "8f9980f0000000000320f80900000000",
+        "redirect_vaddr": 0x3000,
+        "redirect_span": 16,
+    })
+    c2 = book.add("model_code_site", {
+        "site": 0x3008,
+        "bytes_hex": "8f9980f0000000000320f80900000000",
+        "redirect_vaddr": 0x3008,
+        "redirect_span": 16,
+    })
+    with pytest.raises(RepairError, match="Duplicate or overlapping edit sites"):
+        validate_proposal({"edits": [
+            {"site": 0x3000, "expected_hex": "8f9980f0000000000320f80900000000", "evidence": [c1], "mode": "wrapper", "source": src, "contract": contract},
+            {"site": 0x3008, "expected_hex": "8f9980f0000000000320f80900000000", "evidence": [c2], "mode": "wrapper", "source": src, "contract": contract},
+        ]}, book)
+
+
+def test_build_candidate_records_repair_entry_and_post_call_metadata(runner, ledger, tmp_path):
+    if not _tool_ok():
+        pytest.skip("clang/qemu-mips not available")
+    book, sites = ledger
+    clean = validate_proposal({"edits": [make_edit(sites[0], site_index=0)]}, book)
+    built = build_candidate(runner, clean["edits"], tmp_path / "implant-meta")
+    imp = built["record"]["implants"][0]
+    assert isinstance(imp.get("repair_entry_vaddr"), int) and imp["repair_entry_vaddr"] >= imp["vaddr"]
+    assert isinstance(imp.get("redirect_vaddr"), int) and imp["redirect_vaddr"] > 0
+    assert isinstance(imp.get("redirect_span"), int) and imp["redirect_span"] >= 4
+    assert isinstance(imp.get("post_call_vaddr"), int) and imp["post_call_vaddr"] >= imp["redirect_vaddr"] + imp["redirect_span"]

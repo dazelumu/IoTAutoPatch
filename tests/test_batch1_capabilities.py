@@ -26,7 +26,6 @@ from repair_tool.firmware.profiles.boot_plan import infer_boot_plan
 from repair_tool.firmware.profiles.generic_daemon import GenericDaemonSupervisor
 from repair_tool.firmware.profiles.registry import DeviceProfile
 from repair_tool.firmware.reproduce import _marker_request_view
-from repair_tool.firmware.template_seed import seed_rootfs_template_context
 from repair_tool.firmware.tests import required_trigger_scenarios
 from repair_tool.firmware.tests import tests_prompt as build_tests_prompt
 from repair_tool.firmware.tests import validate_tests
@@ -292,73 +291,3 @@ def test_format_string_helpers_and_equivalence_handling() -> None:
     labels = {item["equivalence_class"] for item in eq["attack"]}
     assert "content:format_str_n" in labels
     assert "content:format_str_s" in labels
-
-
-def test_template_seed_recovers_directive_tokens(tmp_path: Path) -> None:
-    rootfs = tmp_path / "rootfs"
-    (rootfs / "usr/www").mkdir(parents=True)
-    (rootfs / "usr/www/chkisg.htm").write_text(
-        '<html><% Uy("chk-gw", "Sip"); %></html>', encoding="utf-8",
-    )
-    seen_queries: list[dict] = []
-
-    def fake_seed(query: dict) -> dict:
-        seen_queries.append(query)
-        text = query.get("text")
-        if text == "chk-gw":
-            return {"matches": [{"address": 0x450000, "text": "chk-gw"}]}
-        if query.get("op") == "data_references":
-            return {"references": [{"vaddr": 0x410020, "kind": "gp_load"}]}
-        if query.get("op") == "containing_function":
-            return {"function": {"start": 0x410000, "name": "sub_410000"}}
-        return {"matches": []}
-
-    session = SimpleNamespace(controller_seed=fake_seed)
-    cfg = {
-        "config_path": str(tmp_path / "case.yaml"),
-        "firmware": {"rootfs": str(rootfs)},
-    }
-    fault = {"request": {"method": "GET", "path": "/chkisg.htm?Sip=1;>/tmp/Q;"}}
-    res = seed_rootfs_template_context(
-        session, cfg=cfg, fault=fault, plan=None, reproduction=None,
-    )
-    assert res is not None
-    assert res["template_files"] == ["usr/www/chkisg.htm"]
-    assert "chk-gw" in res["seeded_tokens"]
-    assert any(q.get("op") == "containing_function" for q in seen_queries)
-
-
-def test_template_seed_recovers_binary_uy_template(tmp_path: Path) -> None:
-    rootfs = tmp_path / "rootfs"
-    (rootfs / "usr/www").mkdir(parents=True)
-    (rootfs / "usr/www/chkisg.htm").write_bytes(
-        b"Uy\x00\x01Shenv\x00Sip\x00Ssb\x00Sgw\x00\x0e\x54\x00chk-gw \x00<html></html>"
-    )
-    seen_queries: list[dict] = []
-
-    def fake_seed(query: dict) -> dict:
-        seen_queries.append(query)
-        text = query.get("text")
-        if text == "chk-gw":
-            return {"matches": [{"address": 0x428800, "text": "chk-gw"}]}
-        if query.get("op") == "data_references":
-            return {"references": [{"vaddr": 0x421f6c, "kind": "gp_load"}]}
-        if query.get("op") == "containing_function":
-            return {"function": {"start": 0x421f00, "name": "sub_421f00"}}
-        return {"matches": []}
-
-    session = SimpleNamespace(controller_seed=fake_seed)
-    cfg = {
-        "config_path": str(tmp_path / "case.yaml"),
-        "firmware": {"rootfs": str(rootfs)},
-    }
-    fault = {"request": {"method": "GET", "path": "/chkisg.htm?Sip=1;>/tmp/Q;"}}
-    res = seed_rootfs_template_context(
-        session, cfg=cfg, fault=fault, plan=None, reproduction=None,
-    )
-    assert res is not None
-    assert res["template_files"] == ["usr/www/chkisg.htm"]
-    assert "Uy" in res["seeded_tokens"]
-    assert "chk-gw" in res["seeded_tokens"]
-    assert any("binary template" in item for item in res["directives"])
-    assert any(q.get("op") == "containing_function" for q in seen_queries)

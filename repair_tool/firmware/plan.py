@@ -39,6 +39,12 @@ NEW_STEP_KEYS = {
     "basic_auth", "user_agent", "soap_action", "soap_action_quoted",
     "xml_body", "st", "man", "mx", "headers", "json_body", "raw_body",
     "cseq", "session", "transport_hdr", "community", "oids", "request_id",
+    "client_mac", "xid", "ciaddr", "broadcast", "hostname", "requested_ip",
+    "server_id", "vendor_specific_hex",
+    "tunnel_id", "session_id", "ns", "nr", "host_name",
+    "assigned_tunnel_id", "receive_window_size", "vendor_name", "await_peer_sccrq",
+    "name", "name_type", "pad_char", "transaction_id", "flags",
+    "extra_payload_hex",
     *SEMANTIC_STEP_KEYS,
 }
 MAX_REQUESTS = 30

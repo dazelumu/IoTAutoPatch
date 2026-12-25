@@ -679,10 +679,17 @@ def redeploy_and_verify(control: SessionControl, *, baseline: Path,
     try:
         if progress is not None:
             progress("baseline-reproduction")
-        baseline_reproduction = reproduce_and_report(
-            control, plan, logs / "rollback" / "reproduction",
-            exit_timeout=exit_timeout, transaction=transaction,
-            deadline=deadline)
+        for attempt in range(2):
+            try:
+                baseline_reproduction = reproduce_and_report(
+                    control, plan, logs / "rollback" / "reproduction",
+                    exit_timeout=exit_timeout, transaction=transaction,
+                    deadline=deadline)
+                break
+            except RepairError as exc:
+                if exc.status != "reproduction_failed" or attempt == 1:
+                    raise
+                control.restart(transaction=transaction)
     except RepairError as exc:
         raise RepairError(
             "infrastructure_failed",

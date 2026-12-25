@@ -18,6 +18,9 @@ from ...storage import sha as _sha256
 from ..protocol import (
     HTTP_ASCII_SOAP_MULTI_PORT,
     RTSP_ASCII_PORT554,
+    UDP_DHCP_PORT67,
+    UDP_L2TP_PORT1701,
+    UDP_NETBIOS_PORT137,
     UDP_SNMP_V2C_GET_PORT161,
 )
 from .env_synthesis import (
@@ -72,6 +75,12 @@ def _readiness_request_for_protocol(profile: dict, readiness_path: str, readines
         return {"method": "OPTIONS", "path": readiness_path or "*", "port": readiness_port}
     if protocol == UDP_SNMP_V2C_GET_PORT161:
         return {"method": "GET", "oids": ["1.3.6.1.2.1.1.1.0"], "port": readiness_port}
+    if protocol == UDP_DHCP_PORT67:
+        return {"method": "INFORM", "port": readiness_port}
+    if protocol == UDP_L2TP_PORT1701:
+        return {"method": "HELLO", "port": readiness_port}
+    if protocol == UDP_NETBIOS_PORT137:
+        return {"method": "QUERY", "name": "ROUTER", "port": readiness_port}
     return {"method": "GET", "path": readiness_path}
 
 

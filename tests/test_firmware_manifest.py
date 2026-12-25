@@ -36,4 +36,5 @@ def test_lineage_files_reject_mutation_and_escape(tmp_path):
     with pytest.raises(RepairError, match="changed"):
         loop.verify_manifest_file_hashes(root, {"file_sha256": values}, set(paths))
     with pytest.raises(RepairError, match="outside"):
-        loop.safe_manifest_relative(root, tmp_path / "outside")
+        from repair_tool.firmware.manifest import safe_manifest_relative
+        safe_manifest_relative(root, tmp_path / "outside")

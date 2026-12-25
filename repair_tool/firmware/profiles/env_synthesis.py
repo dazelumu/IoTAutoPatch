@@ -10,6 +10,7 @@ import copy
 import gzip
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path, PurePosixPath
 
@@ -18,6 +19,7 @@ from elftools.elf.dynamic import DynamicSegment
 from elftools.elf.elffile import ELFFile
 
 from .boot_plan_rules import regular_rootfs_file, safe_relative_path
+from .nor_shim import detect_nor_tinydb_daemon
 
 _STANDARD_LIB_DIRS = (
     "lib",
@@ -230,7 +232,136 @@ def synthesize_preboot_profile_env(rootfs: Path, profile: dict) -> dict:
             seen_paths.add(item["path"])
     if existing_state:
         cfg["runtime_state"] = existing_state
+    daemon_rel = updated.get("process_target") or updated.get("target") or ""
+    if daemon_rel and detect_nor_tinydb_daemon(rootfs, str(daemon_rel)):
+        cfg["nor_shim"] = True
     return updated
+
+
+def _rootfs_entry_exists(rootfs: Path, candidate: Path) -> bool:
+    """Return True if *candidate* exists inside *rootfs*, resolving guest-absolute symlinks."""
+    root_resolved = rootfs.resolve()
+    current = candidate
+    for _ in range(8):
+        if current.exists() and not current.is_symlink():
+            return True
+        if not current.is_symlink():
+            return current.exists()
+        try:
+            link_target = os.readlink(current)
+        except OSError:
+            return False
+        if link_target.startswith("/"):
+            next_path = rootfs / link_target.lstrip("/")
+        else:
+            next_path = current.parent / link_target
+        try:
+            resolved_parent = next_path.parent.resolve()
+            resolved_parent.relative_to(root_resolved)
+        except ValueError:
+            return False
+        current = next_path
+    return current.exists()
+
+
+def detect_missing_elf_interpreter(rootfs: Path, target_rel: str) -> str | None:
+    """Return a missing ``PT_INTERP`` loader or core ``libc.so*`` dependency for *target_rel*."""
+    rootfs = Path(rootfs)
+    rel = safe_relative_path(str(target_rel).lstrip("/"))
+    if rel is None:
+        return None
+    elf_path = regular_rootfs_file(rootfs, rel)
+    if elf_path is None:
+        return None
+    interp: str | None = None
+    needed: list[str] = []
+    e_type: str | None = None
+    try:
+        with elf_path.open("rb") as stream:
+            if stream.read(4) != b"\x7fELF":
+                return None
+            stream.seek(0)
+            elf = ELFFile(stream)
+            e_type = str(elf.header["e_type"])
+            for seg in elf.iter_segments():
+                if seg["p_type"] == "PT_INTERP":
+                    interp = seg.get_interp_name()
+                elif isinstance(seg, DynamicSegment):
+                    for tag in seg.iter_tags():
+                        if tag["d_tag"] == "DT_NEEDED":
+                            val = getattr(tag, "needed", "") or ""
+                            if val:
+                                needed.append(str(val))
+    except (OSError, ELFError, ValueError, KeyError, IndexError):
+        return None
+    if interp:
+        interp_rel = safe_relative_path(interp.lstrip("/"))
+        if interp_rel is not None and not _rootfs_entry_exists(rootfs, rootfs / interp_rel):
+            return interp
+    libc_deps = [name for name in needed if name.startswith("libc.so")]
+    if not libc_deps and e_type == "ET_DYN" and (rootfs / "pfrm2.0").is_dir():
+        libc_deps = ["libc.so.6", "libc.so.0"]
+    if libc_deps:
+        search_dirs = ("lib", "lib32", "lib64", "usr/lib", "pfrm2.0/lib")
+        has_libc = any(
+            _rootfs_entry_exists(rootfs, rootfs / d / dep)
+            for d in search_dirs
+            for dep in libc_deps
+        )
+        if not has_libc:
+            return libc_deps[0]
+    return None
+
+
+def graft_readonly_base_rootfs(session_rootfs: Path, base_rootfs: Path) -> dict:
+    """Populate missing base system files into the private session rootfs copy only.
+
+    Never overwrites existing target firmware files and never mutates *base_rootfs*.
+    """
+    session_rootfs = Path(session_rootfs)
+    base_rootfs = Path(base_rootfs)
+    if not base_rootfs.is_dir():
+        raise FileNotFoundError(f"base_rootfs does not exist: {base_rootfs}")
+    grafted = 0
+    for top in ("lib", "lib32", "lib64", "bin", "sbin", "usr", "etc"):
+        src_top = base_rootfs / top
+        if not src_top.exists() and not src_top.is_symlink():
+            continue
+        if src_top.is_symlink():
+            dst_top = session_rootfs / top
+            if not dst_top.exists() and not dst_top.is_symlink():
+                os.symlink(os.readlink(src_top), dst_top)
+                grafted += 1
+            continue
+        if not src_top.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(src_top, followlinks=False):
+            rel_dir = Path(dirpath).relative_to(base_rootfs)
+            dst_dir = session_rootfs / rel_dir
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            kept: list[str] = []
+            for dname in dirnames:
+                s_sub = Path(dirpath) / dname
+                d_sub = dst_dir / dname
+                if s_sub.is_symlink():
+                    if not d_sub.exists() and not d_sub.is_symlink():
+                        os.symlink(os.readlink(s_sub), d_sub)
+                        grafted += 1
+                else:
+                    kept.append(dname)
+            dirnames[:] = kept
+            for fname in filenames:
+                s_file = Path(dirpath) / fname
+                d_file = dst_dir / fname
+                if d_file.exists() or d_file.is_symlink():
+                    continue
+                if s_file.is_symlink():
+                    os.symlink(os.readlink(s_file), d_file)
+                    grafted += 1
+                elif s_file.is_file():
+                    shutil.copy2(s_file, d_file)
+                    grafted += 1
+    return {"base_rootfs": str(base_rootfs), "grafted_files": grafted}
 
 
 def synthesize_boot_failure_recovery(

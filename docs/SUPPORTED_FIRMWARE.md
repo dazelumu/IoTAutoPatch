@@ -1,20 +1,30 @@
-# 已验证固件清单与演进规划（0.5.0）
+# 已验证固件清单与当前测试状态（0.6.0）
 
-本文档汇总通过受控重托管复现、大模型只读定位、候选补丁植入与独立 `repair verify` 全闭环验收的固件与 CVE 组合，并同步记录阴性门禁实测结果、当前能力边界与后续计划。未经完整闭环的静态扫描或单步重托管记录不计入已支持列表。
+本文档汇总 **`0.6.0` 当前已执行验证与尚未测试项**，以及 `0.3.4–0.5.1` 历史版本中通过受控重托管复现、大模型修复、候选植入与独立 `repair verify` 全闭环验收的 **31 例**固件/CVE 归档清单和阴性门禁。
 
-## 1. 入库验收标准
+## 1. `0.6.0` 当前测试状态
 
-1. 原始固件、物化 rootfs、目标二进制/配置文件及 PoC SHA256 完整绑定；
-2. 基线样本稳定产出可归因致命退出、`marker` 差分或语义违规响应；
-3. `repair doctor` 准入通过，`repair run` 达成 `validated_candidate`；
-4. 独立 `repair verify --run` 通过基线回滚、重部署及多维正确性与稳定性复验；
-5. 各脱敏案例已收录至 `cases/dlink/`（详见 [案例索引](../cases/README.md)）。
+### 1.1 已通过的验证
+- **静态审计与打包校验**：`audit_package.py --write --check-docs --check-arch` **0 违规**（`120` 模块 / `57,592` 行，零循环依赖、零跨模块私有导入、零未文档化公开定义）；`package.py --check` 与 WSL `sha256sum -c` 通过。
+- **WSL 单元与集成回归**（`$HOME/tools/project-vuln-repair/.venv`）：重构基线全量回归 `1,166 passed, 0 failed, 2 skipped`；遗留问题收口后 10 个核心测试文件定向回归 `177 passed in 44.31s`。
+- **WSL 零配额模拟 Agent + 真实 ARM32LE 固件 E2E（`07_dsr-150n / CVE-2024-57376`）**：本地 `127.0.0.1` OpenAI 兼容模拟服务端驱动真实 `repair` CLI（Run `20261223-141202-185c2d27`），`doctor rc=0 (ready)` → `run rc=0 (validated_candidate, 17 轮均携带 16 个工具 Schema)` → `inspect rc=0` → `verify rc=0`；反编译直达入口 `0x1854`（`angr-decompiler`），`-fPIC` GOTOFF 跨函数命中 `clientMac`（`xrefs funcs=3 edges=80`，检出 `9 tainted sinks in 4 functions`），协同植入 4 处补丁（`0x1900`/`0x1960`/`0x19b8`/`0x1b28`），三维报告：`symbolic_diff` = **`UNSAT` (`angr+z3`)**、`klaus_fuzz` = **`SURVIVED` (`esil-awrp-fuzzer`)**、`equivalence` = **`EQUIVALENT` (`4-partition-full`)**。
 
-## 2. 已验证闭环清单（共 28 例 `validated`）
+### 1.2 尚未测试项
+- **真实远程大模型 API（GLM / DeepSeek 等）在 `0.6.0` 下的端到端运行**：尚未测试；
+- **MIPS32（如 DIR-825 B / C1）在 `0.6.0` 下的端到端运行**：尚未测试；
+- **以下 31 例历史 `validated` 案例在 `0.6.0` 统一 Agent 架构下的重测**：尚未测试；
+- **`cases/README.md` 中的 8 例 `poc-drafted` 案例**：尚未在重托管环境或真机测试；
+- **多固件批量消融测试**：尚未测试。
 
-### 2.1 核心 11 基线案例（0.3.4 强化多维复验通过）
+---
 
-| # | CVE | 设备与固件 | 目标 | 架构 | 载体与修复摘要 | 0.3.4 复验 run ID / 案例卡 |
+## 2. 历史已验证闭环清单（共 31 例 `validated`，完成于 `0.3.4–0.5.1`）
+
+入库验收标准：（1）原始固件、物化 rootfs、目标二进制/配置文件及 PoC SHA256 完整绑定；（2）基线稳定复现致命退出、`marker` 差分或语义违规响应；（3）`repair doctor` `ready` 且 `repair run` 达成 `validated_candidate`；（4）独立 `repair verify --run` 复验通过；（5）脱敏案例卡已收录至 `cases/dlink/`（详见 [案例索引](../cases/README.md)）。
+
+### 2.1 核心 11 基线案例（`0.3.4` 强化多维复验通过）
+
+| # | CVE | 设备与固件 | 目标 | 架构 | 载体与修复摘要 | `0.3.4` 复验 run ID / 案例卡 |
 |---|---|---|---|---|---|---|
 | 1 | CVE-2025-6291 | DIR-825 Rev. B 2.03 NA | `sbin/httpd` | `mips32be` | `path_segment:PATH` 长 `.gif` URI 栈溢出（`full`） | `20261211-035645-aa661690` / [案例卡](../cases/dlink/dir825b-2.03/cve-2025-6291/README.md) |
 | 2 | CVE-2024-57595 | DIR-825 Rev. B 2.03 NA | `sbin/httpd` | `mips32be` | 多步认证表单 `wps_pin` `_system` 命令注入（`partial`） | `20261210-223209-74323ce5` / [案例卡](../cases/dlink/dir825b-2.03/cve-2024-57595/README.md) |
@@ -28,7 +38,7 @@
 | 10 | CVE-2018-6530 | DIR-865L A1 1.00B24 | `htdocs/cgibin` | `mips32le` | 49152 端口 SOAP `?service=` 命令注入（`full`） | `20261211-030420-9457f1ea` / [案例卡](../cases/dlink/dir-865l-a1-1.00b24/cve-2018-6530/README.md) |
 | 11 | CVE-2026-13545 | DCS-935L A1 1.10B01 | `setconf.cgi` | `mips32be` | 表单 `UID` `popen` 命令注入（`partial`） | `20261210-230052-4a681d15` / [案例卡](../cases/dlink/dcs-935l-a1-1.10b01/cve-2026-13545/README.md) |
 
-### 2.2 0.3.5 扩展闭环案例（11 例）
+### 2.2 `0.3.5` 扩展闭环案例（11 例）
 
 | # | CVE | 设备与固件 | 目标 | 架构 / 协议 | 载体与修复摘要 | 案例卡 |
 |---|---|---|---|---|---|---|
@@ -44,47 +54,39 @@
 | 21 | CVE-2024-28436 | DAP-3520 | `atp` | `mips32be` / HTTP | HTTP 语义违规与 `direct_jal` 修复 | [案例卡](../cases/dlink/dap-3520/cve-2024-28436/README.md) |
 | 22 | CVE-2025-10689 | DIR-645 A1 1.0x | `htdocs/cgibin` | `mips32le` / 49152 SOAP | `popen` `NULL` 返回安全退避修复 | [案例卡](../cases/dlink/dir-645/cve-2025-10689/README.md) |
 
-### 2.3 0.4.0 ARM32LE 新增闭环（2 例）与阴性门禁
+### 2.3 `0.4.0` ARM32LE 新增闭环（2 例）与阴性门禁
 
 | # | CVE | 设备与固件 | 目标 | 架构 / 运行时 | 修复与验证详情 | 案例卡 / run ID |
 |---|---|---|---|---|---|---|
-| 23 | CVE-2024-57376 | DSR-150N A1 3.17B901C | `pfrm2.0/lib/lua/5.1/captivePortalLib.so` | `arm32le` / `native-proot-arm32le` | `externalCpResult` 内嵌 `clientMac` 双位点协同修复（`0x1900` 512B + `0x1960` 50B） | `20261215-055349-5a7aa9ee` / [案例卡](../cases/dlink/dsr-150n-a1-3.17b901c/cve-2024-57376/README.md) |
-| 24 | CVE-2024-57376 | DSR-250N A1 3.17B901C | `pfrm2.0/lib/lua/5.1/captivePortalLib.so` | `arm32le` / `native-proot-arm32le` | 同上；`restoreDB.lua` SQLite 初始化 + 双位点协同修复 + 独立 `repair verify` 为 `verified` | `20261215-070135-1436aa99` / [案例卡](../cases/dlink/dsr-250n-a1-3.17b901c/cve-2024-57376/README.md) |
+| 23 | CVE-2024-57376 | DSR-150N A1 3.17B901C | `pfrm2.0/lib/lua/5.1/captivePortalLib.so` | `arm32le` / `native-proot-arm32le` | `clientMac` 栈溢出协同双位点（`0x1900` 512B + `0x1960` 50B） | `20261215-055349-5a7aa9ee` / [案例卡](../cases/dlink/dsr-150n-a1-3.17b901c/cve-2024-57376/README.md) |
+| 24 | CVE-2024-57376 | DSR-250N A1 3.17B901C | `pfrm2.0/lib/lua/5.1/captivePortalLib.so` | `arm32le` / `native-proot-arm32le` | 同上；SQLite 初始化 + 双位点协同修复与独立复验 | `20261215-070135-1436aa99` / [案例卡](../cases/dlink/dsr-250n-a1-3.17b901c/cve-2024-57376/README.md) |
 
-- **阴性门禁（零误修）**：`0.3.5` 确认 8 条 MIPS32 `absent` 目标保持未复现零误修；`0.4.0` 确认 **`24_DCS-7410` / `CVE-2013-1599`** `/var/www/cgi-bin/rtpd.cgi` 为 `absent`（仅存 `/sbin/rtpd` 守护进程及 `/var/www/cgi/`、`/var/www/config/`），且其 `sbin/lighttpd` 为 ARM OABI（`e_flags=0x202`），被准入检查 `registered: false` 拦截，零候选产出。
+- **阴性门禁（零误修）**：`0.3.5` 确认 8 条 MIPS32 `absent` 目标保持未复现零误修；`0.4.0` 确认 `24_DCS-7410 / CVE-2013-1599` `/var/www/cgi-bin/rtpd.cgi` 为 `absent`。
 
-### 2.4 0.5.0 通用抽象层新增闭环与架构/协议扩展验证
+### 2.4 `0.5.0` 新增闭环（4 例）与 `aarch64le` 编译闭环
 
 | # | CVE | 设备与固件 | 目标 | 架构 / 协议 | 修复与验证详情 | 案例卡 / run ID |
 |---|---|---|---|---|---|---|
-| 25 | CVE-2018-18441 | DCS-5020L A1 1.15b12 | `bin/alphapd` | `mips32le` / `http-generic` | `info_disclosure_violation`（`violation_regex` + `safe_statuses`）；`websWriteComplete` `0x00414e04` wrapper 选择性脱敏拦截与独立 `repair verify` 为 `verified` | `20261216-224647-6e81c33d` / [案例卡](../cases/dlink/dcs-5020l-a1-1.15b12/cve-2018-18441/README.md) |
-| 26 | CVE-2018-6529 | DIR-865L A1 1.00B24 | `htdocs/webinc/js/bsc_sms_inbox.php` | `mips32le` (`firmware_text`) / `http-ascii-auth-form-multi-step-port80` | `semantic_response_violation`；`$_GET["Treturn"]` 白名单输出限制（仅 `"1"` 原样输出，其余回落 `"0"`）消除 JS 单引号 XSS，独立 `repair verify` 为 `verified`（`mode: runtime`） | `20261217-180639-ec9be31a` / [案例卡](../cases/dlink/dir-865l-a1-1.00b24/cve-2018-6529/README.md) |
-| 27 | CVE-2024-27684 | GO-RT-AC750 A1 1.01b03 | `htdocs/cgibin` | `mips32be` / `http-ascii-auth-form-multi-step-port80` | `POST /seama.cgi` `REPORT` `Location` 头反射型 XSS；6 轮收敛至 `0x0040708c` `sobj_add_string` wrapper（`$a1` 元字符检查 + 尾调用 GOT 33476），独立 `repair verify` 与 3 次稳定性测试通过 | `20261217-181444-8c32b5ec` / [案例卡](../cases/dlink/go-rt-ac750-a1-1.01b03/cve-2024-27684/README.md) |
-| 28 | CVE-2019-13562 | DIR-655 C1 3.02b03 | `www/cgi/ssi` (`sbin/lighttpd`) | `mips32be` / `http-ascii-auth-form-multi-step-port80` | `sasquatch -p 1` 解包还原 `libm-0.9.30.so`；首轮命中 `0x00406954` SSI `echo` `fputs` wrapper 拦截 `html_response_return_page` XSS，独立 `repair verify` 为 `verified` | `20261217-183358-7d5325ff` / [案例卡](../cases/dlink/dir-655-c1-3.02b03/cve-2019-13562/README.md) |
+| 25 | CVE-2018-18441 | DCS-5020L A1 1.15b12 | `bin/alphapd` | `mips32le` / `http-generic` | `info_disclosure_violation`；`0x00414e04` wrapper 选择性脱敏拦截 | `20261216-224647-6e81c33d` / [案例卡](../cases/dlink/dcs-5020l-a1-1.15b12/cve-2018-18441/README.md) |
+| 26 | CVE-2018-6529 | DIR-865L A1 1.00B24 | `htdocs/webinc/js/bsc_sms_inbox.php` | `mips32le` (`firmware_text`) | `$_GET["Treturn"]` 白名单输出限制消除 XSS | `20261217-180639-ec9be31a` / [案例卡](../cases/dlink/dir-865l-a1-1.00b24/cve-2018-6529/README.md) |
+| 27 | CVE-2024-27684 | GO-RT-AC750 A1 1.01b03 | `htdocs/cgibin` | `mips32be` / 多步表单 | `POST /seama.cgi` `REPORT` XSS；`0x0040708c` wrapper | `20261217-181444-8c32b5ec` / [案例卡](../cases/dlink/go-rt-ac750-a1-1.01b03/cve-2024-27684/README.md) |
+| 28 | CVE-2019-13562 | DIR-655 C1 3.02b03 | `www/cgi/ssi` (`sbin/lighttpd`) | `mips32be` / 多步表单 | `sasquatch -p 1` 还原 `libm`；`0x00406954` `fputs` wrapper | `20261217-183358-7d5325ff` / [案例卡](../cases/dlink/dir-655-c1-3.02b03/cve-2019-13562/README.md) |
 
-- **`aarch64le` 编译植入与 QEMU 闭环验证**：基于 `clang --target=aarch64-linux-gnu -nostdlib` + `ld.lld` 生成的真实 ARM64 ELF64 目标在 `qemu-aarch64` 下验证：`MicroIR` 恢复栈缓冲边界、`AArch64LittleEndianBackend.build_candidate` 生成 17 字 AAPCS64 wrapper trampoline 植入后，超长载荷不再崩溃且正常输入保持原功能输出（见 `tests/test_stage4_ir_and_aarch64.py`）。
-- **0.5.0 Category A 能力增强与实测边界记录**：
-  - **已实现闭环与归档的 3 项 Category A 在线目标（`26`–`28`）**：
-    - `05_DIR-865L / CVE-2018-6529`（`htdocs/webinc/js/bsc_sms_inbox.php`，`text_file`）：修复 `text_patcher.py` `_verify_runtime_candidate` 判别逻辑与 `replay_plan` 返回契约后，`repair run`（`20261217-180639-ec9be31a`，69.659s，1 次调用）与独立 `repair verify --run` 均为 `verified`（配置 `equivalence_validation.enabled: false` 与 `poc_request_timeout: 5` 以规避仿真下 `%27`/`//` 导致的 `httpd` 单工挂起）。
-    - `04_GO-RT-AC750 / CVE-2024-27684`（`htdocs/cgibin`，`POST /seama.cgi` `REPORT` `Location` 头反射）：`repair run`（`20261217-181444-8c32b5ec`，768.34s，61 次调用，第 6 轮在 `0x0040708c` 通过）与独立 `repair verify --run`（`20261217-182718-64a4c245`）均通过，稳定性测试 3/3 通过（中位延迟 `10197.66 ms`）。
-    - `09_DIR-655 / CVE-2019-13562`（`www/cgi/ssi` / `sbin/lighttpd`）：通过 `sasquatch -p 1` + `-c` 重试完整恢复 `libm-0.9.30.so`，`repair run`（`20261217-183358-7d5325ff`，603.378s，7 次调用，第 1 轮在 `0x00406954` 通过）与独立 `repair verify --run`（`20261217-184353-95fefe30`）均通过，稳定性测试 3/3 通过（中位延迟 `15350.59 ms`）。
-  - **其余 Category A 实测边界与 `poc-validated` 记录**：
-    - `30_DAP-3520 / CVE-2016-1559`（`usr/sbin/snmpd`，`udp-snmp-v2c-get-port161`，`poc-validated`）：新增 `seed_xmldb_default_config` 加载 `defaultvalue.gz` 并修复 `verify.py`/`tests.py` SNMP `run_fixed_checks` 与 `_probe_alive` 探针后，`boot-trial`=`booted`、`repair doctor`=`ready`、`reproduce`=`confirmed` 与 `baseline-fixed-checks` 均已通过；真实模型运行 `20261217-180749-6394068f`（190.871s，23 次调用）在 `var_usersTable` 内拒绝 `xmldbc_get_wb`/`header_simple_table`/`strlen` 候选位点后耗尽重定位预算以 `localization_failed` 结束，保留为 `poc-validated` 定位边界，未归档为 `validated`。
-    - `18_DCS-930L / CVE-2019-10999`（数据库原标 `likely`）：`bin/alphapd` 在线实测 `/setform/wireless` 与 `/setform/uploadconfig` 发送 200B `WEPKey1` 返回 `HTTP 200 OK`、0 次进程退出（已存在 `checkwepkey` / `checkenumrange` 校验）。
-    - `14_DSR-500N / CVE-2024-57376`：新增 `mips64n32be` 后端（`e_flags & 0x20`）、`MIPS64_N32_ABI`、`daddiu/ld/daddu` 与 `.rela.text` 支持，实测解析 `captivePortalLib.so` `lua_duaLogoutInfoGet@0x2cd8` 184 个间接调用及 `strcpy@0x2d8c` 512B 栈槽；但官方升级包为仅含 `/pfrm2.0` 的增量镜像，缺少 `/lib32/ld.so.1` 与 `libc.so.6`，不支持无基础根文件系统的动态重托管。
-    - `17_DCS-2121` / `20_DCS-5230`（`CVE-2013-1602`/`1603`）：`container_fs.py` 已完整提取 CramFS LE（`17_DCS-2121` `606 files`、`459 symlinks`），并启用 ARM32 软浮点 OABI（`e_flags=0x202`）与 `rtspd` 无 `-c` 参数推导；实测 `sbin/rtspd` 因 `/usr/sbin/import` 依赖内核专有字符设备 `/dev/norchar1` `ioctl`（`NorGetBlockSize`）在无内核驱动模拟下触发 `shmget(0x130ccf)` 中止。
-    - `19_DCS-6517` / `23_DCS-7517`（`CVE-2025-6931`/`6932`）：`container_fs.py` 已完整提取 `1QS8` tar.gz（`19_DCS-6517` `788 files`、`327 symlinks`），问题位于启动期 `lib/libnvram.so.1.0` 对 `/etc/passwd` 的写入机制而非网络守护进程在线 PoC。
-    - 架构范围外条目：`10_DIR-100`（eCos RTOS 裸机单体镜像）、`09_DIR-655 / CVE-2019-13563`（整站缺少 CSRF token 机制）、`27_DAP-3320`/`28_DAP-3662`/`29_DAP-2360 CVE-2022-38873`（无设备端 PKI 根信任的固件格式验签设计问题）。
+- **`aarch64le` 合成二进制闭环**：`tests/test_stage4_ir_and_aarch64.py` 在 WSL 内通过 `clang --target=aarch64-linux-gnu -nostdlib` + `ld.lld` + `qemu-aarch64` 验证 MicroIR 边界恢复与 17 字 AAPCS64 wrapper 植入。
 
-## 3. D-Link 60 固件数据集进度与后续规划
+### 2.5 `0.5.1` 新增闭环（3 例）
 
-- **数据集整体结构**：60 个固件 ZIP 均已就绪，共 96 组 `(固件, CVE)` 关系（`01..30` 为 51 组已审计关系，`31..60` 为 45 组待审候选）。
-- **已验证覆盖**：28 个 `validated` 归档案例、9 条确认阴性门禁、1 条 `poc-validated` 定位边界（`30_DAP-3520`），以及 0.5.0 四阶段+Category A 通用抽象底座（`http-generic` / `rtsp-ascii-port554` / `udp-snmp-v2c-get-port161`、`CarrierPath`、泛化语义 Oracle + `violation_headers_regex`、`PatchPrimitive`、数据驱动 `boot_plan_rules` + `env_synthesis` + `defaultvalue.gz` 注入、`container_fs.py` CramFS/`1QS8` 提取、`MicroIR` + `mips64n32be` + ARM32 EABI4/OABI + `aarch64le`）。
-- **后续优先级与演进重点**：
-  1. **`30_DAP-3520 / CVE-2016-1559` 定位能力完善**：增强 `var_usersTable` 返回值写入/响应构造数据流证据恢复（如 `header_simple_table` / `snmp_set_var_typed_value` 语义串联），打通最后 1 个已就绪 Category A 目标的候选生成；
-  2. **待审批次（`31..60`）推进**：完成剩余未审计 MIPS32（如 `DWR-116`、`DIR-878`、`DIR-850L`、`DSL-*`）及 ARM32/AArch64（`35_DGS-1500`、`36_DAP-2610`、`40_DIR-890L`、`49_DNS-320`、`53_DNS-726-4`、`58_DNR-326`）的静态分诊与重托管；
-  3. **长尾边界评估**：非简单栈溢出（堆/UAF）、裸机 eCos（`10_DIR-100`）及多区完整基线根文件系统组装（`14_DSR-500N`）。
+| # | CVE | 设备与固件 | 目标 | 架构 / 协议 | 修复与验证详情 | 案例卡 / run ID |
+|---|---|---|---|---|---|---|
+| 29 | CVE-2024-28436 | DAP-2230 A1 1.03RC018 | `sbin/atp` (`sbin/httpd`) | `mips32be` / 多步表单 | `0x004016b4` `strcat` XSS 拦截（语义等价 `full`） | `20261217-212117-ec21ade8` / [案例卡](../cases/dlink/dap-2230/cve-2024-28436/README.md) |
+| 30 | CVE-2026-7068 | DIR-825 C1 3.00b32 | `sbin/nmbd` | `mips32be` / `udp-netbios-port137` | `0x00401450` 支配点守卫（`a3 > 80`）修复内联尾部越界写（`full`） | `20261220-184624-6a94226c` / [案例卡](../cases/dlink/dir-825c1-fw300b32/cve-2026-7068/README.md) |
+| 31 | CVE-2026-86295 | DIR-895L A1 1.02b07 | `usr/sbin/udhcpd` | `arm32le` / `udp-dhcp-port67` | `0x000099b4` `system` 500B 元字符拦截，原地 `PT_GNU_STACK->PT_LOAD`（`full`） | `20261219-170524-b4549728` / [案例卡](../cases/dlink/dir-895la1-fw102b07/cve-2026-86295/README.md) |
 
-## 4. 使用边界
+### 2.6 已记录的 `0.5.0–0.5.1` 边界实测
+- `30_DAP-3520 / CVE-2016-1559`（`usr/sbin/snmpd`，`poc-validated`）：`boot-trial` 与 `reproduce` 通过，`0.5.1` 6 轮运行停在 `localization_failed`；
+- `39_DIR-645 1.05B01 / CVE-2025-7192` 与 `54_DHP-1565 1.03b01 / CVE-2019-16920`：在 `0.5.1` 试跑中停在 `reproduction_failed`；
+- `14_DSR-500N`（缺基础库增量包）、`17_DCS-2121`（ARM OABI `LD_PRELOAD` 与 `/dev/norchar1` `ioctl`）、`19_DCS-6517`（启动期写 `/etc/passwd`）、`10_DIR-100`（eCos RTOS 非 ELF）均已记录为环境/架构边界。
 
-所有 `validated` 结论均来自隔离 PRoot / QEMU user + 声明式 PoC / 受控回归集，不代表物理硬件真机升级镜像可直接使用；非注册架构、HTTPS、multipart 文件上传与通用堆破坏漏洞目前仍不在支持范围内。
+## 3. 使用边界
+
+所有 `validated` 结论均来自隔离 PRoot / QEMU user + 声明式 PoC / 受控回归集，不代表物理硬件真机升级镜像可直接使用；非注册架构、HTTPS、multipart 文件上传与通用堆破坏漏洞目前不在支持范围内。

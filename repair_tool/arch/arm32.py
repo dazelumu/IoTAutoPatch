@@ -627,12 +627,14 @@ class Arm32ElfAnalysis(Arm32DataflowMixin):
         return hits
 
     def data_references(self, address: int) -> list[dict]:
-        """Recover PC-relative literal pool and PIC ``add pc`` references to ``address``."""
+        """Recover PC-relative literal pool, PIC ``add pc``, and 2-step ``GOTOFF`` references."""
         if type(address) is not int or address <= 0:
             raise ValueError("data reference target must be a positive address")
         refs: list[dict] = []
         seen: set[int] = set()
         pool = self._literal_pool_vaddrs()
+        got_hdr = self.sections.get(".got")
+        got_base = int(got_hdr["sh_addr"]) if got_hdr is not None and got_hdr["sh_addr"] else None
         text_hdr = self.sections.get(".text")
         ranges = (
             [(int(text_hdr["sh_addr"]), int(text_hdr["sh_addr"]) + int(text_hdr["sh_size"]))]
@@ -640,11 +642,19 @@ class Arm32ElfAnalysis(Arm32DataflowMixin):
             else [(s["vaddr"], s["vaddr"] + s["filesz"]) for s in self.executable_segments()]
         )
         for start, end in ranges:
+            pic_bases: dict[int, int] = {}
             for addr in range(start, end - 3, 4):
                 if addr in pool:
                     continue
                 word = self.read_word(addr)
                 if word is None:
+                    continue
+                if is_push_lr(word):
+                    pic_bases.clear()
+                    continue
+                if is_bl(word) or is_blx_imm(word):
+                    for clobber_reg in (0, 1, 2, 3, 12):
+                        pic_bases.pop(clobber_reg, None)
                     continue
                 pc_ldr = decode_pc_relative_ldr(word, addr)
                 if pc_ldr is None:
@@ -660,20 +670,19 @@ class Arm32ElfAnalysis(Arm32DataflowMixin):
                         "kind": "pc_literal_load", "register": rd, "target": address,
                     })
                     continue
-                # Check PIC pattern: ldr rX, [pc, #imm] followed by add rX, pc, rX
                 signed_val = sign_extend(val, 32)
-                for cursor in range(addr + 4, min(end - 3, addr + 28), 4):
+                for cursor in range(addr + 4, min(end - 3, addr + 32), 4):
                     if cursor in pool:
                         continue
                     nxt = self.read_word(cursor)
                     if nxt is None:
                         break
                     dp = decode_data_proc(nxt)
-                    if dp and dp["op"] == "add" and (
-                        (dp["rn"] == 15 and dp["rm"] == rd)
-                        or (dp["rn"] == rd and dp["rm"] == 15)
-                    ):
+                    if not dp or dp["op"] != "add":
+                        continue
+                    if (dp["rn"] == 15 and dp["rm"] == rd) or (dp["rn"] == rd and dp["rm"] == 15):
                         computed = (cursor + 8 + signed_val) & 0xFFFFFFFF
+                        pic_bases[dp["rd"]] = computed
                         if computed == address and cursor not in seen:
                             seen.add(cursor)
                             refs.append({
@@ -682,20 +691,111 @@ class Arm32ElfAnalysis(Arm32DataflowMixin):
                                 "register": dp["rd"], "target": address,
                             })
                         break
+                    if (dp["rn"] in pic_bases and dp["rm"] == rd) or (dp["rm"] in pic_bases and dp["rn"] == rd):
+                        base_reg = dp["rn"] if dp["rm"] == rd else dp["rm"]
+                        computed = (pic_bases[base_reg] + signed_val) & 0xFFFFFFFF
+                        if computed == address and cursor not in seen:
+                            seen.add(cursor)
+                            refs.append({
+                                "vaddr": cursor, "vaddr_hex": f"0x{cursor:08x}",
+                                "ldr_vaddr": addr, "kind": "pic_gotoff_add",
+                                "register": dp["rd"], "base_register": base_reg,
+                                "target": address,
+                            })
+                        break
+                    if (
+                        got_base is not None
+                        and dp["rn"] != 15
+                        and dp["rm"] != 15
+                        and (dp["rn"] == rd or dp["rm"] == rd)
+                        and ((got_base + signed_val) & 0xFFFFFFFF) == address
+                        and cursor not in seen
+                    ):
+                        seen.add(cursor)
+                        refs.append({
+                            "vaddr": cursor, "vaddr_hex": f"0x{cursor:08x}",
+                            "ldr_vaddr": addr, "kind": "pic_gotoff_add",
+                            "register": dp["rd"], "target": address,
+                        })
+                        break
         return refs
 
+    def _ascii_at(self, vaddr: int) -> str | None:
+        """Read a bounded printable ASCII C-string at ``vaddr``, or None."""
+        raw = self.bytes_at(vaddr, 64)
+        if not raw:
+            return None
+        end = raw.find(b"\x00")
+        if end < 0:
+            return None
+        text = raw[:end]
+        if not text or not all(32 <= b < 127 for b in text):
+            return None
+        return text.decode("ascii")
+
     def data_table_context(self, address: int) -> dict:
-        """Describe a pointer/data slot context around ``address``."""
-        refs: list[dict] = []
-        try:
-            refs = self.data_references(address)
-        except ValueError:
-            pass
+        """Decode a bounded word window around one file-backed address."""
+        if type(address) is not int or address <= 0 or address % 4:
+            raise ValueError(
+                "data table context requires a positive 4-byte-aligned address")
+        homes = [segment for segment in self.load_segments()
+                 if segment["vaddr"] <= address <
+                 segment["vaddr"] + segment["filesz"]]
+        if not homes:
+            raise ValueError("data table context address is not file-backed")
+        segment = homes[0]
+        segment_start = segment["vaddr"]
+        segment_end = segment["vaddr"] + segment["filesz"]
+        start = max(segment_start, address - 16 * 4)
+        end = min(segment_end, address + 17 * 4)
+        executable = self.executable_segments()
+
+        def executable_home(value: int) -> dict | None:
+            return next((item for item in executable
+                         if item["vaddr"] <= value <
+                         item["vaddr"] + item["filesz"]), None)
+
+        words = []
+        for vaddr in range(start, end, 4):
+            value = self.read_word(vaddr)
+            if value is None:
+                continue
+            item = {"vaddr": vaddr, "value": value}
+            ascii_value = self._ascii_at(value)
+            if ascii_value is not None:
+                item["classification"] = "ascii_pointer"
+                item["ascii"] = ascii_value
+                words.append(item)
+                continue
+            execution_home = (
+                executable_home(value) if value % 4 == 0 and value > 0 else None)
+            if execution_home is not None:
+                item["classification"] = "executable_pointer"
+                item["target_segment_flags"] = execution_home["flags"]
+                function = self.containing_function(value)
+                if function is not None:
+                    item["function"] = function
+                symbols = [record for record in self.symbol_records
+                           if record["type"] == "STT_FUNC"
+                           and record["value"] == value]
+                if symbols:
+                    item["symbol"] = symbols[0]["name"]
+            elif any(seg["vaddr"] <= value < seg["vaddr"] + seg["filesz"]
+                     for seg in self.load_segments()):
+                item["classification"] = "data_pointer"
+            else:
+                item["classification"] = "scalar"
+            words.append(item)
         return {
             "address": address,
-            "address_hex": f"0x{address:08x}",
-            "word": self.read_word(address),
-            "references": refs,
+            "segment": {
+                "vaddr": segment["vaddr"],
+                "filesz": segment["filesz"],
+                "flags": segment["flags"],
+            },
+            "start": start,
+            "end": end,
+            "words": words,
         }
 
     def _function_start_candidates(self) -> list[int]:

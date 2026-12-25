@@ -60,17 +60,17 @@ def test_invalid_utf8_config_uses_configuration_error(tmp_path):
     assert exc.value.status == "preparation_failed"
 
 
-def test_relocalize_default_budget_and_case_override(tmp_path) -> None:
+def test_agent_max_steps_default_and_case_override(tmp_path) -> None:
     path = write_case(tmp_path, complete=True)
     cfg = load_config(path)
-    assert DEFAULTS["repair"]["firmware_relocalize_queries"] == 16
-    assert cfg["repair"]["firmware_relocalize_queries"] == 16
+    assert DEFAULTS["repair"]["firmware_agent_max_steps"] == 32
+    assert cfg["repair"]["firmware_agent_max_steps"] == 32
 
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    data["repair"] = {"firmware_relocalize_queries": 8}
+    data["repair"] = {"firmware_agent_max_steps": 16}
     path.write_text(yaml.safe_dump(data), encoding="utf-8")
     cfg = load_config(path)
-    assert cfg["repair"]["firmware_relocalize_queries"] == 8
+    assert cfg["repair"]["firmware_agent_max_steps"] == 16
 
 
 def test_non_string_yaml_keys_fail_cleanly(tmp_path) -> None:

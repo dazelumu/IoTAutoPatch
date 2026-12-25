@@ -240,3 +240,80 @@ def ir_analyze_call_arguments(
             _IR_CACHE.clear()
         _IR_CACHE.setdefault(cache_key, {})["call_summary"] = dict(summary)
     return summary
+
+
+def ir_analyze_post_call_return_usage(
+    ops: Iterable[MicroOp],
+    abi: AbiSpec,
+    *,
+    site_vaddr: int,
+) -> dict:
+    """Inspect whether ``abi.ret_reg`` is overwritten unused after ``site_vaddr`` and detect pre-zeroed buffers."""
+    zeroed_stack_offsets: set[int] = set()
+    zeroed_addresses: set[int] = set()
+    regs: dict[str, dict] = {}
+    pre_zeroed_args: list[int] = []
+    post_ops: list[MicroOp] = []
+    after_call = False
+
+    for uop in ops:
+        if not after_call:
+            if uop.vaddr < site_vaddr:
+                if uop.op == "frame_addr" and uop.dst and uop.imm is not None and uop.base != abi.fp_reg:
+                    regs[uop.dst] = {"kind": "sp_offset", "imm": uop.imm}
+                elif uop.op == "const_val" and uop.dst and uop.imm is not None:
+                    regs[uop.dst] = {"kind": "addr", "imm": uop.imm}
+                elif uop.op == "reg_mov" and uop.dst and uop.src:
+                    if uop.src in regs:
+                        regs[uop.dst] = dict(regs[uop.src])
+                elif uop.op == "call_site" and (uop.callee or "").lower() == "memset":
+                    a0 = regs.get(abi.arg_regs[0], {})
+                    fill = regs.get(abi.arg_regs[1], {})
+                    size = regs.get(abi.arg_regs[2], {})
+                    if (
+                        fill.get("kind") == "addr"
+                        and fill.get("imm") == 0
+                        and size.get("kind") == "addr"
+                        and isinstance(size.get("imm"), int)
+                        and size["imm"] > 0
+                    ):
+                        if a0.get("kind") == "sp_offset" and isinstance(a0.get("imm"), int):
+                            zeroed_stack_offsets.add(a0["imm"])
+                        elif a0.get("kind") == "addr" and isinstance(a0.get("imm"), int):
+                            zeroed_addresses.add(a0["imm"])
+                continue
+            if uop.vaddr == site_vaddr or uop.op == "call_site":
+                for idx, reg in enumerate(abi.arg_regs[:4]):
+                    b = regs.get(reg, {})
+                    if (
+                        (b.get("kind") == "sp_offset" and b.get("imm") in zeroed_stack_offsets)
+                        or (b.get("kind") == "addr" and b.get("imm") in zeroed_addresses)
+                    ):
+                        pre_zeroed_args.append(idx)
+                after_call = True
+                continue
+        else:
+            if uop.op == "call_site" or len(post_ops) >= 12:
+                break
+            post_ops.append(uop)
+
+    dead_on_fallthrough = False
+    read_before_overwrite = False
+    ret_reg = abi.ret_reg
+    for uop in post_ops:
+        reads_ret = uop.src == ret_reg or uop.base == ret_reg
+        writes_ret = uop.dst == ret_reg and uop.src != ret_reg and uop.base != ret_reg
+        if writes_ret and not reads_ret:
+            dead_on_fallthrough = True
+            break
+        if reads_ret:
+            read_before_overwrite = True
+            break
+
+    return {
+        "return_reg": ret_reg,
+        "dead_on_fallthrough": dead_on_fallthrough,
+        "read_before_overwrite": read_before_overwrite,
+        "pre_zeroed_buffer_args": pre_zeroed_args,
+        "skip_with_zero_return_safe": bool(dead_on_fallthrough),
+    }

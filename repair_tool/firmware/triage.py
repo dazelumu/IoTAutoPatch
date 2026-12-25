@@ -413,29 +413,37 @@ def run_rehost_cascade(cfg: dict, firmware: Path | str, *,
     attempts: list[dict] = []
     selected: dict | None = None
     for backend in REHOST_BACKEND_ORDER:
-        if backend == "shrs":
-            try:
-                report = run_shrs_triage(cfg, firmware, brand=brand)
-            except RepairError as exc:
-                if exc.status != "backend_disabled":
+        try:
+            if backend == "shrs":
+                try:
+                    report = run_shrs_triage(cfg, firmware, brand=brand)
+                except RepairError as exc:
+                    if exc.status == "backend_disabled":
+                        continue
                     raise
-                continue
-        elif backend == "squashfs":
-            try:
-                report = run_squashfs_triage(cfg, firmware, brand=brand)
-            except RepairError as exc:
-                if exc.status != "backend_disabled":
+            elif backend == "squashfs":
+                try:
+                    report = run_squashfs_triage(cfg, firmware, brand=brand)
+                except RepairError as exc:
+                    if exc.status == "backend_disabled":
+                        continue
                     raise
-                continue
-        elif backend == "firmae":
-            report = run_firmae_triage(cfg, firmware, mode="analysis", brand=brand)
-        elif backend == "greenhouse":
-            report = run_greenhouse_triage(cfg, firmware, service=service,
-                                            brand=brand,
-                                            mode="rehost")
-        else:
-            report = run_firmwell_triage(cfg, firmware, brand=brand,
-                                          service=service)
+            elif backend == "firmae":
+                report = run_firmae_triage(cfg, firmware, mode="analysis", brand=brand)
+            elif backend == "greenhouse":
+                report = run_greenhouse_triage(cfg, firmware, service=service,
+                                                brand=brand,
+                                                mode="rehost")
+            else:
+                report = run_firmwell_triage(cfg, firmware, brand=brand,
+                                              service=service)
+        except RepairError as exc:
+            attempts.append({
+                "backend": backend,
+                "status": exc.status,
+                "failure_reason": str(exc),
+            })
+            continue
         attempt = {"backend": backend, "status": report.get("status"),
                    "run_id": report.get("run_id"),
                    "output": report.get("output")}

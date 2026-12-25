@@ -202,30 +202,48 @@ def _plan_appended_placement(analysis: ElfAnalysis,
             file_offset = (len(analysis.data) + 7) & ~7
             phdr_size = 0
         else:
-            # Static ELF images are not loaded by the uClibc DSO loader and
-            # may lack both PT_NULL and PT_REGINFO.  Preserve the historical
-            # appended-header-table capability for those targets.
-            index = phnum
-            loads = analysis.load_segments()
-            if not loads:
-                return -1, 0, 0, 0
-            first_load = min(loads, key=lambda item: item["offset"])
-            mapped_end = max(
-                (segment["vaddr"] + segment["memsz"] for segment in loads),
-                default=0,
-            )
-            minimum_offset = max(
-                len(analysis.data),
-                first_load["offset"] + (mapped_end - first_load["vaddr"]) + 1,
-            )
-            file_offset = (minimum_offset + APPEND_SEGMENT_ALIGNMENT - 1) \
-                & ~(APPEND_SEGMENT_ALIGNMENT - 1)
-            vaddr = first_load["vaddr"] + (file_offset - first_load["offset"])
-            if vaddr <= mapped_end or file_offset % APPEND_SEGMENT_ALIGNMENT != \
-                    vaddr % APPEND_SEGMENT_ALIGNMENT or vaddr > max_vaddr:
-                return -1, 0, 0, vaddr
-            mapped_end = vaddr - 1
-            phdr_size = (index + 1) * phentsize
+            has_interp = any(segment.header["p_type"] == "PT_INTERP"
+                             for segment in analysis.elf.iter_segments())
+            gnu_stack_index = next((
+                segment_index for segment_index, segment
+                in enumerate(analysis.elf.iter_segments())
+                if segment.header["p_type"] in ("PT_GNU_STACK", 0x6474e551)
+            ), -1) if has_interp else -1
+            if gnu_stack_index >= 0:
+                index = gnu_stack_index
+                file_offset = (len(analysis.data) + APPEND_SEGMENT_ALIGNMENT - 1) \
+                    & ~(APPEND_SEGMENT_ALIGNMENT - 1)
+                phdr_size = 0
+            else:
+                # Static ELF images are not loaded by the uClibc DSO loader and
+                # may lack both PT_NULL and PT_REGINFO.  Preserve the historical
+                # appended-header-table capability for those targets.
+                index = phnum
+                loads = analysis.load_segments()
+                if not loads:
+                    return -1, 0, 0, 0
+                first_load = min(loads, key=lambda item: item["offset"])
+                mapped_end = max(
+                    (segment["vaddr"] + segment["memsz"] for segment in loads),
+                    default=0,
+                )
+                minimum_offset = max(
+                    len(analysis.data),
+                    first_load["offset"] + (mapped_end - first_load["vaddr"]) + 1,
+                )
+                file_offset = (minimum_offset + APPEND_SEGMENT_ALIGNMENT - 1) \
+                    & ~(APPEND_SEGMENT_ALIGNMENT - 1)
+                vaddr = first_load["vaddr"] + (file_offset - first_load["offset"])
+                if file_offset % APPEND_SEGMENT_ALIGNMENT != \
+                        vaddr % APPEND_SEGMENT_ALIGNMENT:
+                    vaddr = ((max(mapped_end + 1, vaddr)
+                              + APPEND_SEGMENT_ALIGNMENT - 1)
+                             & ~(APPEND_SEGMENT_ALIGNMENT - 1))
+                if vaddr <= mapped_end or file_offset % APPEND_SEGMENT_ALIGNMENT != \
+                        vaddr % APPEND_SEGMENT_ALIGNMENT or vaddr > max_vaddr:
+                    return -1, 0, 0, vaddr
+                mapped_end = vaddr - 1
+                phdr_size = (index + 1) * phentsize
     else:
         file_offset = (len(analysis.data) + 7) & ~7
         phdr_size = 0
@@ -328,6 +346,20 @@ def _write_appended_load_phdr(data: bytearray, analysis: ElfAnalysis,
         )
 
 
+def _post_call_vaddr(site_info: dict | None, region: dict) -> int:
+    """Compute the first instruction vaddr executed after a call sequence returns."""
+    if isinstance(site_info, dict):
+        ret_vaddr = site_info.get("return_vaddr")
+        if isinstance(ret_vaddr, int) and ret_vaddr > 0:
+            return ret_vaddr
+        seq = site_info.get("sequence")
+        if seq == "split_t9_jalr" and isinstance(site_info.get("jalr_vaddr"), int):
+            return int(site_info["jalr_vaddr"]) + 8
+        if seq == "direct_jal" and isinstance(site_info.get("vaddr"), int):
+            return int(site_info["vaddr"]) + 8
+    return int(region["vaddr"]) + int(region["span"])
+
+
 def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                     code_hex_by_site: dict[int, str] | None = None,
                     deadline: float | None = None) -> dict:
@@ -362,6 +394,7 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
         branch_tables: list[list[dict]] = []
         external_target_tables: list[dict[int, int]] = []
         entry_offsets: list[int] = []
+        repair_entry_offsets: list[int] = []
         artifacts: list[dict] = []
         for edit_index, edit in enumerate(edits, start=1):
             mode = edit.get("mode", "leaf")
@@ -372,6 +405,7 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                 branch_tables.append([])
                 external_target_tables.append({})
                 entry_offsets.append(0)
+                repair_entry_offsets.append(0)
                 original_site = analysis.indirect_call_at(edit["site"])
                 artifacts.append({
                     "site": edit["site"], "source": None, "object": None,
@@ -453,6 +487,7 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                 entry_offsets.append(
                     len(observer_code)
                     if effect["kind"] == "diagnostic_return_capacity" else 4)
+                repair_entry_offsets.append(0)
                 artifacts.append({
                     "site": edit["site"],
                     "source": (str((workdir / "repair.c").relative_to(out_dir))
@@ -536,6 +571,7 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                 entry_offsets.append(
                     verdict.get("trampoline_offset", 0)
                     if mode == "wrapper" else 0)
+                repair_entry_offsets.append(int(verdict.get("entry_offset", 0)))
                 code = codes[-1]
                 artifacts.append({
                     "site": edit["site"],
@@ -724,10 +760,11 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
             )
         implants = []
         # 1. Write each implant and rebase its intra-section jumps.
-        for edit, code, place, jumps, externals, entry_offset, branches in zip(
+        for edit, code, place, jumps, externals, entry_offset, repair_entry_offset, branches in zip(
                 edits, codes, placements, jump_tables,
-                external_target_tables, entry_offsets, branch_tables):
+                external_target_tables, entry_offsets, repair_entry_offsets, branch_tables):
             file_off, implant_vaddr = place["file_off"], place["vaddr"]
+            region = analysis.redirect_region(edit["site"])
             branches_for_edit = branches
             if file_off + len(code) > len(data):
                 raise RepairError("repair_invalid",
@@ -750,6 +787,13 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
             data[file_off:file_off + len(code)] = implant
             implants.append({"site": edit["site"], "vaddr": implant_vaddr,
                              "entry_vaddr": implant_vaddr + entry_offset,
+                             "repair_entry_vaddr": implant_vaddr + repair_entry_offset,
+                             "redirect_vaddr": region["vaddr"],
+                             "redirect_span": region["span"],
+                             "post_call_vaddr": _post_call_vaddr(
+                                 original_span_by_site.get(int(edit["site"])),
+                                 region,
+                             ),
                              "size": len(code), "hex": bytes(implant).hex(),
                              "rebased_jumps": len(jumps),
                              "mode": edit.get("mode", "leaf"),

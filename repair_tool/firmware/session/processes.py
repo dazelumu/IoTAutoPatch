@@ -75,17 +75,23 @@ def process_identity(pid: int) -> dict:
     return identity
 
 
-def listener_pids(port: int) -> set[int]:
-    """Resolve LISTEN socket inodes for *port* back to namespace PIDs."""
+def listener_pids(port: int, *, transport: str = "tcp") -> set[int]:
+    """Resolve listening TCP or bound UDP socket inodes for *port* back to PIDs."""
     inodes: set[str] = set()
-    for table in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")):
+    if transport == "udp":
+        tables = (Path("/proc/net/udp"), Path("/proc/net/udp6"))
+        state_code = "07"
+    else:
+        tables = (Path("/proc/net/tcp"), Path("/proc/net/tcp6"))
+        state_code = "0A"
+    for table in tables:
         try:
             lines = table.read_text().splitlines()[1:]
         except OSError:
             continue
         for line in lines:
             fields = line.split()
-            if len(fields) < 10 or fields[3] != "0A":
+            if len(fields) < 10 or fields[3] != state_code:
                 continue
             try:
                 local_port = int(fields[1].rsplit(":", 1)[1], 16)
@@ -113,6 +119,37 @@ def listener_pids(port: int) -> set[int]:
         except OSError:
             continue
     return owners
+
+
+def descendant_pids(root_pid: int) -> set[int]:
+    """Return all live descendant PIDs of *root_pid* inside the current PID view."""
+    if not root_pid or root_pid <= 0:
+        return set()
+    children_by_parent: dict[int, list[int]] = {}
+    try:
+        entries = list(Path("/proc").iterdir())
+    except OSError:
+        return set()
+    for process_dir in entries:
+        if not process_dir.name.isdigit():
+            continue
+        pid = int(process_dir.name)
+        try:
+            stat_text = (process_dir / "stat").read_text()
+            fields = stat_text.rsplit(") ", 1)[1].split()
+            ppid = int(fields[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        children_by_parent.setdefault(ppid, []).append(pid)
+    descendants: set[int] = set()
+    queue = list(children_by_parent.get(root_pid, ()))
+    while queue:
+        child = queue.pop()
+        if child <= 1 or child == root_pid or child in descendants:
+            continue
+        descendants.add(child)
+        queue.extend(children_by_parent.get(child, ()))
+    return descendants
 
 
 def matching_pids(marker: bytes) -> set[int]:

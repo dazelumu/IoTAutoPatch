@@ -18,16 +18,23 @@ def collect_files(root: Path) -> list[Path]:
         if audit.is_file():
             files.append(audit)
     # Curated case narratives, PoCs, templates, patch sources, and sanitized results.
-    # Local archive/ payloads remain intentionally excluded.
+    # Local archive/, source/, and __pycache__/ payloads remain intentionally excluded.
     for path in sorted((root / "cases").rglob("*")):
-        if not path.is_file() or "archive" in path.relative_to(root / "cases").parts:
+        if not path.is_file() or any(
+            part in {"archive", "source", "__pycache__"}
+            for part in path.relative_to(root / "cases").parts
+        ):
             continue
         if path.suffix in {".md", ".py", ".c", ".json"} \
                 or path.name.endswith(".example.yaml"):
             files.append(path)
     for directory in ("repair_tool", "tests", "scripts"):
-        for pattern in ("*.py", "*.sh", "*.patch"):
-            files.extend(sorted((root / directory).rglob(pattern)))
+        patterns = ("*.py", "*.sh", "*.patch", "*.yaml", "*.yml", "*.md") if directory == "repair_tool" else ("*.py", "*.sh", "*.patch", "*.yaml", "*.yml")
+        for pattern in patterns:
+            for path in sorted((root / directory).rglob(pattern)):
+                if "__pycache__" in path.parts:
+                    continue
+                files.append(path)
     # The qemu-user build recipe is source, not a binary: ship the patch and
     # the build script; the emulator is built on the target machine.
     files.extend(sorted((root / "scripts" / "qemu-user-unaligned").glob("README*")))

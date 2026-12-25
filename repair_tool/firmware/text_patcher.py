@@ -25,6 +25,7 @@ from ..config import public_config
 from ..errors import RepairError
 from ..model import ModelClient
 from ..storage import save_json, sha
+from .baseline_checks import ensure_and_run_baseline_checks
 from .equivalence import run_equivalence_validation
 from .plan import plan_prompt, transport_note, validate_plan
 from .rehost import SessionControl, SessionSupervisor
@@ -132,7 +133,8 @@ def _managed_runtime_session(work_rootfs: Path, session_dir: Path, cfg: dict,
     sup = SessionSupervisor(
         work_rootfs, tmp_sess, adapter=fw["adapter"],
         activity_timeout=float(fw["total_timeout_seconds"]),
-        qemu_user_dir=cfg["repair"].get("firmware_qemu_user_dir"))
+        qemu_user_dir=cfg["repair"].get("firmware_qemu_user_dir"),
+        **({"base_rootfs": fw["base_rootfs"]} if fw.get("base_rootfs") else {}))
     sup.start(deadline=deadline)
     try:
         ctrl = SessionControl(tmp_sess, timeout=max(35.0, float(fw["poc_request_timeout"]) + 20.0))
@@ -245,6 +247,9 @@ def _finish_text_report(root: Path, report: dict, started: float) -> dict:
     save_json(root / "report.json", report)
     save_json(root / "final" / "report.json", report)
     (root / "final" / "report.html").write_text(render_html(report, source=False), encoding="utf-8")
+    if report.get("status") == "validated_candidate":
+        from .vuln_signature import write_run_vuln_signature
+        write_run_vuln_signature(root)
     return report
 
 
@@ -338,12 +343,13 @@ def run_text_firmware_repair(cfg: dict, *, model_factory=ModelClient) -> dict:
             save_json(root / "poc-analysis" / "plan.json", plan)
             print(f"[{root.name}] reproduce", flush=True)
             with _managed_runtime_session(work_rootfs, root / "repro-session", cfg, deadline) as (_s, ctrl):
-                base_checks = run_fixed_checks(
-                    ctrl, fw["checks"], root / "repro-checks",
-                    exit_timeout=float(fw["poc_request_timeout"]), deadline=deadline,
-                    default_protocol=fw["protocol"])
+                base_checks = ensure_and_run_baseline_checks(
+                    ctrl, cfg, root=root, logs=root / "repro-checks",
+                    plan=plan, report=report, deadline=deadline,
+                    fixed_checks_runner=run_fixed_checks,
+                    failure_status="infrastructure_failed")
                 if not base_checks["passed"]:
-                    raise RepairError("infrastructure_failed", "Baseline failed operator fixed checks")
+                    raise RepairError("infrastructure_failed", "Baseline failed fixed checks")
                 repro = reproduce_and_report(
                     ctrl, plan, root / "reproduce",
                     exit_timeout=float(fw["poc_request_timeout"]), deadline=deadline)

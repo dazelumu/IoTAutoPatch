@@ -323,6 +323,8 @@ class SessionControl:
                     "request_hex": raw.hex(), "deadline": upstream_deadline,
                     "port": int(request.get("port") or default_port),
                     **({"transport": "udp"} if udp_transport else {}),
+                    **({"udp_mode": "l2tp_peer_reply"}
+                       if udp_transport and request.get("await_peer_sccrq") is True else {}),
                 }).encode() + b"\n")
             else:
                 client.sendall(raw)
@@ -413,7 +415,8 @@ class SessionSupervisor:
     def __init__(self, rootfs: Path, session_dir: Path, adapter: str = "dir825",
                  trace: bool = False, activity_timeout: float = 900.0,
                  fault_debug_port: int | None = None,
-                 qemu_user_dir: str | None = None):
+                 qemu_user_dir: str | None = None,
+                 base_rootfs: str | Path | None = None):
         import sys
         from .profiles.registry import resolve_profile
         self.rootfs = rootfs
@@ -424,6 +427,7 @@ class SessionSupervisor:
         self.activity_timeout = activity_timeout
         self.fault_debug_port = fault_debug_port
         self.qemu_user_dir = qemu_user_dir
+        self.base_rootfs = Path(base_rootfs) if base_rootfs else None
         self.module = self.profile.supervisor_module
         self.package_parent = Path(sys.modules["repair_tool"].__file__).resolve().parent.parent
         self.process: subprocess.Popen | None = None
@@ -477,6 +481,16 @@ class SessionSupervisor:
         if self.profile.source == "auto":
             shutil.copy2(self.profile.profile_artifact,
                          self.session / "auto-profile.json")
+            if self.base_rootfs is not None:
+                try:
+                    ap_doc = json.loads(
+                        (self.session / "auto-profile.json").read_text(encoding="utf-8"))
+                    if isinstance(ap_doc, dict):
+                        ap_doc.setdefault("supervisor_config", {})["base_rootfs"] = str(self.base_rootfs)
+                        (self.session / "auto-profile.json").write_text(
+                            json.dumps(ap_doc, indent=2), encoding="utf-8")
+                except (OSError, json.JSONDecodeError):
+                    pass
             from .profiles.generic_daemon import (
                 compile_runtime_nvram_wrapper,
             )

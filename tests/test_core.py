@@ -151,22 +151,17 @@ def test_config_resolves_against_yaml(case, monkeypatch, tmp_path):
     cfg = load_config(path)
     assert cfg["project"]["path"] == str(project)
     assert cfg["repair"]["max_rounds"] == 5
-    assert cfg["repair"]["firmware_max_rounds"] == 5
     assert cfg["repair"]["firmware_test_max_attempts"] == 6
     assert cfg["model"]["total_timeout_seconds"] == 1200
-    assert cfg["repair"]["firmware_query_max_output_tokens"] == 32768
     assert cfg["repair"]["firmware_poc_reasoning_effort"] is None
     assert cfg["repair"]["firmware_test_reasoning_effort"] is None
-    assert cfg["repair"]["firmware_repair_reasoning_effort"] is None
-    assert cfg["repair"]["firmware_query_reasoning_effort"] is None
-    assert cfg["repair"][
-        "firmware_length_recovery_reasoning_effort"] is None
-    assert cfg["repair"]["firmware_decisive_site_inspections"] == 2
-    assert cfg["repair"]["firmware_decisive_site_discoveries"] == 2
-    assert cfg["repair"]["firmware_registration_max_output_tokens"] == 8192
-    assert cfg["repair"]["firmware_registration_reasoning_effort"] is None
     assert cfg["repair"]["firmware_length_differential"] is False
     assert cfg["repair"]["firmware_length_probe_limit"] == 8
+    assert cfg["repair"]["firmware_managed_skills_enabled"] is True
+    assert cfg["repair"]["firmware_impact_scope_enabled"] is True
+    assert cfg["repair"]["firmware_symbolic_diff_enabled"] is True
+    assert cfg["repair"]["firmware_klaus_fuzz_enabled"] is True
+    assert cfg["repair"]["firmware_agent_max_steps"] == 32
 
 
 def test_software_layer_supplies_model_credentials(case, monkeypatch, tmp_path):
@@ -262,14 +257,9 @@ def test_empty_software_config_is_optional(case, monkeypatch, tmp_path):
     ("model", "base_url", "https://key:secret@example.test/v1"),
     ("model", "stream", "true"), ("model", "total_timeout_seconds", 0),
     ("model", "reasoning_effort", {}),
-    ("repair", "firmware_query_reasoning_effort", "medium"),
     ("repair", "firmware_poc_reasoning_effort", "medium"),
     ("repair", "firmware_test_reasoning_effort", "medium"),
-    ("repair", "firmware_repair_reasoning_effort", "medium"),
-    ("repair", "firmware_query_reasoning_effort", "xhigh"),
-    ("repair", "firmware_length_recovery_reasoning_effort", "medium"),
-    ("repair", "firmware_registration_reasoning_effort", "medium"),
-    ("repair", "firmware_query_reasoning_effort", "urgent"),
+    ("repair", "firmware_agent_max_steps", 0),
 ])
 def test_invalid_config(case, section, key, value):
     path, _ = case

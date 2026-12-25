@@ -7,12 +7,9 @@ from types import SimpleNamespace
 import pytest
 
 from repair_tool.errors import RepairError
-from repair_tool.firmware.coverage import CoverageMixin
-from repair_tool.firmware.coverage_gates import CoverageGatesMixin
 from repair_tool.firmware.http import parse_response
 from repair_tool.firmware.http_multi_step import execute_steps, validate_steps
 from repair_tool.firmware.plan import validate_plan
-from repair_tool.firmware.propose import proposal_prompt
 from repair_tool.firmware.protocol import (
     HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
     HTTP_ASCII_SOAP_MULTI_PORT,
@@ -186,85 +183,3 @@ def test_required_trigger_scenarios_and_validate_tests_for_semantic_plan() -> No
     assert len(cleaned) == 3
     assert semantic_repair_guidance({"outcome": SEMANTIC_RESPONSE_VIOLATION}) is not None
     assert validate_steps(plan["requests"], protocol=HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80)[1]["violation_headers_contains"] == ["Location:"]
-
-
-class _CombinedGates(CoverageGatesMixin, CoverageMixin):
-    pass
-
-
-def test_coverage_gates_recovery_allows_request_chain_and_register_offset() -> None:
-    deferred = {
-        0x0040DF60: {
-            "site": 0x0040DF60,
-            "missing": ["request_data_reference", "handler_table_context", "recovered_handler"],
-            "entry": {"site": 0x0040DF60},
-        }
-    }
-    assert _CombinedGates._registration_recovery_gate(
-        {"op": "data_references", "address": 0x00420F00},
-        deferred,
-    ) is None
-    assert _CombinedGates._registration_recovery_gate(
-        {"op": "ascii_search", "text": "soap.cgi"},
-        deferred,
-    ) is None
-
-    # Producer with register_offset/caller_argument argument feeds marker call_arguments check
-    entry = {"site": 0x0040DF60, "callee": "system"}
-    answers = [{
-        "query": {"op": "call_arguments", "address": 0x0040DF60},
-        "answer": {
-            "arguments": [
-                {
-                    "name": "$a0",
-                    "kind": "call_output_buffer",
-                    "produced_by": {
-                        "callee": "sprintf",
-                        "arguments": [
-                            {"kind": "global_pointer"},
-                            {"kind": "register_offset", "register": "$a1"},
-                        ],
-                    },
-                }
-            ]
-        },
-    }]
-    fake_session = SimpleNamespace(answers=answers)
-    res = _CombinedGates._marker_site_evidence_eligibility(
-        entry,
-        {"outcome": "command_injection_marker", "request": {"method": "POST", "path": "/soap.cgi?service=x"}},
-        fake_session,
-        None,
-        None,
-    )
-    assert res["decision"] == "accepted"
-
-
-def test_proposal_prompt_includes_semantic_wrapper_guidance() -> None:
-    loc = {
-        "target_sha256": "a" * 64,
-        "model_code_sites": [{
-            "evidence": "e1",
-            "site": 0x00417474,
-            "bytes_hex": "00" * 12,
-        }],
-    }
-    sem_fault = {
-        "outcome": SEMANTIC_RESPONSE_VIOLATION,
-        "protocol": HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
-        "request": {"method": "GET", "path": "/common/info.cgi"},
-    }
-    sem_prompt = proposal_prompt(loc, sem_fault, rounds_left=4)
-    assert "Non-crash semantic violation" in sem_prompt
-    assert "inplace_normalization.authorization` are NOT required" in sem_prompt
-    assert "causes semantic response violation" in sem_prompt
-
-    crash_fault = {
-        "outcome": "fatal_exit",
-        "signal": "SIGSEGV",
-        "protocol": HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
-        "request": {"method": "POST", "path": "/apply.cgi"},
-    }
-    crash_prompt = proposal_prompt(loc, crash_fault, rounds_left=4)
-    assert "Non-crash semantic violation" not in crash_prompt
-    assert "causes SIGSEGV" in crash_prompt

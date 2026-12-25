@@ -10,7 +10,11 @@ from xml.etree import ElementTree
 from ..protocol import (
     HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
     HTTP_ASCII_GET_HEAD_PORT80,
+    HTTP_ASCII_SOAP_MULTI_PORT,
     RTSP_ASCII_PORT554,
+    UDP_DHCP_PORT67,
+    UDP_L2TP_PORT1701,
+    UDP_NETBIOS_PORT137,
     UDP_SNMP_V2C_GET_PORT161,
 )
 
@@ -50,6 +54,17 @@ TARGET_RULES = (
     TargetRule("usr/sbin/snmpd", "snmpd", UDP_SNMP_V2C_GET_PORT161, 0.64),
     TargetRule("sbin/snmpd", "snmpd", UDP_SNMP_V2C_GET_PORT161, 0.64),
     TargetRule("bin/snmpd", "snmpd", UDP_SNMP_V2C_GET_PORT161, 0.62),
+    TargetRule("sbin/miniupnpd", "miniupnpd", HTTP_ASCII_SOAP_MULTI_PORT, 0.58),
+    TargetRule("usr/sbin/miniupnpd", "miniupnpd", HTTP_ASCII_SOAP_MULTI_PORT, 0.58),
+    TargetRule("sbin/nmbd", "nmbd", UDP_NETBIOS_PORT137, 0.50),
+    TargetRule("usr/sbin/nmbd", "nmbd", UDP_NETBIOS_PORT137, 0.50),
+    TargetRule("usr/sbin/udhcpd", "udhcpd", UDP_DHCP_PORT67, 0.56),
+    TargetRule("sbin/udhcpd", "udhcpd", UDP_DHCP_PORT67, 0.56),
+    TargetRule("usr/sbin/l2tpd", "l2tpd", UDP_L2TP_PORT1701, 0.54),
+    TargetRule("sbin/l2tpd", "l2tpd", UDP_L2TP_PORT1701, 0.54),
+    TargetRule("usr/sbin/openl2tpd", "l2tpd", UDP_L2TP_PORT1701, 0.54),
+    TargetRule("usr/sbin/xl2tpd", "l2tpd", UDP_L2TP_PORT1701, 0.54),
+    TargetRule("usr/sbin/pppd", "pppd_l2tp", UDP_L2TP_PORT1701, 0.48),
 )
 
 INIT_CANDIDATES = (
@@ -943,4 +958,155 @@ def snmpd_launch_evidence(rootfs: Path, relative: Path) -> dict:
     return {
         "launch": launch,
         "launch_evidence": evidence,
+    }
+
+
+def miniupnpd_launch_evidence(rootfs: Path, relative: Path) -> dict:
+    """Build bounded launch metadata for a foreground UPnP SOAP miniupnpd daemon."""
+    binary = rootfs / relative
+    has_nvram = False
+    has_int_ifname = False
+    try:
+        data = binary.read_bytes()
+        has_nvram = b"nvram_get" in data
+        has_int_ifname = b"int_ifname" in data
+    except OSError:
+        pass
+    if_name = "dummy0" if has_int_ifname else "lo"
+    argv = ["/" + relative.as_posix()]
+    if has_int_ifname:
+        argv.extend(["-f", "/etc/miniupnpd.conf"])
+    argv.extend([
+        "-i", if_name,
+        "-o", "127.0.0.1",
+        "-a", "127.0.0.1",
+        "-p", "5000",
+        "-u", "11111111-2222-3333-4444-555555555555",
+        "-P", "/tmp/miniupnpd.pid",
+        "-d",
+    ])
+    launch: dict[str, object] = {
+        "mode": "direct-daemon",
+        "argv": argv,
+        "port": 5000,
+        "readiness_path": "/rootDesc.xml",
+        "runtime_dirs": ["/var/etc", "/var/run", "/var/tmp", "/tmp"],
+        "ipv6_disable_shim": True,
+        **({"runtime_state": [{
+            "path": "etc/miniupnpd.conf",
+            "content": (
+                "ext_ifname=dummy0\n"
+                "int_ifname=dummy0\n"
+                "listening_ip=127.0.0.1\n"
+                "port=5000\n"
+                "uuid=11111111-2222-3333-4444-555555555555\n"
+                "enable_upnp=yes\n"
+            ),
+        }]} if has_int_ifname else {}),
+        **({"nvram_shim": True} if has_nvram else {}),
+    }
+    return {
+        "launch": launch,
+        "launch_evidence": [
+            f"foreground miniupnpd HTTP/SOAP configuration on TCP port 5000 ({relative.as_posix()})",
+        ],
+    }
+
+
+def nmbd_launch_evidence(rootfs: Path, relative: Path) -> dict:
+    """Build bounded launch metadata for a NetBIOS Name Service UDP daemon."""
+    del rootfs
+    return {
+        "launch": {
+            "mode": "direct-daemon",
+            "argv": ["/" + relative.as_posix(), "router"],
+            "port": 137,
+            "transport": "udp",
+            "readiness_path": "/",
+            "runtime_dirs": ["/var/run", "/tmp"],
+        },
+        "launch_evidence": [
+            f"bounded NetBIOS Name Service daemon on UDP port 137 ({relative.as_posix()})",
+        ],
+    }
+
+
+def udhcpd_launch_evidence(rootfs: Path, relative: Path) -> dict:
+    """Build bounded launch metadata for an isolated udhcpd DHCPv4 server."""
+    del rootfs
+    conf_content = "\n".join([
+        "start 192.168.0.100",
+        "end 192.168.0.200",
+        "interface lo",
+        "lease_file /var/run/udhcpd.leases",
+        "pidfile /var/run/udhcpd.pid",
+        "",
+    ])
+    return {
+        "launch": {
+            "mode": "daemon-with-rendered-config",
+            "argv": ["/" + relative.as_posix(), "/var/etc/udhcpd.conf"],
+            "config": "/var/etc/udhcpd.conf",
+            "port": 67,
+            "transport": "udp",
+            "readiness_path": "/",
+            "runtime_state": [{"path": "var/etc/udhcpd.conf", "content": conf_content}],
+            "runtime_dirs": ["/var/etc", "/var/run", "/var/lib/misc", "/tmp"],
+        },
+        "launch_evidence": [
+            f"bounded udhcpd DHCPv4 server configuration on UDP port 67 ({relative.as_posix()})",
+        ],
+    }
+
+
+def pppd_l2tp_launch_evidence(rootfs: Path, relative: Path) -> dict:
+    """Build bounded launch metadata for a pppd.alpha L2TPv2 WAN client."""
+    del rootfs
+    return {
+        "launch": {
+            "mode": "direct-daemon",
+            "argv": [
+                "/" + relative.as_posix(),
+                "pty_l2tp",
+                "l2tp_peer",
+                "192.0.2.1",
+                "l2tp_port",
+                "1701",
+                "nodetach",
+            ],
+            "port": 1701,
+            "transport": "udp",
+            "readiness_path": "/",
+            "ppp_shim": True,
+            "client_mode": True,
+            "runtime_dirs": ["/var/run", "/tmp"],
+        },
+        "launch_evidence": [
+            f"bounded pppd L2TPv2 client configuration targeting 192.0.2.1:1701 ({relative.as_posix()})",
+        ],
+    }
+
+
+def l2tpd_launch_evidence(rootfs: Path, relative: Path) -> dict:
+    """Build bounded launch metadata for an L2TPv2 control daemon on UDP port 1701."""
+    del rootfs
+    name = relative.name.lower()
+    if "openl2tp" in name:
+        argv = ["/" + relative.as_posix(), "-f"]
+    elif "xl2tp" in name:
+        argv = ["/" + relative.as_posix(), "-D"]
+    else:
+        argv = ["/" + relative.as_posix(), "-d"]
+    return {
+        "launch": {
+            "mode": "direct-daemon",
+            "argv": argv,
+            "port": 1701,
+            "transport": "udp",
+            "readiness_path": "/",
+            "runtime_dirs": ["/var/run", "/tmp"],
+        },
+        "launch_evidence": [
+            f"bounded L2TPv2 control daemon on UDP port 1701 ({relative.as_posix()})",
+        ],
     }

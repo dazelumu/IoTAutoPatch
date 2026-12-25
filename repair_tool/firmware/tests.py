@@ -31,6 +31,9 @@ from .protocol import (HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
                        HTTP_ASCII_SOAP_MULTI_PORT, HNAP_PATH,
                        RTSP_ASCII_PORT554, STEP_PROTOCOLS,
                        UDP_ASCII_SSDP_MSEARCH_PORT1900,
+                       UDP_DHCP_PORT67,
+                       UDP_L2TP_PORT1701,
+                       UDP_NETBIOS_PORT137,
                        UDP_SNMP_V2C_GET_PORT161, protocol_driver)
 from .semantic_oracle import (SEMANTIC_STEP_EXPECTATION,
                               is_semantic_violation_outcome,
@@ -83,8 +86,14 @@ def _step_identity(step: dict) -> dict:
         "id", "method", "path", "host", "port", "referer", "form",
         "content_type", "capture_cookies", "capture_fields", "expect",
         "accept_timeout", "st", "man", "mx",
-        "community", "oids", "cseq", "session", "transport_hdr",
-        "headers", "json_body", "raw_body")}
+        "community", "oids", "request_id", "cseq", "session", "transport_hdr",
+        "headers", "json_body", "raw_body",
+        "client_mac", "xid", "ciaddr", "broadcast", "hostname",
+        "requested_ip", "server_id", "vendor_specific_hex",
+        "tunnel_id", "session_id", "ns", "nr", "host_name",
+        "assigned_tunnel_id", "receive_window_size", "vendor_name", "await_peer_sccrq",
+        "name", "name_type", "pad_char", "transaction_id", "flags",
+        "extra_payload_hex")}
     # validate_steps supplies this default whenever a form is present.  A
     # model may either omit it or spell the exact default explicitly; both
     # produce identical wire bytes and must not fail verbatim matching.
@@ -974,6 +983,21 @@ def _probe_alive(control: SessionControl, timeout: float,
                 and protocol_driver(protocol).parse_response(
                     bytes.fromhex(delivery.get("response_hex") or ""), "OPTIONS") is not None
             )
+        if protocol == UDP_DHCP_PORT67:
+            delivery = deliver_request(
+                control, {"method": "INFORM", "port": 67},
+                protocol=protocol, timeout=probe_timeout)
+            return delivery_complete(delivery)
+        if protocol == UDP_L2TP_PORT1701:
+            delivery = deliver_request(
+                control, {"method": "HELLO", "port": 1701},
+                protocol=protocol, timeout=probe_timeout)
+            return delivery_complete(delivery)
+        if protocol == UDP_NETBIOS_PORT137:
+            delivery = deliver_request(
+                control, {"method": "QUERY", "name": "ROUTER", "port": 137},
+                protocol=protocol, timeout=probe_timeout)
+            return delivery_complete(delivery)
         delivery = control.deliver({"method": "GET", "path": "/"},
                                    timeout=probe_timeout)
     except RepairError:

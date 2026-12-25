@@ -22,13 +22,12 @@ DEFAULTS = {
     "project": {"path": None},
     "poc": {"path": None, "args": [], "command": None},
     "tests": {"external_path": None, "external_command": None, "project_command": None},
-    "firmware": {"mode": False, "rootfs": None, "adapter": "dir825", "target": "sbin/httpd",
+    "firmware": {"mode": False, "rootfs": None, "base_rootfs": None, "adapter": "dir825", "target": "sbin/httpd",
                  "target_kind": "elf", "text_policy": None,
                  "process_target": None, "runtime_state": [],
                  "protocol": "http-ascii-get-head-port80",
                  "poc_request_timeout": 10, "total_timeout_seconds": 1800,
-                 "checks": [{"request": {"path": "/"}, "statuses": [200],
-                             "contains": ""}],
+                 "checks": [],
                  # Patch-correctness validation (DESIGN.md 3.2-3.4): enabled
                  # by default; set to false to skip the whole stage.
                  "equivalence_validation": {
@@ -60,52 +59,29 @@ DEFAULTS = {
               "max_output_tokens": 8192, "retries": 2, "stream": False,
               "total_timeout_seconds": 1200, "reasoning_effort": None},
     "repair": {"max_rounds": 5, "max_changed_lines": 200, "context_max_bytes": 65536,
-               # Firmware-only efficiency controls live in the software-level
-               # repair section so one installation can tune them without
-               # putting provider/runtime policy into every case file.  Source
-               # mode deliberately ignores all firmware_* keys.
-               "firmware_max_rounds": 5,
+               # Firmware-only controls (source mode ignores all firmware_* keys).
                "firmware_test_max_attempts": 6,
-               "firmware_localize_queries": 16,
-               "firmware_relocalize_queries": 16,
-               "firmware_query_batch_size": 4,
-               "firmware_no_progress_turns": 4,
-               "firmware_decisive_site_inspections": 2,
-               "firmware_decisive_site_discoveries": 2,
-               "firmware_pagination_queries": 8,
-                "firmware_runtime_sink_probe_limit": 6,
                # Directory holding the patched qemu-user build that emulates
                # misaligned guest accesses like the Linux kernel.  Unset
                # means: use ~/tools/qemu-user-unaligned when present, else
                # the system emulator.
-               # emulator.
                "firmware_qemu_user_dir": None,
-                "firmware_source_boundary_probe_enabled": True,
-                "firmware_source_boundary_probe_limit": 4,
-                "firmware_multi_site_max_actions": 4,
-                "firmware_source_boundary_infra_retry": 1,
-                 "firmware_patch_site_hit_gate": True,
-                 "firmware_patch_site_probe_limit": 3,
                "firmware_length_differential": False,
                "firmware_length_probe_limit": 8,
-               "firmware_localize_timeout_seconds": 1800,
-               "firmware_relocalize_timeout_seconds": 900,
                "firmware_repair_timeout_seconds": 600,
-               "firmware_query_max_output_tokens": 32768,
-               # ``None`` inherits model.reasoning_effort.  Explicit values
-               # remain useful for per-stage cost policies in an installation.
+               # ``None`` inherits model.reasoning_effort.
                "firmware_poc_reasoning_effort": None,
-              "firmware_test_reasoning_effort": None,
-              "firmware_repair_reasoning_effort": None,
-               "firmware_query_reasoning_effort": None,
-               "firmware_length_recovery_reasoning_effort": None,
-               "firmware_registration_max_output_tokens": 8192,
-               "firmware_registration_reasoning_effort": None,
+               "firmware_test_reasoning_effort": None,
                "firmware_conclusion_max_output_tokens": 24576,
-               "firmware_repair_max_output_tokens": 32768,
-               # Compatibility-only: candidate functional verdicts now use
-               # firmware.poc_request_timeout, the same budget as reproduction.
-               "firmware_exploratory_observation_seconds": 5},
+               # Unified Autonomous Agent controls (0.6.0).
+               "firmware_managed_skills_enabled": True,
+               "firmware_custom_skills_dir": None,
+               "firmware_impact_scope_enabled": True,
+               "firmware_symbolic_diff_enabled": True,
+               "firmware_klaus_fuzz_enabled": True,
+               "firmware_klaus_fuzz_max_requests": 36,
+               "firmware_agent_max_steps": 32,
+               "firmware_agent_window_turns": 8},
     "validation": {"baseline_runs": 3, "poc_runs": 3, "poc_timeout_seconds": 15,
                    "test_timeout_seconds": 120, "generate_tests": True,
                    "independent_evaluation": True},
@@ -115,6 +91,36 @@ DEFAULTS = {
 
 SOFTWARE_CONFIG_SECTIONS = ("model", "repair", "validation",
                             "execution", "build", "triage")
+
+# Deprecated v0.5.x firmware repair keys kept tolerated (silently dropped on
+# load) so existing user case.yaml files continue to run cleanly under 0.6.0.
+_DEPRECATED_IGNORED_REPAIR_KEYS = frozenset({
+    "firmware_max_rounds",
+    "firmware_localize_queries",
+    "firmware_relocalize_queries",
+    "firmware_query_batch_size",
+    "firmware_no_progress_turns",
+    "firmware_decisive_site_inspections",
+    "firmware_decisive_site_discoveries",
+    "firmware_pagination_queries",
+    "firmware_runtime_sink_probe_limit",
+    "firmware_source_boundary_probe_enabled",
+    "firmware_source_boundary_probe_limit",
+    "firmware_multi_site_max_actions",
+    "firmware_source_boundary_infra_retry",
+    "firmware_patch_site_hit_gate",
+    "firmware_patch_site_probe_limit",
+    "firmware_localize_timeout_seconds",
+    "firmware_relocalize_timeout_seconds",
+    "firmware_query_max_output_tokens",
+    "firmware_repair_reasoning_effort",
+    "firmware_query_reasoning_effort",
+    "firmware_length_recovery_reasoning_effort",
+    "firmware_registration_max_output_tokens",
+    "firmware_registration_reasoning_effort",
+    "firmware_repair_max_output_tokens",
+    "firmware_exploratory_observation_seconds",
+})
 
 
 def _software_config_path() -> Path | None:
@@ -156,6 +162,9 @@ def _merge_layer(cfg: dict, raw: dict, origin: str, *,
                               f"Section {section} is not allowed in {origin}; "
                               "the software-level config only accepts: "
                               f"{list(restrict_to)}")
+        if section == "repair":
+            values = {k: v for k, v in values.items()
+                      if not (isinstance(k, str) and k in _DEPRECATED_IGNORED_REPAIR_KEYS)}
         unknown = [key for key in values
                    if not isinstance(key, str) or key not in cfg[section]]
         if unknown:
@@ -357,6 +366,11 @@ def load_config(path: str | Path) -> dict:
             raise RepairError("preparation_failed", "firmware.rootfs must be a path in firmware mode")
     else:
         cfg["firmware"]["rootfs"] = str((path.parent / cfg["firmware"]["rootfs"]).resolve())
+    if isinstance(cfg["firmware"].get("base_rootfs"), str) and cfg["firmware"]["base_rootfs"]:
+        cfg["firmware"]["base_rootfs"] = str((path.parent / cfg["firmware"]["base_rootfs"]).resolve())
+    custom_skills_dir = cfg["repair"].get("firmware_custom_skills_dir")
+    if isinstance(custom_skills_dir, str) and custom_skills_dir:
+        cfg["repair"]["firmware_custom_skills_dir"] = str((path.parent / custom_skills_dir).resolve())
     path_keys = [("poc", "path"), ("tests", "external_path"), ("output", "directory")]
     if not cfg["firmware"]["mode"]:
         path_keys.insert(0, ("project", "path"))
@@ -529,11 +543,6 @@ def load_intake_config(path: str | Path) -> dict:
                           "repair intake will generate it")
     if cfg["project"]["path"] is not None:
         raise RepairError("preparation_failed", "firmware.mode excludes project.path")
-    template_firmware = raw.get("firmware", {})
-    if not isinstance(template_firmware, dict) or \
-            "checks" not in template_firmware:
-        raise RepairError("preparation_failed",
-                          "intake template must explicitly author firmware.checks")
 
     poc = cfg["poc"]["path"]
     if not isinstance(poc, str) or not poc:
@@ -569,16 +578,6 @@ def validate_model_config(cfg: dict) -> None:
         raise RepairError("preparation_failed", "Only openai_compatible is implemented")
     if cfg["model"]["reasoning_effort"] not in (None, "low", "medium", "high", "xhigh", "max"):
         raise RepairError("preparation_failed", "Invalid model.reasoning_effort")
-    recovery_effort = cfg["repair"]["firmware_length_recovery_reasoning_effort"]
-    if recovery_effort not in firmware_reasoning_efforts:
-        raise RepairError(
-            "preparation_failed",
-            "Invalid repair.firmware_length_recovery_reasoning_effort")
-    query_effort = cfg["repair"]["firmware_query_reasoning_effort"]
-    if query_effort not in firmware_reasoning_efforts:
-        raise RepairError(
-            "preparation_failed",
-            "Invalid repair.firmware_query_reasoning_effort")
     poc_effort = cfg["repair"]["firmware_poc_reasoning_effort"]
     if poc_effort not in firmware_reasoning_efforts:
         raise RepairError(
@@ -589,16 +588,6 @@ def validate_model_config(cfg: dict) -> None:
         raise RepairError(
             "preparation_failed",
             "Invalid repair.firmware_test_reasoning_effort")
-    repair_effort = cfg["repair"]["firmware_repair_reasoning_effort"]
-    if repair_effort not in firmware_reasoning_efforts:
-        raise RepairError(
-            "preparation_failed",
-            "Invalid repair.firmware_repair_reasoning_effort")
-    registration_effort = cfg["repair"]["firmware_registration_reasoning_effort"]
-    if registration_effort not in firmware_reasoning_efforts:
-        raise RepairError(
-            "preparation_failed",
-            "Invalid repair.firmware_registration_reasoning_effort")
     for key in ("base_url", "name", "api_key_env"):
         if not isinstance(cfg["model"][key], str) or not cfg["model"][key]:
             raise RepairError("preparation_failed", f"model.{key} is required")

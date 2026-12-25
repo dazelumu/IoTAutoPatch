@@ -374,7 +374,7 @@ def test_auto_profile_rejects_unsupported_candidate(tmp_path: Path) -> None:
     root = tmp_path
     rootfs = root / "rootfs"
     (rootfs / "sbin").mkdir(parents=True)
-    (rootfs / "sbin/httpd").write_bytes(elf32(machine=40, big_endian=False))
+    (rootfs / "sbin/httpd").write_bytes(elf32(machine=40, big_endian=False, e_flags=0x05000400))
     plan = infer_boot_plan(rootfs)
     with pytest.raises(RepairError, match="No static boot target"):
         build_auto_profile(rootfs, plan, firmware_sha256="a" * 64,
@@ -899,6 +899,8 @@ def test_generic_daemon_stop_kills_dedicated_proot_qemu_group(
     supervisor.out = tmp_path
     supervisor.launch_sequence = 1
     supervisor.target_rel = "sbin/lighttpd"
+    supervisor.port = 80
+    monkeypatch.setattr(supervisor_module, "listener_pids", lambda *_a, **_k: set())
     supervisor.target = {
         "pid": 123, "label": "target-1", "sha256": "a" * 64,
         "launch_id": "launch-1", "intentional_stop": False,

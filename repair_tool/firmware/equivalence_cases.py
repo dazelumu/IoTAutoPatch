@@ -12,6 +12,12 @@ from .format_string import (
     format_string_attack_variants,
     is_format_string_payload,
 )
+from .site_probe import parse_site_address
+from .network_protocols import (
+    UDP_DHCP_PORT67,
+    UDP_L2TP_PORT1701,
+    UDP_NETBIOS_PORT137,
+)
 from .protocol import (
     HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80,
     HTTP_ASCII_GET_HEAD_PORT80,
@@ -30,6 +36,14 @@ from .udp_protocol import MAX_SSDP_ST_BYTES
 
 MAX_EQUIVALENCE_PAYLOAD_BYTES = 32768
 _MAX_PATH_TRIGGER_BYTES = 8192
+_NBNS_FIXED_HEADER_BYTES = 50
+_MAX_DHCP_HOSTNAME_BYTES = 255
+_MAX_NETBIOS_EXTRA_BYTES = 512
+_MAX_L2TP_AVP_BYTES = 1017
+_FIXED_CARRIER_KINDS = frozenset({
+    "xml_tag_name", "path_segment", "ssdp_st", "snmp_oid", "rtsp_uri",
+    "dhcp_hostname", "netbios_extra_payload", "l2tp_avp",
+})
 
 _XML_TAG_VALUE_RE = re.compile(r"<([A-Za-z0-9_:-]+)>([^<]*)</\1>")
 _XML_OPEN_OR_SELF_RE = re.compile(r"<([A-Za-z_:][A-Za-z0-9_.:-]*)\b([^>]*)(/?)>")
@@ -260,6 +274,37 @@ def _soap_action_parts(soap: object) -> tuple[str, str]:
         prefix, _, original = soap.rpartition("/")
         return (prefix + "/" if prefix else ""), original
     return "", ""
+
+
+def _decode_hex_latin1(raw_hex: str) -> str:
+    """Decode an even-length hex string into a 1-char-per-byte latin1 string."""
+    if not raw_hex or len(raw_hex) % 2 != 0:
+        return ""
+    try:
+        return bytes.fromhex(raw_hex).decode("latin-1")
+    except ValueError:
+        return ""
+
+
+def _encode_binary_payload(value: str, max_bytes: int) -> bytes:
+    """Encode a mutation string to raw bytes bounded to ``max_bytes``."""
+    raw = value.encode("latin-1") if all(ord(ch) < 256 for ch in value) else value.encode("utf-8")
+    return raw[:max_bytes]
+
+
+def _pick_l2tp_avp_field(req: dict, preferred: str | None = None) -> tuple[str, str] | None:
+    """Pick the mutable L2TPv2 AVP string field from a request dict."""
+    candidates = [
+        (key, req[key]) for key in ("host_name", "vendor_name")
+        if isinstance(req.get(key), str) and req[key]
+    ]
+    if not candidates:
+        return None
+    if preferred:
+        for key, val in candidates:
+            if key == preferred:
+                return key, val
+    return max(candidates, key=lambda item: len(item[1]))
 
 
 def _step_field_probe(req: dict, preferred: str | None) -> tuple[bool, int]:
@@ -505,6 +550,35 @@ def extract_trigger_info(
             post_steps=post_steps,
         )
 
+    if protocol == UDP_DHCP_PORT67 and isinstance(trigger_req.get("hostname"), str):
+        return TriggerInfo(
+            protocol=protocol, outcome=outcome, marker=marker,
+            pre_steps=pre_steps, trigger_request=trigger_req,
+            field_name="hostname", field_kind="dhcp_hostname",
+            original_value=trigger_req["hostname"],
+            post_steps=post_steps,
+        )
+
+    if protocol == UDP_NETBIOS_PORT137 and isinstance(trigger_req.get("extra_payload_hex"), str):
+        return TriggerInfo(
+            protocol=protocol, outcome=outcome, marker=marker,
+            pre_steps=pre_steps, trigger_request=trigger_req,
+            field_name="extra_payload_hex", field_kind="netbios_extra_payload",
+            original_value=_decode_hex_latin1(trigger_req["extra_payload_hex"]),
+            post_steps=post_steps,
+        )
+
+    if protocol == UDP_L2TP_PORT1701:
+        l2tp_pick = _pick_l2tp_avp_field(trigger_req, trigger_field)
+        if l2tp_pick is not None:
+            return TriggerInfo(
+                protocol=protocol, outcome=outcome, marker=marker,
+                pre_steps=pre_steps, trigger_request=trigger_req,
+                field_name=l2tp_pick[0], field_kind="l2tp_avp",
+                original_value=l2tp_pick[1],
+                post_steps=post_steps,
+            )
+
     path = trigger_req.get("path", "")
     if shell_mode and isinstance(path, str):
         query_pick = _pick_query_field(
@@ -524,21 +598,6 @@ def extract_trigger_info(
             pre_steps=pre_steps, trigger_request=trigger_req,
             field_name="SOAPAction", field_kind="soap_action",
             original_value=soap_parts[1], value_prefix=soap_parts[0],
-            post_steps=post_steps,
-        )
-
-    st_val = trigger_req.get("st")
-    if isinstance(st_val, str) and st_val:
-        if ":" in st_val:
-            head, sep, rest = st_val.partition(":")
-            prefix, orig_val = head + sep, rest
-        else:
-            prefix, orig_val = "", st_val
-        return TriggerInfo(
-            protocol=protocol, outcome=outcome, marker=marker,
-            pre_steps=pre_steps, trigger_request=trigger_req,
-            field_name="st", field_kind="ssdp_st",
-            original_value=orig_val, value_prefix=prefix,
             post_steps=post_steps,
         )
 
@@ -615,6 +674,27 @@ def mutate_request_field(
             if omit or not combined
             else combined
         )
+        return req
+
+    if info.field_kind == "dhcp_hostname":
+        if omit:
+            req.pop("hostname", None)
+        else:
+            req["hostname"] = value[:_MAX_DHCP_HOSTNAME_BYTES]
+        return req
+
+    if info.field_kind == "netbios_extra_payload":
+        if omit or not value:
+            req.pop("extra_payload_hex", None)
+        else:
+            req["extra_payload_hex"] = _encode_binary_payload(value, _MAX_NETBIOS_EXTRA_BYTES).hex()
+        return req
+
+    if info.field_kind == "l2tp_avp":
+        if omit:
+            req.pop(info.field_name, None)
+        else:
+            req[info.field_name] = value[:_MAX_L2TP_AVP_BYTES]
         return req
 
     if info.field_kind == "xml_tag_name":
@@ -869,6 +949,12 @@ def protocol_field_cap(info: TriggerInfo) -> int:
         return max(1, MAX_SOAP_ACTION_BYTES - len(info.value_prefix))
     if info.field_kind == "ssdp_st":
         return max(1, MAX_SSDP_ST_BYTES - len(info.value_prefix))
+    if info.field_kind == "dhcp_hostname":
+        return _MAX_DHCP_HOSTNAME_BYTES
+    if info.field_kind == "netbios_extra_payload":
+        return _MAX_NETBIOS_EXTRA_BYTES
+    if info.field_kind == "l2tp_avp":
+        return _MAX_L2TP_AVP_BYTES
     if info.field_kind == "form_dict":
         cap = min(MAX_FORM_VALUE_BYTES, MAX_FORM_BODY_BYTES) - len(info.value_prefix)
         if info.json_key:
@@ -903,6 +989,20 @@ def protocol_allows_payload(info: TriggerInfo, payload: str) -> bool:
             0 < len(encoded) <= MAX_SSDP_ST_BYTES
             and all(32 <= byte < 127 for byte in encoded)
         )
+    if info.field_kind == "dhcp_hostname":
+        try:
+            encoded = payload.encode("ascii", "strict")
+        except UnicodeEncodeError:
+            return False
+        return len(encoded) <= _MAX_DHCP_HOSTNAME_BYTES
+    if info.field_kind == "netbios_extra_payload":
+        return len(_encode_binary_payload(payload, _MAX_NETBIOS_EXTRA_BYTES + 1)) <= _MAX_NETBIOS_EXTRA_BYTES
+    if info.field_kind == "l2tp_avp":
+        try:
+            encoded = payload.encode("utf-8", "strict")
+        except UnicodeEncodeError:
+            return False
+        return len(encoded) <= _MAX_L2TP_AVP_BYTES
     if info.field_kind == "xml_tag_name":
         try:
             payload.encode("ascii", "strict")
@@ -999,6 +1099,18 @@ def _extract_control_field_value(plan: dict, info: TriggerInfo) -> str | None:
                     if info.value_prefix and st_val.startswith(info.value_prefix)
                     else st_val
                 )
+        elif info.field_kind == "dhcp_hostname":
+            val = req.get("hostname")
+            if isinstance(val, str):
+                candidate = val
+        elif info.field_kind == "netbios_extra_payload":
+            val = req.get("extra_payload_hex")
+            if isinstance(val, str):
+                candidate = _decode_hex_latin1(val)
+        elif info.field_kind == "l2tp_avp":
+            val = req.get(info.field_name)
+            if isinstance(val, str):
+                candidate = val
         elif info.field_kind == "xml":
             body = req.get(info.body_key) or req.get("xml_body") or req.get("body") or ""
             if isinstance(body, str):
@@ -1107,20 +1219,38 @@ def generate_equivalence_cases(
     )
     if valid_capacity:
         assert isinstance(capacity, int)
-        boundary_lengths = [
-            ("c_minus_1", max(1, min(field_cap, capacity - 1))),
-            ("c_exact", min(field_cap, capacity)),
-            ("c_plus_1", min(field_cap, capacity + 1)),
-            ("c_2x", min(field_cap, capacity * 2)),
-            ("c_10x", min(field_cap, capacity * 10)),
-        ]
+        if info.field_kind == "netbios_extra_payload":
+            boundary_lengths = [
+                ("c_minus_1", max(1, min(field_cap, capacity - 1 - _NBNS_FIXED_HEADER_BYTES)) if capacity > _NBNS_FIXED_HEADER_BYTES + 1 else 1),
+                ("c_exact", max(1, min(field_cap, capacity - _NBNS_FIXED_HEADER_BYTES))),
+                ("c_plus_1", max(1, min(field_cap, capacity + 1 - _NBNS_FIXED_HEADER_BYTES))),
+                ("c_2x", min(field_cap, max(1, capacity * 2 - _NBNS_FIXED_HEADER_BYTES))),
+                ("c_10x", min(field_cap, max(1, capacity * 10 - _NBNS_FIXED_HEADER_BYTES))),
+            ]
+        else:
+            boundary_lengths = [
+                ("c_minus_1", max(1, min(field_cap, capacity - 1))),
+                ("c_exact", min(field_cap, capacity)),
+                ("c_plus_1", min(field_cap, capacity + 1)),
+                ("c_2x", min(field_cap, capacity * 2)),
+                ("c_10x", min(field_cap, capacity * 10)),
+            ]
         for label, length in boundary_lengths:
             req = mutate_request_field(info, value="A" * length)
             attack.append(build_equivalence_case(
                 f"eq-attack-{label}", "attack", f"boundary:{label}", info, req,
             ))
 
-        trunc_len = max(1, min(field_cap, min(capacity - 1, capacity // 2) if capacity > 1 else 1))
+        if info.field_kind == "netbios_extra_payload":
+            max_valid_len = max(1, min(field_cap, max(1, capacity - _NBNS_FIXED_HEADER_BYTES)))
+            trunc_len = max(1, min(field_cap, max(1, (capacity - _NBNS_FIXED_HEADER_BYTES) // 2)))
+        else:
+            trunc_len = max(1, min(field_cap, min(capacity - 1, capacity // 2) if capacity > 1 else 1))
+            max_valid_len = (
+                max(1, min(field_cap, capacity - len(info.value_prefix) - 1))
+                if info.field_kind == "path_segment" and capacity > len(info.value_prefix) + 1
+                else min(field_cap, capacity)
+            )
         normal.append(build_equivalence_case(
             "eq-normal-truncated",
             "normal",
@@ -1128,11 +1258,6 @@ def generate_equivalence_cases(
             info,
             mutate_request_field(info, value="a" * trunc_len),
         ))
-        max_valid_len = (
-            max(1, min(field_cap, capacity - len(info.value_prefix) - 1))
-            if info.field_kind == "path_segment" and capacity > len(info.value_prefix) + 1
-            else min(field_cap, capacity)
-        )
         normal.append(build_equivalence_case(
             "eq-normal-max-valid",
             "normal",
@@ -1198,13 +1323,31 @@ def generate_equivalence_cases(
         ))
 
     base_payload = (info.original_value or ("A" * attack_payload_len))[:field_cap]
-    if info.field_kind == "xml_tag_name":
+    if info.field_kind in {"xml_tag_name", "netbios_extra_payload"}:
         inapplicable.extend([
             "encoding:url_encoded",
             "encoding:double_url_encoded",
             "encoding:field_upper",
             "encoding:field_mixed",
         ])
+    elif info.field_kind in {"dhcp_hostname", "l2tp_avp"}:
+        inapplicable.extend([
+            "encoding:field_upper",
+            "encoding:field_mixed",
+        ])
+        url_once = quote(base_payload, safe="")
+        url_twice = quote(url_once, safe="")
+        for label, payload in (
+            ("url_encoded", url_once[:field_cap]),
+            ("double_url_encoded", url_twice[:field_cap]),
+        ):
+            if not protocol_allows_payload(info, payload):
+                inapplicable.append(f"encoding:{label}")
+                continue
+            req = mutate_request_field(info, value=payload)
+            attack.append(build_equivalence_case(
+                f"eq-attack-enc-{label}", "attack", f"encoding:{label}", info, req,
+            ))
     elif info.field_kind == "path_segment":
         inapplicable.extend([
             "encoding:field_upper",
@@ -1253,7 +1396,7 @@ def generate_equivalence_cases(
         item for item in (sibling_fields or [])
         if isinstance(item, str) and item and item != info.field_name
     ]
-    if cleaned_siblings and info.field_kind not in {"xml_tag_name", "path_segment", "ssdp_st"}:
+    if cleaned_siblings and info.field_kind not in _FIXED_CARRIER_KINDS:
         for sibling in cleaned_siblings:
             req = mutate_request_field(
                 info,
@@ -1268,7 +1411,8 @@ def generate_equivalence_cases(
                 info,
                 req,
             ))
-    elif info.field_kind in {"xml_tag_name", "path_segment", "ssdp_st"}:
+    elif (info.field_kind in _FIXED_CARRIER_KINDS
+          or (is_semantic_violation_outcome(info.outcome) and not _co_occurring_carrier_siblings(info))):
         inapplicable.append("sibling_migration")
     else:
         uncovered.append("sibling_migration")
@@ -1424,59 +1568,67 @@ def equivalence_evidence_from_run(
             ledger_entries = []
 
     if capacity is None and ledger_entries:
-        for entry in reversed(ledger_entries):
-            if (not isinstance(entry, dict)
-                    or entry.get("kind") not in {"model_query", "controller_query"}
-                    or entry.get("status") not in {None, "answered"}
-                    or not isinstance(entry.get("query"), dict)
-                    or entry["query"].get("op") not in {"call_arguments", "argument_flow"}):
-                continue
-            raw_site = entry["query"].get("address") or entry["query"].get("site")
-            parsed_site = None
-            if isinstance(raw_site, int):
-                parsed_site = raw_site
-            elif isinstance(raw_site, str):
-                try:
-                    parsed_site = int(raw_site, 0)
-                except ValueError:
-                    parsed_site = None
-            if patched_sites and parsed_site not in patched_sites:
-                continue
-            answer = entry.get("answer")
-            if not isinstance(answer, dict):
-                continue
-            for arg in answer.get("arguments", []) if isinstance(answer.get("arguments"), list) else []:
-                if (isinstance(arg, dict)
-                        and arg.get("name") == "$a0"
-                        and arg.get("kind") == "call_output_buffer"
-                        and isinstance(arg.get("produced_by"), dict)
-                        and str(arg["produced_by"].get("callee") or "").lower() == "memset"):
-                    for m_arg in arg["produced_by"].get("arguments", []):
-                        if (isinstance(m_arg, dict)
-                                and m_arg.get("register") == 6
-                                and type(m_arg.get("value")) is int
-                                and m_arg["value"] > 0):
-                            capacity = int(m_arg["value"])
-                            capacity_status = "established_static"
-                            break
+        site_filters = [patched_sites]
+        if patched_sites:
+            fallback_sites = callee_sites_for_patched_callers(ledger_entries, patched_sites)
+            if fallback_sites:
+                site_filters.append(fallback_sites)
+        for site_filter in site_filters:
+            for entry in reversed(ledger_entries):
+                if (not isinstance(entry, dict)
+                        or entry.get("kind") not in {"model_query", "controller_query"}
+                        or entry.get("status") not in {None, "answered"}
+                        or not isinstance(entry.get("query"), dict)
+                        or entry["query"].get("op") not in {"call_arguments", "argument_flow"}):
+                    continue
+                raw_site = entry["query"].get("address") or entry["query"].get("site")
+                parsed_site = None
+                if isinstance(raw_site, int):
+                    parsed_site = raw_site
+                elif isinstance(raw_site, str):
+                    try:
+                        parsed_site = int(raw_site, 0)
+                    except ValueError:
+                        parsed_site = None
+                if site_filter and parsed_site not in site_filter:
+                    continue
+                answer = entry.get("answer")
+                if not isinstance(answer, dict):
+                    continue
+                for arg in answer.get("arguments", []) if isinstance(answer.get("arguments"), list) else []:
+                    if (isinstance(arg, dict)
+                            and arg.get("name") == "$a0"
+                            and arg.get("kind") == "call_output_buffer"
+                            and isinstance(arg.get("produced_by"), dict)
+                            and str(arg["produced_by"].get("callee") or "").lower() == "memset"):
+                        for m_arg in arg["produced_by"].get("arguments", []):
+                            if (isinstance(m_arg, dict)
+                                    and m_arg.get("register") == 6
+                                    and type(m_arg.get("value")) is int
+                                    and m_arg["value"] > 0):
+                                capacity = int(m_arg["value"])
+                                capacity_status = "established_static"
+                                break
+                    if capacity is not None:
+                        break
                 if capacity is not None:
                     break
-            if capacity is not None:
-                break
-            guard = answer.get("wrapper_guard_evidence")
-            guard_cap = guard.get("destination_capacity") if isinstance(guard, dict) else None
-            for cap_obj in (
-                *(arg.get("capacity") for arg in answer.get("arguments", []) if isinstance(arg, dict)),
-                guard_cap,
-                answer.get("destination_capacity"),
-                answer.get("capacity"),
-            ):
-                if (isinstance(cap_obj, dict)
-                        and cap_obj.get("decision") == "destination_stack_frame_established"
-                        and type(cap_obj.get("bytes")) is int
-                        and cap_obj["bytes"] > 0):
-                    capacity = cap_obj["bytes"]
-                    capacity_status = "established_static"
+                guard = answer.get("wrapper_guard_evidence")
+                guard_cap = guard.get("destination_capacity") if isinstance(guard, dict) else None
+                for cap_obj in (
+                    *(arg.get("capacity") for arg in answer.get("arguments", []) if isinstance(arg, dict)),
+                    guard_cap,
+                    answer.get("destination_capacity"),
+                    answer.get("capacity"),
+                ):
+                    if (isinstance(cap_obj, dict)
+                            and cap_obj.get("decision") == "destination_stack_frame_established"
+                            and type(cap_obj.get("bytes")) is int
+                            and cap_obj["bytes"] > 0):
+                        capacity = cap_obj["bytes"]
+                        capacity_status = "established_static"
+                        break
+                if capacity is not None:
                     break
             if capacity is not None:
                 break
@@ -1578,13 +1730,19 @@ def enrich_equivalence_evidence(
                 if not isinstance(item, dict):
                     continue
                 eff = item.get("effect")
-                if not isinstance(eff, dict):
-                    continue
-                max_off = eff.get("max_offset")
-                if isinstance(max_off, int) and not isinstance(max_off, bool) and max_off > 0:
-                    capacity = max_off
-                    capacity_status = "established"
-                    break
+                if isinstance(eff, dict):
+                    max_off = eff.get("max_offset")
+                    if isinstance(max_off, int) and not isinstance(max_off, bool) and max_off > 0:
+                        capacity = max_off
+                        capacity_status = "established"
+                        break
+                prim = item.get("primitive")
+                if isinstance(prim, dict):
+                    max_len = prim.get("max_len")
+                    if isinstance(max_len, int) and not isinstance(max_len, bool) and max_len > 0:
+                        capacity = max_len
+                        capacity_status = "established"
+                        break
             if capacity is not None:
                 break
     outcome = plan.get("outcome") if isinstance(plan, dict) else None
@@ -1611,4 +1769,113 @@ def enrich_equivalence_evidence(
                     and str(length_differential.get("prefix", "")).startswith("/"))
             ):
                 out["trigger_field"] = "PATH"
+    if isinstance(plan, dict) and (is_semantic_violation_outcome(outcome) or outcome == "command_injection_marker"):
+        info = extract_trigger_info(plan, trigger_field=out.get("trigger_field"))
+        if info is not None:
+            existing = [
+                s for s in (out.get("sibling_fields") or [])
+                if isinstance(s, str) and s and s != info.field_name
+            ]
+            if not existing:
+                extracted_siblings = _co_occurring_carrier_siblings(info)
+                if extracted_siblings:
+                    out["sibling_fields"] = extracted_siblings
     return out
+
+
+def _co_occurring_carrier_siblings(info: TriggerInfo) -> list[str]:
+    """Return distinct co-occurring parameter names present in the confirmed request carrier."""
+    req = info.trigger_request if isinstance(info.trigger_request, dict) else {}
+    siblings: list[str] = []
+    if info.field_kind == "form_dict":
+        form = req.get("form")
+        if isinstance(form, dict):
+            for key, val in form.items():
+                if info.json_key and isinstance(val, str) and val.lstrip().startswith("{"):
+                    try:
+                        parsed = json.loads(val)
+                    except ValueError:
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        for jkey in parsed:
+                            if isinstance(jkey, str) and jkey and jkey != info.field_name and jkey not in siblings:
+                                siblings.append(jkey)
+                        continue
+                if isinstance(key, str) and key and key != info.field_name and key not in siblings:
+                    siblings.append(key)
+    elif info.field_kind == "query":
+        parsed = urlparse(str(req.get("path") or ""))
+        for key, _ in parse_qsl(parsed.query, keep_blank_values=True):
+            if key and key != info.field_name and key not in siblings:
+                siblings.append(key)
+    return siblings
+
+
+def callee_sites_for_patched_callers(
+    entries: list[dict],
+    patched_sites: set[int],
+) -> set[int]:
+    """Resolve inner sink sites inside direct callees of patched caller sites."""
+    if not patched_sites:
+        return set()
+    callee_funcs: set[int] = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("status") not in {None, "answered"}:
+            continue
+        query = entry.get("query")
+        answer = entry.get("answer")
+        if not isinstance(query, dict) or not isinstance(answer, dict):
+            continue
+        op = answer.get("op")
+        if op == "callers":
+            callee = parse_site_address(query.get("address") or answer.get("address"))
+            if callee is None:
+                continue
+            for caller in answer.get("callers") or []:
+                if isinstance(caller, dict) and parse_site_address(caller.get("vaddr")) in patched_sites:
+                    callee_funcs.add(callee)
+        elif op == "function_calls":
+            for call in answer.get("calls") or []:
+                if isinstance(call, dict) and parse_site_address(call.get("vaddr")) in patched_sites:
+                    target = parse_site_address(call.get("target"))
+                    if target is not None:
+                        callee_funcs.add(target)
+        elif op == "register_patch_site":
+            site = parse_site_address(query.get("address") or query.get("site") or answer.get("site"))
+            if site in patched_sites:
+                target = parse_site_address(answer.get("target"))
+                if target is None and isinstance(answer.get("site"), dict):
+                    target = parse_site_address(answer["site"].get("target"))
+                if target is not None:
+                    callee_funcs.add(target)
+    if not callee_funcs:
+        return set()
+    inner_sites: set[int] = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("status") not in {None, "answered"}:
+            continue
+        query = entry.get("query")
+        answer = entry.get("answer")
+        if not isinstance(query, dict) or not isinstance(answer, dict):
+            continue
+        op = answer.get("op")
+        if op not in {"call_arguments", "argument_flow", "function_calls"}:
+            continue
+        func = answer.get("function") if isinstance(answer.get("function"), dict) else {}
+        f_start = parse_site_address(func.get("start"))
+        f_end = parse_site_address(func.get("end"))
+        site = parse_site_address(query.get("address") or query.get("site") or answer.get("site"))
+        in_callee = f_start in callee_funcs or (
+            site is not None and f_start in callee_funcs and f_end is not None and f_start <= site < f_end
+        )
+        if not in_callee:
+            continue
+        if op == "function_calls":
+            for call in answer.get("calls") or []:
+                if isinstance(call, dict):
+                    vaddr = parse_site_address(call.get("vaddr"))
+                    if vaddr is not None and vaddr not in patched_sites:
+                        inner_sites.add(vaddr)
+        elif site is not None and site not in patched_sites:
+            inner_sites.add(site)
+    return inner_sites

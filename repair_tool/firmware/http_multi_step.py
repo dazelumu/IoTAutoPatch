@@ -33,6 +33,9 @@ from .protocol import (FORM_CONTENT_TYPE,
                        RTSP_ASCII_PORT554,
                        STEP_PROTOCOLS,
                        UDP_ASCII_SSDP_MSEARCH_PORT1900,
+                       UDP_DHCP_PORT67,
+                       UDP_L2TP_PORT1701,
+                       UDP_NETBIOS_PORT137,
                        UDP_SNMP_V2C_GET_PORT161,
                        protocol_driver)
 from .semantic_oracle import (SEMANTIC_STEP_EXPECTATION, SEMANTIC_STEP_KEYS,
@@ -48,6 +51,20 @@ MAX_REPEAT_TEXT_BYTES = 128
 MAX_CAPTURE_XML_TAGS = 8
 MAX_HMAC_TEXT_BYTES = 4096
 COMPLETE_RECEIVE_STATES = frozenset({"eof", "response", "complete", "timeout"})
+STEP_REQUEST_KEYS = (
+    "method", "path", "host", "port", "referer", "cookies",
+    "basic_auth", "user_agent", "soap_action", "soap_action_quoted",
+    "xml_body", "st", "man", "mx",
+    "headers", "json_body", "raw_body",
+    "cseq", "session", "transport_hdr",
+    "community", "oids", "request_id",
+    "client_mac", "xid", "ciaddr", "broadcast", "hostname",
+    "requested_ip", "server_id", "vendor_specific_hex",
+    "tunnel_id", "session_id", "ns", "nr", "host_name",
+    "assigned_tunnel_id", "receive_window_size", "vendor_name", "await_peer_sccrq",
+    "name", "name_type", "pad_char", "transaction_id", "flags",
+    "extra_payload_hex",
+)
 
 
 @dataclass
@@ -264,11 +281,23 @@ def validate_steps(steps: object, *, protocol: str) -> list[dict]:
         "user_agent", "soap_action", "soap_action_quoted", "xml_body",
         "st", "man", "mx", "headers", "json_body", "raw_body",
         "cseq", "session", "transport_hdr", "community", "oids", "request_id",
+        "client_mac", "xid", "ciaddr", "broadcast", "hostname", "requested_ip",
+        "server_id", "vendor_specific_hex",
+        "tunnel_id", "session_id", "ns", "nr", "host_name",
+        "assigned_tunnel_id", "receive_window_size", "vendor_name", "await_peer_sccrq",
+        "name", "name_type", "pad_char", "transaction_id", "flags",
+        "extra_payload_hex",
         "capture_xml", "hmac_md5", *SEMANTIC_STEP_KEYS,
     }
     ssdp = protocol == UDP_ASCII_SSDP_MSEARCH_PORT1900
     snmp = protocol == UDP_SNMP_V2C_GET_PORT161
     rtsp = protocol == RTSP_ASCII_PORT554
+    udp_datagram_protocol = protocol in {
+        UDP_SNMP_V2C_GET_PORT161,
+        UDP_DHCP_PORT67,
+        UDP_L2TP_PORT1701,
+        UDP_NETBIOS_PORT137,
+    }
     for step in steps:
         if not isinstance(step, dict) or set(step) - allowed:
             raise RepairError("preparation_failed", "Invalid multi-step fields")
@@ -277,7 +306,7 @@ def validate_steps(steps: object, *, protocol: str) -> list[dict]:
                 raise RepairError(
                     "preparation_failed",
                     "SSDP M-SEARCH requests require path '*' or '/'")
-        elif snmp:
+        elif udp_datagram_protocol:
             pass
         elif rtsp:
             path = step.get("path", "/")
@@ -308,12 +337,8 @@ def validate_steps(steps: object, *, protocol: str) -> list[dict]:
         form = {name: _form_value(value, available_captures)
                 for name, value in form_spec.items()}
         request = {
-            key: step[key] for key in
-            ("method", "path", "host", "port", "referer", "cookies",
-             "basic_auth", "user_agent", "st", "man", "mx",
-             "headers", "json_body", "xml_body", "raw_body",
-             "cseq", "session", "transport_hdr", "community", "oids", "request_id")
-            if key in step
+            key: step[key] for key in STEP_REQUEST_KEYS
+            if key not in {"soap_action", "soap_action_quoted"} and key in step
         }
         if step.get("soap_action") is not None and protocol == HTTP_GENERIC:
             request["soap_action"] = step["soap_action"]
@@ -348,7 +373,10 @@ def validate_steps(steps: object, *, protocol: str) -> list[dict]:
                             UDP_ASCII_SSDP_MSEARCH_PORT1900,
                             HTTP_GENERIC,
                             RTSP_ASCII_PORT554,
-                            UDP_SNMP_V2C_GET_PORT161} and \
+                            UDP_SNMP_V2C_GET_PORT161,
+                            UDP_DHCP_PORT67,
+                            UDP_L2TP_PORT1701,
+                            UDP_NETBIOS_PORT137} and \
                 step.get("content_type", FORM_CONTENT_TYPE) != FORM_CONTENT_TYPE:
             raise RepairError("preparation_failed", "Unsupported form content type")
         if step.get("capture_cookies", False) not in (True, False):
@@ -583,14 +611,8 @@ def execute_steps(control, steps: object, *, protocol: str,
                 state.captures[hmac["into"]] = _hmac_md5_hex(
                     key, _expand_captures(hmac["text"], state.captures))
             form = {} if hnap else _resolve_form(item.get("form", {}), state)
-            request = {key: item[key] for key in
-                       ("method", "path", "host", "port", "referer",
-                         "basic_auth", "user_agent", "soap_action",
-                         "soap_action_quoted", "xml_body", "st", "man", "mx",
-                         "headers", "json_body", "raw_body",
-                         "cseq", "session", "transport_hdr",
-                         "community", "oids", "request_id")
-                       if key in item}
+            request = {key: item[key] for key in STEP_REQUEST_KEYS
+                       if key != "cookies" and key in item}
             if hnap:
                 request.pop("referer", None)
                 request.pop("basic_auth", None)
@@ -693,6 +715,22 @@ def execute_steps(control, steps: object, *, protocol: str,
                 and bool(contains)
                 and contains.encode("utf-8") in parsed.body
             )
+            udp_silent_drop_accepted = (
+                phase != "baseline"
+                and item.get("expect") == "fatal_exit"
+                and str(protocol or "").startswith("udp-")
+                and not new_exits
+                and parsed is None
+                and statuses is None
+                and not contains
+                and (_delivery_complete(delivery)
+                     or (delivery.get("receive") == "timeout"
+                         and int(delivery.get("bytes") or 0) > 0))
+            )
+            if udp_silent_drop_accepted:
+                record.update(status="ok", reason=None, silent_drop=True)
+                results.append(record)
+                continue
             if (not _delivery_complete(delivery) and not timeout_accepted) \
                     or parsed is None:
                 results.append(_step_failed(record, "incomplete_response"))

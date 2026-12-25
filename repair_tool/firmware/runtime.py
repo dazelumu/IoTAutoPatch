@@ -26,6 +26,9 @@ from .protocol import (PROTOCOL_CAPABILITY_SCHEMA, PROTOCOL_DRIVERS, HTTP_ASCII_
                        HTTP_GENERIC,
                        RTSP_ASCII_PORT554,
                        UDP_ASCII_SSDP_MSEARCH_PORT1900,
+                       UDP_DHCP_PORT67,
+                       UDP_L2TP_PORT1701,
+                       UDP_NETBIOS_PORT137,
                        UDP_SNMP_V2C_GET_PORT161,
                        protocol_names)
 
@@ -65,7 +68,10 @@ NATIVE_PROOT_MIPS32BE = {
                             UDP_ASCII_SSDP_MSEARCH_PORT1900,
                             HTTP_GENERIC,
                             RTSP_ASCII_PORT554,
-                            UDP_SNMP_V2C_GET_PORT161],
+                            UDP_SNMP_V2C_GET_PORT161,
+                            UDP_DHCP_PORT67,
+                            UDP_L2TP_PORT1701,
+                            UDP_NETBIOS_PORT137],
     "limits": {
         "http_port": 80,
         "http_ports_vendor_declared": True,

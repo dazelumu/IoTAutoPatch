@@ -613,9 +613,11 @@ def test_hnap_patch_site_probe_replays_standalone_requests(
     def fake_restore(control, source, target, transaction=None):
         calls.append(("restore", source, target, transaction))
 
+    from repair_tool.firmware import site_probe as site_probe_mod
+
     monkeypatch.setattr(
-        loop_mod, "execute_hnap_fatal_plan", fake_hnap_executor)
-    monkeypatch.setattr(loop_mod, "execute_steps", fail_execute_steps)
+        site_probe_mod, "execute_hnap_fatal_plan", fake_hnap_executor)
+    monkeypatch.setattr(site_probe_mod, "execute_steps", fail_execute_steps)
     monkeypatch.setattr(
         loop_mod, "build_candidate",
         lambda *_args, **_kwargs: {
@@ -626,7 +628,7 @@ def test_hnap_patch_site_probe_replays_standalone_requests(
             }})
     monkeypatch.setattr(loop_mod, "restore", fake_restore)
 
-    observation = flow._patch_site_hit_probe(
+    observation = flow.patch_site_hit_probe(
         {"site": 0x4122E0, "expected_hex": "00" * 24, "evidence": ["e1"]},
         tmp_path / "probe")
 

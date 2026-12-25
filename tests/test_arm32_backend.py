@@ -88,6 +88,9 @@ def test_arm32le_elf_classification_and_capability_report() -> None:
     )["candidate"] == "arm32le"
     assert classify_elf_identity(
         elf_class="ELF32", endianness="little", machine_code=40, e_flags=0
+    )["candidate"] == "arm32le"
+    assert classify_elf_identity(
+        elf_class="ELF32", endianness="little", machine_code=40, e_flags=0x05000400
     )["candidate"] is None
     be8 = classify_elf_identity(
         elf_class="ELF32", endianness="little", machine_code=40, e_flags=0x05800000
@@ -226,3 +229,90 @@ def test_real_captive_portal_dso_analysis_if_present() -> None:
         assert strcpy_19b8["arguments"][0]["kind"] == "stack_buffer"
         assert strcpy_19b8["arguments"][0]["sp_offset"] == 844
         assert strcpy_19b8["capacity"]["bytes"] == 48
+
+
+def test_arm32_data_table_context_matches_query_schema(tmp_path: Path) -> None:
+    import struct
+    from repair_tool.arch.arm32 import Arm32ElfAnalysis
+
+    elf = bytearray(0x200)
+    elf[0:4] = b"\x7fELF"
+    elf[4] = 1  # ELF32
+    elf[5] = 1  # little-endian
+    elf[6] = 1
+    struct.pack_into("<HHIIIIIHHHHHH", elf, 16, 2, 40, 1, 0x10080, 52, 0, 0x05000200, 52, 32, 1, 40, 0, 0)
+    struct.pack_into("<IIIIIIII", elf, 52, 1, 0, 0x10000, 0x10000, len(elf), len(elf), 5, 0x1000)
+    elf[0x120:0x126] = b"hello\x00"
+    struct.pack_into("<I", elf, 0x100, 0x10120)
+    struct.pack_into("<I", elf, 0x104, 0x12345678)
+    elf_path = tmp_path / "sample.arm"
+    elf_path.write_bytes(bytes(elf))
+
+    analysis = Arm32ElfAnalysis(elf_path)
+    ctx = analysis.data_table_context(0x10100)
+    assert ctx["address"] == 0x10100
+    assert set(ctx["segment"]) == {"vaddr", "filesz", "flags"}
+    assert ctx["segment"]["vaddr"] == 0x10000
+    assert ctx["start"] <= 0x10100 < ctx["end"]
+    by_addr = {word["vaddr"]: word for word in ctx["words"]}
+    assert by_addr[0x10100]["classification"] == "ascii_pointer"
+    assert by_addr[0x10100]["ascii"] == "hello"
+    assert by_addr[0x10104]["classification"] == "scalar"
+
+
+def test_arm32_et_exec_appended_pt_load_alignment(tmp_path: Path) -> None:
+    import struct
+    from repair_tool.arch.arm32 import Arm32ElfAnalysis
+    from repair_tool.firmware.implant import (
+        APPEND_SEGMENT_ALIGNMENT,
+        _plan_appended_placement,
+    )
+
+    # Minimal ARM32 ET_EXEC with vaddr=0x8000 (align=0x8000) and zero padding.
+    elf = bytearray(0x280)
+    elf[0:4] = b"\x7fELF"
+    elf[4] = 1  # ELF32
+    elf[5] = 1  # little-endian
+    elf[6] = 1
+    struct.pack_into("<HHIIIIIHHHHHH", elf, 16, 2, 40, 1, 0x80A0, 52, 0, 0x05000200, 52, 32, 3, 40, 0, 0)
+    # PT_PHDR
+    struct.pack_into("<IIIIIIII", elf, 52, 6, 52, 0x8034, 0x8034, 96, 96, 5, 4)
+    # LOAD[0]: RX at offset=0, vaddr=0x8000, align=0x8000
+    struct.pack_into("<IIIIIIII", elf, 84, 1, 0, 0x8000, 0x8000, 0x200, 0x200, 5, 0x8000)
+    # LOAD[1]: RW at offset=0x200, vaddr=0x10200, align=0x8000
+    struct.pack_into("<IIIIIIII", elf, 116, 1, 0x200, 0x10200, 0x10200, 0x80, 0x100, 6, 0x8000)
+
+    elf_path = tmp_path / "udhcpd.arm"
+    elf_path.write_bytes(bytes(elf))
+    with Arm32ElfAnalysis(elf_path) as analysis:
+        placements = [{"size": 64, "placement_strategy": "appended_pt_load"}]
+        index, file_offset, append_size, vaddr = _plan_appended_placement(analysis, placements)
+        assert index == 3
+        assert append_size > 0
+        assert file_offset % APPEND_SEGMENT_ALIGNMENT == 0
+        assert vaddr % APPEND_SEGMENT_ALIGNMENT == 0
+        assert vaddr > 0x10300
+
+    # Dynamically linked ARM32 ET_EXEC with PT_INTERP + PT_GNU_STACK reuses
+    # PT_GNU_STACK in place instead of relocating e_phoff / PT_PHDR.
+    dyn_elf = bytearray(0x280)
+    dyn_elf[0:4] = b"\x7fELF"
+    dyn_elf[4] = 1
+    dyn_elf[5] = 1
+    dyn_elf[6] = 1
+    struct.pack_into("<HHIIIIIHHHHHH", dyn_elf, 16, 2, 40, 1, 0x80C0, 52, 0, 0x05000200, 52, 32, 5, 40, 0, 0)
+    struct.pack_into("<IIIIIIII", dyn_elf, 52, 6, 52, 0x8034, 0x8034, 160, 160, 5, 4)
+    struct.pack_into("<IIIIIIII", dyn_elf, 84, 3, 212, 0x80D4, 0x80D4, 20, 20, 4, 1)  # PT_INTERP
+    struct.pack_into("<IIIIIIII", dyn_elf, 116, 1, 0, 0x8000, 0x8000, 0x200, 0x200, 5, 0x8000)
+    struct.pack_into("<IIIIIIII", dyn_elf, 148, 1, 0x200, 0x10200, 0x10200, 0x80, 0x100, 6, 0x8000)
+    struct.pack_into("<IIIIIIII", dyn_elf, 180, 0x6474E551, 0, 0, 0, 0, 0, 6, 4)  # PT_GNU_STACK
+    dyn_path = tmp_path / "udhcpd_dyn.arm"
+    dyn_path.write_bytes(bytes(dyn_elf))
+    with Arm32ElfAnalysis(dyn_path) as analysis:
+        placements = [{"size": 64, "placement_strategy": "appended_pt_load"}]
+        index, file_offset, append_size, vaddr = _plan_appended_placement(analysis, placements)
+        assert index == 4
+        assert append_size > 0
+        assert file_offset % APPEND_SEGMENT_ALIGNMENT == 0
+        assert vaddr % APPEND_SEGMENT_ALIGNMENT == 0
+        assert vaddr > 0x10300

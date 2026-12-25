@@ -17,6 +17,7 @@ from .protocol import (HTTP_ASCII_GET_HEAD_PORT80,
                        HTTP_ASCII_AUTH_FORM_MULTI_STEP_PORT80, protocol_names)
 from .profiles.registry import resolve_profile
 from .reporting import software_lineage
+from .scope_diagnosis import diagnose_firmware_boundary
 
 CHECK_LIMIT = 100
 CURRENT_PROTOCOL = HTTP_ASCII_GET_HEAD_PORT80
@@ -76,6 +77,15 @@ def validate_firmware_config(cfg: dict, config_path: Path) -> None:
         raise RepairError("preparation_failed",
                           "firmware.rootfs and output.directory must not contain "
                           "each other; run results must not mutate the source rootfs")
+    base_rootfs_raw = fw.get("base_rootfs")
+    if base_rootfs_raw is not None:
+        if not isinstance(base_rootfs_raw, str) or not base_rootfs_raw.strip():
+            raise RepairError("preparation_failed", "firmware.base_rootfs must be a directory path when set")
+        base_rootfs = Path(base_rootfs_raw)
+        if not base_rootfs.is_dir():
+            raise RepairError("preparation_failed", f"firmware.base_rootfs is not a directory: {base_rootfs}")
+        if output == base_rootfs or output in base_rootfs.parents or base_rootfs in output.parents:
+            raise RepairError("preparation_failed", "firmware.base_rootfs and output.directory must not contain each other")
     target = fw["target"]
     if target.startswith("/") or ".." in Path(target).parts or not (rootfs / target).is_file():
         raise RepairError("preparation_failed",
@@ -130,7 +140,8 @@ def validate_firmware_config(cfg: dict, config_path: Path) -> None:
             f"The {profile.name} profile does not support protocol "
             f"{configured_protocol}")
     validate_checks(fw.get("checks"), configured_protocol,
-                    supported_protocols=profile.supported_protocols())
+                    supported_protocols=profile.supported_protocols(),
+                    allow_empty=True)
     runtime_state = fw.get("runtime_state", [])
     if not isinstance(runtime_state, list) or not all(
             isinstance(item, dict) and set(item) == {"path", "content"}
@@ -156,16 +167,20 @@ def validate_firmware_config(cfg: dict, config_path: Path) -> None:
 
 
 def validate_checks(checks, protocol: str = CURRENT_PROTOCOL,
-                    supported_protocols: tuple[str, ...] | None = None) -> None:
-    """Fixed functional acceptance checks; authored by the operator, never by the model."""
+                    supported_protocols: tuple[str, ...] | None = None,
+                    *, allow_empty: bool = False) -> None:
+    """Validate fixed functional acceptance checks (empty allowed only when controller auto-records)."""
     from .protocol import protocol_driver
 
-    if not isinstance(checks, list) or not 1 <= len(checks) <= CHECK_LIMIT:
+    min_checks = 0 if allow_empty else 1
+    if not isinstance(checks, list) or not min_checks <= len(checks) <= CHECK_LIMIT:
         raise RepairError("preparation_failed",
-                          "firmware.checks must contain 1..100 fixed checks")
+                          f"firmware.checks must contain {min_checks}..{CHECK_LIMIT} fixed checks")
     if supported_protocols is not None and protocol not in supported_protocols:
         raise RepairError("protocol_unsupported",
                           f"The selected profile does not support {protocol}")
+    if not checks:
+        return
     for check in checks:
         if not isinstance(check, dict) or set(check) - {
                 "protocol", "request", "steps", "statuses", "contains"}:
@@ -258,9 +273,17 @@ def _protocol_support(fw: dict,
 
     selected = fw.get("protocol", CURRENT_PROTOCOL)
     configured_checks = fw.get("checks")
-    if not isinstance(configured_checks, list) or not configured_checks:
+    if not isinstance(configured_checks, list):
         return {"supported": False,
-                "reason": "no fixed checks are available for protocol validation"}
+                "reason": "firmware.checks must be a list"}
+    if not configured_checks:
+        if selected not in protocol_names() or (
+                supported_protocols is not None
+                and selected not in supported_protocols):
+            return {"supported": False,
+                    "reason": f"protocol {selected} is not supported by the selected profile"}
+        return {"supported": True, "validated_checks": 0,
+                "checks_mode": "controller_auto"}
     invalid = []
     try:
         for index, check in enumerate(configured_checks):
@@ -509,6 +532,17 @@ def firmware_doctor(cfg: dict) -> dict:
         fw, rootfs / exec_rel,
         target_elf_valid=checks["firmware"]["target_elf_valid"])
     if checks["capabilities"]["case"]["status"] != "supported":
+        status = "not_ready"
+    poc_raw = cfg.get("poc", {}).get("path")
+    base_raw = fw.get("base_rootfs")
+    checks["boundary"] = diagnose_firmware_boundary(
+        rootfs,
+        fw["target"],
+        target_kind=target_kind,
+        base_rootfs=Path(base_raw) if isinstance(base_raw, str) and base_raw else None,
+        poc_path=Path(poc_raw) if isinstance(poc_raw, str) and poc_raw else None,
+    )
+    if not checks["boundary"]["supported"]:
         status = "not_ready"
     arch_platform = architecture_platform(profile.architecture)
     required_qemu = arch_platform.qemu_user

@@ -339,20 +339,6 @@ def test_verify_candidate_and_loop_triage_integration(tmp_path: Path):
     assert result["equivalence"]["status"] == "passed"
     assert result["equivalence"]["mutation"]["executed"] == 4
 
-    fake_wf = SimpleNamespace(fault_summary=lambda: {}, _fault_signature=lambda _r: {}, _signature_changed=lambda _a, _b: False)
-    for vclass, expected_scope in [
-        ("validation_failed_equivalence", "relocalize"),
-        ("validation_failed_regression", "same_localization"),
-        ("validation_incomplete", "relocalize"),
-    ]:
-        err = RepairError("verification_failed", "msg")
-        err.verification_class = vclass
-        err.details = {"verification_class": vclass}
-        triage = FirmwareWorkflow._candidate_failure_triage(fake_wf, err, [])
-        assert triage["category"] == vclass
-        assert triage["retry_scope"] == expected_scope
-    checks = [{"id": "chk", "request": {"method": "GET", "path": "/health"}, "statuses": [200]}]
-
 
 def test_compare_normal_responses_uses_consensus_across_baseline_samples():
     sample = lambda cookie: extract_response_signature(
@@ -438,9 +424,10 @@ def test_collect_equivalence_evidence_falls_back_to_capacity_claim_and_ledger():
         ]
 
     wf_static = SimpleNamespace(ledger_for_target=lambda: _StaticLedger())
-    wf_static._query_address = FirmwareWorkflow._query_address
     wf_static._argument_flow_sibling_fields = MethodType(
         FirmwareWorkflow._argument_flow_sibling_fields, wf_static)
+    wf_static._call_arguments_frame_capacity = MethodType(
+        FirmwareWorkflow._call_arguments_frame_capacity, wf_static)
     wf_static._static_destination_capacity = MethodType(
         FirmwareWorkflow._static_destination_capacity, wf_static)
     wf_static.localization = {"selected_sites": [{"site": 0x404154}]}
@@ -936,7 +923,6 @@ def test_command_injection_equivalence_tolerates_unrelated_baseline_crash(tmp_pa
         )
     assert exc_info.value.verification_class == "validation_failed_regression"
 
-
 def test_equivalence_evidence_from_run_reads_final_candidate_json(tmp_path: Path):
     run_root = tmp_path / "run-final"
     (run_root / "final").mkdir(parents=True)
@@ -1383,7 +1369,6 @@ def test_co_occurring_field_probe_catches_regression_and_tolerates_unrelated_bas
         )
     assert exc_info.value.verification_class == "validation_failed_regression"
 
-
 def test_verify_patch_invariants_and_consecutive_stability_check(tmp_path: Path):
     from repair_tool.firmware.verify import run_stability_check, verify_patch_invariants
 
@@ -1494,4 +1479,287 @@ def test_xml_tag_name_marks_omitted_inapplicable_and_normal_crash_checks_baselin
             exit_timeout=0.01, baseline_repeats=1, mutation_max_requests=0,
         )
     assert exc_info.value.verification_class == "validation_failed_regression"
+
+
+def _strip_udp_plan_keys(req: dict) -> dict:
+    skip = {"id", "expect", "statuses", "contains", "capture_fields", "form", "accept_timeout"}
+    return {k: v for k, v in req.items() if k not in skip}
+
+
+def test_dhcp_hostname_equivalence_cases_complete_and_valid():
+    from repair_tool.firmware.network_protocols import UDP_DHCP_PORT67, UDP_DHCP_PORT67_DRIVER
+
+    plan = {
+        "protocol": UDP_DHCP_PORT67,
+        "outcome": "command_injection_marker",
+        "marker": "/tmp/mrk_dhcp_tr069",
+        "requests": [
+            {
+                "id": "ctrl_opt12_benign_hostname",
+                "method": "REQUEST",
+                "expect": "marker_absent",
+                "client_mac": "00:11:22:33:44:55",
+                "xid": 0x12345678,
+                "requested_ip": "192.168.0.122",
+                "hostname": "client",
+                "form": {},
+                "capture_fields": [],
+                "statuses": None,
+                "contains": "",
+                "accept_timeout": False,
+            },
+            {
+                "id": "trig_opt12_command_injection",
+                "method": "REQUEST",
+                "expect": "marker_created",
+                "client_mac": "00:11:22:33:44:56",
+                "xid": 0x12345679,
+                "requested_ip": "192.168.0.123",
+                "hostname": "x;>/tmp/mrk_dhcp_tr069;#",
+                "form": {},
+                "capture_fields": [],
+                "statuses": None,
+                "contains": "",
+                "accept_timeout": False,
+            },
+        ],
+        "confirmations": ["trig_opt12_command_injection"],
+    }
+    bundle = generate_equivalence_cases(plan)
+    assert bundle["evidence_complete"] is True
+    assert bundle["missing_reasons"] == []
+    info = bundle["trigger_info"]
+    assert info is not None
+    assert info.field_kind == "dhcp_hostname"
+    assert info.field_name == "hostname"
+    attack_classes = {c["equivalence_class"] for c in bundle["attack"]}
+    assert any(cls.startswith("cmd_injection:") for cls in attack_classes)
+    assert "cmd_injection:cmd_semicolon" in attack_classes
+    assert {"encoding:field_upper", "encoding:field_mixed", "sibling_migration"} <= set(bundle["inapplicable_classes"])
+    normal_classes = {c["equivalence_class"] for c in bundle["normal"]}
+    assert {"normal:empty", "normal:omitted", "normal:benign_symbols", "normal:control_value"} <= normal_classes
+    for case in bundle["attack"] + bundle["normal"]:
+        UDP_DHCP_PORT67_DRIVER.validate_request(_strip_udp_plan_keys(case["trigger_request"]))
+
+
+def test_netbios_extra_payload_equivalence_cases_complete_and_valid():
+    from repair_tool.firmware.network_protocols import UDP_NETBIOS_PORT137, UDP_NETBIOS_PORT137_DRIVER
+
+    plan = {
+        "protocol": UDP_NETBIOS_PORT137,
+        "outcome": "fatal_exit",
+        "requests": [
+            {
+                "id": "ctrl_nmbd_normal_query",
+                "expect": "response",
+                "method": "QUERY",
+                "name": "ROUTER",
+                "transaction_id": 0x1111,
+                "form": {},
+                "capture_fields": [],
+                "statuses": None,
+                "contains": "",
+                "accept_timeout": False,
+            },
+            {
+                "id": "trig_nmbd_oversized_query",
+                "expect": "fatal_exit",
+                "method": "QUERY",
+                "name": "ROUTER",
+                "transaction_id": 0x2222,
+                "flags": 0x0111,
+                "extra_payload_hex": "42" * 90,
+                "form": {},
+                "capture_fields": [],
+                "statuses": None,
+                "contains": "",
+                "accept_timeout": False,
+            },
+        ],
+        "confirmations": ["trig_nmbd_oversized_query"],
+    }
+    bundle = generate_equivalence_cases(plan, capacity=108, capacity_status="established_static")
+    assert bundle["evidence_complete"] is True
+    assert bundle["missing_reasons"] == []
+    info = bundle["trigger_info"]
+    assert info is not None
+    assert info.field_kind == "netbios_extra_payload"
+    assert info.field_name == "extra_payload_hex"
+    by_class = {c["equivalence_class"]: c for c in bundle["attack"]}
+    assert 50 + len(bytes.fromhex(by_class["boundary:c_minus_1"]["trigger_request"]["extra_payload_hex"])) == 107
+    assert 50 + len(bytes.fromhex(by_class["boundary:c_exact"]["trigger_request"]["extra_payload_hex"])) == 108
+    assert 50 + len(bytes.fromhex(by_class["boundary:c_plus_1"]["trigger_request"]["extra_payload_hex"])) == 109
+    assert {
+        "encoding:url_encoded",
+        "encoding:double_url_encoded",
+        "encoding:field_upper",
+        "encoding:field_mixed",
+        "sibling_migration",
+    } <= set(bundle["inapplicable_classes"])
+    for case in bundle["attack"] + bundle["normal"]:
+        UDP_NETBIOS_PORT137_DRIVER.validate_request(_strip_udp_plan_keys(case["trigger_request"]))
+
+
+def test_l2tp_avp_equivalence_extraction():
+    from repair_tool.firmware.network_protocols import UDP_L2TP_PORT1701, UDP_L2TP_PORT1701_DRIVER
+
+    plan = {
+        "protocol": UDP_L2TP_PORT1701,
+        "outcome": "fatal_exit",
+        "requests": [
+            {
+                "id": "trig_l2tp",
+                "method": "SCCRQ",
+                "expect": "fatal_exit",
+                "host_name": "A" * 128,
+            },
+        ],
+        "confirmations": ["trig_l2tp"],
+    }
+    bundle = generate_equivalence_cases(plan, capacity=64, capacity_status="established_static")
+    assert bundle["evidence_complete"] is True
+    info = bundle["trigger_info"]
+    assert info is not None
+    assert info.field_kind == "l2tp_avp"
+    assert info.field_name == "host_name"
+    for case in bundle["attack"] + bundle["normal"]:
+        UDP_L2TP_PORT1701_DRIVER.validate_request(_strip_udp_plan_keys(case["trigger_request"]))
+
+
+def test_equivalence_evidence_from_run_recovers_capacity_from_dominating_caller_callee(tmp_path):
+    import json
+    from repair_tool.firmware.equivalence_cases import equivalence_evidence_from_run
+
+    ev_dir = tmp_path / "evidence"
+    ev_dir.mkdir(parents=True)
+    ledger = {
+        "entries": [
+            {
+                "kind": "model_query",
+                "status": "answered",
+                "query": {"op": "callers", "address": 0x00400D64},
+                "answer": {
+                    "op": "callers",
+                    "address": 0x00400D64,
+                    "callers": [{"vaddr": 0x00401450, "target": 0x00400D64}],
+                },
+            },
+            {
+                "kind": "model_query",
+                "status": "answered",
+                "query": {"op": "call_arguments", "site": 0x00400DC0},
+                "answer": {
+                    "op": "call_arguments",
+                    "address": 0x00400DC0,
+                    "function": {"start": 0x00400D64, "end": 0x00400F64},
+                    "destination_capacity": {
+                        "decision": "destination_stack_frame_established",
+                        "bytes": 108,
+                    },
+                },
+            },
+        ]
+    }
+    (ev_dir / "evidence-ledger.json").write_text(json.dumps(ledger), encoding="utf-8")
+    patch_record = {"edits": [{"site": 0x00401450}]}
+    evidence = equivalence_evidence_from_run(tmp_path, {}, patch_record)
+    assert evidence is not None
+    assert evidence["capacity"] == 108
+    assert evidence["capacity_status"] == "established_static"
+
+
+def test_minimize_trigger_request_restarts_on_dead_target_instance(monkeypatch):
+    from repair_tool.errors import RepairError
+    from repair_tool.firmware import equivalence as eq_mod
+    from repair_tool.firmware.equivalence_cases import TriggerInfo
+
+    restarts = []
+
+    class _FakeControl:
+        def __init__(self):
+            self.alive = False
+
+        def current_target(self):
+            if not self.alive:
+                raise RepairError("infrastructure_failed", "Adapter reports no valid target instance")
+            return {"pid": 10, "sha256": "abc"}
+
+        def restart(self, transaction=None):
+            restarts.append(transaction)
+            self.alive = True
+
+    calls = []
+
+    def _fake_execute(_control, case, **_kwargs):
+        calls.append(case["id"])
+        return {"crashed": False, "marker_created": False, "target_exited": False}
+
+    monkeypatch.setattr(eq_mod, "_execute_case", _fake_execute)
+    info = TriggerInfo(
+        protocol="http",
+        outcome="fatal_exit",
+        marker=None,
+        field_kind="form_dict",
+        field_name="x",
+        original_value="AAAA",
+        trigger_request={"method": "POST", "path": "/a", "form": {"x": "AAAA"}},
+        pre_steps=[],
+    )
+    ctrl = _FakeControl()
+    min_val, _ = eq_mod.minimize_trigger_request(
+        ctrl, info, "x", "AAAA", expected_sha="abc", max_probes=2,
+    )
+    assert min_val == "AAAA"
+    assert len(restarts) == 1
+    assert len(calls) >= 1
+
+
+def test_udp_candidate_fatal_exit_silent_drop_accepted_while_control_requires_reply(monkeypatch):
+    from repair_tool.firmware import http_multi_step as hms
+    from repair_tool.firmware.network_protocols import UDP_NETBIOS_PORT137
+
+    class _FakeControl:
+        session = None
+
+        def current_target(self):
+            return {"pid": 42, "sha256": "deadbeef"}
+
+        def target_exits(self):
+            return []
+
+    replies = iter([
+        {"bytes": 50, "sha256": "a", "receive": "eof", "protocol": UDP_NETBIOS_PORT137, "response_hex": (b"\x11\x11\x85\x00\x00\x01\x00\x01\x00\x00\x00\x00").hex()},
+        {"bytes": 140, "sha256": "b", "receive": "eof", "protocol": UDP_NETBIOS_PORT137, "response_hex": ""},
+    ])
+    monkeypatch.setattr(hms, "deliver_request", lambda *_a, **_kw: next(replies))
+    monkeypatch.setattr(hms.rehost, "observe_exits", lambda *_a, **_kw: [])
+
+    report = hms.execute_steps(
+        _FakeControl(),
+        [
+            {"id": "ctrl", "expect": "response", "method": "QUERY", "name": "ROUTER"},
+            {"id": "trig", "expect": "fatal_exit", "method": "QUERY", "name": "ROUTER", "extra_payload_hex": "42" * 90},
+        ],
+        protocol=UDP_NETBIOS_PORT137,
+        phase="candidate",
+        exit_timeout=0.1,
+    )
+    assert report["passed"] is True
+    assert report["results"][0]["status"] == "ok"
+    assert report["results"][1]["status"] == "ok"
+    assert report["results"][1].get("silent_drop") is True
+
+    monkeypatch.setattr(
+        hms, "deliver_request",
+        lambda *_a, **_kw: {"bytes": 50, "sha256": "c", "receive": "eof", "protocol": UDP_NETBIOS_PORT137, "response_hex": ""},
+    )
+    bad_report = hms.execute_steps(
+        _FakeControl(),
+        [{"id": "ctrl", "expect": "response", "method": "QUERY", "name": "ROUTER"}],
+        protocol=UDP_NETBIOS_PORT137,
+        phase="candidate",
+        exit_timeout=0.1,
+    )
+    assert bad_report["passed"] is False
+    assert bad_report["results"][0]["reason"] == "incomplete_response"
 

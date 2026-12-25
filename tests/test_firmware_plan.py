@@ -78,6 +78,34 @@ def test_plan_prompt_contains_poc_and_channel_only():
     assert "code" not in json.dumps(payload).lower() or "Only output JSON" in payload["instruction"]
 
 
+@pytest.mark.parametrize("protocol, trigger", [
+    ("udp-dhcp-port67", {
+        "method": "REQUEST", "client_mac": "00:11:22:33:44:56",
+        "requested_ip": "192.168.0.123",
+        "hostname": "x;>/tmp/mrk;#"}),
+    ("udp-l2tp-port1701", {
+        "method": "SCCRP", "tunnel_id": 1, "host_name": "A" * 127}),
+    ("udp-netbios-port137", {
+        "method": "QUERY", "name": "ROUTER", "extra_payload_hex": "41" * 120}),
+])
+def test_marker_plan_accepts_registered_udp_driver_fields(protocol, trigger):
+    plan = {"analysis": "LAN service command injection via a UDP request",
+            "protocol": protocol,
+            "outcome": "command_injection_marker",
+            "marker": "/tmp/mrk",
+            "requests": [
+                {"id": "ctrl_benign", "method": trigger["method"],
+                 "expect": "marker_absent", **{
+                     key: value for key, value in trigger.items()
+                     if key not in {"method", "hostname", "host_name"}}},
+                {"id": "trig_cmd", "expect": "marker_created", **trigger}],
+            "confirmations": ["trig_cmd"]}
+    validated = validate_plan(plan)
+    assert validated["protocol"] == protocol
+    assert [step["id"] for step in validated["requests"]] == [
+        "ctrl_benign", "trig_cmd"]
+
+
 # --------------------------------------------------------------- reproduction
 
 class PlanFakeAdapter:

@@ -29,7 +29,7 @@ def test_firmware_mode_uses_firmware_system_prompt(tmp_path, monkeypatch):
     monkeypatch.setattr(client, "receive", fake_receive)
     client.ask("localize", {}, tmp_path / "call")
     system = seen["body"]["messages"][0]["content"]
-    assert "rehosted MIPS32 firmware" in system
+    assert "rehosted embedded firmware target" in system
     assert "byte order" in system
     assert "read_files" not in system and "needs_build_change" not in system
 

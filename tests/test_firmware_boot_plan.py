@@ -298,7 +298,7 @@ def test_boot_plan_accepts_future_architecture_as_unauthorized_candidate(
         tmp_path: Path) -> None:
     rootfs = tmp_path / "rootfs"
     (rootfs / "usr/sbin").mkdir(parents=True)
-    (rootfs / "usr/sbin/future_httpd").write_bytes(elf32(machine=40, big_endian=False))
+    (rootfs / "usr/sbin/future_httpd").write_bytes(elf32(machine=40, big_endian=False, e_flags=0x05000400))
 
     plan = infer_boot_plan(rootfs, ["usr/sbin/future_httpd"])
 

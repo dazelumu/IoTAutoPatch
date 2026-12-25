@@ -15,7 +15,8 @@ from pathlib import Path
 from ..config import RepairError
 from ..storage import save_json
 from .http import http_status
-from .http_multi_step import (execute_steps, marker_scenario_passed,
+from .http_multi_step import (STEP_REQUEST_KEYS, execute_steps,
+                              marker_scenario_passed,
                               retryable_transport_failure, save_progress)
 from .rehost import (FATAL_SIGNALS, SessionControl, crash_evidence,
                      deliver_request, observe_exits, request_bytes)
@@ -703,10 +704,8 @@ def _marker_request_view(item: dict) -> dict:
     """Model-safe view: captured cookie values remain local evidence only."""
     request = item.get("request")
     source = request if isinstance(request, dict) else item
-    view = {key: source[key] for key in (
-        "method", "path", "port", "form", "referer",
-        "soap_action", "soap_action_quoted", "xml_body",
-        "st", "man", "mx") if key in source}
+    view = {key: source[key] for key in (*STEP_REQUEST_KEYS, "form")
+            if key not in {"cookies", "basic_auth"} and key in source}
     view.update({key: item[key] for key in (
         "capture_cookies", "capture_fields", "capture_xml", "hmac_md5")
         if key in item})

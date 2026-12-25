@@ -370,58 +370,6 @@ def test_unaligned_ascii_data_references_and_rodata_containing_function(tmp_path
     assert tx_fn["found"] is True and tx_fn["function"]["start"] == 0x400100
 
 
-def test_marker_nomination_and_deferred_recovery_gate() -> None:
-    from repair_tool.firmware.loop import FirmwareWorkflow
-
-    _Harness = FirmwareWorkflow
-
-    sig = _Harness._marker_request_signature({
-        "method": "M-SEARCH", "path": "*", "st": "uuid:1;>/tmp/mrk",
-    })
-    assert sig is not None and "http_st" in sig
-
-    fault = {
-        "outcome": "command_injection_marker",
-        "marker": {"created": True},
-        "request": {"method": "GET", "path": "/chkisg.htm?Sip=1"},
-    }
-    plan = {"requests": [{"id": "trig", "method": "GET", "path": "/chkisg.htm?Sip=1;>/tmp/m", "expect": "marker_created"}]}
-
-    class _Sess:
-        answers = [{
-            "query": {"op": "call_arguments", "site": 0x42207C},
-            "answer": {"site": 0x42207C, "arguments": [{"register": 4, "kind": "register_offset", "base_register": 29}]},
-        }]
-
-    elig = _Harness._marker_site_evidence_eligibility(
-        {"site": 0x42207C, "callee": "popen"}, fault, _Sess(), None, plan,
-    )
-    assert elig["decision"] == "accepted" and elig["semantic_class"] == "marker_argument_flow"
-
-    class _GpSess:
-        answers = [
-            {"query": {"op": "ascii_search", "text": "HTTP_ST"}, "answer": {"matches": [{"address": 0x417F14, "string_start": 0x417F14}]}},
-            {"query": {"op": "data_references", "address": 0x417F14}, "answer": {"address": 0x417F14, "references": [{"kind": "gp_base_addend", "offset_vaddr": 0x405B84, "vaddr": 0x405B84}]}},
-            {"query": {"op": "containing_function", "address": 0x405B84}, "answer": {"function": {"start": 0x405B00, "end": 0x405E20}}},
-            {"query": {"op": "function_calls", "address": 0x405B00}, "answer": {"calls": [{"vaddr": 0x405DFC}]}},
-            {"query": {"op": "disassemble", "address": 0x405DFC}, "answer": {"window": {"start": 0x405DEC, "end": 0x405E10, "instructions": [{"vaddr": 0x405DFC}]}}},
-        ]
-
-    gp_elig = _Harness._marker_site_evidence_eligibility(
-        {"site": 0x405DFC, "callee": "lxmldbc_system"},
-        {"outcome": "command_injection_marker", "marker": {"created": True}, "request": {"method": "M-SEARCH", "path": "*", "st": "x"}},
-        _GpSess(),
-        None,
-        {"requests": [{"id": "trig", "method": "M-SEARCH", "path": "*", "st": "uuid:1;>/tmp/m", "expect": "marker_created"}]},
-    )
-    assert gp_elig["decision"] == "accepted" and gp_elig["semantic_class"] == "marker_request_chain"
-
-    deferred = {0x406330: {"missing": ["confirmed_request_string"], "entry": {"site": 0x406330}}}
-    assert _Harness._registration_recovery_gate({"op": "ascii_search", "text": "HTTP_ST"}, deferred, []) is None
-    assert _Harness._registration_recovery_gate({"op": "call_arguments", "site": 0x406330}, deferred, []) is None
-    assert _Harness._registration_recovery_gate({"op": "containing_function", "address": 0x405B84}, deferred, []) is None
-
-
 def test_mips_o32_stack_argument_recovery_and_forwarding(tmp_path: Path) -> None:
     import struct
     from repair_tool.arch.mips32 import ElfAnalysis
@@ -534,3 +482,69 @@ def test_ssdp_st_equivalence_generation_encodes_all_cases() -> None:
         datagram = UDP_ASCII_SSDP_MSEARCH_PORT1900_DRIVER.encode_request(ssdp_req)
         assert datagram.startswith(b"M-SEARCH * HTTP/1.1\r\n")
         assert case["trigger_request"]["st"] != ""
+
+
+def test_redeploy_and_verify_retries_transient_baseline_reproduction(monkeypatch, tmp_path: Path) -> None:
+    import pytest
+    from repair_tool.errors import RepairError
+    from repair_tool.firmware import verify as verify_mod
+
+    baseline = tmp_path / "baseline.bin"
+    candidate = tmp_path / "candidate.bin"
+    baseline.write_bytes(b"base")
+    candidate.write_bytes(b"cand")
+
+    restarts: list[str | None] = []
+    calls = {"n": 0}
+
+    class _Ctrl:
+        def restart(self, transaction=None) -> None:
+            restarts.append(transaction)
+
+        def target_sha(self) -> str:
+            import hashlib
+            return hashlib.sha256(b"base").hexdigest()
+
+        def replace_target(self, *args, **kwargs) -> dict:
+            del args, kwargs
+            return {"ok": True}
+
+    def _fake_repro(*args, **kwargs):
+        del args, kwargs
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RepairError("reproduction_failed", "transient miss")
+        return {"confirmed": True}
+
+    monkeypatch.setattr(verify_mod, "restore", lambda *a, **k: None)
+    monkeypatch.setattr(verify_mod, "run_fixed_checks", lambda *a, **k: {"passed": True})
+    monkeypatch.setattr(verify_mod, "reproduce_and_report", _fake_repro)
+    monkeypatch.setattr(verify_mod, "REDEPLOY_WAIT", 0.0)
+    monkeypatch.setattr(verify_mod, "verify_candidate", lambda *a, **k: {"fixed": True, "tests": {"passed": True}})
+    monkeypatch.setattr(verify_mod, "append_deployment_audit", lambda *a, **k: None)
+
+    result = verify_mod.redeploy_and_verify(
+        _Ctrl(), baseline=baseline, candidate=candidate, checks=[], plan={},
+        tests=[], logs=tmp_path / "logs", target_rel="usr/sbin/udhcpd", transaction="tx1",
+    )
+    assert calls["n"] == 2
+    assert restarts == ["tx1", "tx1"]
+    assert result["fixed"] is True
+
+    calls["n"] = 0
+    restarts.clear()
+
+    def _always_fail(*args, **kwargs):
+        del args, kwargs
+        calls["n"] += 1
+        raise RepairError("reproduction_failed", "still missing")
+
+    monkeypatch.setattr(verify_mod, "reproduce_and_report", _always_fail)
+    with pytest.raises(RepairError) as exc_info:
+        verify_mod.redeploy_and_verify(
+            _Ctrl(), baseline=baseline, candidate=candidate, checks=[], plan={},
+            tests=[], logs=tmp_path / "logs2", target_rel="usr/sbin/udhcpd", transaction="tx2",
+        )
+    assert exc_info.value.status == "infrastructure_failed"
+    assert calls["n"] == 2
+    assert restarts == ["tx2"]

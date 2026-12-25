@@ -117,7 +117,10 @@ def test_doctor_lists_registries_and_supports_current_dir825_case(
         "udp-ascii-ssdp-msearch-port1900",
         "http-generic",
         "rtsp-ascii-port554",
-        "udp-snmp-v2c-get-port161"]
+        "udp-snmp-v2c-get-port161",
+        "udp-dhcp-port67",
+        "udp-l2tp-port1701",
+        "udp-netbios-port137"]
     assert capabilities["case"]["status"] == "supported"
     assert capabilities["case"]["runtime"] == {
         "selected": "native-proot-mips32be", "registered": True,

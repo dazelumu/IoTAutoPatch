@@ -62,7 +62,10 @@ def test_native_dir825_runtime_is_the_current_authority() -> None:
         "udp-ascii-ssdp-msearch-port1900",
         "http-generic",
         "rtsp-ascii-port554",
-        "udp-snmp-v2c-get-port161"]
+        "udp-snmp-v2c-get-port161",
+        "udp-dhcp-port67",
+        "udp-l2tp-port1701",
+        "udp-netbios-port137"]
     assert report["limits"] == {
         "http_port": 80, "http_ports_vendor_declared": True,
         "request_ascii_only": True,
