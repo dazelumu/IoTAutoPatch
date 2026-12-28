@@ -23,15 +23,18 @@ from ...errors import RepairError
 from ...paths import resolve_under
 from ...storage import sha
 from ..runtime_observations import (
-    HttpObservation, MarkerObservation, NvramSnapshot, ServiceLivenessObservation,
-    parse_serial_crash_signals,
+    HttpObservation, MarkerObservation, NvramSnapshot, ProtocolObservation,
+    ServiceLivenessObservation, parse_serial_crash_signals,
 )
 from .firmae_authoritative import (
     FirmAECaseConfig, MountBackend, SandboxImageManager, derive_host_cidr,
     firmae_boot_artifacts, write_guest_text,
 )
 from .firmae_telemetry import Serial1Telemetry
-from .firmae_transport import deliver_http_in_netns, deliver_udp_in_netns, netns_prefix
+from .firmae_transport import (
+    deliver_http_in_netns, deliver_protocol_in_netns, deliver_tcp_in_netns,
+    deliver_udp_in_netns, netns_prefix,
+)
 
 
 def build_live_qemu_command(config: FirmAECaseConfig, work_image: Path, serial0_log: Path,
@@ -477,6 +480,20 @@ class FirmAELiveSession:
     def deliver_udp(self, port: int, payload: bytes, *, timeout_seconds: float = 5.0) -> HttpObservation:
         """Send one datagram to this session's guest."""
         return deliver_udp_in_netns(*self._peer(), port, payload, timeout_seconds=timeout_seconds)
+
+    def deliver_tcp(self, port: int, payload: bytes, *, timeout_seconds: float = 5.0) -> HttpObservation:
+        """Exchange one raw TCP message with this session's guest."""
+        return deliver_tcp_in_netns(*self._peer(), port, payload, timeout_seconds=timeout_seconds)
+
+    def deliver_protocol(
+        self, *, scheme: Literal["http", "https", "udp", "tcp"], port: int,
+        method: str = "", path: str = "", headers: Mapping[str, str] | None = None,
+        body: bytes | str | None = None, timeout_seconds: float = 10.0,
+    ) -> ProtocolObservation:
+        """Exchange one message and retain the guest's exact response bytes."""
+        return deliver_protocol_in_netns(
+            *self._peer(), scheme=scheme, port=port, method=method, path=path,
+            headers=headers, body=body, timeout_seconds=timeout_seconds)
 
     def snapshot_nvram(self, timeout: float = 30.0) -> NvramSnapshot:
         """Read current NVRAM metadata over serial1."""

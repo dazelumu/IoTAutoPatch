@@ -1,0 +1,612 @@
+"""Replay frozen cases in disposable interpreters and build controller-owned evidence."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import math
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, ExitStack
+from dataclasses import dataclass, replace
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, Protocol, TypeVar
+
+from .ep_suite import VALID_ROLES, CaseSpec, FrozenSuiteRecord
+from .runtime_observations import (
+    HttpObservation, MarkerObservation, NvramSemanticDelta, NvramSnapshot,
+    ProtocolObservation, ServiceLivenessObservation, nvram_deltas_match, nvram_semantic_delta,
+)
+from .v3_contracts import validate_sha256
+from .v3_verifier import ExpectedTestInventory, NormalTrialRecord, SafetyTrialRecord
+from .verification_records import VerificationRecord, as_record
+
+# Only replace the volatile value. Field names, delimiters and adjacent data matter.
+_DATE = re.compile(
+    r"\b(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),\s+)?\d{1,2}\s+"
+    r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{4}\s+"
+    r"\d{2}:\d{2}:\d{2}\s+(?:GMT|UTC|[+-]\d{4})\b"
+    r"|\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b", re.I)
+_TOKEN = r"(?:csrf(?:[_-]?token)?|session[_-]?id|nonce|sid|token)"
+_ASSIGN = re.compile(
+    rf"""(?<![\w.-])(["']?{_TOKEN}["']?\s*[:=]\s*["']?)[\w.+/%~=-]+""", re.I)
+_EPOCH = re.compile(
+    r"""(?<![\w.-])(["']?(?:timestamp|unix_time|ts|time)["']?\s*[:=]\s*["']?)\d{10}(?![\w.])""", re.I)
+_INPUT = re.compile(r"<input\b[^>]*>", re.I)
+_NAME = re.compile(rf"""\sname\s*=\s*["']?{_TOKEN}(?=["'\s/>])""", re.I)
+_VALUE = re.compile(r"""(\svalue\s*=\s*["']?)[\w.+/%~=-]+""", re.I)
+_PASSWORD = re.compile(r"""<input\b[^>]*\stype\s*=\s*["']?password\b""", re.I)
+
+
+def normalize_response_text(text: str, *, extra_patterns: Sequence[str] = ()) -> str:
+    """Mask only curated metadata and any explicitly supplied caller patterns."""
+    text = _DATE.sub("<date>", text)
+    text = _EPOCH.sub(r"\1<epoch>", text)
+    text = _ASSIGN.sub(r"\1<token>", text)
+    text = _INPUT.sub(lambda m: _VALUE.sub(r"\1<token>", m[0]) if _NAME.search(m[0]) else m[0], text)
+    for pattern in extra_patterns:
+        text = re.sub(pattern, "<volatile>", text)
+    return text
+
+
+def normalized_observation_digest(obs: ProtocolObservation) -> str:
+    """Hash normalized HTTP status and text, or the exact raw transport bytes."""
+    digest = hashlib.sha256(obs.transport.encode("ascii") + b"\0")
+    if obs.transport in ("http", "https"):
+        digest.update(f"{obs.status_code}\0".encode("ascii"))
+        digest.update(normalize_response_text(obs.response_text).encode("utf-8"))
+    else:
+        digest.update(obs.raw_bytes())
+    return digest.hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class Expectation(VerificationRecord):
+    """One validated postcondition received over the case pipe."""
+
+    kind: str
+    value: str | tuple[int, ...] | None = None
+
+    def __post_init__(self) -> None:
+        value = self.value
+        if self.kind == "status_in":
+            if isinstance(value, (tuple, list)) and value and all(
+                    type(n) is int and 100 <= n <= 599 for n in value):
+                object.__setattr__(self, "value", tuple(value))
+                return
+        elif self.kind in ("body_contains", "body_regex", "nvram_changed"):
+            if isinstance(value, str) and value.strip():
+                return
+            if self.kind == "nvram_changed" and value is None:
+                return
+        elif self.kind == "policy_denied" and value is None:
+            return
+        raise ValueError(f"Invalid expectation {self.kind}")
+
+
+def _usable(obs: ProtocolObservation) -> bool:
+    if not obs.transport_ok or obs.timed_out:
+        return False
+    if obs.transport in ("udp", "tcp"):
+        return obs.response_bytes_len > 0
+    return obs.status_code is not None and obs.status_code < 500
+
+
+def _denied(obs: ProtocolObservation) -> bool:
+    return _usable(obs) and obs.status_code in (401, 403)
+
+
+def _regex_matches(pattern: str, text: str) -> bool:
+    # Never let a suite-supplied regex block the controller through backtracking.
+    script = ("import json,re,sys; p,t=json.load(sys.stdin); m=re.search(p,t); "
+              "sys.exit(0 if m and m[0] else 1)")
+    try:
+        return subprocess.run(
+            [sys.executable, "-I", "-S", "-c", script], input=json.dumps([pattern, text]),
+            text=True, stderr=subprocess.DEVNULL, timeout=1,
+        ).returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def _check_expectations(
+    obs: ProtocolObservation, nvram_delta: NvramSemanticDelta | None, expectations: Sequence[Expectation],
+) -> tuple[bool, str]:
+    changed: set[str] = set()
+    if nvram_delta and nvram_delta.comparable:
+        for group in (nvram_delta.added, nvram_delta.removed, nvram_delta.changed,
+                      nvram_delta.override_added, nvram_delta.override_removed,
+                      nvram_delta.override_changed):
+            changed.update(group)
+    for item in expectations:
+        value = item.value
+        if item.kind == "body_contains":
+            matched = isinstance(value, str) and value in obs.response_text
+        elif item.kind == "body_regex":
+            matched = isinstance(value, str) and _regex_matches(value, obs.response_text)
+        elif item.kind == "nvram_changed":
+            matched = bool(changed) if value is None else value in changed
+        elif item.kind == "status_in":
+            matched = isinstance(value, tuple) and obs.status_code in value
+        else:
+            matched = _denied(obs)
+        if not matched:
+            return False, f"Unsatisfied {item.kind} expectation"
+    return True, ""
+
+
+def evaluate_non_vacuity(
+    observations: Sequence[ProtocolObservation], nvram_delta: NvramSemanticDelta | None,
+    expectations: Sequence[Expectation],
+) -> tuple[bool, str]:
+    """Verify final-response assertions and state changes against recorded evidence."""
+    if not observations or not _usable(observations[-1]):
+        return False, "Missing or unusable final observation"
+    obs = observations[-1]
+    ok, reason = _check_expectations(obs, nvram_delta, expectations)
+    changed = nvram_delta and nvram_delta.comparable and nvram_delta.has_changes
+    business = ok and any(e.kind in ("body_contains", "body_regex") for e in expectations)
+    status = obs.status_code
+    if status is not None and not changed and not business:
+        redirect = 300 <= status < 400 and any(
+            k.lower() == "location" and "login" in v.lower() for k, v in obs.headers.items())
+        if status in (401, 403, 404) or redirect or _PASSWORD.search(obs.response_text):
+            return False, "Response matched generic auth-wall or error fallback without business postcondition"
+    return ok, reason
+
+
+# -I -S excludes user configuration, site packages and the working directory.
+# Redirect ordinary print() calls before loading any suite code.
+_WORKER = """
+import json, sys, types
+sys.path.insert(0, sys.argv[1])
+from repair_tool.firmware import ep_suite
+sys.modules["ep_suite"] = ep_suite
+pipe, sys.stdout = sys.stdout, sys.stderr
+def rpc(op, data):
+    print(json.dumps([op, data]), file=pipe, flush=True)
+    return json.loads(sys.stdin.readline())
+source, case_id, host = json.loads(sys.stdin.readline())
+suite = types.ModuleType("frozen_cases")
+sys.modules[suite.__name__] = suite
+suite.case = ep_suite.case
+suite.TargetClient = ep_suite.TargetClient
+exec(compile(source, "ep_suite.py", "exec"), vars(suite))
+fn, = [f for f in vars(suite).values()
+       if getattr(getattr(f, "__ep_case_spec__", None), "case_id", None) == case_id]
+fn(ep_suite.TargetClient(host, rpc))
+print(json.dumps(["done", {}]), file=pipe, flush=True)
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class CaseExecution(VerificationRecord):
+    """Controller trace, independent of the worker's return value."""
+
+    observations: tuple[ProtocolObservation, ...]
+    expectations: tuple[Expectation, ...]
+    error: str | None = None
+    timed_out: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "observations", tuple(
+            as_record(o, ProtocolObservation) for o in self.observations))
+        object.__setattr__(self, "expectations", tuple(
+            as_record(e, Expectation) for e in self.expectations))
+
+    @property
+    def final_observation(self) -> ProtocolObservation | None:
+        """Return the last actual exchange, if any."""
+        return self.observations[-1] if self.observations else None
+
+
+def _exchange(session: object, op: str, args: dict[str, Any], remaining: float) -> ProtocolObservation:
+    port, timeout = args["port"], args["timeout"]
+    if (type(port) is not int or not 1 <= port <= 65535 or type(timeout) not in (float, int)
+            or not math.isfinite(timeout) or timeout <= 0 or remaining <= 0):
+        raise ValueError("Invalid request port or timeout")
+    timeout = min(timeout, remaining)
+    body = base64.b64decode(args["body_b64"], validate=True) if "body_b64" in args else args["body"]
+    scheme, method, path = op, "", ""
+    headers: dict[str, str] = {}
+    if op == "http":
+        scheme, method, path, headers = (args[k] for k in ("scheme", "method", "path", "headers"))
+        if (scheme not in ("http", "https") or not isinstance(method, str) or not isinstance(path, str)
+                or not isinstance(headers, dict) or not all(isinstance(v, str) for v in headers.values())
+                or not isinstance(body, (bytes, str, type(None)))):
+            raise ValueError("Invalid HTTP request")
+    elif op not in ("tcp", "udp") or not isinstance(body, bytes):
+        raise ValueError("Invalid binary request")
+
+    deliver = getattr(session, "deliver_protocol", None)
+    if deliver:
+        result = deliver(scheme=scheme, port=port, method=method, path=path, headers=headers,
+                         body=body, timeout_seconds=timeout)
+    elif op == "http":
+        result = getattr(session, "deliver_http")(method, path, port=port, headers=headers,
+                                                  body=body, scheme=scheme, timeout_seconds=timeout)
+    else:
+        result = getattr(session, "deliver_" + op)(port, body, timeout_seconds=timeout)
+    if isinstance(result, HttpObservation):
+        result = ProtocolObservation.from_http_observation(result)
+    if not isinstance(result, ProtocolObservation) or result.transport != scheme:
+        raise ValueError("Unexpected session observation")
+    return result
+
+
+def _stop_worker(worker: subprocess.Popen[str]) -> None:
+    try:
+        if os.name == "posix":
+            os.killpg(worker.pid, signal.SIGKILL)
+        else:
+            worker.kill()
+    except ProcessLookupError:
+        pass
+
+
+def execute_case_isolated(
+    frozen: FrozenSuiteRecord, case_spec: CaseSpec, session: object, *,
+    case_timeout_seconds: float = 30.0, host: str | None = None,
+) -> CaseExecution:
+    """Run the verified bytes in a separate interpreter with bounded JSON-lines RPC.
+
+    Process isolation protects controller evidence. Hostile code still requires an
+    OS sandbox to restrict filesystem and network access.
+    """
+    if not math.isfinite(case_timeout_seconds) or case_timeout_seconds <= 0:
+        raise ValueError("Invalid case timeout")
+    if case_spec not in frozen.inventory.cases:
+        raise ValueError("Unknown frozen case")
+    source = Path(frozen.suite_path).read_bytes()
+    if hashlib.sha256(source).hexdigest() != frozen.suite_sha256:
+        raise ValueError("Frozen suite digest mismatch")
+    if host is None:
+        guest = getattr(getattr(session, "config", None), "guest_ip", "target")
+        host = str(getattr(session, "host", guest)).split("/")[0]
+    observations: list[ProtocolObservation] = []
+    expectations: list[Expectation] = []
+    deadline = time.monotonic() + case_timeout_seconds
+    command = [sys.executable, "-I", "-S", "-c", _WORKER, str(Path(__file__).resolve().parents[2])]
+    try:
+        with tempfile.TemporaryDirectory() as cwd, subprocess.Popen(
+            command, cwd=cwd, env={}, start_new_session=True, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+        ) as worker:
+            assert worker.stdin and worker.stdout
+            timer = threading.Timer(deadline - time.monotonic(), _stop_worker, (worker,))
+            timer.start()
+            try:
+                reply: object = [source.decode("utf-8"), case_spec.case_id, host]
+                while True:
+                    print(json.dumps(reply), file=worker.stdin, flush=True)
+                    line = worker.stdout.readline(8 << 20)
+                    if not line.endswith("\n"):
+                        raise RuntimeError("Worker exited or exceeded the message limit")
+                    op, args = json.loads(line)
+                    if not isinstance(op, str) or not isinstance(args, dict):
+                        raise ValueError("Invalid RPC")
+                    if op == "done":
+                        if worker.wait(timeout=max(0, deadline - time.monotonic())):
+                            raise RuntimeError("Worker exited unsuccessfully")
+                        break
+                    if op.startswith("expect_"):
+                        expectations.append(Expectation(op[7:], args.get("value")))
+                        reply = {}
+                    else:
+                        obs = _exchange(session, op, args, deadline - time.monotonic())
+                        observations.append(obs)
+                        reply = dict(transport=obs.transport, status_code=obs.status_code,
+                                     headers=dict(obs.headers), text=obs.response_text,
+                                     raw_b64=obs.response_bytes_b64, transport_ok=obs.transport_ok,
+                                     timed_out=obs.timed_out)
+            finally:
+                timer.cancel()
+                _stop_worker(worker)
+                timer.join()
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+    except Exception as exc:
+        expired = time.monotonic() >= deadline
+        error = "Case timeout" if expired else f"{type(exc).__name__}: {exc}"
+        return CaseExecution(tuple(observations), tuple(expectations), error, expired)
+    return CaseExecution(tuple(observations), tuple(expectations))
+
+
+@dataclass(frozen=True, slots=True)
+class _CaseRun(VerificationRecord):
+    execution: CaseExecution
+    nvram_before: NvramSnapshot
+    nvram_after: NvramSnapshot
+    delta: NvramSemanticDelta
+    liveness: ServiceLivenessObservation
+    marker: MarkerObservation | None
+    postcondition_ok: bool
+    reason: str
+    normalized_digests: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        self._strings("normalized_digests")
+        self._nested("execution", CaseExecution)
+        self._nested("nvram_before", NvramSnapshot)
+        self._nested("nvram_after", NvramSnapshot)
+        self._nested("delta", NvramSemanticDelta)
+        self._nested("liveness", ServiceLivenessObservation)
+        self._nested("marker", MarkerObservation, optional=True)
+
+    @property
+    def normalized_digest(self) -> str | None:
+        """Return the final response digest for PR-A."""
+        return self.normalized_digests[-1] if self.normalized_digests else None
+
+
+@dataclass(frozen=True, slots=True)
+class ValidCaseBaseline(VerificationRecord):
+    """Reference response, state and assertions backed by both calibration runs."""
+
+    observation: ProtocolObservation | None
+    normalized_digest: str | None
+    nvram_before: NvramSnapshot
+    nvram_after: NvramSnapshot
+    postcondition_ok: bool
+    stable: bool
+    expectations: tuple[Expectation, ...]
+    runs: tuple[_CaseRun, _CaseRun]
+
+    def __post_init__(self) -> None:
+        self._nested("observation", ProtocolObservation, optional=True)
+        self._nested("nvram_before", NvramSnapshot)
+        self._nested("nvram_after", NvramSnapshot)
+        object.__setattr__(self, "expectations", tuple(as_record(e, Expectation) for e in self.expectations))
+        object.__setattr__(self, "runs", tuple(as_record(r, _CaseRun) for r in self.runs))
+
+
+@dataclass(frozen=True, slots=True)
+class CalibratedBaselineRecord(VerificationRecord):
+    """Frozen evidence and the verification settings used during calibration."""
+
+    frozen_suite: FrozenSuiteRecord
+    baseline_sha256: str
+    usable: bool
+    issues: tuple[str, ...]
+    valid_baselines: Mapping[str, ValidCaseBaseline]
+    reproduced_case_ids: tuple[str, ...]
+    baseline_normal_serial_signals: tuple[str, ...]
+    vuln_class: str
+    require_persistent_nvram_check: bool
+
+    def __post_init__(self) -> None:
+        validate_sha256(self.baseline_sha256, "baseline_sha256")
+        self._nested("frozen_suite", FrozenSuiteRecord)
+        for name in ("issues", "reproduced_case_ids", "baseline_normal_serial_signals"):
+            self._strings(name)
+        object.__setattr__(self, "valid_baselines", MappingProxyType({
+            key: as_record(v, ValidCaseBaseline)
+            for key, v in self.valid_baselines.items()
+        }))
+
+
+def _markers(session: object, spec: CaseSpec, obs: ProtocolObservation | None) -> MarkerObservation | None:
+    fs: MarkerObservation | None = None
+    if spec.marker_paths:
+        fs = getattr(session, "check_markers")(spec.marker_paths)
+    if not spec.response_marker_substrings or (fs and not fs.available):
+        return fs
+    markers = dict(fs.markers) if fs else {}
+    for needle in spec.response_marker_substrings:
+        present = obs is not None and needle in obs.response_text
+        markers[f"response:{needle}"] = {"present": present, "size": len(needle) if present else None}
+    complete = bool(obs and obs.transport_ok and not obs.timed_out and (not fs or fs.complete))
+    return MarkerObservation(True, complete, any(m["present"] for m in markers.values()), markers)
+
+
+_UNAVAILABLE = NvramSnapshot(False, False, "unknown", "unknown", False, {}, {})
+
+
+class _Runtime(Protocol):
+    def check_service_alive(self, *, serial_offset: int) -> ServiceLivenessObservation:
+        """Collect independent service health after the current case."""
+        ...
+
+
+_Session = TypeVar("_Session", bound=_Runtime)
+
+
+def _run_suite(
+    frozen: FrozenSuiteRecord, session: _Session, reset_state_fn: Callable[[_Session], object] | None,
+    case_timeout_seconds: float, host: str | None,
+) -> dict[CaseSpec, _CaseRun]:
+    runs: dict[CaseSpec, _CaseRun] = {}
+    snapshot = getattr(session, "snapshot_nvram", lambda: _UNAVAILABLE)
+    for spec in sorted(frozen.inventory.cases, key=lambda c: c.role not in VALID_ROLES):
+        if runs and reset_state_fn:
+            reset_state_fn(session)
+        offset = getattr(session, "serial_offset", lambda: 0)()
+        before = snapshot()
+        execution = execute_case_isolated(frozen, spec, session, case_timeout_seconds=case_timeout_seconds,
+                                          host=host)
+        if spec.post_probe_settle_seconds:
+            time.sleep(spec.post_probe_settle_seconds)
+        after = snapshot()
+        delta = nvram_semantic_delta(before, after)
+        obs = execution.final_observation
+        marker = _markers(session, spec, obs)
+        live = session.check_service_alive(serial_offset=offset)
+        if execution.error or not obs:
+            ok, reason = False, execution.error or "No exchange"
+        elif spec.expected_status_codes and obs.status_code not in spec.expected_status_codes:
+            ok, reason = False, "Unexpected status code"
+        elif spec.role in VALID_ROLES:
+            ok, reason = evaluate_non_vacuity(execution.observations, delta, execution.expectations)
+        else:
+            ok, reason = _check_expectations(obs, delta, execution.expectations)
+        digests = tuple(map(normalized_observation_digest, execution.observations))
+        runs[spec] = _CaseRun(execution, before, after, delta, live, marker, ok, reason, digests)
+    return runs
+
+
+def _reproduced(run: _CaseRun, vuln_class: str) -> bool:
+    obs, live = run.execution.final_observation, run.liveness
+    if run.execution.error or not obs:
+        return False
+    if vuln_class == "buffer_overflow":
+        return (obs.timed_out or obs.receive in {"eof", "eof_empty", "reset", "timeout"}
+                or bool(live.serial_crash_signals) or (live.available and not live.service_alive_after))
+    if vuln_class in ("command_injection", "unrestricted_command"):
+        return bool(run.marker and run.marker.available and run.marker.any_present)
+    return _usable(obs) and obs.status_code is not None and 200 <= obs.status_code < 300
+
+
+def calibrate_baseline(
+    frozen: FrozenSuiteRecord, session: _Session | None = None, *, baseline_sha256: str,
+    vuln_class: str, session_factory: Callable[[], _Session] | None = None,
+    reset_state_fn: Callable[[_Session], object] | None = None, dest_dir: Path | None = None,
+    require_persistent_nvram_check: bool = True, case_timeout_seconds: float = 30.0,
+    host: str | None = None,
+) -> CalibratedBaselineRecord:
+    """Run two complete passes, reusing a supplied session or opening one per pass."""
+    validate_sha256(baseline_sha256, "baseline_sha256")
+    if (session is None) == (session_factory is None):
+        raise ValueError("Supply one session or session_factory")
+    if vuln_class not in ("buffer_overflow", "command_injection", "unrestricted_command", "access_control"):
+        raise ValueError("Unsupported vulnerability class")
+
+    passes: list[dict[CaseSpec, _CaseRun]] = []
+    for attempt in range(2):
+        with ExitStack() as stack:
+            current = session
+            if session_factory is not None:
+                current = session_factory()
+                if isinstance(current, AbstractContextManager):
+                    current = stack.enter_context(current)
+                elif callable(close := getattr(current, "close", None)):
+                    stack.callback(close)
+            elif attempt and reset_state_fn and current is not None:
+                reset_state_fn(current)
+            if current is None:
+                raise ValueError("Missing baseline session")
+            passes.append(_run_suite(frozen, current, reset_state_fn, case_timeout_seconds, host))
+
+    first, second = passes
+    issues: list[str] = []
+    valid: dict[str, ValidCaseBaseline] = {}
+    signals: set[str] = set()
+    reproduced: list[str] = []
+    for spec, a in first.items():
+        b = second[spec]
+        key = spec.case_id
+        runs = (a, b)
+        if spec.role not in VALID_ROLES:
+            for run in runs:
+                if run.execution.error or not run.execution.observations:
+                    issues.append(f"{key}: {run.execution.error or 'no exchange'}")
+            if all(_reproduced(run, vuln_class) for run in runs):
+                reproduced.append(key)
+            continue
+        failures: list[str] = []
+        for run in runs:
+            live = run.liveness
+            signals.update(live.serial_crash_signals)
+            if not run.postcondition_ok:
+                failures.append(run.reason)
+            if not live.available or not live.service_alive_after or live.serial_crash_signals:
+                failures.append("Service unhealthy")
+        if a.normalized_digests != b.normalized_digests:
+            failures.append("Unstable normalized response")
+        if a.execution.expectations != b.execution.expectations:
+            failures.append("Unstable expectations")
+        if require_persistent_nvram_check:
+            _, reasons = nvram_deltas_match(a.delta, b.delta, ignored_keys=spec.ignored_nvram_keys)
+            failures.extend(reasons)
+        issues.extend(f"{key}: {reason}" for reason in failures)
+        valid[key] = ValidCaseBaseline(
+            a.execution.final_observation, a.normalized_digest, a.nvram_before, a.nvram_after,
+            a.postcondition_ok and b.postcondition_ok, not failures, a.execution.expectations, runs)
+    if not any(c.role == "invalid_repro" and c.case_id in reproduced for c in first):
+        issues.append("No invalid_repro reproduced in both passes")
+    record = CalibratedBaselineRecord(
+        frozen, baseline_sha256, not issues, tuple(dict.fromkeys(issues)), valid, tuple(reproduced),
+        tuple(sorted(signals)), vuln_class, require_persistent_nvram_check)
+    directory = dest_dir or Path(frozen.suite_path).parent
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "baseline_evidence.json"
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(record.to_dict(), stream, indent=2)
+    path.chmod(0o444)
+    return record
+
+
+def collect_candidate_trials(
+    baseline: CalibratedBaselineRecord, session: _Session, *,
+    reset_state_fn: Callable[[_Session], object] | None = None, case_timeout_seconds: float = 30.0,
+    host: str | None = None,
+) -> tuple[ExpectedTestInventory, list[NormalTrialRecord], list[SafetyTrialRecord], dict[str, Any]]:
+    """Replay the calibrated suite and keep missing trials visible to PR-A's inventory checks."""
+    if not baseline.usable:
+        raise ValueError("Cannot verify against an unusable baseline")
+    frozen = baseline.frozen_suite
+    runs = _run_suite(frozen, session, reset_state_fn, case_timeout_seconds, host)
+    persistent = baseline.require_persistent_nvram_check
+    inventory = ExpectedTestInventory(
+        tuple(c.case_id for c in runs if c.role not in VALID_ROLES),
+        tuple(c.case_id for c in runs if c.role in VALID_ROLES), frozen.provenance, persistent)
+    normal: list[NormalTrialRecord] = []
+    safety: list[SafetyTrialRecord] = []
+    details: dict[str, Any] = {}
+    for spec, run in runs.items():
+        key, execution = spec.case_id, run.execution
+        details[key] = run.to_dict()
+        obs = execution.final_observation
+        if execution.error or not obs:
+            continue
+        if spec.role in VALID_ROLES:
+            base = baseline.valid_baselines[key]
+            if not base.stable or base.observation is None:
+                raise ValueError(f"Uncalibrated case {key}")
+            normal.append(NormalTrialRecord(
+                key, base.observation.to_http_observation(), obs.to_http_observation(), run.liveness,
+                nvram_before=run.nvram_before if persistent else None,
+                nvram_after=run.nvram_after if persistent else None,
+                baseline_nvram_before=base.nvram_before if persistent else None,
+                baseline_nvram_after=base.nvram_after if persistent else None,
+                baseline_postcondition_ok=base.postcondition_ok,
+                candidate_postcondition_ok=(run.postcondition_ok
+                                            and execution.expectations == base.expectations),
+                normalized_baseline_digest=base.normalized_digest,
+                normalized_candidate_digest=run.normalized_digest,
+                expected_status_codes=spec.expected_status_codes, length_tolerance=spec.length_tolerance,
+                ignored_nvram_keys=spec.ignored_nvram_keys))
+        else:
+            denied = (spec.expected_policy_denied or baseline.vuln_class == "access_control"
+                      or any(e.kind == "policy_denied" for e in execution.expectations))
+            policy = _denied(obs) if denied else None
+            if not run.postcondition_ok:
+                policy = False
+            safety.append(SafetyTrialRecord(
+                key, spec.site_vaddr, obs.to_http_observation(), run.marker, run.liveness,
+                run.nvram_before, run.nvram_after, spec.expect_rejected_cleanly,
+                expected_tier2_literal_accepted=spec.expected_tier2_literal_accepted,
+                expected_policy_denied=denied, policy_satisfied=policy))
+    return inventory, normal, safety, details
+
+
+def filter_trials_by_ids(
+    inventory: ExpectedTestInventory, safety_trials: Sequence[SafetyTrialRecord],
+    normal_trials: Sequence[NormalTrialRecord], case_ids: Sequence[str],
+) -> tuple[ExpectedTestInventory, list[SafetyTrialRecord], list[NormalTrialRecord]]:
+    """Restrict expectations and trials independently, preserving missing-case failures."""
+    selected = set(case_ids)
+    if selected.difference(inventory.safety_case_ids, inventory.normal_case_ids):
+        raise ValueError("Unknown case ID")
+    subset = replace(
+        inventory, safety_case_ids=tuple(k for k in inventory.safety_case_ids if k in selected),
+        normal_case_ids=tuple(k for k in inventory.normal_case_ids if k in selected))
+    return (subset, [t for t in safety_trials if t.case_id in selected],
+            [t for t in normal_trials if t.case_id in selected])
