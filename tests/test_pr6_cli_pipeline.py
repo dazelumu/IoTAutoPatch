@@ -262,8 +262,8 @@ def test_settle_after_each_probe_before_observations(
     safety = ["serial_offset", "/trigger", 3, "check_markers", "check_service_alive"]
     assert events == [
         "snapshot_nvram", *normal, "serial_crash_signals", *safety,  # baseline
-        "snapshot_nvram", *safety, "snapshot_nvram",
         "snapshot_nvram", *normal, "check_service_alive", "snapshot_nvram",
+        "snapshot_nvram", *safety, "snapshot_nvram",
         *safety, *safety,  # rollback and redeploy
     ]
 

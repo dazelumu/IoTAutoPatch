@@ -101,7 +101,15 @@ def _usable(obs: ProtocolObservation) -> bool:
 
 
 def _denied(obs: ProtocolObservation) -> bool:
-    return _usable(obs) and obs.status_code in (401, 403)
+    if obs.status_code is not None:
+        return obs.transport_ok and not obs.timed_out and obs.status_code in {
+            400, 401, 403, 404, 405, 301, 302, 303, 307, 308,
+        }
+    if not obs.timed_out and obs.response_bytes_len == 0 and obs.receive in ("eof_empty", "closed", "rejected"):
+        return True
+    return obs.transport in ("tcp", "udp") and bool(
+        re.search(r"denied|rejected|unauthorized|forbidden|failed", obs.response_text, re.I)
+    )
 
 
 def _regex_matches(pattern: str, text: str) -> bool:
@@ -419,36 +427,43 @@ class _Runtime(Protocol):
 _Session = TypeVar("_Session", bound=_Runtime)
 
 
+def _run_case(
+    frozen: FrozenSuiteRecord, spec: CaseSpec, session: _Session,
+    case_timeout_seconds: float, host: str | None,
+) -> _CaseRun:
+    snapshot = getattr(session, "snapshot_nvram", lambda: _UNAVAILABLE)
+    offset = getattr(session, "serial_offset", lambda: 0)()
+    before = snapshot()
+    execution = execute_case_isolated(frozen, spec, session, case_timeout_seconds=case_timeout_seconds,
+                                      host=host)
+    if spec.post_probe_settle_seconds:
+        time.sleep(spec.post_probe_settle_seconds)
+    after = snapshot()
+    delta = nvram_semantic_delta(before, after)
+    obs = execution.final_observation
+    marker = _markers(session, spec, obs)
+    live = session.check_service_alive(serial_offset=offset)
+    if execution.error or not obs:
+        ok, reason = False, execution.error or "No exchange"
+    elif spec.expected_status_codes and obs.status_code not in spec.expected_status_codes:
+        ok, reason = False, "Unexpected status code"
+    elif spec.role in VALID_ROLES:
+        ok, reason = evaluate_non_vacuity(execution.observations, delta, execution.expectations)
+    else:
+        ok, reason = _check_expectations(obs, delta, execution.expectations)
+    digests = tuple(map(normalized_observation_digest, execution.observations))
+    return _CaseRun(execution, before, after, delta, live, marker, ok, reason, digests)
+
+
 def _run_suite(
     frozen: FrozenSuiteRecord, session: _Session, reset_state_fn: Callable[[_Session], object] | None,
     case_timeout_seconds: float, host: str | None,
 ) -> dict[CaseSpec, _CaseRun]:
     runs: dict[CaseSpec, _CaseRun] = {}
-    snapshot = getattr(session, "snapshot_nvram", lambda: _UNAVAILABLE)
     for spec in sorted(frozen.inventory.cases, key=lambda c: c.role not in VALID_ROLES):
         if runs and reset_state_fn:
             reset_state_fn(session)
-        offset = getattr(session, "serial_offset", lambda: 0)()
-        before = snapshot()
-        execution = execute_case_isolated(frozen, spec, session, case_timeout_seconds=case_timeout_seconds,
-                                          host=host)
-        if spec.post_probe_settle_seconds:
-            time.sleep(spec.post_probe_settle_seconds)
-        after = snapshot()
-        delta = nvram_semantic_delta(before, after)
-        obs = execution.final_observation
-        marker = _markers(session, spec, obs)
-        live = session.check_service_alive(serial_offset=offset)
-        if execution.error or not obs:
-            ok, reason = False, execution.error or "No exchange"
-        elif spec.expected_status_codes and obs.status_code not in spec.expected_status_codes:
-            ok, reason = False, "Unexpected status code"
-        elif spec.role in VALID_ROLES:
-            ok, reason = evaluate_non_vacuity(execution.observations, delta, execution.expectations)
-        else:
-            ok, reason = _check_expectations(obs, delta, execution.expectations)
-        digests = tuple(map(normalized_observation_digest, execution.observations))
-        runs[spec] = _CaseRun(execution, before, after, delta, live, marker, ok, reason, digests)
+        runs[spec] = _run_case(frozen, spec, session, case_timeout_seconds, host)
     return runs
 
 
@@ -457,16 +472,34 @@ def _reproduced(run: _CaseRun, vuln_class: str) -> bool:
     if run.execution.error or not obs:
         return False
     if vuln_class == "buffer_overflow":
-        return (obs.timed_out or obs.receive in {"eof", "eof_empty", "reset", "timeout"}
+        return (not obs.transport_ok or obs.timed_out
+                or obs.receive in {"eof", "eof_empty", "reset", "timeout", "upstream_error"}
                 or bool(live.serial_crash_signals) or (live.available and not live.service_alive_after))
     if vuln_class in ("command_injection", "unrestricted_command"):
         return bool(run.marker and run.marker.available and run.marker.any_present)
+    if vuln_class == "access_control" and obs.transport in ("tcp", "udp"):
+        return _usable(obs) and not _denied(obs)
     return _usable(obs) and obs.status_code is not None and 200 <= obs.status_code < 300
+
+
+def execute_single_case_reproduction(
+    frozen: FrozenSuiteRecord, case_id: str, session: _Session, *,
+    vuln_class: str, case_timeout_seconds: float = 30.0, host: str | None = None,
+) -> tuple[bool, ServiceLivenessObservation]:
+    """Replay one frozen case with the same evidence collection as calibration."""
+    spec = next((case for case in frozen.inventory.cases if case.case_id == case_id), None)
+    if spec is None:
+        raise ValueError(f"Unknown frozen case: {case_id}")
+    run = _run_case(frozen, spec, session, case_timeout_seconds, host)
+    if run.execution.error or not run.execution.final_observation:
+        raise RuntimeError(run.execution.error or "No exchange during causal replay")
+    return _reproduced(run, vuln_class), run.liveness
 
 
 def calibrate_baseline(
     frozen: FrozenSuiteRecord, session: _Session | None = None, *, baseline_sha256: str,
-    vuln_class: str, session_factory: Callable[[], _Session] | None = None,
+    vuln_class: str,
+    session_factory: Callable[[], _Session | AbstractContextManager[_Session]] | None = None,
     reset_state_fn: Callable[[_Session], object] | None = None, dest_dir: Path | None = None,
     require_persistent_nvram_check: bool = True, case_timeout_seconds: float = 30.0,
     host: str | None = None,
@@ -483,11 +516,13 @@ def calibrate_baseline(
         with ExitStack() as stack:
             current = session
             if session_factory is not None:
-                current = session_factory()
-                if isinstance(current, AbstractContextManager):
-                    current = stack.enter_context(current)
-                elif callable(close := getattr(current, "close", None)):
-                    stack.callback(close)
+                resource = session_factory()
+                if isinstance(resource, AbstractContextManager):
+                    current = stack.enter_context(resource)
+                else:
+                    current = resource
+                    if callable(close := getattr(current, "close", None)):
+                        stack.callback(close)
             elif attempt and reset_state_fn and current is not None:
                 reset_state_fn(current)
             if current is None:
