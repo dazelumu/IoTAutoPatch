@@ -21,7 +21,7 @@ import pytest
 from repair_tool.arch.names import ARM32LE, MIPS32BE, MIPS32LE
 from repair_tool.errors import RepairError
 from repair_tool.firmware import runtime
-from repair_tool.firmware.runtime_observations import HttpObservation, NvramSnapshot
+from repair_tool.firmware.runtime_observations import HttpObservation, MarkerObservation, NvramSnapshot
 from repair_tool.firmware.runtimes import firmae_authoritative as disk
 from repair_tool.firmware.runtimes import firmae_live as live
 from repair_tool.firmware.runtimes import firmae_telemetry as telemetry
@@ -235,6 +235,40 @@ def test_wrapper_cold_boot(tmp_path, existing):
         live.prepare_wrapper_cold_boot(tmp_path)
 
 
+@pytest.mark.parametrize("original", ["", "echo boot", "echo boot\n"])
+def test_postfix_done_sentinel(tmp_path, original):
+    """Only append a separate final command on images with both init scripts."""
+    directory = tmp_path / "firmadyne"
+    directory.mkdir()
+    post = directory / "postFixInit.sh"
+    post.write_text(original)
+    assert not live.prepare_postfix_done_sentinel(tmp_path)
+    assert post.read_text() == original
+    (directory / "wrapperInit.sh").touch()
+    assert live.prepare_postfix_done_sentinel(tmp_path)
+    assert not live.prepare_postfix_done_sentinel(tmp_path)
+    expected = "echo boot\n" if original else ""
+    assert post.read_text() == (expected + "# --- V3_POSTFIX_DONE ---\n"
+                                ": > /tmp/.v3_postfix_done 2>/dev/null || true\n")
+
+
+def test_live_images_detect_existing_postfix_sentinel(tmp_path, config):
+    """Track sentinel-only edits, pre-staged scripts and subsequent missing scripts."""
+    directory = tmp_path / "firmadyne"
+    directory.mkdir()
+    (directory / "wrapperInit.sh").touch()
+    post = directory / "postFixInit.sh"
+    post.touch()
+    manager = live._LiveImages(config, tmp_path / "box", mount_backend="libguestfs")
+    assert manager.prepare_guest_image(tmp_path) and manager.has_postfix_done
+    assert manager._prepared_digests["firmadyne/postFixInit.sh"] == sha(post)
+    fresh = live._LiveImages(config, tmp_path / "fresh", mount_backend="libguestfs")
+    assert fresh.prepare_guest_image(tmp_path) and fresh.has_postfix_done
+    post.unlink()
+    assert fresh.prepare_guest_image(tmp_path) and not fresh.has_postfix_done
+    assert not post.exists()
+
+
 @pytest.mark.parametrize("script,before,after", [
     ("postFixInit.sh", "#!/bin/sh\n", "echo boot\nsleep 30\n# --- RESTART_WEB_SERVICE ---\n"),
     ("postFixInit.sh", "#!/bin/sh\n", "echo boot"),
@@ -350,6 +384,7 @@ def test_live_init_script_digest(tmp_path, config, arch, wrapper):
         script.write_text("exec /sbin/init\n")
     manager = live._LiveImages(replace(config, arch=arch), tmp_path / "box", mount_backend="libguestfs")
     assert manager.prepare_guest_image(tmp_path) is wrapper
+    assert manager.has_postfix_done is wrapper
     text = script.read_text()
     assert ("V3_ARM_HVC0_CONSOLE" in text) is (arch == ARM32LE)
     assert ("killall mini_httpd" in text) is wrapper
@@ -846,6 +881,65 @@ def guest(config, monkeypatch, tmp_path, fake_network):
             session.close()
         assert all(name == "staged.img" for name in written)
         assert config.image_path.read_bytes() == b"original"
+
+
+@pytest.fixture
+def boot_session(guest, monkeypatch, serial_clock):
+    session, _, _ = guest
+    session._images().has_postfix_done = True
+    monkeypatch.setattr(live, "time", serial_clock)
+    monkeypatch.setattr(session, "_peer", Mock(return_value=(NS, "192.0.2.1")))
+    monkeypatch.setattr(session.telemetry, "check_markers", Mock())
+    return session
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_http_ready_without_postfix_probes_immediately(guest, monkeypatch, staged):
+    session, _, _ = guest
+    if staged:
+        session._images()
+    monkeypatch.setattr(session, "_peer", Mock(return_value=(NS, "192.0.2.1")))
+    monkeypatch.setattr(session.telemetry, "check_markers", Mock())
+    assert session.wait_for_http_ready() is live.deliver_http_in_netns.return_value
+    session.telemetry.check_markers.assert_not_called()
+
+
+def test_http_ready_waits_for_postfix_then_complete_response(boot_session, serial_clock):
+    """An early HTTP listener and a partial response cannot satisfy readiness."""
+    marker = "/tmp/.v3_postfix_done"
+    check = boot_session.telemetry.check_markers
+    check.side_effect = [
+        MarkerObservation(True, True, False, {marker: {"present": False, "size": None}}),
+        MarkerObservation(True, True, True, {marker: {"present": True, "size": 0}}),
+    ]
+    http = live.deliver_http_in_netns
+    ready = http.return_value
+    http.side_effect = [replace(ready, receive="partial"), ready]
+    events = Mock()
+    events.attach_mock(check, "marker")
+    events.attach_mock(http, "http")
+    assert boot_session.wait_for_http_ready(timeout_seconds=10) is ready
+    assert [entry[0] for entry in events.mock_calls] == ["marker", "marker", "http", "http"]
+    assert check.call_args_list == [call((marker,), timeout=5.0), call((marker,), timeout=4.5)]
+    assert serial_clock.monotonic() == 4
+
+
+@pytest.mark.parametrize("timeout, cap", [(10, 6.5), (300, 150.0)])
+def test_http_ready_postfix_timeout_falls_back(boot_session, serial_clock, timeout, cap):
+    """Reserve time for HTTP even if the serial console never becomes available."""
+    boot_session.telemetry.check_markers.return_value = MarkerObservation(False, False, False, {})
+    ready = boot_session.wait_for_http_ready(timeout_seconds=timeout, poll_interval=4)
+    assert serial_clock.monotonic() == cap
+    assert ready is live.deliver_http_in_netns.return_value
+    assert live.deliver_http_in_netns.call_args.kwargs["timeout_seconds"] == min(5, timeout - cap)
+
+
+def test_http_ready_stops_if_guest_exits_during_postfix(boot_session):
+    boot_session._peer.side_effect = RuntimeError("Guest emulator is not running")
+    with pytest.raises(RuntimeError, match="not running"):
+        boot_session.wait_for_http_ready()
+    boot_session.telemetry.check_markers.assert_not_called()
+    live.deliver_http_in_netns.assert_not_called()
 
 
 def test_extract_bounds_and_symlinks(guest, tmp_path):

@@ -300,6 +300,34 @@ def test_json_challenge_and_session_key(key: str) -> None:
     assert normalize_response_text(text) == f'{{"challenge":"<token>", "{key}":"<token>", {business}}}'
 
 
+@pytest.mark.parametrize("target", [
+    "/cgi-bin/get/New_GUI/get_sessionKey.asp", "/csrf", "/nonce", "/TOKEN", "/session_id",
+])
+def test_bare_token_endpoint_digest(target: str) -> None:
+    """Ignore rotating bare keys and surrounding whitespace on successful token requests."""
+    for scheme in ("http", "https"):
+        a = replace(_obs(b"1974567633", scheme=scheme), target=target)
+        b = replace(_obs(b" 0987654321\n", scheme=scheme), target=target)
+        assert normalized_observation_digest(a) == normalized_observation_digest(b)
+
+
+@pytest.mark.parametrize("target, status, body", [
+    ("/settings", 200, b"<html>Order 1234</html>"),
+    ("/settings", 200, b"1234"),
+    ("/settings?token=abc", 200, b"1234"),
+    ("/tokenize", 200, b"1234"),
+    ("/mytoken", 200, b"1234"),
+    ("/token", 403, b"1234"),
+    ("/token", 200, b"<html>1234</html>"),
+    ("/token", 200, b'{"order":1234}'),
+    ("/token", 200, b"Order 1234"),
+])
+def test_digest_retains_business_and_error_bodies(target: str, status: int, body: bytes) -> None:
+    a = replace(_obs(body, status), target=target)
+    b = replace(_obs(body.replace(b"1234", b"5678"), status), target=target)
+    assert normalized_observation_digest(a) != normalized_observation_digest(b)
+
+
 def test_curated_html_query_id() -> None:
     """Mask complete hex IDs in quoted HTML URLs while preserving business fields."""
     form = '<form method="POST" action="handler.cgi?id=5c36181f">'
@@ -523,6 +551,46 @@ def response(c):
     assert all(s.events == ["/normal", "/closed", "/edge", "/restricted"] for s in sessions)
     expected = ("repro",) if kind == "buffer_overflow" else ("repro", "response")
     assert baseline.usable and baseline.reproduced_case_ids == expected
+
+
+@pytest.mark.parametrize("target, assertions, usable", [
+    ("/v3_ci_017.htm", 'c.expect_status_in([200])\n    c.expect_body_contains("FP017CI")', False),
+    ("/dir/v3_ci_017.htm?read=1", "c.expect_status_in([200])", False),
+    ("/default.htm", 'c.expect_body_regex("FP017CI")', False),
+    ("/v3_ci_017.htm", "c.expect_status_in([404])", True),
+    ("/Home_Demo.html", "c.expect_status_in([200])", True),
+    ("/js/comm.js?name=/v3_ci_017.htm", "c.expect_status_in([200])", True),
+    ("/old_v3_ci_017.htm", "c.expect_status_in([200])", True),
+])
+def test_invalid_marker_expectations(tmp_path: Path, target: str, assertions: str, usable: bool) -> None:
+    """Check the asserted exchange even when the case ends with a separate health probe."""
+    class Guest(_Session):
+        def check_markers(self, paths: tuple[str, ...]) -> MarkerObservation:
+            present = "/restricted" in self.events
+            return MarkerObservation(True, True, present,
+                                     {p: {"present": present, "size": None} for p in paths})
+
+        def deliver_protocol(self, *, scheme: Transport, path: str, **kwargs: Any) -> ProtocolObservation:
+            if path == target:
+                return replace(_obs(b"FP017CI"), target=path)
+            return super().deliver_protocol(scheme=scheme, path=path, **kwargs)
+
+    invalid = f"""
+@case("invalid_repro", marker_paths=("/www/v3_ci_017.htm",))
+def repro(c):
+    c.http("GET", "/restricted")
+    c.http("GET", {target!r})
+    {assertions}
+    c.http("GET", "/edge")
+"""
+    baseline = calibrate_baseline(_freeze(tmp_path, invalid=invalid), session_factory=Guest,
+                                  baseline_sha256=_SHA, vuln_class="command_injection",
+                                  default_marker_paths=("/htdocs/default.htm",))
+    assert baseline.reproduced_case_ids == ("repro",)
+    assert baseline.usable is usable
+    issue = ("repro: invalid-case expectation asserts exploit marker presence on baseline; "
+             "expectations in invalid cases are enforced post-repair")
+    assert baseline.issues == (() if usable else (issue,))
 
 
 def test_legacy_udp_and_tcp(tmp_path: Path) -> None:

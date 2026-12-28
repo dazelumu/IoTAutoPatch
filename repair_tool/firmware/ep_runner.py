@@ -20,6 +20,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Protocol, Self, TypeVar
+from urllib.parse import urlsplit
 
 from .ep_suite import VALID_ROLES, CaseSpec, FrozenSuiteRecord
 from .runtime_observations import (
@@ -37,6 +38,9 @@ _DATE = re.compile(
     r"\d{2}:\d{2}:\d{2}\s+(?:GMT|UTC|[+-]\d{4})\b"
     r"|\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b", re.I)
 _TOKEN = r"(?:csrf(?:[_-]?token)?|session[_-]?(?:id|key)|challenge|nonce|sid|token)"
+# A business endpoint can carry a token in its query string.
+_TOKEN_ENDPOINT = re.compile(rf"^[^?#]*?(?<![a-z0-9]){_TOKEN}(?![a-z0-9])", re.I)
+_BARE_TOKEN_BODY = re.compile(r"\s*[A-Za-z0-9._+/=-]{4,128}\s*")
 _ASSIGN = re.compile(
     rf"""(?<![\w.-])(["']?{_TOKEN}["']?\s*[:=]\s*["']?)[\w.+/%~=-]+""", re.I)
 _HTML_QUERY_ID = re.compile(
@@ -77,7 +81,11 @@ def normalized_observation_digest(obs: ProtocolObservation) -> str:
     digest = hashlib.sha256(obs.transport.encode("ascii") + b"\0")
     if obs.transport in ("http", "https"):
         digest.update(f"{obs.status_code}\0".encode("ascii"))
-        digest.update(normalize_response_text(obs.response_text).encode("utf-8"))
+        body = obs.response_text
+        if (obs.status_code is not None and 200 <= obs.status_code < 300
+                and _TOKEN_ENDPOINT.search(obs.target) and _BARE_TOKEN_BODY.fullmatch(body)):
+            body = "<token>"
+        digest.update(normalize_response_text(body).encode("utf-8"))
     else:
         digest.update(obs.raw_bytes())
     return digest.hexdigest()
@@ -623,6 +631,18 @@ def execute_single_case_reproduction(
     return _reproduced(run, vuln_class), run.liveness
 
 
+def _asserts_marker_presence(run: _CaseRun, marker_names: set[str]) -> bool:
+    if not run.postcondition_ok or not marker_names:
+        return False
+    observations = run.execution.observations
+    for item in run.execution.expectations:
+        if item.kind in ("status_in", "body_contains", "body_regex"):
+            obs = observations[item._index(len(observations))]
+            if marker_names.intersection(urlsplit(obs.target).path.split("/")):
+                return True
+    return False
+
+
 def calibrate_baseline(
     frozen: FrozenSuiteRecord, session: _Session | None = None, *, baseline_sha256: str,
     vuln_class: str,
@@ -672,9 +692,17 @@ def calibrate_baseline(
         key = spec.case_id
         runs = (a, b)
         if spec.role not in VALID_ROLES:
+            marker_names: set[str] = set()
+            if vuln_class in ("command_injection", "unrestricted_command"):
+                marker_names = {os.path.basename(p) for p in (*spec.marker_paths, *default_marker_paths)}
+                marker_names.discard("")
             for run in runs:
                 if run.execution.error or not run.execution.observations:
                     issues.append(f"{key}: {run.execution.error or 'no exchange'}")
+                elif _asserts_marker_presence(run, marker_names):
+                    issues.append(
+                        f"{key}: invalid-case expectation asserts exploit marker presence on baseline; "
+                        "expectations in invalid cases are enforced post-repair")
             if all(_reproduced(run, vuln_class) for run in runs):
                 reproduced.append(key)
             continue

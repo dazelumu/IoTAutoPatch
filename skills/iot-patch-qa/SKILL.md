@@ -22,6 +22,8 @@ DNS timeouts on external hostnames.
   then frontend or configuration validation, then existing valid examples, and finally
   an empirical baseline. Record the evidence and units. HTML `maxlength` counts UTF-16
   code units. Count UTF-8 bytes separately when the protocol specifies a byte limit.
+  Respect the parameter's domain (boolean, enum, integer, IPv4) and the smallest buffer
+  along the handler's data path so no earlier buffer overflows on the unpatched binary.
 - `valid_sibling` checks an adjacent operation or parameter on the same service to
   catch collateral regressions.
 - `invalid_repro` repeats the previously observed defect from the case specification.
@@ -69,6 +71,11 @@ Pair `client.expect_status_in(codes)` with `client.expect_body_contains(text)` o
 return a success status. Use `client.expect_nvram_changed(key=None)` for a persisted
 change and `client.expect_policy_denied()` for an expected denial.
 Never rely on `assert True` or a function return value.
+
+In `invalid_*` cases, the controller enforces `expect_*` calls **post-repair** to check
+service health, clean rejection, or a missing marker (404).
+Never assert HTTP 200 or marker text on an exploit-created file because the controller
+checks `marker_paths` automatically.
 
 For volatile timings, RTTs or counters, keep queries consistent and check stable
 structural text with `expect_body_contains`. Allow for small response length changes

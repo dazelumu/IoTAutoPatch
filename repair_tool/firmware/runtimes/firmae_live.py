@@ -127,6 +127,26 @@ def prepare_wrapper_cold_boot(root: Path, *, use_sudo: bool = False) -> bool:
     return True
 
 
+_POSTFIX_MARK = "# --- V3_POSTFIX_DONE ---"
+_POSTFIX_DONE = "/tmp/.v3_postfix_done"
+
+
+def prepare_postfix_done_sentinel(root: Path, *, use_sudo: bool = False) -> bool:
+    """Append a completion signal after the wrapper's final web service restart."""
+    wrapper = resolve_under(root, "firmadyne/wrapperInit.sh")
+    post = resolve_under(root, "firmadyne/postFixInit.sh")
+    if not wrapper.is_file() or not post.is_file():
+        return False
+    text = post.read_text(encoding="utf-8")
+    if _POSTFIX_MARK in text:
+        return False
+    if text and not text.endswith("\n"):
+        text += "\n"
+    text += f"{_POSTFIX_MARK}\n: > {_POSTFIX_DONE} 2>/dev/null || true\n"
+    write_guest_text(post, text, use_sudo=use_sudo)
+    return True
+
+
 _HVC0_MARK = "# --- V3_ARM_HVC0_CONSOLE ---"
 # /dev can persist across boots. Never remove another init invocation's lock.
 # Without the proc sysctl, each freshly staged disk starts with a clean fallback lock.
@@ -182,12 +202,20 @@ def prepare_arm_hvc0_console(root: Path, *, use_sudo: bool = False) -> bool:
 class _LiveImages(SandboxImageManager):
     """Perform cold boot preparation during staging, including every rollback."""
 
+    has_postfix_done = False
+
     def prepare_guest_image(self, root: Path) -> bool:
         """Prepare boot hooks and record the final contents for staging verification."""
         wrapper = super().prepare_guest_image(root)
+        self.has_postfix_done = False
         updated = None
         if wrapper:
-            if prepare_wrapper_cold_boot(root, use_sudo=self.needs_sudo):
+            cold_boot = prepare_wrapper_cold_boot(root, use_sudo=self.needs_sudo)
+            added = prepare_postfix_done_sentinel(root, use_sudo=self.needs_sudo)
+            post = resolve_under(root, "firmadyne/postFixInit.sh")
+            self.has_postfix_done = added or (
+                post.is_file() and _POSTFIX_MARK in post.read_text(encoding="utf-8"))
+            if cold_boot or added:
                 updated = "firmadyne/postFixInit.sh"
         else:
             for name in ("network_type", "net_bridge", "net_interface"):
@@ -461,7 +489,17 @@ class FirmAELiveSession:
     def wait_for_http_ready(self, path: str = "/", port: int = 80, timeout_seconds: float = 120.0,
                             poll_interval: float = 2.0) -> HttpObservation:
         """Wait for a complete non-5xx response, stopping early if QEMU exits."""
-        deadline = time.monotonic() + timeout_seconds
+        start = time.monotonic()
+        deadline = start + timeout_seconds
+        if getattr(self.images, "has_postfix_done", False):
+            # The first web server can answer before postFixInit restarts it.
+            postfix_deadline = start + min(timeout_seconds * 0.65, 150.0)
+            while (remaining := postfix_deadline - time.monotonic()) > 0:
+                self._peer()
+                obs = self.telemetry.check_markers((_POSTFIX_DONE,), timeout=min(remaining, 5.0))
+                if obs.available and obs.markers.get(_POSTFIX_DONE, {}).get("present"):
+                    break
+                time.sleep(max(0, min(poll_interval, postfix_deadline - time.monotonic())))
         while (remaining := deadline - time.monotonic()) > 0:
             probe = self.deliver_http("GET", path, port=port, timeout_seconds=min(remaining, 5.0))
             if probe.transport_ok and probe.receive == "complete":
