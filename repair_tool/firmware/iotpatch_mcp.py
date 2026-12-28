@@ -13,19 +13,25 @@ import time
 from contextlib import closing
 from itertools import islice
 from pathlib import Path
+from typing import Literal
 
 from ..arch.registry import backend_for_target_bytes
 from ..errors import RepairError
 from ..paths import resolve_under
 from ..storage import save_json, sha
+from .ep_suite import discover_suite_source, validate_inventory
 from .ghidra_index import GhidraIndex
 from .implant import build_candidate
-from .local_preservation import verify_final_elf_preservation
+from .local_preservation import (
+    detect_artifact_kind, verify_artifact_preservation, verify_final_elf_preservation,
+)
 from .managed_primitives import MANAGED_PRIMITIVE_IDS, emit_managed_primitive, managed_primitive_schema
 from .runtimes.firmae_live import FirmAECaseConfig, FirmAELiveSession
 from .source_preservation import source_violations
+from .text_patcher import apply_text_edits
 
 _MAX_FRAME = 1 << 20
+_MODES = ("repair", "qa", "text_repair")
 
 
 def _obj(required="", **properties):
@@ -51,13 +57,14 @@ _OPTIONAL_ADDRESS = {"anyOf": [*_ADDRESS["anyOf"], {"type": "null"}]}
 _ID = _string(12, pattern=r"cand-[0-9]{3,8}")
 _EDIT = _obj("site mode source", site=_ADDRESS, mode=_string(enum=["wrapper", "leaf"]),
              source=_string(32768), expected_hex=_string(512, pattern=r"(?:[0-9a-fA-F]{2})+"))
+_TEXT_EDIT = _obj("old new", old=_string(32768), new=_string(32768, 0), reason=_string(4096, 0))
 _REQUEST = _obj("method path", method=_string(enum=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]),
                 path=_string(2048, pattern=r"/(?!/)[^\s]*"), port=_int(65535),
                 headers=dict(type="object", additionalProperties=_string(4096, 0)),
                 body=_string(16384, 0))
 
 # The advertised schemas also drive validation, including nested edit/request objects.
-_TOOLS = {
+_ELF_READ = {
     "inspect_elf_overview": ("Read target identity, executable mappings, padding and imports.", _obj()),
     "list_functions": ("Filter optional Ghidra function entries by name and inclusive address range.",
                        _obj(query=_string(256, 0), vaddr_min=_OPTIONAL_ADDRESS,
@@ -76,6 +83,18 @@ _TOOLS = {
     "inspect_webroot": ("List, read or search static assets by relative path.",
                         _obj("action", action=_string(enum=["list", "read", "search"]),
                              path=_string(1024, 0), query=_string(256, 0), max_bytes=_int(65536))),
+}
+_TEXT_READ = {
+    "inspect_webroot": _ELF_READ["inspect_webroot"],
+    "read_target_text": ("Read numbered target lines, starting at line 1 by default.",
+                         _obj(start_line=_int(128 << 20), max_lines=_int(800))),
+}
+_QA = {
+    "submit_ep_suite": ("Validate and save a Python regression suite without running it.",
+                        _obj("source summary", source=_string(_MAX_FRAME, 0), summary=_string(4096),
+                             require_full_roles={"type": "boolean", "default": True})),
+}
+_ELF_REPAIR = {
     "emit_reference_primitive": ("Use primitive_id 'list' with empty params for schemas and examples.",
                                  _obj("primitive_id params", primitive_id=_string(), params={"type": "object"})),
     "compile_and_implant": ("Build a complete set of freestanding C edits and run Check 3.",
@@ -85,6 +104,15 @@ _TOOLS = {
     "submit_candidate": ("Submit a verified candidate with its complete list of edited addresses.",
                          _obj("candidate_id covered_sites summary", candidate_id=_ID,
                               covered_sites=_array(_ADDRESS, 32), summary=_string(4096),
+                              rationale=_string(8192, 0))),
+}
+_TEXT_REPAIR = {
+    "propose_text_patch": ("Apply unique text replacements to the original and run Check 3.",
+                           _obj("edits", edits=_array(_TEXT_EDIT, 8))),
+    "sandbox_smoke_test": _ELF_REPAIR["sandbox_smoke_test"],
+    "submit_candidate": ("Submit a verified text candidate with an empty covered_sites list.",
+                         _obj("candidate_id covered_sites summary", candidate_id=_ID,
+                              covered_sites=_array(_ADDRESS, 0, 0), summary=_string(4096),
                               rationale=_string(8192, 0))),
 }
 
@@ -99,7 +127,7 @@ def _validate(value, schema, key="arguments"):
                 pass
         raise ValueError(f"Invalid {key}")
     kind = schema["type"]
-    if type(value) is not {"integer": int, "string": str, "object": dict,
+    if type(value) is not {"integer": int, "boolean": bool, "string": str, "object": dict,
                            "array": list, "null": type(None)}[kind]:
         raise ValueError(f"Expected {kind} for {key}")
     if kind == "object":
@@ -248,10 +276,14 @@ def _smoke(config, candidate, requests, slot):
 
 
 class RepairTools:
-    """A pinned target, a read-only asset tree and an append-only set of candidate builds."""
+    """Bind a repair or independent QA session to a pinned target and static assets."""
 
-    def __init__(self, state_dir, target_binary, webroot_dir, smoke_config=None,
-                 ghidra_index_dir: Path | None = None):
+    def __init__(self, state_dir: str | Path, target_binary: str | Path, webroot_dir: str | Path,
+                 smoke_config: dict | None = None, ghidra_index_dir: Path | None = None,
+                 mode: Literal["repair", "qa", "text_repair"] = "repair") -> None:
+        if mode not in _MODES:
+            raise ValueError("Unknown server mode")
+        self.mode = mode
         self.state = Path(state_dir).resolve()
         self.target = Path(target_binary).resolve(strict=True)
         self.web = Path(webroot_dir).resolve(strict=True)
@@ -259,28 +291,43 @@ class RepairTools:
             raise ValueError("Separate the state and asset directories")
         if not self.target.is_file() or self.target.stat().st_size > 128 << 20:
             raise ValueError("Invalid target")
+        self.artifact_kind = detect_artifact_kind(self.target)
+        if mode == "repair" and self.artifact_kind != "elf":
+            raise ValueError("Use mode='text_repair' for non-ELF targets")
+        if mode == "text_repair" and self.artifact_kind == "elf":
+            raise ValueError("Use mode='repair' for ELF targets")
         self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.digest = sha(self.target)
-        with self.target.open("rb") as stream:
-            self.backend = backend_for_target_bytes(stream.read(64))
+        self.backend = None
+        if self.artifact_kind == "elf":
+            with self.target.open("rb") as stream:
+                self.backend = backend_for_target_bytes(stream.read(64))
         self.smoke = smoke_config
         self.ghidra = None
         self._ghidra_reason = "ghidra_index_not_configured"
-        if ghidra_index_dir is not None:
+        if self.backend is not None and ghidra_index_dir is not None:
             try:
                 self.ghidra = GhidraIndex.load(ghidra_index_dir, expected_sha256=self.digest)
             except (OSError, ValueError, RepairError, RuntimeError):
                 self._ghidra_reason = "ghidra_index_invalid"
 
-    def call(self, name, arguments):
+    def active_tools(self) -> dict[str, tuple[str, dict]]:
+        """Return the schemas allowed for this mode and target kind."""
+        readers = _ELF_READ if self.artifact_kind == "elf" else _TEXT_READ
+        if self.mode == "qa":
+            return readers | _QA
+        return readers | (_ELF_REPAIR if self.mode == "repair" else _TEXT_REPAIR)
+
+    def call(self, name: str, arguments: dict[str, object]) -> dict[str, object]:
         """Validate a listed invocation before dispatching to its implementation."""
         started = time.monotonic()
         ok = False
-        tool = name if isinstance(name, str) and name in _TOOLS else None
+        tools = self.active_tools()
+        tool = name if isinstance(name, str) and name in tools else None
         try:
             if tool is None:
                 raise ValueError("Unknown tool")
-            _validate(arguments, _TOOLS[tool][1])
+            _validate(arguments, tools[tool][1])
             if sha(self.target) != self.digest:
                 raise ValueError("Target changed since initialization")
             result = getattr(self, tool)(**arguments)
@@ -289,11 +336,11 @@ class RepairTools:
         finally:
             self._trace(tool, arguments, ok, started)
 
-    def _trace(self, tool, arguments, ok, started):
+    def _trace(self, tool: str | None, arguments: object, ok: bool, started: float) -> None:
         # Only record declared parameter names. Even a short value can contain a secret.
         keys = []
         if tool and isinstance(arguments, dict):
-            keys = [key for key in _TOOLS[tool][1]["properties"] if key in arguments][:8]
+            keys = [key for key in self.active_tools()[tool][1]["properties"] if key in arguments][:8]
         record = dict(ts=time.time(), tool=tool or "unknown", ok=ok,
                       elapsed_ms=round((time.monotonic() - started) * 1000, 3), args=keys)
         try:
@@ -391,6 +438,50 @@ class RepairTools:
                     return dict(start_vaddr=start, byte_length=len(data), tool=tool, disassembly=text)
         raise ValueError("Expected a file-backed executable address")
 
+    def read_target_text(self, start_line: int = 1, max_lines: int = 400) -> dict[str, object]:
+        """Read a one-based window while counting lines in the original file."""
+        if start_line < 1 or not 1 <= max_lines <= 800:
+            raise ValueError("Out of range: start_line or max_lines")
+        rows: list[str] = []
+        total = 0
+        remaining = _MAX_FRAME
+        with self.target.open(encoding="utf-8", errors="replace") as stream:
+            for total, line in enumerate(stream, 1):
+                if start_line <= total < start_line + max_lines:
+                    remaining -= len(line)
+                    if remaining < 0:
+                        raise ValueError("Text window too large. Request fewer lines.")
+                    rows.append(f"{total}: " + line.removesuffix("\n"))
+        if start_line > total:
+            raise ValueError("Out of range: start_line")
+        return dict(artifact_kind=self.artifact_kind, total_lines=total, start_line=start_line,
+                    end_line=start_line + len(rows) - 1, content="\n".join(rows), sha256=self.digest)
+
+    def submit_ep_suite(self, source: str, summary: str,
+                        require_full_roles: bool = True) -> dict[str, object]:
+        """Validate literal case declarations and publish the exact submitted UTF-8 bytes."""
+        try:
+            inventory = discover_suite_source(source)
+            valid, issues = validate_inventory(inventory, require_full_roles=require_full_roles)
+        except (ValueError, TypeError, OverflowError, RecursionError) as exc:
+            return dict(submitted=False, valid=False, issues=[str(exc)])
+        if not valid:
+            return dict(submitted=False, valid=False, issues=list(issues))
+        path = resolve_under(self.state, "ep_suite.py")
+        manifest = resolve_under(self.state, "qa_submission.json")
+        if self.target in (path, manifest):
+            raise ValueError("Separate the target and QA output files")
+        with tempfile.TemporaryDirectory(dir=self.state) as staging:
+            staged = Path(staging) / path.name
+            staged.write_bytes(source.encode("utf-8"))
+            staged.replace(path)
+        details = dict(suite_sha256=sha(path), dev_case_ids=list(inventory.dev_case_ids),
+                       holdout_case_ids=list(inventory.holdout_case_ids))
+        save_json(manifest, dict(suite_path=str(path), summary=summary, **details,
+                                 inapplicable_roles=dict(inventory.inapplicable_roles),
+                                 roles_by_case={c.case_id: c.role for c in inventory.cases}))
+        return dict(submitted=True, valid=True, **details)
+
     def inspect_webroot(self, action, path="", query="", max_bytes=16384):
         """Read regular files only, bounding both traversal and returned text."""
         target = resolve_under(self.web, path) if path else self.web
@@ -439,7 +530,7 @@ class RepairTools:
         return dict(primitive_id=item.primitive_id, params=dict(item.params),
                     mode=item.mode, source=item.source)
 
-    def _allocate(self):
+    def _allocate(self) -> Path:
         parent = resolve_under(self.state, "candidates")
         parent.mkdir(mode=0o700, exist_ok=True)
         for index in range(1, 10001):
@@ -450,6 +541,24 @@ class RepairTools:
                 continue
             return folder
         raise ValueError("Candidate budget exhausted")
+
+    def propose_text_patch(self, edits: list[dict[str, str]]) -> dict[str, object]:
+        """Apply bounded edits to the original bytes and record the preservation verdict."""
+        original = self.target.read_bytes().decode("utf-8", errors="surrogateescape")
+        updated = apply_text_edits(original, edits)
+        folder = self._allocate()
+        candidate = folder / "candidate"
+        candidate.write_bytes(updated.encode("utf-8", errors="surrogateescape"))
+        check = verify_artifact_preservation(baseline_file=self.target, candidate_file=candidate,
+                                             artifact_kind=self.artifact_kind)
+        record = dict(artifact_kind=self.artifact_kind, edits=edits, target_sha256=self.digest,
+                      candidate_sha256=check.candidate_sha256)
+        save_json(folder / "patch_record.json", record)
+        save_json(folder / "check3.json", check.to_dict())
+        return dict(candidate_id=folder.name, built_ok=True, check3_passed=check.passed,
+                    check3_fail_tag=check.fail_tag, check3_violations=list(check.violations),
+                    candidate_sha256=check.candidate_sha256, artifact_kind=self.artifact_kind,
+                    size_delta_bytes=candidate.stat().st_size - self.target.stat().st_size)
 
     def compile_and_implant(self, edits):
         """Build against verified call bytes and immediately check the final machine code."""
@@ -488,7 +597,7 @@ class RepairTools:
                       implanted_sites=[row["site"] for row in record["implants"]])
         return result
 
-    def _checked(self, candidate_id):
+    def _checked(self, candidate_id: str) -> tuple[Path, dict]:
         folder = resolve_under(self.state, f"candidates/{candidate_id}")
         check = json.loads(resolve_under(folder, "check3.json").read_text())
         if check.get("passed") is not True:
@@ -511,18 +620,22 @@ class RepairTools:
         path, _ = self._checked(candidate_id)
         return _smoke(self.smoke, path, requests, resolve_under(self.state, "smoke"))
 
-    def submit_candidate(self, candidate_id, covered_sites, summary, rationale=""):
-        """Publish a digest-bound submission only for the exact checked sites."""
+    def submit_candidate(self, candidate_id: str, covered_sites: list[int | str], summary: str,
+                         rationale: str = "") -> dict[str, object]:
+        """Publish a checked candidate with exact ELF sites or an empty text site list."""
         candidate, check = self._checked(candidate_id)
         sites = list(map(_addr, covered_sites))
-        actual = [row["site"] for row in check["per_site"]]
+        elf = self.artifact_kind == "elf"
+        actual = [row["site"] for row in check["per_site"]] if elf else []
         if not summary.strip() or sorted(actual) != sorted(sites):
             raise ValueError("Supply a summary and exactly the implanted sites")
         submission = dict(candidate_id=candidate_id, candidate_path=str(candidate),
                           candidate_sha256=check["candidate_sha256"], covered_sites=sites,
                           patch_record_path=str(resolve_under(candidate.parent, "patch_record.json")),
-                          c_sources_path=str(resolve_under(candidate.parent, "c_sources.json")),
+                          c_sources_path=str(resolve_under(candidate.parent, "c_sources.json")) if elf else "",
                           summary=summary, rationale=rationale)
+        if not elf:
+            submission["artifact_kind"] = self.artifact_kind
         save_json(resolve_under(self.state, "submission.json"), submission)
         return dict(submitted=True, candidate_id=candidate_id, candidate_sha256=check["candidate_sha256"])
 
@@ -531,7 +644,7 @@ def _error(identity, code, message):
     return {"jsonrpc": "2.0", "id": identity, "error": {"code": code, "message": message}}
 
 
-def _rpc(server, request):
+def _rpc(server: RepairTools, request: object) -> dict[str, object] | None:
     if (not isinstance(request, dict) or request.get("jsonrpc") != "2.0"
             or not isinstance(request.get("method"), str)
             or type(request.get("id")) not in (int, str, type(None))):
@@ -552,9 +665,10 @@ def _rpc(server, request):
         result = {}
     elif method == "tools/list":
         result = {"tools": [dict(name=name, description=description, inputSchema=schema)
-                            for name, (description, schema) in _TOOLS.items()]}
+                            for name, (description, schema) in server.active_tools().items()]}
     elif method == "tools/call":
-        if set(params) - {"name", "arguments", "_meta"} or params.get("name") not in tuple(_TOOLS):
+        if (set(params) - {"name", "arguments", "_meta"}
+                or params.get("name") not in tuple(server.active_tools())):
             return _error(identity, -32602, "Unknown tool or invalid parameters")
         try:
             data = server.call(params["name"], params.get("arguments", {}))
@@ -611,16 +725,17 @@ def serve(server, reader, writer):
         writer.flush()
 
 
-def main():
+def main() -> None:
     """Run the local stdio server with explicit controller-owned roots."""
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("state-dir", "target-binary", "webroot-dir"):
         parser.add_argument("--"+name, type=Path, required=True)
     parser.add_argument("--smoke-endpoint-config", type=json.loads)
     parser.add_argument("--ghidra-index-dir", type=Path)
+    parser.add_argument("--mode", choices=_MODES, default="repair")
     args = parser.parse_args()
     server = RepairTools(args.state_dir, args.target_binary, args.webroot_dir, args.smoke_endpoint_config,
-                         ghidra_index_dir=args.ghidra_index_dir)
+                         ghidra_index_dir=args.ghidra_index_dir, mode=args.mode)
     serve(server, sys.stdin.buffer, sys.stdout.buffer)
 
 
