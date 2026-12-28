@@ -36,7 +36,7 @@ _DATE = re.compile(
     r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{4}\s+"
     r"\d{2}:\d{2}:\d{2}\s+(?:GMT|UTC|[+-]\d{4})\b"
     r"|\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b", re.I)
-_TOKEN = r"(?:csrf(?:[_-]?token)?|session[_-]?id|nonce|sid|token)"
+_TOKEN = r"(?:csrf(?:[_-]?token)?|session[_-]?(?:id|key)|challenge|nonce|sid|token)"
 _ASSIGN = re.compile(
     rf"""(?<![\w.-])(["']?{_TOKEN}["']?\s*[:=]\s*["']?)[\w.+/%~=-]+""", re.I)
 _HTML_QUERY_ID = re.compile(

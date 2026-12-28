@@ -8,7 +8,7 @@ import stat
 import threading
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import suppress
 from pathlib import Path
 
@@ -162,7 +162,7 @@ def _parse_nvram(raw: str) -> NvramSnapshot:
 
 
 def _path(value: str, *, marker: bool = False) -> str:
-    prefix = r"/(?:tmp|var)/" if marker else "/"
+    prefix = r"/(?:tmp|var|htdocs|boaroot|www)/" if marker else "/"
     if (not isinstance(value, str) or len(value) > 240 or ".." in value
             or not re.fullmatch(prefix + r"[A-Za-z0-9._/-]+", value)
             or any(part in ("", ".") for part in value[1:].split("/"))):
@@ -250,6 +250,21 @@ def _frame(sock_path: Path, script: str, deadline: float) -> str | None:
     return None
 
 
+def _attempt_deadlines(deadline: float, attempts: int, pause: float) -> Iterator[float]:
+    """Split the remaining time across attempts, pausing only before a retry."""
+    for left in range(attempts, 0, -1):
+        now = time.monotonic()
+        if now >= deadline:
+            return
+        if left == 1 or deadline - now <= pause:
+            yield deadline
+            return
+        yield now + (deadline - now) / left
+        if deadline - time.monotonic() <= pause:
+            return
+        time.sleep(pause)
+
+
 class Serial1Telemetry:
     """Read guest metadata from a local serial responder, serializing concurrent probes."""
 
@@ -259,11 +274,18 @@ class Serial1Telemetry:
 
     def snapshot_nvram(self, timeout: float = 30.0) -> NvramSnapshot:
         """Collect sizes and digests from both namespaces without returning values."""
+        deadline = time.monotonic() + timeout
         with self._lock:
-            return _parse_nvram(_frame(self._path, _NVRAM, time.monotonic() + timeout) or "")
+            for end in _attempt_deadlines(deadline, 3, 0.5):
+                raw = _frame(self._path, _NVRAM, end)
+                if raw is not None:
+                    snapshot = _parse_nvram(raw)
+                    if snapshot.available and snapshot.complete:
+                        return snapshot
+        return parse_nvram_dump("")
 
     def check_markers(self, paths: Sequence[str], timeout: float = 10.0) -> MarkerObservation:
-        """Inspect only requested temporary paths and distinguish absence from failure."""
+        """Inspect only allowed marker paths and distinguish absence from failure."""
         if isinstance(paths, str) or len(paths) > 64:
             raise ValueError("Expected at most 64 marker paths")
         checked = list(dict.fromkeys(_path(path, marker=True) for path in paths))
@@ -272,8 +294,11 @@ class Serial1Telemetry:
         with self._lock:
             for path in checked:
                 script = _probe("f", path, _MARKER)
-                row = _frame(self._path, script, deadline)
-                if row is None:
+                for end in _attempt_deadlines(deadline, 2, 0.3):
+                    row = _frame(self._path, script, end)
+                    if row is not None:
+                        break
+                else:
                     return MarkerObservation(False, False, False, {})
                 if match := re.fullmatch(r"(PRESENT|ABSENT)(?::([0-9]{1,20}))?", row):
                     present = match[1] == "PRESENT"

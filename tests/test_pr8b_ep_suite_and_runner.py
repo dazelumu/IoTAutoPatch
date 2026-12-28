@@ -291,6 +291,15 @@ def test_curated_normalization(value: str) -> None:
         assert normalize_response_text(text) == text
 
 
+@pytest.mark.parametrize("key", ["sessionKey", "session_key", "session-key"])
+def test_json_challenge_and_session_key(key: str) -> None:
+    """Only exact metadata names qualify, even when business values look identical."""
+    uuid = "abc12345-1234-4567-89ab-123456789abc"
+    business = f'"order_id":"{uuid}", "challengeCount":3, "item_sessionKey":"abc123"'
+    text = f'{{"challenge":"{uuid}", "{key}":"abc123", {business}}}'
+    assert normalize_response_text(text) == f'{{"challenge":"<token>", "{key}":"<token>", {business}}}'
+
+
 def test_curated_html_query_id() -> None:
     """Mask complete hex IDs in quoted HTML URLs while preserving business fields."""
     form = '<form method="POST" action="handler.cgi?id=5c36181f">'

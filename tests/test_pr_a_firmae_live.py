@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -562,6 +562,71 @@ def test_serial_read_only_collectors():
         "snapshot_nvram", "check_markers", "check_process_alive", "measure_file_digest"}
 
 
+@pytest.fixture
+def serial_clock(monkeypatch):
+    """Advance only the telemetry clock when a retry sleeps."""
+    clock = Mock()
+    clock.monotonic.return_value = 0.0
+
+    def advance(seconds):
+        clock.monotonic.return_value += seconds
+
+    clock.sleep.side_effect = advance
+    monkeypatch.setattr(telemetry, "time", clock)
+    return clock
+
+
+@pytest.mark.parametrize("first", [None, "__V3_NVRAM_BEGIN__\nSECTION:NVRAM"])
+def test_nvram_retries_cold_console(monkeypatch, serial_clock, tmp_path, first):
+    """Both missing and truncated frames can recover on the second request."""
+    dump = "__V3_NVRAM_BEGIN__\nSECTION:NVRAM\nSECTION:OVERRIDE\n__V3_NVRAM_END__"
+    frame = Mock(side_effect=[first, dump])
+    monkeypatch.setattr(telemetry, "_frame", frame)
+    snapshot = live.Serial1Telemetry(tmp_path / "serial1.sock").snapshot_nvram()
+    assert snapshot.available and snapshot.complete
+    assert frame.call_count == 2
+    serial_clock.sleep.assert_called_once_with(0.5)
+
+
+def test_nvram_retries_share_deadline(monkeypatch, serial_clock, tmp_path):
+    """A stalled console gets three bounded attempts within one timeout."""
+    deadlines = []
+
+    def stall(path, script, deadline):
+        deadlines.append(deadline)
+        serial_clock.monotonic.return_value = deadline
+        return None
+
+    monkeypatch.setattr(telemetry, "_frame", stall)
+    snapshot = live.Serial1Telemetry(tmp_path / "serial1.sock").snapshot_nvram(timeout=30)
+    assert not snapshot.available and not snapshot.complete
+    assert deadlines == [10, 20.25, 30]
+    assert serial_clock.sleep.call_args_list == [call(0.5), call(0.5)]
+
+
+def test_marker_retries_per_path(monkeypatch, serial_clock, tmp_path):
+    """Retry missing frames independently, keeping valid absence observations."""
+    paths = ["/htdocs/site/flag", "/boaroot/flag", "/www/flag"]
+    frame = Mock(side_effect=[None, "PRESENT:4", None, "ABSENT", "ABSENT"])
+    monkeypatch.setattr(telemetry, "_frame", frame)
+    result = live.Serial1Telemetry(tmp_path / "serial1.sock").check_markers(paths)
+    assert result.available and result.complete and result.any_present
+    assert result.markers[paths[0]] == {"present": True, "size": 4}
+    assert not result.markers[paths[1]]["present"] and not result.markers[paths[2]]["present"]
+    assert serial_clock.sleep.call_args_list == [call(0.3), call(0.3)]
+    assert [c.args[2] for c in frame.call_args_list] == pytest.approx([5, 10, 5.15, 10, 5.3])
+
+
+@pytest.mark.parametrize("path", [
+    "/etc/passwd", "/bin/sh", "/usr/share/flag", "/htdocs/../etc/passwd",
+    "/boaroot//flag", "/www/./flag", "/htdocs/flag;id", "/www2/flag",
+])
+def test_marker_rejects_unsafe_paths(tmp_path, path):
+    """Only clean paths under the exact marker roots are eligible."""
+    with pytest.raises(ValueError, match="Invalid guest path"):
+        live.Serial1Telemetry(tmp_path / "serial1.sock").check_markers([path])
+
+
 @pytest.mark.parametrize("algorithm,width,wc", [("sha256", 64, False), ("md5", 32, True)])
 def test_nvram_batch_joins_by_path(algorithm, width, wc):
     names = ["total", ".hidden", "wl0:1_ssid"] + [f"key{i}" for i in range(80)]
@@ -601,9 +666,9 @@ def test_nvram_batch_joins_by_path(algorithm, width, wc):
     f"KEY:../x:1:sha256:{SHA}",
     "INVALID",
 ])
-def test_nvram_rejects_partial_or_malformed_batches(rows):
+def test_nvram_rejects_partial_or_malformed_batches(rows, serial_clock):
     dump = f"__V3_NVRAM_BEGIN__\nSECTION:NVRAM\n{rows}\nSECTION:OVERRIDE\n__V3_NVRAM_END__"
-    with serial_server([dump]) as (serial, _):
+    with serial_server([dump] * 3) as (serial, _):
         snapshot = serial.snapshot_nvram()
     assert not snapshot.available and not snapshot.complete
     assert not snapshot.keys and not snapshot.override_keys
