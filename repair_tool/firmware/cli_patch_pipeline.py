@@ -200,8 +200,8 @@ class CliAgentConfig:
     ghidra_headless: Path | None = None
     ghidra_timeout_seconds: float = 300.0
     qa_skill_path: Path | None = None
-    qa_max_turns: int = 35
-    qa_max_rounds: int = 2
+    qa_max_turns: int = 50
+    qa_max_rounds: int = 3
     qa_model: str | None = None
 
     def __post_init__(self) -> None:
@@ -262,12 +262,16 @@ class Phase0BArtifacts:
     dev_case_ids: tuple[str, ...]
     holdout_case_ids: tuple[str, ...]
     reproduced_case_ids: tuple[str, ...]
+    qa_num_turns: int | None = None
+    qa_total_cost_usd: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the frozen suite references and calibration summary."""
         return {
             "rounds_used": self.rounds_used,
             "qa_model": self.qa_model,
+            "qa_num_turns": self.qa_num_turns,
+            "qa_total_cost_usd": self.qa_total_cost_usd,
             "suite_path": str(self.suite_path) if self.suite_path else None,
             "suite_sha256": self.suite_sha256,
             "calibrated_baseline_path": (
@@ -914,6 +918,17 @@ def _run_agent(
     return exit_code, stdout_text, duration
 
 
+def _parse_cli_output(stdout: str) -> tuple[dict[str, object], int | None, float | None]:
+    try:
+        parsed = json.loads(stdout)
+    except json.JSONDecodeError:
+        parsed = {}
+    data = parsed if isinstance(parsed, dict) else {}
+    turns, cost = data.get("num_turns"), data.get("total_cost_usd")
+    return (data, turns if type(turns) is int else None,
+            float(cost) if type(cost) in (int, float) and math.isfinite(cost) else None)
+
+
 def run_phase0b_qa_synthesis(
     case_spec: PipelineCaseSpec,
     phase0: Phase0Artifacts,
@@ -933,6 +948,8 @@ def run_phase0b_qa_synthesis(
     kind = _artifact_kind(case_spec, phase0)
     issues: tuple[str, ...] = ()
     calibrated: CalibratedBaselineRecord | None = None
+    qa_num_turns: int | None = None
+    qa_total_cost_usd: float | None = None
 
     for round_index in range(1, qa_cfg.qa_max_rounds + 1):
         round_dir = qa_dir / f"round_{round_index:02d}"
@@ -940,8 +957,13 @@ def run_phase0b_qa_synthesis(
         prompt = build_phase0b_prompt(
             case_spec, skill_text, artifact_kind=kind, round_index=round_index, prior_issues=issues,
         )
-        _run_agent(case_spec, phase0, round_dir, qa_cfg, cli_runner,
-                   mode="qa", artifact_kind=kind, prompt=prompt)
+        _, stdout, _ = _run_agent(case_spec, phase0, round_dir, qa_cfg, cli_runner,
+                                  mode="qa", artifact_kind=kind, prompt=prompt)
+        _, turns, cost = _parse_cli_output(stdout)
+        if turns is not None:
+            qa_num_turns = (qa_num_turns or 0) + turns
+        if cost is not None:
+            qa_total_cost_usd = (qa_total_cost_usd or 0.0) + cost
         manifest = round_dir / "mcp_state" / "qa_submission.json"
         calibrated = None
         if not manifest.is_file():
@@ -984,6 +1006,7 @@ def run_phase0b_qa_synthesis(
     suite = calibrated.frozen_suite if calibrated else None
     artifacts = Phase0BArtifacts(
         rounds_used=round_index, qa_model=qa_cfg.model,
+        qa_num_turns=qa_num_turns, qa_total_cost_usd=qa_total_cost_usd,
         suite_path=Path(suite.suite_path) if suite else None,
         suite_sha256=suite.suite_sha256 if suite else None,
         calibrated_baseline_path=frozen_dir / "baseline_evidence.json" if calibrated else None,
@@ -1018,33 +1041,20 @@ def run_phase1_repair_round(
         case_spec, phase0, round_dir, cli_cfg, cli_runner, prompt=prompt,
         mode="repair" if kind == "elf" else "text_repair", artifact_kind=kind,
     )
-    num_turns = None
-    total_cost_usd = None
-    session_id = None
-    cli_is_error = exit_code != 0
-    result_text = stdout_text[:2000]
-    try:
-        parsed = json.loads(stdout_text)
-        if isinstance(parsed, dict):
-            num_turns = parsed.get("num_turns")
-            total_cost_usd = parsed.get("total_cost_usd")
-            session_id = parsed.get("session_id")
-            cli_is_error = bool(parsed.get("is_error", exit_code != 0))
-            if isinstance(parsed.get("result"), str):
-                result_text = parsed["result"][:2000]
-    except json.JSONDecodeError:
-        pass
+    parsed, num_turns, total_cost_usd = _parse_cli_output(stdout_text)
+    session_id = parsed.get("session_id")
+    result = parsed.get("result")
 
     submission = _load_submission(round_dir / "mcp_state")
     artifacts = Phase1RoundArtifacts(
         round_index=round_index,
         exit_code=exit_code,
         duration_seconds=duration,
-        num_turns=num_turns if type(num_turns) is int else None,
-        total_cost_usd=float(total_cost_usd) if isinstance(total_cost_usd, (int, float)) else None,
-        session_id=str(session_id) if isinstance(session_id, str) else None,
-        cli_is_error=cli_is_error,
-        result_text=result_text,
+        num_turns=num_turns,
+        total_cost_usd=total_cost_usd,
+        session_id=session_id if isinstance(session_id, str) else None,
+        cli_is_error=bool(parsed.get("is_error", exit_code != 0)),
+        result_text=(result if isinstance(result, str) else stdout_text)[:2000],
         submission=submission,
     )
     save_json(round_dir / "phase1_artifacts.json", artifacts.to_dict())

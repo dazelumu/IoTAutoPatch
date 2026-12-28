@@ -82,7 +82,8 @@ def test_configured_markers_and_liveness(tmp_path: Path) -> None:
 
         def check_markers(self, paths: tuple[str, ...]) -> MarkerObservation:
             markers.append(paths)
-            return MarkerObservation(True, True, True, {paths[0]: {"present": True, "size": 1}})
+            present = "/restricted" in self.events
+            return MarkerObservation(True, True, present, {paths[0]: {"present": present, "size": None}})
 
         def check_service_alive(
             self, *, serial_offset: int, probe_path: str = "/", port: int = 80,
@@ -93,12 +94,12 @@ def test_configured_markers_and_liveness(tmp_path: Path) -> None:
 
     frozen = _freeze(tmp_path)
     baseline = calibrate_baseline(
-        frozen, Guest(), baseline_sha256="a" * 64, vuln_class="command_injection",
+        frozen, session_factory=Guest, baseline_sha256="a" * 64, vuln_class="command_injection",
         default_marker_paths=("/tmp/flag", "/tmp/flag"), liveness_probe_path="/health",
         liveness_port=8080, process_name="web",
     )
     assert baseline.usable and baseline.reproduced_case_ids == ("rejection",)
-    assert markers == [("/tmp/flag",)] * 2
+    assert markers == [("/tmp/flag",)] * 4
     assert checks == [(17, "/health", 8080, "web")] * 4
     assert execute_single_case_reproduction(
         frozen, "rejection", _Session(), vuln_class="access_control",
@@ -124,7 +125,8 @@ def test_candidate_filters_only_recurring_user_signals(tmp_path: Path) -> None:
 
 def test_headless_tool_restrictions(tmp_path: Path) -> None:
     cfg = CliAgentConfig()
-    assert cfg.qa_max_turns == 35
+    assert (cfg.qa_max_turns, cfg.qa_max_rounds) == (50, 3)
+    assert (cfg.max_turns, cfg.cli_timeout_seconds) == (40, 1200.0)
     blocked = {"Read", "Glob", "Grep", "Agent", "LS"}
     assert blocked.issubset(cfg.disallowed_tools)
     cmd = build_cli_command(cfg, tmp_path / "mcp.json")
@@ -276,7 +278,11 @@ class _Agents:
                 built = tools.propose_text_patch([dict(old="allow", new="deny")])
             assert built["check3_passed"], built
             assert tools.submit_candidate(built["candidate_id"], sites, "Update behavior")["submitted"]
-        return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+        stdout = "{}"
+        if mode == "qa":
+            index = len(self.qa_prompts)
+            stdout = json.dumps({"num_turns": 3 * index, "total_cost_usd": 0.125 * index})
+        return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
 
 
 @pytest.fixture
@@ -313,6 +319,9 @@ def test_binary_qa_retry_holdout_isolation_and_exact_replay(tmp_path, qa_case):
     assert "auth-wall" in agents.qa_prompts[1]
     qa = result.phase0b
     assert qa.usable and qa.rounds_used == 2
+    assert (qa.qa_num_turns, qa.qa_total_cost_usd) == (9, 0.375)
+    saved = json.loads((out / "phase0b/phase0b_artifacts.json").read_bytes())
+    assert (saved["qa_num_turns"], saved["qa_total_cost_usd"]) == (9, 0.375)
     assert qa.suite_path.read_text() == _BINARY
     assert qa.holdout_case_ids == ("private_edge_73",)
     assert qa.reproduced_case_ids == ("observed", "variant")

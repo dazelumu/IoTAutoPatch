@@ -291,6 +291,87 @@ def test_curated_normalization(value: str) -> None:
         assert normalize_response_text(text) == text
 
 
+def test_diagnostic_values_only() -> None:
+    """Keep units, prefixes and unrelated numeric fields intact."""
+    assert normalize_response_text("time=0.281 ms time < 1 ms time=12us") == (
+        "time=<rtt> ms time < <rtt> ms time=<rtt>us")
+    assert normalize_response_text("min/avg/max = 0.210/0.250/0.290 ms") == "min/avg/max = <rtt_stats> ms"
+    assert normalize_response_text("uptime: 0 days 00:02:15 uptime=12345") == (
+        "uptime: <uptime> uptime=<uptime>")
+    business = 'runtime=12ms start_time=5 ms time=42 billable-uptime=45 {"value": 42}'
+    assert normalize_response_text(business) == business
+
+
+def test_expectation_binding_and_legacy_fallback() -> None:
+    """An earlier assertion cannot excuse a later auth wall or match the wrong response."""
+    legacy = Expectation.from_dict({"kind": "status_in", "value": [302]})
+    assert legacy.observation_index is None
+    steps = [_obs(b"Welcome"), _obs(b"redirect", 302, Location="/login"), _obs(b"Done")]
+    first = Expectation("body_contains", "Welcome", 0)
+    assert evaluate_non_vacuity(steps, None, [first, replace(legacy, observation_index=1)]) == (
+        False, "Response matched generic auth-wall or error fallback without business postcondition")
+    assert not evaluate_non_vacuity(steps, None, [replace(first, value="Done")])[0]
+    assert evaluate_non_vacuity(steps, None, [Expectation("body_regex", "^Welcome$", 0),
+                                               replace(legacy, value=(200,))])[0]
+    for index in (None, -1, len(steps)):
+        assert evaluate_non_vacuity(steps, None, [Expectation("body_contains", "Done", index)])[0]
+
+
+def test_action_before_logout(tmp_path: Path) -> None:
+    """Compare the asserted action while retaining login and cleanup in calibration evidence."""
+    frozen = _freeze(tmp_path, """
+@case("valid_typical", expected_status_codes=[200])
+def flow(client):
+    client.http("POST", "/login")
+    client.http("POST", "/apply")
+    client.expect_status_in([200])
+    client.expect_body_contains("Saved")
+    client.http("GET", "/logout")
+""")
+
+    class Guest(_Session):
+        def deliver_protocol(self, *, scheme: Transport, path: str, **kwargs: Any) -> ProtocolObservation:
+            if path == "/login":
+                return _obs(b"Login", **{"Set-Cookie": "sid=abc"})
+            if path == "/apply":
+                assert kwargs["headers"]["Cookie"] == "sid=abc"
+                return _obs(self.replies[0])
+            if path == "/logout":
+                return _obs(b"", 302, Location="/login")
+            return super().deliver_protocol(scheme=scheme, path=path, **kwargs)
+
+    baseline = calibrate_baseline(frozen, Guest(replies=(b"Saved",)), baseline_sha256=_SHA,
+                                  vuln_class="access_control")
+    assert baseline.usable, baseline.issues
+    case = baseline.valid_baselines["flow"]
+    assert [e.observation_index for e in case.expectations] == [1, 1]
+    assert case.observation == _obs(b"Saved")
+    assert len(case.normalized_digests) == 3
+    assert case.normalized_digest == case.normalized_digests[1]
+    assert case.normalized_digest == normalized_observation_digest(_obs(b"Saved"))
+    for body in (b"Saved", b"Saved incorrectly", b"Failed"):
+        inv, normal, safety, _ = collect_candidate_trials(baseline, Guest(deny=True, replies=(body,)))
+        trial, = normal
+        assert trial.patched_http.body_text == body.decode() and trial.patched_http.http_status == 200
+        assert trial.candidate_postcondition_ok == (b"Saved" in body)
+        assert evaluate_check2_functional_equivalence(inv, normal).passed == (body == b"Saved")
+        assert evaluate_check1_safety_and_state(inv, safety, vuln_class="access_control").passed
+
+
+def test_replay_legacy_baseline(tmp_path: Path) -> None:
+    """Legacy final-response assertions still match newly indexed candidate assertions."""
+    frozen = _freeze(tmp_path, _VALID + '    client.expect_status_in([200])\n')
+    saved = calibrate_baseline(frozen, _Session(), baseline_sha256=_SHA,
+                               vuln_class="access_control").to_dict()
+    record = saved["valid_baselines"]["normal"]
+    del record["expectations"][0]["observation_index"]
+    for run in record["runs"]:
+        del run["marker_before"], run["execution"]["expectations"][0]["observation_index"]
+    baseline = CalibratedBaselineRecord.from_dict(saved)
+    inv, normal, _, _ = collect_candidate_trials(baseline, _Session(deny=True))
+    assert evaluate_check2_functional_equivalence(inv, normal).passed
+
+
 @pytest.mark.parametrize("reply", [
     _obs(status=401), _obs(status=403), _obs(status=404), _obs(status=302, Location="/login"),
     _obs(b"<INPUT name='pwd' type = 'password'>"),
@@ -308,6 +389,8 @@ def test_auth_wall_requires_business_evidence(reply: ProtocolObservation) -> Non
 
 @pytest.mark.parametrize("replies, usable, postcondition", [
     ((b"2025-05-01T10:00:01Z csrf_token=alpha", b"2025-05-02T10:00:02Z csrf_token=beta"), True, True),
+    ((b"time=0.281 ms min/avg/max/mdev = 0.21/0.25/0.29/0.04 ms uptime: 0 days 00:02:15",
+      b"time=1.2 ms min/avg/max/mdev = 1.0/1.2/1.5/0.1 ms uptime: 2 days 10:15:42"), True, True),
     ((b'{"value": 42}', b'{"value": 43}'), False, True),
     ((b'<input type="password">',), False, False),
 ])
@@ -326,6 +409,33 @@ def test_two_pass_calibration(tmp_path: Path, replies: tuple[bytes, ...],
     if not usable:
         with pytest.raises(ValueError, match="unusable"):
             collect_candidate_trials(baseline, _Session())
+
+
+@pytest.mark.parametrize("kind, signal, http, process, healthy", [
+    ("access_control", "SIGSEGV", True, True, True),
+    ("access_control", "SIGSEGV", True, None, True),
+    ("access_control", "Kernel panic", True, True, False),
+    ("access_control", "Unhandled kernel", True, True, False),
+    ("access_control", "do_page_fault", True, True, False),
+    ("access_control", "SIGSEGV", False, True, False),
+    ("access_control", "SIGSEGV", True, False, False),
+    ("buffer_overflow", "SIGSEGV", True, True, False),
+])
+def test_calibration_liveness(tmp_path: Path, kind: str, signal: str, http: bool,
+                              process: bool | None, healthy: bool) -> None:
+    """Only discount user-space signals backed by healthy independent probes."""
+    class Guest(_Session):
+        def check_service_alive(self, *, serial_offset: int) -> ServiceLivenessObservation:
+            return ServiceLivenessObservation(True, http, process, (signal,), False)
+
+    baseline = calibrate_baseline(_freeze(tmp_path), Guest(), baseline_sha256=_SHA, vuln_class=kind)
+    assert baseline.usable == healthy
+    if healthy:
+        assert baseline.baseline_normal_serial_signals == (signal,)
+        _, normal, _, _ = collect_candidate_trials(baseline, Guest(deny=True))
+        assert normal[0].liveness.service_alive_after and not normal[0].liveness.serial_crash_signals
+    else:
+        assert "normal: Service unhealthy" in baseline.issues
 
 
 def test_state_equivalence_policy_and_holdout(tmp_path: Path) -> None:
@@ -368,22 +478,30 @@ def test_factory_detects_state_instability(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("kind", ["buffer_overflow", "command_injection", "unrestricted_command"])
 def test_exact_reproduction_ids(tmp_path: Path, kind: str) -> None:
-    """Record only cases with independently observed failure evidence in both passes."""
+    """Run repro first and never credit its leftover marker to the following variant."""
     class Markers(_Session):
         def check_markers(self, paths: tuple[str, ...]) -> MarkerObservation:
-            return MarkerObservation(True, True, True, {paths[0]: {"present": True, "size": 0}})
+            present = "/closed" in self.events
+            return MarkerObservation(True, True, present, {paths[0]: {"present": present, "size": None}})
 
     invalid = """
+@case("invalid_variant", marker_paths=("flag",), response_marker_substrings=("missing",))
+def variant(c):
+    c.http("GET", "/edge")
 @case("invalid_repro", marker_paths=("flag",))
 def repro(c):
     c.http("GET", "/closed")
-@case("invalid_variant", response_marker_substrings=("missing",))
-def variant(c):
-    c.http("GET", "/edge")
+@case("invalid_variant", marker_paths=("flag",), response_marker_substrings=("ok",))
+def response(c):
+    c.http("GET", "/restricted")
 """
-    baseline = calibrate_baseline(_freeze(tmp_path, invalid=invalid), Markers(),
+    sessions = [Markers(), Markers()]
+    guests = iter(sessions)
+    baseline = calibrate_baseline(_freeze(tmp_path, invalid=invalid), session_factory=lambda: next(guests),
                                   baseline_sha256=_SHA, vuln_class=kind)
-    assert baseline.usable and baseline.reproduced_case_ids == ("repro",)
+    assert all(s.events == ["/normal", "/closed", "/edge", "/restricted"] for s in sessions)
+    expected = ("repro",) if kind == "buffer_overflow" else ("repro", "response")
+    assert baseline.usable and baseline.reproduced_case_ids == expected
 
 
 def test_legacy_udp_and_tcp(tmp_path: Path) -> None:

@@ -19,7 +19,7 @@ from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Protocol, TypeVar
+from typing import Any, Protocol, Self, TypeVar
 
 from .ep_suite import VALID_ROLES, CaseSpec, FrozenSuiteRecord
 from .runtime_observations import (
@@ -41,6 +41,13 @@ _ASSIGN = re.compile(
     rf"""(?<![\w.-])(["']?{_TOKEN}["']?\s*[:=]\s*["']?)[\w.+/%~=-]+""", re.I)
 _EPOCH = re.compile(
     r"""(?<![\w.-])(["']?(?:timestamp|unix_time|ts|time)["']?\s*[:=]\s*["']?)\d{10}(?![\w.])""", re.I)
+_LATENCY = r"\d+(?:\.\d+)?"
+_RTT = re.compile(rf"(?<![\w.-])(time[ \t]*[=<][ \t]*){_LATENCY}(?=[ \t]*(?:ms|us)\b)", re.I)
+_RTT_STATS = re.compile(
+    rf"(?<![\w.-])(min/avg/max(?P<mdev>/mdev)?[ \t]*=[ \t]*)"
+    rf"{_LATENCY}/{_LATENCY}/{_LATENCY}(?(mdev)/{_LATENCY})(?=[ \t]*(?:ms|us)\b)", re.I)
+_UPTIME = re.compile(
+    r"(?<![\w.-])(uptime[ \t]*[:=][ \t]*)(?:\d+[ \t]+days?[ \t]+\d{2}:\d{2}:\d{2}|\d+)(?![\w.:])", re.I)
 _INPUT = re.compile(r"<input\b[^>]*>", re.I)
 _NAME = re.compile(rf"""\sname\s*=\s*["']?{_TOKEN}(?=["'\s/>])""", re.I)
 _VALUE = re.compile(r"""(\svalue\s*=\s*["']?)[\w.+/%~=-]+""", re.I)
@@ -50,6 +57,9 @@ _PASSWORD = re.compile(r"""<input\b[^>]*\stype\s*=\s*["']?password\b""", re.I)
 def normalize_response_text(text: str, *, extra_patterns: Sequence[str] = ()) -> str:
     """Mask only curated metadata and any explicitly supplied caller patterns."""
     text = _DATE.sub("<date>", text)
+    text = _RTT.sub(r"\1<rtt>", text)
+    text = _RTT_STATS.sub(r"\1<rtt_stats>", text)
+    text = _UPTIME.sub(r"\1<uptime>", text)
     text = _EPOCH.sub(r"\1<epoch>", text)
     text = _ASSIGN.sub(r"\1<token>", text)
     text = _INPUT.sub(lambda m: _VALUE.sub(r"\1<token>", m[0]) if _NAME.search(m[0]) else m[0], text)
@@ -75,8 +85,20 @@ class Expectation(VerificationRecord):
 
     kind: str
     value: str | tuple[int, ...] | None = None
+    observation_index: int | None = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> Self:
+        """Read legacy assertions as referring to the final exchange."""
+        return super(Expectation, cls).from_dict({"observation_index": None, **data})
+
+    def _index(self, count: int) -> int:
+        index = self.observation_index
+        return index if index is not None and 0 <= index < count else count - 1
 
     def __post_init__(self) -> None:
+        if self.observation_index is not None and type(self.observation_index) is not int:
+            raise TypeError("observation_index must be an integer or None")
         value = self.value
         if self.kind == "status_in":
             if isinstance(value, (tuple, list)) and value and all(
@@ -126,8 +148,16 @@ def _regex_matches(pattern: str, text: str) -> bool:
         return False
 
 
+def _primary_index(count: int, expectations: Sequence[Expectation]) -> int:
+    for item in reversed(expectations):
+        if item.kind in ("body_contains", "body_regex", "status_in"):
+            return item._index(count)
+    return count - 1
+
+
 def _check_expectations(
-    obs: ProtocolObservation, nvram_delta: NvramSemanticDelta | None, expectations: Sequence[Expectation],
+    observations: Sequence[ProtocolObservation], nvram_delta: NvramSemanticDelta | None,
+    expectations: Sequence[Expectation],
 ) -> tuple[bool, str]:
     changed: set[str] = set()
     if nvram_delta and nvram_delta.comparable:
@@ -136,6 +166,7 @@ def _check_expectations(
                       nvram_delta.override_changed):
             changed.update(group)
     for item in expectations:
+        obs = observations[item._index(len(observations))]
         value = item.value
         if item.kind == "body_contains":
             matched = isinstance(value, str) and value in obs.response_text
@@ -156,13 +187,17 @@ def evaluate_non_vacuity(
     observations: Sequence[ProtocolObservation], nvram_delta: NvramSemanticDelta | None,
     expectations: Sequence[Expectation],
 ) -> tuple[bool, str]:
-    """Verify final-response assertions and state changes against recorded evidence."""
+    """Verify assertions at their exchanges and check the business response for auth walls."""
     if not observations or not _usable(observations[-1]):
         return False, "Missing or unusable final observation"
-    obs = observations[-1]
-    ok, reason = _check_expectations(obs, nvram_delta, expectations)
+    primary = _primary_index(len(observations), expectations)
+    obs = observations[primary]
+    if not _usable(obs):
+        return False, "Unusable business observation"
+    ok, reason = _check_expectations(observations, nvram_delta, expectations)
     changed = nvram_delta and nvram_delta.comparable and nvram_delta.has_changes
-    business = ok and any(e.kind in ("body_contains", "body_regex") for e in expectations)
+    business = ok and any(e.kind in ("body_contains", "body_regex")
+                          and e._index(len(observations)) == primary for e in expectations)
     status = obs.status_code
     if status is not None and not changed and not business:
         redirect = 300 <= status < 400 and any(
@@ -215,6 +250,13 @@ class CaseExecution(VerificationRecord):
     def final_observation(self) -> ProtocolObservation | None:
         """Return the last actual exchange, if any."""
         return self.observations[-1] if self.observations else None
+
+    @property
+    def business_observation(self) -> ProtocolObservation | None:
+        """Select the last asserted response, falling back to the final exchange."""
+        if not self.observations:
+            return None
+        return self.observations[_primary_index(len(self.observations), self.expectations)]
 
 
 def _exchange(session: object, op: str, args: dict[str, Any], remaining: float) -> ProtocolObservation:
@@ -307,7 +349,8 @@ def execute_case_isolated(
                             raise RuntimeError("Worker exited unsuccessfully")
                         break
                     if op.startswith("expect_"):
-                        expectations.append(Expectation(op[7:], args.get("value")))
+                        index = len(observations) - 1 if observations else None
+                        expectations.append(Expectation(op[7:], args.get("value"), index))
                         reply = {}
                     else:
                         obs = _exchange(session, op, args, deadline - time.monotonic())
@@ -340,6 +383,12 @@ class _CaseRun(VerificationRecord):
     postcondition_ok: bool
     reason: str
     normalized_digests: tuple[str, ...]
+    marker_before: MarkerObservation | None = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> Self:
+        """Allow traces captured before pre-case marker checks were recorded."""
+        return super(_CaseRun, cls).from_dict({"marker_before": None, **data})
 
     def __post_init__(self) -> None:
         self._strings("normalized_digests")
@@ -349,11 +398,15 @@ class _CaseRun(VerificationRecord):
         self._nested("delta", NvramSemanticDelta)
         self._nested("liveness", ServiceLivenessObservation)
         self._nested("marker", MarkerObservation, optional=True)
+        self._nested("marker_before", MarkerObservation, optional=True)
 
     @property
     def normalized_digest(self) -> str | None:
-        """Return the final response digest for PR-A."""
-        return self.normalized_digests[-1] if self.normalized_digests else None
+        """Pair the selected response with its digest while retaining the whole trace."""
+        if not self.normalized_digests:
+            return None
+        index = _primary_index(len(self.normalized_digests), self.execution.expectations)
+        return self.normalized_digests[index]
 
 
 @dataclass(frozen=True, slots=True)
@@ -368,6 +421,21 @@ class ValidCaseBaseline(VerificationRecord):
     stable: bool
     expectations: tuple[Expectation, ...]
     runs: tuple[_CaseRun, _CaseRun]
+
+    @property
+    def normalized_digests(self) -> tuple[str, ...]:
+        """Return all step digests from the reference pass."""
+        return self.runs[0].normalized_digests
+
+    def _matches_expectations(self, execution: CaseExecution) -> bool:
+        """Compare legacy final-response assertions with explicit indices."""
+        expected, actual = self.expectations, execution.expectations
+        reference_count = len(self.runs[0].execution.observations)
+        actual_count = len(execution.observations)
+        return len(expected) == len(actual) and all(
+            (a.kind, a.value, a._index(reference_count)) == (b.kind, b.value, b._index(actual_count))
+            for a, b in zip(expected, actual)
+        )
 
     def __post_init__(self) -> None:
         self._nested("observation", ProtocolObservation, optional=True)
@@ -403,15 +471,8 @@ class CalibratedBaselineRecord(VerificationRecord):
 
 
 def _markers(
-    session: object, spec: CaseSpec, obs: ProtocolObservation | None,
-    default_marker_paths: Sequence[str] = (),
+    fs: MarkerObservation | None, spec: CaseSpec, obs: ProtocolObservation | None,
 ) -> MarkerObservation | None:
-    fs: MarkerObservation | None = None
-    paths = spec.marker_paths
-    if spec.role not in VALID_ROLES:
-        paths = tuple(dict.fromkeys((*paths, *default_marker_paths)))
-    if paths:
-        fs = getattr(session, "check_markers")(paths)
     if not spec.response_marker_substrings or (fs and not fs.available):
         return fs
     markers = dict(fs.markers) if fs else {}
@@ -463,26 +524,34 @@ def _run_case(
     snapshot = getattr(session, "snapshot_nvram", lambda: _UNAVAILABLE)
     offset = getattr(session, "serial_offset", lambda: 0)()
     before = snapshot()
+    valid = spec.role in VALID_ROLES
+    paths = spec.marker_paths
+    if not valid:
+        paths = tuple(dict.fromkeys((*paths, *default_marker_paths)))
+    check_markers: Callable[[Sequence[str]], MarkerObservation] | None = (
+        getattr(session, "check_markers") if paths else None)
+    marker_before = check_markers(paths) if check_markers and not valid else None
     execution = execute_case_isolated(frozen, spec, session, case_timeout_seconds=case_timeout_seconds,
                                       host=host)
     if spec.post_probe_settle_seconds:
         time.sleep(spec.post_probe_settle_seconds)
     after = snapshot()
     delta = nvram_semantic_delta(before, after)
-    obs = execution.final_observation
-    marker = _markers(session, spec, obs, default_marker_paths)
+    obs = execution.business_observation if valid else execution.final_observation
+    marker_after = _markers(check_markers(paths) if check_markers else None, spec, obs)
     live = _check_alive(session, offset, probe_path=liveness_probe_path, port=liveness_port,
                         process_name=process_name)
     if execution.error or not obs:
         ok, reason = False, execution.error or "No exchange"
     elif spec.expected_status_codes and obs.status_code not in spec.expected_status_codes:
         ok, reason = False, "Unexpected status code"
-    elif spec.role in VALID_ROLES:
+    elif valid:
         ok, reason = evaluate_non_vacuity(execution.observations, delta, execution.expectations)
     else:
-        ok, reason = _check_expectations(obs, delta, execution.expectations)
+        ok, reason = _check_expectations(execution.observations, delta, execution.expectations)
     digests = tuple(map(normalized_observation_digest, execution.observations))
-    return _CaseRun(execution, before, after, delta, live, marker, ok, reason, digests)
+    return _CaseRun(execution, before, after, delta, live, marker_after, ok, reason, digests,
+                    marker_before=marker_before)
 
 
 def _run_suite(
@@ -491,8 +560,11 @@ def _run_suite(
     default_marker_paths: Sequence[str] = (), liveness_probe_path: str | None = None,
     liveness_port: int | None = None, process_name: str | None = None,
 ) -> dict[CaseSpec, _CaseRun]:
+    def tier(case: CaseSpec) -> int:
+        return 0 if case.role in VALID_ROLES else (1 if case.role == "invalid_repro" else 2)
+
     runs: dict[CaseSpec, _CaseRun] = {}
-    for spec in sorted(frozen.inventory.cases, key=lambda c: c.role not in VALID_ROLES):
+    for spec in sorted(frozen.inventory.cases, key=tier):
         if runs and reset_state_fn:
             reset_state_fn(session)
         runs[spec] = _run_case(
@@ -512,7 +584,16 @@ def _reproduced(run: _CaseRun, vuln_class: str) -> bool:
                 or obs.receive in {"eof", "eof_empty", "reset", "timeout", "upstream_error"}
                 or bool(live.serial_crash_signals) or (live.available and not live.service_alive_after))
     if vuln_class in ("command_injection", "unrestricted_command"):
-        return bool(run.marker and run.marker.available and run.marker.any_present)
+        before, after = run.marker_before, run.marker
+        if not after or not after.available or not after.any_present:
+            return False
+        if not before or not before.available:
+            return True
+        return any(
+            entry["present"] and (path.startswith("response:") or
+                                  (path in before.markers and not before.markers[path]["present"]))
+            for path, entry in after.markers.items()
+        )
     if vuln_class == "access_control" and obs.transport in ("tcp", "udp"):
         return _usable(obs) and not _denied(obs)
     return _usable(obs) and obs.status_code is not None and 200 <= obs.status_code < 300
@@ -596,11 +677,17 @@ def calibrate_baseline(
         failures: list[str] = []
         for run in runs:
             live = run.liveness
-            signals.update(live.serial_crash_signals)
             if not run.postcondition_ok:
                 failures.append(run.reason)
-            if not live.available or not live.service_alive_after or live.serial_crash_signals:
+            health = live
+            if live.serial_crash_signals:
+                health = apply_baseline_liveness(
+                    live, vuln_class=vuln_class, baseline_normal_signals=live.serial_crash_signals)
+            if (not health.available or not health.http_alive or health.process_alive is False
+                    or not health.service_alive_after or health.serial_crash_signals):
                 failures.append("Service unhealthy")
+            else:
+                signals.update(live.serial_crash_signals)
         if a.normalized_digests != b.normalized_digests:
             failures.append("Unstable normalized response")
         if a.execution.expectations != b.execution.expectations:
@@ -610,7 +697,7 @@ def calibrate_baseline(
             failures.extend(reasons)
         issues.extend(f"{key}: {reason}" for reason in failures)
         valid[key] = ValidCaseBaseline(
-            a.execution.final_observation, a.normalized_digest, a.nvram_before, a.nvram_after,
+            a.execution.business_observation, a.normalized_digest, a.nvram_before, a.nvram_after,
             a.postcondition_ok and b.postcondition_ok, not failures, a.execution.expectations, runs)
     if not any(c.role == "invalid_repro" and c.case_id in reproduced for c in first):
         issues.append("No invalid_repro reproduced in both passes")
@@ -672,7 +759,7 @@ def collect_candidate_trials(
                 baseline_normal_signals=baseline.baseline_normal_serial_signals,
             ))
         details[key] = run.to_dict()
-        obs = execution.final_observation
+        obs = execution.business_observation if spec.role in VALID_ROLES else execution.final_observation
         if execution.error or not obs:
             continue
         if spec.role in VALID_ROLES:
@@ -686,8 +773,7 @@ def collect_candidate_trials(
                 baseline_nvram_before=base.nvram_before if persistent else None,
                 baseline_nvram_after=base.nvram_after if persistent else None,
                 baseline_postcondition_ok=base.postcondition_ok,
-                candidate_postcondition_ok=(run.postcondition_ok
-                                            and execution.expectations == base.expectations),
+                candidate_postcondition_ok=run.postcondition_ok and base._matches_expectations(execution),
                 normalized_baseline_digest=base.normalized_digest,
                 normalized_candidate_digest=run.normalized_digest,
                 expected_status_codes=spec.expected_status_codes, length_tolerance=spec.length_tolerance,
