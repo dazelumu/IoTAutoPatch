@@ -291,6 +291,18 @@ def test_curated_normalization(value: str) -> None:
         assert normalize_response_text(text) == text
 
 
+def test_curated_html_query_id() -> None:
+    """Mask complete hex IDs in quoted HTML URLs while preserving business fields."""
+    form = '<form method="POST" action="handler.cgi?id=5c36181f">'
+    expected = '<form method="POST" action="handler.cgi?id=<token>">'
+    assert normalize_response_text(form) == expected
+    assert normalize_response_text(form.replace("5c36181f", "1fd978af")) == expected
+    assert normalize_response_text('<a href="/page?a=1&id=deadbeef">') == '<a href="/page?a=1&id=<token>">'
+    for text in ('{"id": "5c36181f"}', '{"order_id": 1234567890}', '{"value": 42}',
+                 '/page?id=deadbeef', '<a data-href="/page?id=deadbeef">', '<a href="/page?id=deadbeef-x">'):
+        assert normalize_response_text(text) == text
+
+
 def test_diagnostic_values_only() -> None:
     """Keep units, prefixes and unrelated numeric fields intact."""
     assert normalize_response_text("time=0.281 ms time < 1 ms time=12us") == (

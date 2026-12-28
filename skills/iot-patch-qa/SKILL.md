@@ -12,6 +12,10 @@ cases in `ep_suite.py` and call `submit_ep_suite` well before the turn budget en
 
 ## Choose cases
 
+Firmware runs on an isolated offline test network, so use local device endpoints,
+loopback addresses, or local configuration queries for `valid_*` cases to avoid
+DNS timeouts on external hostnames.
+
 - `valid_typical` exercises a representative normal business workflow. Use
   Equivalence Partitioning to select one input from a group with the same expected behavior.
 - `valid_boundary` exercises a legal extreme. Prefer documented product or protocol rules,

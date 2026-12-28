@@ -39,6 +39,9 @@ _DATE = re.compile(
 _TOKEN = r"(?:csrf(?:[_-]?token)?|session[_-]?id|nonce|sid|token)"
 _ASSIGN = re.compile(
     rf"""(?<![\w.-])(["']?{_TOKEN}["']?\s*[:=]\s*["']?)[\w.+/%~=-]+""", re.I)
+_HTML_QUERY_ID = re.compile(
+    r"""(<[a-zA-Z](?:[^<>"']|"[^"<>]*"|'[^'<>]*')*?\s(?i:action|href)\s*=\s*(["'])"""
+    r"""[^"'<>?#]*\?(?:[^"'<>#]*&)?id=)[0-9a-fA-F]{6,64}(?=(?:[&#][^"'<>]*)?\2)""")
 _EPOCH = re.compile(
     r"""(?<![\w.-])(["']?(?:timestamp|unix_time|ts|time)["']?\s*[:=]\s*["']?)\d{10}(?![\w.])""", re.I)
 _LATENCY = r"\d+(?:\.\d+)?"
@@ -56,6 +59,7 @@ _PASSWORD = re.compile(r"""<input\b[^>]*\stype\s*=\s*["']?password\b""", re.I)
 
 def normalize_response_text(text: str, *, extra_patterns: Sequence[str] = ()) -> str:
     """Mask only curated metadata and any explicitly supplied caller patterns."""
+    text = _HTML_QUERY_ID.sub(r"\1<token>", text)
     text = _DATE.sub("<date>", text)
     text = _RTT.sub(r"\1<rtt>", text)
     text = _RTT_STATS.sub(r"\1<rtt_stats>", text)
