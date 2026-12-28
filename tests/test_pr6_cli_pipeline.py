@@ -162,6 +162,7 @@ def test_headless_cli_defaults_and_overrides(tmp_path):
     blocked = cmd[cmd.index("--disallowedTools") + 1:]
     assert set(blocked) == {
         "WebSearch", "WebFetch", "Bash", "Edit", "Write", "NotebookEdit",
+        "Read", "Glob", "Grep", "Agent", "LS",
         "TaskCreate", "TaskUpdate", "TaskList", "TaskGet", "TodoWrite",
     }
     custom = replace(cfg, disallowed_tools=(), cli_timeout_seconds=60.0)

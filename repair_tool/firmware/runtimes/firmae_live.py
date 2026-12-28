@@ -274,7 +274,7 @@ class PrivateNetnsTap:
 
 
 _WEB_SUFFIXES = {".html", ".htm", ".js", ".asp", ".cgi", ".css", ".conf", ".cfg",
-                 ".config", ".xml", ".json", ".ini", ".shtml", ".php"}
+                 ".config", ".xml", ".json", ".ini", ".shtml", ".php", ".inc"}
 
 
 def _copy_out(source: Path, output: Path, relative: str, limit: int, use_sudo: bool) -> Path:
@@ -306,7 +306,7 @@ def _extract(root: Path, target_rel: str, output: Path, count: int, limit: int,
     output.mkdir(mode=0o700, exist_ok=True, parents=True)
     binary = _copy_out(target, output, target_rel, 128 << 20, use_sudo)
     files = []
-    for web in ("www", "www.eng", "htdocs", "web", "var/www", "usr/www", "usr/share/www"):
+    for web in ("www", "www.eng", "htdocs", "web", "var/www", "usr/www", "usr/share/www", "home/www"):
         try:
             directory = resolve_under(root, web)
         except (RepairError, RuntimeError, OSError):

@@ -9,13 +9,15 @@ from pathlib import Path
 import pytest
 
 from repair_tool.firmware.cli_patch_pipeline import (
-    CliAgentConfig, HttpProbeSpec, PipelineCaseSpec, build_phase0b_prompt, run_end_to_end_pipeline,
+    CliAgentConfig, HttpProbeSpec, PipelineCaseSpec, build_cli_command, build_phase0b_prompt,
+    run_end_to_end_pipeline,
 )
 from repair_tool.firmware.ep_runner import (
     calibrate_baseline, collect_candidate_trials, execute_single_case_reproduction,
 )
 from repair_tool.firmware.iotpatch_mcp import RepairTools
 from repair_tool.firmware.runtime_observations import MarkerObservation, ServiceLivenessObservation
+from repair_tool.firmware.runtimes.firmae_live import _extract
 from repair_tool.firmware.v3_verifier import evaluate_check1_safety_and_state
 from test_pr4_endpoint_coverage import A, B, freeze
 from test_pr6_cli_pipeline import (
@@ -118,6 +120,28 @@ def test_candidate_filters_only_recurring_user_signals(tmp_path: Path) -> None:
     assert normal[0].liveness == ALIVE
     assert safety[0].liveness.serial_crash_signals == ("Kernel panic",)
     assert not safety[0].liveness.service_alive_after
+
+
+def test_headless_tool_restrictions(tmp_path: Path) -> None:
+    cfg = CliAgentConfig()
+    assert cfg.qa_max_turns == 35
+    blocked = {"Read", "Glob", "Grep", "Agent", "LS"}
+    assert blocked.issubset(cfg.disallowed_tools)
+    cmd = build_cli_command(cfg, tmp_path / "mcp.json")
+    assert blocked.issubset(cmd[cmd.index("--disallowedTools") + 1:])
+
+
+def test_extract_home_webroot(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    web = root / "home/www"
+    web.mkdir(parents=True)
+    (root / "program").write_bytes(b"target")
+    (web / "index.php").write_bytes(b"page")
+    (web / "session.inc").write_bytes(b"helper")
+    output = tmp_path / "output"
+    result = _extract(root, "program", output, count=2, limit=64, use_sudo=False)
+    assert result["web_files"] == ["home/www/index.php", "home/www/session.inc"]
+    assert (output / "home/www/session.inc").read_bytes() == b"helper"
 
 
 def test_qa_prompt_includes_configured_markers_and_readiness(qa_case: PipelineCaseSpec) -> None:

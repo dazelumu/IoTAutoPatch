@@ -67,6 +67,11 @@ _DEFAULT_DISALLOWED = (
     "WebSearch",
     "WebFetch",
     "Bash",
+    "Read",
+    "Glob",
+    "Grep",
+    "Agent",
+    "LS",
     "Edit",
     "Write",
     "NotebookEdit",
@@ -195,7 +200,7 @@ class CliAgentConfig:
     ghidra_headless: Path | None = None
     ghidra_timeout_seconds: float = 300.0
     qa_skill_path: Path | None = None
-    qa_max_turns: int = 25
+    qa_max_turns: int = 35
     qa_max_rounds: int = 2
     qa_model: str | None = None
 

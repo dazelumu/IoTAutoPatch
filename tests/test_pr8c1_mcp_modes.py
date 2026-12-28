@@ -63,7 +63,8 @@ def test_qa_guide() -> None:
     """Keep the independent guide complete and free of case identifiers."""
     path = Path(__file__).resolve().parents[1] / "skills" / "iot-patch-qa" / "SKILL.md"
     text = path.read_text(encoding="utf-8")
-    assert all(term in text for term in (*_ROLES.values(), "submit_ep_suite"))
+    assert all(term in text for term in (*_ROLES.values(), "submit_ep_suite",
+                                         "marker_paths", "timeout", "ClientResponse"))
     assert not re.search(
         r"\b(?:CVE-\d{4}-\d+|(?:DIR|DCS|DAP)-?\d+[a-z]*|GO-?RT(?:-AC\d+)?|D-?Link|purenetworks)\b",
         text, re.IGNORECASE)

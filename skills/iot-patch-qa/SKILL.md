@@ -5,10 +5,10 @@ description: Author an independent executable regression suite before repair beg
 
 # Independent QA authoring
 
-Work in an isolated QA session before any code changes. Read the case specification,
-the original target and static web assets. Treat the target and assets as read-only.
-Use the available inspection tools to confirm operations, parameters and expected effects.
-Write a compact Python file named `ep_suite.py`. Keep each case independent.
+Read the case specification before repair begins. Use only `iotpatch_mcp` to inspect
+the read-only target and web assets. Typically 4–10 MCP calls suffice to verify the
+handler, authentication and form flow, and one sibling operation. Write independent
+cases in `ep_suite.py` and call `submit_ep_suite` well before the turn budget ends.
 
 ## Choose cases
 
@@ -28,7 +28,23 @@ Explain each omission in a literal module-level dictionary, for example
 `INAPPLICABLE_ROLES = {"valid_boundary": "The policy has categories with no numeric limit."}`.
 Always retain a development case for both `valid_typical` and `invalid_repro`.
 
-## Write executable cases
+## Authoring API
+
+Pass all decorator options after `role` by keyword. Use bytes for UDP and TCP payloads.
+
+```text
+@case(role, holdout=False, description="", expect_rejected_cleanly=True,
+      expected_policy_denied=False, marker_paths=(), response_marker_substrings=(),
+      post_probe_settle_seconds=0.0, expected_status_codes=(), length_tolerance=0.15,
+      ignored_nvram_keys=())
+TargetClient.http(method, path, *, port=80, headers=None, body=None, timeout=10.0,
+                  scheme="http", save_cookies=True) -> ClientResponse
+TargetClient.udp(port, payload, *, timeout=5.0) -> ClientResponse
+TargetClient.tcp(port, payload, *, timeout=5.0) -> ClientResponse
+```
+
+Read-only `ClientResponse` attributes include `status_code`, `headers`, `text`,
+`raw_bytes`, `transport_ok` and `timed_out`.
 
 Use top-level synchronous functions with unique names and literal decorator arguments.
 Adapt this example to the documented workflow and its observable result.
@@ -43,13 +59,16 @@ def read_settings(client: TargetClient) -> None:
     client.expect_body_contains("Current settings")
 ```
 
-Use `http(method, path, headers=..., body=...)` for HTTP and `udp(port, payload)` or
-`tcp(port, payload)` for byte messages. Authenticate when required. Reuse the client
-across steps so it carries cookies automatically. Pass any required form token forward.
-Check the final response for a specific business result with `expect_body_contains(text)`
-or `expect_body_regex(pattern)`. A generic login page can also return a success status.
-Use `expect_nvram_changed(key)` for a persisted change and `expect_policy_denied()` for
-an expected denial. Never rely on `assert True` or a function return value.
+Authenticate when required. Reuse the client for cookies and pass form tokens forward.
+Pair `client.expect_status_in(codes)` with `client.expect_body_contains(text)` or
+`client.expect_body_regex(pattern)` to check the final result. A login page can also
+return a success status. Use `client.expect_nvram_changed(key=None)` for a persisted
+change and `client.expect_policy_denied()` for an expected denial.
+Never rely on `assert True` or a function return value.
+
+For volatile timings, RTTs or counters, keep queries consistent and check stable
+structural text with `expect_body_contains`. Allow for small response length changes
+with `length_tolerance` (default 0.15).
 
 Submit the complete file with `submit_ep_suite(source, summary)`. Summarize the coverage
 and boundary evidence. Correct any reported issues and resubmit until accepted.
