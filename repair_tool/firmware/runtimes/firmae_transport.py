@@ -1,4 +1,4 @@
-"""Single-request HTTP and UDP workers for private Linux network namespaces."""
+"""Single-request HTTP, UDP and TCP exchanges in private Linux network namespaces."""
 from __future__ import annotations
 
 import base64
@@ -13,7 +13,7 @@ import time
 from collections.abc import Mapping
 from typing import Literal
 
-from ..runtime_observations import HttpObservation
+from ..runtime_observations import HttpObservation, ProtocolObservation, Transport
 
 _WORKER = """
 import base64, http.client, json, socket, sys
@@ -22,11 +22,15 @@ body = base64.b64decode(q["body"]) if q["body"] is not None else None
 peer = (q["host"], q["port"])
 timeout = q["timeout"]
 try:
-    if q["scheme"] == "udp":
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+    if q["scheme"] in ("udp", "tcp"):
+        udp = q["scheme"] == "udp"
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM) as s:
             s.settimeout(timeout)
             s.connect(peer)
-            s.send(body)
+            if udp:
+                s.send(body or b"")
+            else:
+                s.sendall(body or b"")
             data = s.recv(65535)
             status, headers = None, {}
     else:
@@ -39,8 +43,11 @@ try:
             if len(data) > 4194304 or (response.length or 0) > 0:
                 raise http.client.IncompleteRead(data)
     result = dict(http_status=status, headers=headers, body_bytes=len(data),
+                  body_b64=base64.b64encode(data).decode("ascii"),
                   body_text=data.decode("utf-8", "replace"),
                   receive="upstream_error" if status and status >= 500 else "complete")
+    if q["scheme"] == "tcp" and not data:
+        result["receive"] = "eof_empty"
 except http.client.RemoteDisconnected:
     result = dict(receive="eof_empty")
 except (ConnectionResetError, BrokenPipeError, http.client.IncompleteRead):
@@ -63,9 +70,17 @@ def netns_prefix(ns: str) -> list[str]:
             "--reuid", str(os.getuid()), "--regid", str(os.getgid()), "--clear-groups"]
 
 
-def _deliver(ns: str, host: str, port: int, scheme: str, method: str, path: str,
-             headers: Mapping[str, str] | None, body: bytes | str | None,
-             timeout: float) -> HttpObservation:
+def deliver_protocol_in_netns(
+    ns: str, host: str, *, scheme: Transport, port: int, method: str = "", path: str = "",
+    headers: Mapping[str, str] | None = None, body: bytes | str | None = None,
+    timeout_seconds: float = 10.0,
+) -> ProtocolObservation:
+    """Exchange one request in the isolated worker and retain the exact response."""
+    if scheme not in ("http", "https", "udp", "tcp"):
+        raise ValueError("Unsupported transport")
+    if scheme in ("udp", "tcp") and not method:
+        method = scheme.upper()
+    timeout = timeout_seconds
     if type(port) is not int or not 1 <= port <= 65535 or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("Invalid port or timeout")
     if isinstance(body, str):
@@ -85,10 +100,12 @@ def _deliver(ns: str, host: str, port: int, scheme: str, method: str, path: str,
         result = {"receive": "connect_error"}
     receive = result["receive"]
     ok = receive in ("complete", "upstream_error")
-    return HttpObservation(method, path, port, result.get("http_status") if ok else None,
-                           result.get("body_bytes", 0), result.get("body_text", ""),
-                           result.get("headers", {}), receive, ok, receive == "timeout",
-                           (time.monotonic() - start) * 1000, scheme)
+    return ProtocolObservation(
+        scheme, method, path, port, result.get("http_status") if ok else None,
+        result.get("body_b64", ""), result.get("body_bytes", 0), result.get("body_text", ""),
+        result.get("headers", {}), receive, ok, receive == "timeout",
+        (time.monotonic() - start) * 1000,
+    )
 
 
 def deliver_http_in_netns(ns: str, host: str, method: str, path: str, *, port: int = 80,
@@ -98,10 +115,21 @@ def deliver_http_in_netns(ns: str, host: str, method: str, path: str, *, port: i
     """Send one HTTP request to a numeric guest address without following redirects."""
     if scheme not in ("http", "https"):
         raise ValueError("Expected http or https")
-    return _deliver(ns, host, port, scheme, method, path, headers, body, timeout_seconds)
+    return deliver_protocol_in_netns(
+        ns, host, scheme=scheme, port=port, method=method, path=path, headers=headers,
+        body=body, timeout_seconds=timeout_seconds,
+    ).to_http_observation()
 
 
 def deliver_udp_in_netns(ns: str, host: str, port: int, payload: bytes, *,
                          timeout_seconds: float = 5.0) -> HttpObservation:
     """Exchange one datagram with the configured guest and accept only that peer's reply."""
-    return _deliver(ns, host, port, "udp", "UDP", "", None, payload, timeout_seconds)
+    return deliver_protocol_in_netns(ns, host, scheme="udp", port=port, body=payload,
+                                     timeout_seconds=timeout_seconds).to_http_observation()
+
+
+def deliver_tcp_in_netns(ns: str, host: str, port: int, payload: bytes, *,
+                         timeout_seconds: float = 5.0) -> HttpObservation:
+    """Send a raw TCP request and read one response of up to 65535 bytes."""
+    return deliver_protocol_in_netns(ns, host, scheme="tcp", port=port, body=payload,
+                                     timeout_seconds=timeout_seconds).to_http_observation()

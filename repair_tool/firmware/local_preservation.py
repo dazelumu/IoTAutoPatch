@@ -1,10 +1,15 @@
-"""Verify the placed repair against the original ELF and native edit records."""
+"""Verify local repairs against original ELF or text artifacts."""
 from __future__ import annotations
 
 import hashlib
+import json
+import re
+import shutil
 import struct
-from collections.abc import Mapping, Sequence
+import subprocess
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from io import BytesIO
 from pathlib import Path
 from typing import Literal
@@ -21,6 +26,10 @@ from .verification_records import VerificationRecord, freeze_json, require_bool,
 
 _INPUT_ERRORS = (OSError, ValueError, TypeError, LookupError, OverflowError, struct.error,
                  ELFError, RepairError)
+_TextKind = Literal["php", "shell", "lua", "config"]
+ArtifactKind = Literal["elf", _TextKind]
+"""Supported native and text artifact formats."""
+_SyntaxChecker = Callable[[str, Path], tuple[bool, str]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -316,3 +325,148 @@ def verify_final_elf_preservation(
         violations.append(f"ELF verification failed: {exc}")
     return LocalPreservationVerdict(not violations, "FAIL_LOCAL_EQUIV" if violations else None,
                                     baseline_sha, candidate_sha, tuple(rows), tuple(violations))
+
+
+def detect_artifact_kind(path: Path, raw_bytes: bytes | None = None) -> ArtifactKind:
+    """Prefer ELF magic, then script extensions and interpreters, defaulting to config."""
+    if raw_bytes is None:
+        with path.open("rb") as stream:
+            raw_bytes = stream.read(512)
+    if raw_bytes.startswith(b"\x7fELF"):
+        return "elf"
+    suffix = path.suffix.lower()
+    if suffix in (".php", ".php5", ".phtml"):
+        return "php"
+    if suffix in (".sh", ".ash", ".bash"):
+        return "shell"
+    if suffix == ".lua":
+        return "lua"
+    first = raw_bytes[:512].partition(b"\n")[0].lower()
+    if first.startswith(b"#!"):
+        if re.search(rb"\b(?:ba|da|a|k|z)?sh\b", first):
+            return "shell"
+        if b"lua" in first:
+            return "lua"
+        if b"php" in first:
+            return "php"
+    return "config"
+
+
+def _check_syntax(kind: _TextKind, path: Path, data: bytes, suffix: str) -> bool:
+    """Raise on syntax failures and return whether a check was available."""
+    if kind == "config":
+        if suffix == ".json":
+            json.loads(data)
+        elif suffix in (".ini", ".conf", ".cfg"):
+            lines = [line.strip() for line in data.decode().splitlines()
+                     if line.strip() and not line.lstrip().startswith(("#", ";"))]
+            if not lines or any(not re.fullmatch(r"\[[^\]]+\]|[^\s=:]+\s*[:=].*", line)
+                                for line in lines):
+                raise ValueError("Expected configuration sections or key/value lines")
+        else:
+            return False
+        return True
+
+    program, flag = {"shell": ("sh", "-n"), "php": ("php", "-l"), "lua": ("luac", "-p")}[kind]
+    executable = shutil.which(program)
+    if executable:
+        result = subprocess.run([executable, flag, str(path.absolute())], timeout=10,
+                                stdin=subprocess.DEVNULL, capture_output=True, check=False)
+        if result.returncode:
+            raise ValueError(f"{program} syntax check failed")
+    elif kind == "php":
+        if not re.search(rb"<\?(?:php\b|=|\s)", data, re.IGNORECASE):
+            raise ValueError("Missing PHP opening tag")
+        depth = 0
+        for brace in re.finditer(rb"[{}]", data):
+            depth += 1 if brace.group() == b"{" else -1
+            if depth < 0:
+                break
+        if depth:
+            raise ValueError("Unmatched PHP braces")
+    elif kind == "lua":
+        return False
+    else:
+        raise ValueError("Shell syntax checker unavailable")
+    return True
+
+
+def verify_text_preservation(
+    *, baseline_file: Path, candidate_file: Path, artifact_kind: _TextKind | None = None,
+    max_changed_lines: int = 200, syntax_checker: _SyntaxChecker | None = None,
+) -> LocalPreservationVerdict:
+    """Bind a bounded line edit and syntax verdict to the exact file contents."""
+    baseline_sha = candidate_sha = ""
+    kind = artifact_kind
+    changed_lines = 0
+    syntax_checked = False
+    violations: list[str] = []
+    try:
+        before = baseline_file.read_bytes()
+        baseline_sha = hashlib.sha256(before).hexdigest()
+        after = candidate_file.read_bytes()
+        candidate_sha = hashlib.sha256(after).hexdigest()
+        if kind is None:
+            detected = detect_artifact_kind(baseline_file, before)
+            if detected == "elf":
+                raise ValueError("Expected a text artifact")
+            kind = detected
+        if before == after:
+            raise ValueError("No-op text repair")
+        if not after:
+            raise ValueError("Empty candidate")
+        if b"\x00" in before or b"\x00" in after:
+            raise ValueError("Binary NUL in text artifact")
+
+        # Unified diffs count both deleted and inserted lines. Count each original
+        # line only once when deciding whether the file was replaced wholesale.
+        old, new = before.splitlines(keepends=True), after.splitlines(keepends=True)
+        matches = SequenceMatcher(None, old, new, autojunk=False).get_matching_blocks()
+        retained = sum(block.size for block in matches)
+        changed_lines = len(old) + len(new) - 2 * retained
+        if changed_lines > max_changed_lines:
+            raise ValueError(f"Changed {changed_lines} lines, limit {max_changed_lines}")
+        if len(old) > 20 and len(old) - retained > 0.8 * len(old):
+            raise ValueError("Wholesale replacement of over 80% of original lines")
+
+        syntax_checked = True
+        if syntax_checker is None:
+            suffix = (baseline_file.suffix or candidate_file.suffix).lower()
+            syntax_checked = _check_syntax(kind, candidate_file, after, suffix)
+        else:
+            ok, reason = syntax_checker(kind, candidate_file)
+            require_bool(ok, "syntax result")
+            if not ok:
+                raise ValueError(reason or "Syntax check failed")
+        if candidate_file.read_bytes() != after or baseline_file.read_bytes() != before:
+            raise ValueError("Text artifact changed during verification")
+    except (*_INPUT_ERRORS, subprocess.SubprocessError) as exc:
+        violations.append(f"Text verification failed: {exc}")
+    row = {"artifact_kind": kind, "changed_lines": changed_lines,
+           "syntax_checked": syntax_checked, "passed": not violations}
+    return LocalPreservationVerdict(not violations, "FAIL_LOCAL_EQUIV" if violations else None,
+                                    baseline_sha, candidate_sha, (row,), tuple(violations))
+
+
+def verify_artifact_preservation(
+    *, baseline_file: Path, candidate_file: Path, patch_record: Mapping[str, object] | None = None,
+    artifact_kind: ArtifactKind | None = None, c_sources_by_site: Mapping[int, str] | None = None,
+    expected_sites: Sequence[int] | None = None, manifest: FrozenEndpointManifest | None = None,
+    primitive_ids_by_site: Mapping[int, str] | None = None, max_changed_lines: int = 200,
+    syntax_checker: _SyntaxChecker | None = None,
+) -> LocalPreservationVerdict:
+    """Dispatch verification according to the original artifact or explicit kind."""
+    try:
+        kind = artifact_kind or detect_artifact_kind(baseline_file)
+    except OSError as exc:
+        return LocalPreservationVerdict(False, "FAIL_LOCAL_EQUIV", "", "", (), (str(exc),))
+    if kind == "elf":
+        return verify_final_elf_preservation(
+            baseline_binary=baseline_file, candidate_binary=candidate_file,
+            patch_record=patch_record if patch_record is not None else {},
+            c_sources_by_site=c_sources_by_site, expected_sites=expected_sites,
+            manifest=manifest, primitive_ids_by_site=primitive_ids_by_site,
+        )
+    return verify_text_preservation(baseline_file=baseline_file, candidate_file=candidate_file,
+                                    artifact_kind=kind, max_changed_lines=max_changed_lines,
+                                    syntax_checker=syntax_checker)

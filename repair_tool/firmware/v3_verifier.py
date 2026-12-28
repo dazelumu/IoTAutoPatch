@@ -6,12 +6,13 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, Self
 
 from .endpoint_coverage import EndpointCoverageVerdict
 from .local_preservation import LocalPreservationVerdict
 from .runtime_observations import (
     HttpObservation, MarkerObservation, NvramSnapshot, ServiceLivenessObservation, diff_nvram,
+    nvram_deltas_match, nvram_semantic_delta,
 )
 from .v3_contracts import is_site_vaddr, validate_sha256
 from .verification_records import (
@@ -58,13 +59,25 @@ class SafetyTrialRecord(VerificationRecord):
     nvram_after: NvramSnapshot
     expect_rejected_cleanly: bool
     expected_tier2_literal_accepted: bool = False
+    expected_policy_denied: bool = False
+    policy_satisfied: bool | None = None
 
-    def __post_init__(self):
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> Self:
+        """Accept earlier safety records without policy evidence."""
+        return super(SafetyTrialRecord, cls).from_dict({
+            "expected_policy_denied": False, "policy_satisfied": None, **data,
+        })
+
+    def __post_init__(self) -> None:
         require_text(self.case_id, "case_id")
         if self.site_vaddr is not None and not is_site_vaddr(self.site_vaddr):
             raise ValueError("Invalid site_vaddr")
         require_bool(self.expect_rejected_cleanly, "expect_rejected_cleanly")
         require_bool(self.expected_tier2_literal_accepted, "expected_tier2_literal_accepted")
+        require_bool(self.expected_policy_denied, "expected_policy_denied")
+        if self.policy_satisfied is not None:
+            require_bool(self.policy_satisfied, "policy_satisfied")
         self._nested("http", HttpObservation)
         self._nested("marker", MarkerObservation, optional=True)
         self._nested("liveness", ServiceLivenessObservation)
@@ -84,14 +97,40 @@ class NormalTrialRecord(VerificationRecord):
     nvram_after: NvramSnapshot | None = None
     expected_status_codes: tuple[int, ...] = ()
     length_tolerance: float = 0.15
+    baseline_nvram_before: NvramSnapshot | None = None
+    baseline_nvram_after: NvramSnapshot | None = None
+    baseline_postcondition_ok: bool | None = None
+    candidate_postcondition_ok: bool | None = None
+    normalized_baseline_digest: str | None = None
+    normalized_candidate_digest: str | None = None
+    ignored_nvram_keys: tuple[str, ...] = ()
 
-    def __post_init__(self):
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> Self:
+        """Read legacy trials while retaining strict validation of original fields."""
+        return super(NormalTrialRecord, cls).from_dict({
+            "baseline_nvram_before": None, "baseline_nvram_after": None,
+            "baseline_postcondition_ok": None, "candidate_postcondition_ok": None,
+            "normalized_baseline_digest": None, "normalized_candidate_digest": None,
+            "ignored_nvram_keys": (), **data,
+        })
+
+    def __post_init__(self) -> None:
         require_text(self.case_id, "case_id")
         self._nested("baseline_http", HttpObservation)
         self._nested("patched_http", HttpObservation)
         self._nested("liveness", ServiceLivenessObservation)
         self._nested("nvram_before", NvramSnapshot, optional=True)
         self._nested("nvram_after", NvramSnapshot, optional=True)
+        self._nested("baseline_nvram_before", NvramSnapshot, optional=True)
+        self._nested("baseline_nvram_after", NvramSnapshot, optional=True)
+        for name in ("baseline_postcondition_ok", "candidate_postcondition_ok"):
+            if getattr(self, name) is not None:
+                require_bool(getattr(self, name), name)
+        for name in ("normalized_baseline_digest", "normalized_candidate_digest"):
+            if getattr(self, name) is not None:
+                require_text(getattr(self, name), name)
+        self._strings("ignored_nvram_keys")
         codes = self.expected_status_codes
         if not isinstance(codes, (tuple, list)) or any(
                 type(code) is not int or not 100 <= code <= 599 for code in codes):
@@ -186,11 +225,14 @@ class BinaryVerdict(VerificationRecord):
             raise ValueError("Inconsistent binary verdict")
 
 
-def _result(name: str, failures: list[tuple[str, str]], **details) -> CheckResult:
+def _result(name: str, failures: list[tuple[str, str]], *,
+            primary: str | None = None, **details: object) -> CheckResult:
     failed = {tag for tag, _ in failures}
     if not failed <= CLOSED_FAIL_TAGS:
         raise ValueError("Invalid failure taxonomy")
     tags = tuple(tag for tag in _PRIORITY if tag in failed)
+    if primary is not None and primary in failed:
+        tags = (primary,) + tuple(tag for tag in tags if tag != primary)
     return CheckResult(name, not failures, tags[0] if tags else None,
                        tuple(reason for _, reason in failures), {**details, "fail_tags": tags})
 
@@ -204,9 +246,22 @@ def _inventory_errors(expected, trials, cls):
             for key in sorted(required.keys() | actual.keys()) if actual[key] != required[key]]
 
 
-def _usable(http):
-    return (http.transport_ok and not http.timed_out
-            and http.http_status is not None and http.http_status < 500)
+def _usable(http: HttpObservation) -> bool:
+    if not http.transport_ok or http.timed_out:
+        return False
+    if http.protocol in ("udp", "tcp"):
+        return http.body_bytes > 0
+    return http.http_status is not None and http.http_status < 500
+
+
+def _denied(http: HttpObservation) -> bool:
+    if http.timed_out:
+        return False
+    if http.http_status is not None:
+        return http.transport_ok and http.http_status in {
+            400, 401, 403, 404, 405, 301, 302, 303, 307, 308,
+        }
+    return http.body_bytes == 0 and http.receive in ("eof_empty", "closed", "rejected")
 
 
 def _alive(probe):
@@ -228,6 +283,11 @@ def evaluate_check1_safety_and_state(
         case, http, marker = trial.case_id, trial.http, trial.marker
         if not _alive(trial.liveness):
             failures.append(("FAIL_SAFETY", f"{case}: service unavailable, dead or crashed"))
+        if trial.policy_satisfied is False:
+            failures.append(("FAIL_SAFETY", f"{case}: policy not satisfied"))
+        elif (vuln_class == "access_control" and trial.policy_satisfied is None
+              and trial.expected_policy_denied and not _denied(http)):
+            failures.append(("FAIL_SAFETY", f"{case}: expected access denial"))
         if vuln_class == "buffer_overflow":
             if not http.transport_ok or http.timed_out or http.receive in {
                     "eof_empty", "reset", "upstream_error", "timeout"}:
@@ -247,7 +307,30 @@ def evaluate_check1_safety_and_state(
         if trial.expect_rejected_cleanly and diff.comparable and diff.has_changes:
             changes = ", ".join(f"{k}={v}" for k, v in diffs[case].items() if v and isinstance(v, list))
             failures.append(("FAIL_STATE_CORRUPTION", f"{case}: NVRAM changed on rejection ({changes})"))
-    return _result("check1", failures, nvram_diffs=diffs)
+    # An explicit policy violation is decisive even if another channel is missing.
+    primary = "FAIL_SAFETY" if any(t.policy_satisfied is False for t in trials) else None
+    return _result("check1", failures, primary=primary, nvram_diffs=diffs)
+
+
+def _normal_state_errors(trial: NormalTrialRecord) -> list[tuple[str, str]]:
+    deltas = {}
+    for name, before, after in (
+        ("baseline", trial.baseline_nvram_before, trial.baseline_nvram_after),
+        ("candidate", trial.nvram_before, trial.nvram_after),
+    ):
+        if before is None and after is None:
+            continue
+        if before is None or after is None:
+            return [("FAIL_INFRA", f"{trial.case_id}: incomplete {name} NVRAM pair")]
+        delta = nvram_semantic_delta(before, after)
+        if not delta.comparable:
+            return [("FAIL_INFRA", f"{trial.case_id}: {name} {delta.incomparable_reason}")]
+        deltas[name] = delta
+    if len(deltas) != 2:
+        return []
+    _, reasons = nvram_deltas_match(deltas["baseline"], deltas["candidate"],
+                                    ignored_keys=trial.ignored_nvram_keys)
+    return [("FAIL_FUNCTIONAL", f"{trial.case_id}: NVRAM {reason}") for reason in reasons]
 
 
 def evaluate_check2_functional_equivalence(
@@ -261,30 +344,39 @@ def evaluate_check2_functional_equivalence(
         return _result("check2", failures)
     for trial in trials:
         case, base, patched = trial.case_id, trial.baseline_http, trial.patched_http
-        before, after = trial.nvram_before, trial.nvram_after
-        if (before is None) != (after is None):
-            failures.append(("FAIL_INFRA", f"{case}: incomplete NVRAM pair"))
-        elif before is not None and after is not None:
-            diff = diff_nvram(before, after)
-            if not diff.comparable:
-                failures.append(("FAIL_INFRA", f"{case}: {diff.incomparable_reason}"))
+        failures.extend(_normal_state_errors(trial))
+        if trial.baseline_postcondition_ok is False:
+            failures.append(("FAIL_EVIDENCE", f"{case}: baseline postcondition failed"))
+        if trial.candidate_postcondition_ok is False:
+            failures.append(("FAIL_FUNCTIONAL", f"{case}: candidate postcondition failed"))
+        if (trial.normalized_baseline_digest is not None
+                and trial.normalized_candidate_digest is not None
+                and trial.normalized_baseline_digest != trial.normalized_candidate_digest):
+            failures.append(("FAIL_FUNCTIONAL", f"{case}: normalized response digest mismatch"))
+        raw = base.protocol in ("udp", "tcp")
         if not _usable(base):
-            failures.append(("FAIL_INFRA", f"{case}: unusable baseline HTTP {base.http_status}"))
+            detail = f"{base.protocol} {base.receive}" if raw else f"HTTP {base.http_status}"
+            failures.append(("FAIL_INFRA", f"{case}: unusable baseline {detail}"))
             continue
         if not _alive(trial.liveness):
             failures.append(("FAIL_FUNCTIONAL", f"{case}: service unavailable, dead or crashed"))
-        status = base.http_status
-        if not _usable(patched) or patched.http_status != status:
-            failures.append(("FAIL_FUNCTIONAL",
-                             f"{case}: expected HTTP {status}, got {patched.http_status} ({patched.receive})"))
-        if trial.expected_status_codes and patched.http_status not in trial.expected_status_codes:
-            failures.append(("FAIL_FUNCTIONAL",
-                             f"{case}: status outside {trial.expected_status_codes}"))
-        if status != 204 and not 300 <= status < 400:
-            limit = max(16, base.body_bytes * trial.length_tolerance)
-            if abs(patched.body_bytes - base.body_bytes) > limit:
+        if raw:
+            if patched.protocol != base.protocol or not _usable(patched):
+                failures.append(("FAIL_FUNCTIONAL", f"{case}: invalid {base.protocol} response"))
+        else:
+            status = base.http_status
+            if not _usable(patched) or patched.http_status != status:
                 failures.append(("FAIL_FUNCTIONAL",
-                                 f"{case}: body {patched.body_bytes} bytes, expected {base.body_bytes} ± {limit:g}"))
+                                 f"{case}: expected HTTP {status}, got {patched.http_status} ({patched.receive})"))
+            if trial.expected_status_codes and patched.http_status not in trial.expected_status_codes:
+                failures.append(("FAIL_FUNCTIONAL",
+                                 f"{case}: status outside {trial.expected_status_codes}"))
+            if status == 204 or (status is not None and 300 <= status < 400):
+                continue
+        limit = max(16, base.body_bytes * trial.length_tolerance)
+        if abs(patched.body_bytes - base.body_bytes) > limit:
+            failures.append(("FAIL_FUNCTIONAL",
+                             f"{case}: body {patched.body_bytes} bytes, expected {base.body_bytes} ± {limit:g}"))
     return _result("check2", failures, case_ids=inventory.normal_case_ids,
                    normal_corpus_provenance=inventory.normal_corpus_provenance)
 

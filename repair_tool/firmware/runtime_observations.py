@@ -1,14 +1,17 @@
 """Immutable runtime evidence with a single JSON representation for each record."""
 from __future__ import annotations
 
+import base64
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, fields
 from types import MappingProxyType
-from typing import Literal, Self
+from typing import Literal, Self, cast
 
 PersistenceScope = Literal["persistent_disk", "volatile_tmpfs", "unknown"]
+Transport = Literal["http", "https", "udp", "tcp"]
+"""Transports supported by the lossless observation format."""
 
 
 def _plain(value):
@@ -101,6 +104,55 @@ class HttpObservation(_Record):
 
 
 @dataclass(frozen=True, slots=True)
+class ProtocolObservation(_Record):
+    """Retain exact response bytes alongside a decoded view of one exchange."""
+
+    transport: Transport
+    method: str
+    target: str
+    port: int
+    status_code: int | None
+    response_bytes_b64: str
+    response_bytes_len: int
+    response_text: str
+    headers: Mapping[str, str]
+    receive: str
+    transport_ok: bool
+    timed_out: bool
+    duration_ms: float
+
+    def __post_init__(self) -> None:
+        if self.transport not in ("http", "https", "udp", "tcp"):
+            raise ValueError("Unsupported transport")
+        self._strings("response_bytes_b64")
+        if len(self.raw_bytes()) != self.response_bytes_len:
+            raise ValueError("Response byte length mismatch")
+        # Reuse the legacy exchange validation and immutable header copy.
+        object.__setattr__(self, "headers", self.to_http_observation().headers)
+
+    def raw_bytes(self) -> bytes:
+        """Decode the response without a text conversion."""
+        return base64.b64decode(self.response_bytes_b64, validate=True)
+
+    @classmethod
+    def from_http_observation(cls, obs: HttpObservation, *,
+                              raw_bytes: bytes | None = None) -> ProtocolObservation:
+        """Use original bytes when supplied, otherwise reconstruct a UTF-8 body."""
+        data = obs.body_text.encode("utf-8") if raw_bytes is None else raw_bytes
+        return cls(cast(Transport, obs.protocol.lower()), obs.method, obs.path, obs.port,
+                   obs.http_status, base64.b64encode(data).decode("ascii"), obs.body_bytes,
+                   obs.body_text, obs.headers, obs.receive, obs.transport_ok, obs.timed_out,
+                   obs.duration_ms)
+
+    def to_http_observation(self) -> HttpObservation:
+        """Project the exchange onto the legacy verifier fields."""
+        return HttpObservation(self.method, self.target, self.port, self.status_code,
+                               self.response_bytes_len, self.response_text, self.headers,
+                               self.receive, self.transport_ok, self.timed_out,
+                               self.duration_ms, self.transport)
+
+
+@dataclass(frozen=True, slots=True)
 class MarkerObservation(_Record):
     """Record only inspected paths, keeping unavailable distinct from absent."""
 
@@ -144,6 +196,13 @@ class NvramEntry(_Record):
         object.__setattr__(self, "digest", self.digest.lower())
 
 
+def _entries(values: Mapping[str, NvramEntry]) -> Mapping[str, NvramEntry]:
+    return MappingProxyType({
+        key: value if type(value) is NvramEntry else NvramEntry.from_dict(value)
+        for key, value in _mapping(values).items()
+    })
+
+
 def _scope(value: str) -> None:
     if type(value) is not str or value not in ("unknown", "persistent_disk", "volatile_tmpfs"):
         raise ValueError("Invalid persistence scope")
@@ -181,11 +240,7 @@ class NvramSnapshot(_Record):
         if self.is_volatile_tmpfs != (self.persistence_scope == "volatile_tmpfs"):
             raise ValueError("Inconsistent persistence flags")
         for name in ("keys", "override_keys"):
-            entries = {
-                key: value if type(value) is NvramEntry else NvramEntry.from_dict(value)
-                for key, value in _mapping(getattr(self, name)).items()
-            }
-            object.__setattr__(self, name, MappingProxyType(entries))
+            object.__setattr__(self, name, _entries(getattr(self, name)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,6 +277,35 @@ class NvramDiff(_Record):
         elif (type(self.incomparable_reason) is not str or not self.incomparable_reason.strip()
               or self.has_changes or self.unchanged_count):
             raise ValueError("Inconsistent comparison failure")
+
+
+@dataclass(frozen=True, slots=True)
+class NvramSemanticDelta(_Record):
+    """Describe each mutation with its resulting entry in the original namespace."""
+
+    comparable: bool
+    incomparable_reason: str | None
+    has_changes: bool
+    added: Mapping[str, NvramEntry]
+    removed: tuple[str, ...]
+    changed: Mapping[str, NvramEntry]
+    override_added: Mapping[str, NvramEntry]
+    override_removed: tuple[str, ...]
+    override_changed: Mapping[str, NvramEntry]
+    persistence_scope_before: PersistenceScope
+    persistence_scope_after: PersistenceScope
+
+    def __post_init__(self) -> None:
+        for name in ("added", "changed", "override_added", "override_changed"):
+            object.__setattr__(self, name, _entries(getattr(self, name)))
+        for name in ("removed", "override_removed"):
+            self._freeze_names(name)
+            object.__setattr__(self, name, tuple(sorted(getattr(self, name))))
+        # Keep the same completeness, scope and change invariants as a key-only diff.
+        NvramDiff(self.comparable, self.incomparable_reason, self.has_changes,
+                  tuple(self.added), self.removed, tuple(self.changed),
+                  tuple(self.override_added), self.override_removed, tuple(self.override_changed),
+                  0, self.persistence_scope_before, self.persistence_scope_after)
 
 
 @dataclass(frozen=True, slots=True)
@@ -321,6 +405,46 @@ def diff_nvram(before: NvramSnapshot, after: NvramSnapshot) -> NvramDiff:
         groups.extend((tuple(sorted(new.keys() - old.keys())),
                        tuple(sorted(old.keys() - new.keys())), changed))
     return NvramDiff(True, None, any(groups), *groups, unchanged, *scopes)
+
+
+def nvram_semantic_delta(before: NvramSnapshot, after: NvramSnapshot) -> NvramSemanticDelta:
+    """Attach resulting entries to the ordered changes from both namespaces."""
+    diff = diff_nvram(before, after)
+    return NvramSemanticDelta(
+        diff.comparable, diff.incomparable_reason, diff.has_changes,
+        {k: after.keys[k] for k in diff.added}, diff.removed,
+        {k: after.keys[k] for k in diff.changed},
+        {k: after.override_keys[k] for k in diff.override_added}, diff.override_removed,
+        {k: after.override_keys[k] for k in diff.override_changed},
+        diff.persistence_scope_before, diff.persistence_scope_after,
+    )
+
+
+def nvram_deltas_match(
+    baseline: NvramSemanticDelta, candidate: NvramSemanticDelta, *,
+    ignored_keys: Collection[str] = (),
+) -> tuple[bool, tuple[str, ...]]:
+    """Compare mutation types, persistence and complete resulting value metadata."""
+    reasons = [f"{label} incomparable: {delta.incomparable_reason}"
+               for label, delta in (("baseline", baseline), ("candidate", candidate))
+               if not delta.comparable]
+    if reasons:
+        return False, tuple(reasons)
+    ignored = set(ignored_keys)
+    for scope in ("persistence_scope_before", "persistence_scope_after"):
+        if getattr(baseline, scope) != getattr(candidate, scope):
+            reasons.append(f"{scope} mismatch")
+    for group in ("added", "removed", "changed", "override_added", "override_removed",
+                  "override_changed"):
+        expected, actual = getattr(baseline, group), getattr(candidate, group)
+        wanted, found = set(expected) - ignored, set(actual) - ignored
+        reasons.extend(f"missing expected {group} key {k}" for k in sorted(wanted - found))
+        reasons.extend(f"unexpected {group} key {k}" for k in sorted(found - wanted))
+        if isinstance(expected, Mapping):
+            for key in sorted(wanted & found):
+                if expected[key] != actual[key]:
+                    reasons.append(f"{group} key {key}: size, digest algorithm or digest mismatch")
+    return not reasons, tuple(reasons)
 
 
 _FATAL = {
