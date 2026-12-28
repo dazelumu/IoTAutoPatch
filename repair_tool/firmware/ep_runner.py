@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -401,10 +402,16 @@ class CalibratedBaselineRecord(VerificationRecord):
         }))
 
 
-def _markers(session: object, spec: CaseSpec, obs: ProtocolObservation | None) -> MarkerObservation | None:
+def _markers(
+    session: object, spec: CaseSpec, obs: ProtocolObservation | None,
+    default_marker_paths: Sequence[str] = (),
+) -> MarkerObservation | None:
     fs: MarkerObservation | None = None
-    if spec.marker_paths:
-        fs = getattr(session, "check_markers")(spec.marker_paths)
+    paths = spec.marker_paths
+    if spec.role not in VALID_ROLES:
+        paths = tuple(dict.fromkeys((*paths, *default_marker_paths)))
+    if paths:
+        fs = getattr(session, "check_markers")(paths)
     if not spec.response_marker_substrings or (fs and not fs.available):
         return fs
     markers = dict(fs.markers) if fs else {}
@@ -427,9 +434,31 @@ class _Runtime(Protocol):
 _Session = TypeVar("_Session", bound=_Runtime)
 
 
+def _check_alive(
+    session: _Runtime, offset: int, *, probe_path: str | None, port: int | None,
+    process_name: str | None,
+) -> ServiceLivenessObservation:
+    check: Callable[..., ServiceLivenessObservation] = session.check_service_alive
+    options: dict[str, str | int] = {}
+    if probe_path is not None:
+        options["probe_path"] = probe_path
+    if port is not None:
+        options["port"] = port
+    if process_name is not None:
+        options["process_name"] = process_name
+    if options:
+        params = inspect.signature(check).parameters
+        if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            accepted = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            options = {k: v for k, v in options.items() if k in params and params[k].kind in accepted}
+    return check(serial_offset=offset, **options)
+
+
 def _run_case(
     frozen: FrozenSuiteRecord, spec: CaseSpec, session: _Session,
-    case_timeout_seconds: float, host: str | None,
+    case_timeout_seconds: float, host: str | None, *,
+    default_marker_paths: Sequence[str] = (), liveness_probe_path: str | None = None,
+    liveness_port: int | None = None, process_name: str | None = None,
 ) -> _CaseRun:
     snapshot = getattr(session, "snapshot_nvram", lambda: _UNAVAILABLE)
     offset = getattr(session, "serial_offset", lambda: 0)()
@@ -441,8 +470,9 @@ def _run_case(
     after = snapshot()
     delta = nvram_semantic_delta(before, after)
     obs = execution.final_observation
-    marker = _markers(session, spec, obs)
-    live = session.check_service_alive(serial_offset=offset)
+    marker = _markers(session, spec, obs, default_marker_paths)
+    live = _check_alive(session, offset, probe_path=liveness_probe_path, port=liveness_port,
+                        process_name=process_name)
     if execution.error or not obs:
         ok, reason = False, execution.error or "No exchange"
     elif spec.expected_status_codes and obs.status_code not in spec.expected_status_codes:
@@ -457,13 +487,19 @@ def _run_case(
 
 def _run_suite(
     frozen: FrozenSuiteRecord, session: _Session, reset_state_fn: Callable[[_Session], object] | None,
-    case_timeout_seconds: float, host: str | None,
+    case_timeout_seconds: float, host: str | None, *,
+    default_marker_paths: Sequence[str] = (), liveness_probe_path: str | None = None,
+    liveness_port: int | None = None, process_name: str | None = None,
 ) -> dict[CaseSpec, _CaseRun]:
     runs: dict[CaseSpec, _CaseRun] = {}
     for spec in sorted(frozen.inventory.cases, key=lambda c: c.role not in VALID_ROLES):
         if runs and reset_state_fn:
             reset_state_fn(session)
-        runs[spec] = _run_case(frozen, spec, session, case_timeout_seconds, host)
+        runs[spec] = _run_case(
+            frozen, spec, session, case_timeout_seconds, host,
+            default_marker_paths=default_marker_paths, liveness_probe_path=liveness_probe_path,
+            liveness_port=liveness_port, process_name=process_name,
+        )
     return runs
 
 
@@ -485,12 +521,18 @@ def _reproduced(run: _CaseRun, vuln_class: str) -> bool:
 def execute_single_case_reproduction(
     frozen: FrozenSuiteRecord, case_id: str, session: _Session, *,
     vuln_class: str, case_timeout_seconds: float = 30.0, host: str | None = None,
+    default_marker_paths: Sequence[str] = (), liveness_probe_path: str | None = None,
+    liveness_port: int | None = None, process_name: str | None = None,
 ) -> tuple[bool, ServiceLivenessObservation]:
     """Replay one frozen case with the same evidence collection as calibration."""
     spec = next((case for case in frozen.inventory.cases if case.case_id == case_id), None)
     if spec is None:
         raise ValueError(f"Unknown frozen case: {case_id}")
-    run = _run_case(frozen, spec, session, case_timeout_seconds, host)
+    run = _run_case(
+        frozen, spec, session, case_timeout_seconds, host,
+        default_marker_paths=default_marker_paths, liveness_probe_path=liveness_probe_path,
+        liveness_port=liveness_port, process_name=process_name,
+    )
     if run.execution.error or not run.execution.final_observation:
         raise RuntimeError(run.execution.error or "No exchange during causal replay")
     return _reproduced(run, vuln_class), run.liveness
@@ -503,6 +545,8 @@ def calibrate_baseline(
     reset_state_fn: Callable[[_Session], object] | None = None, dest_dir: Path | None = None,
     require_persistent_nvram_check: bool = True, case_timeout_seconds: float = 30.0,
     host: str | None = None,
+    default_marker_paths: Sequence[str] = (), liveness_probe_path: str | None = None,
+    liveness_port: int | None = None, process_name: str | None = None,
 ) -> CalibratedBaselineRecord:
     """Run two complete passes, reusing a supplied session or opening one per pass."""
     validate_sha256(baseline_sha256, "baseline_sha256")
@@ -527,7 +571,11 @@ def calibrate_baseline(
                 reset_state_fn(current)
             if current is None:
                 raise ValueError("Missing baseline session")
-            passes.append(_run_suite(frozen, current, reset_state_fn, case_timeout_seconds, host))
+            passes.append(_run_suite(
+                frozen, current, reset_state_fn, case_timeout_seconds, host,
+                default_marker_paths=default_marker_paths, liveness_probe_path=liveness_probe_path,
+                liveness_port=liveness_port, process_name=process_name,
+            ))
 
     first, second = passes
     issues: list[str] = []
@@ -578,16 +626,37 @@ def calibrate_baseline(
     return record
 
 
+def apply_baseline_liveness(
+    liveness: ServiceLivenessObservation,
+    *,
+    vuln_class: str,
+    baseline_normal_signals: tuple[str, ...],
+) -> ServiceLivenessObservation:
+    """Discount recurring user-space signals only for otherwise live non-BOF services."""
+    if (vuln_class == "buffer_overflow" or not liveness.available
+            or not liveness.http_alive or liveness.process_alive is False):
+        return liveness
+    ignored = set(baseline_normal_signals) - {"Kernel panic", "Unhandled kernel", "do_page_fault"}
+    remaining = tuple(name for name in liveness.serial_crash_signals if name not in ignored)
+    return replace(liveness, serial_crash_signals=remaining, service_alive_after=not remaining)
+
+
 def collect_candidate_trials(
     baseline: CalibratedBaselineRecord, session: _Session, *,
     reset_state_fn: Callable[[_Session], object] | None = None, case_timeout_seconds: float = 30.0,
     host: str | None = None,
+    default_marker_paths: Sequence[str] = (), liveness_probe_path: str | None = None,
+    liveness_port: int | None = None, process_name: str | None = None,
 ) -> tuple[ExpectedTestInventory, list[NormalTrialRecord], list[SafetyTrialRecord], dict[str, Any]]:
     """Replay the calibrated suite and keep missing trials visible to PR-A's inventory checks."""
     if not baseline.usable:
         raise ValueError("Cannot verify against an unusable baseline")
     frozen = baseline.frozen_suite
-    runs = _run_suite(frozen, session, reset_state_fn, case_timeout_seconds, host)
+    runs = _run_suite(
+        frozen, session, reset_state_fn, case_timeout_seconds, host,
+        default_marker_paths=default_marker_paths, liveness_probe_path=liveness_probe_path,
+        liveness_port=liveness_port, process_name=process_name,
+    )
     persistent = baseline.require_persistent_nvram_check
     inventory = ExpectedTestInventory(
         tuple(c.case_id for c in runs if c.role not in VALID_ROLES),
@@ -597,6 +666,11 @@ def collect_candidate_trials(
     details: dict[str, Any] = {}
     for spec, run in runs.items():
         key, execution = spec.case_id, run.execution
+        if baseline.baseline_normal_serial_signals:
+            run = replace(run, liveness=apply_baseline_liveness(
+                run.liveness, vuln_class=baseline.vuln_class,
+                baseline_normal_signals=baseline.baseline_normal_serial_signals,
+            ))
         details[key] = run.to_dict()
         obs = execution.final_observation
         if execution.error or not obs:

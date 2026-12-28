@@ -9,12 +9,13 @@ from pathlib import Path
 import pytest
 
 from repair_tool.firmware.cli_patch_pipeline import (
-    CliAgentConfig, HttpProbeSpec, PipelineCaseSpec, run_end_to_end_pipeline,
+    CliAgentConfig, HttpProbeSpec, PipelineCaseSpec, build_phase0b_prompt, run_end_to_end_pipeline,
 )
 from repair_tool.firmware.ep_runner import (
     calibrate_baseline, collect_candidate_trials, execute_single_case_reproduction,
 )
 from repair_tool.firmware.iotpatch_mcp import RepairTools
+from repair_tool.firmware.runtime_observations import MarkerObservation, ServiceLivenessObservation
 from repair_tool.firmware.v3_verifier import evaluate_check1_safety_and_state
 from test_pr4_endpoint_coverage import A, B, freeze
 from test_pr6_cli_pipeline import (
@@ -67,6 +68,63 @@ def test_tcp_access_control_and_single_case_reproduction(tmp_path, reply, denied
         frozen, "restricted", session, vuln_class="access_control",
     ) == (reproduced, ALIVE)
     assert session.events == [(9000, b"read")]
+
+
+def test_configured_markers_and_liveness(tmp_path: Path) -> None:
+    checks: list[tuple[int, str, int, str | None]] = []
+    markers: list[tuple[str, ...]] = []
+
+    class Guest(_Session):
+        def serial_offset(self) -> int:
+            return 17
+
+        def check_markers(self, paths: tuple[str, ...]) -> MarkerObservation:
+            markers.append(paths)
+            return MarkerObservation(True, True, True, {paths[0]: {"present": True, "size": 1}})
+
+        def check_service_alive(
+            self, *, serial_offset: int, probe_path: str = "/", port: int = 80,
+            process_name: str | None = None,
+        ) -> ServiceLivenessObservation:
+            checks.append((serial_offset, probe_path, port, process_name))
+            return ALIVE
+
+    frozen = _freeze(tmp_path)
+    baseline = calibrate_baseline(
+        frozen, Guest(), baseline_sha256="a" * 64, vuln_class="command_injection",
+        default_marker_paths=("/tmp/flag", "/tmp/flag"), liveness_probe_path="/health",
+        liveness_port=8080, process_name="web",
+    )
+    assert baseline.usable and baseline.reproduced_case_ids == ("rejection",)
+    assert markers == [("/tmp/flag",)] * 2
+    assert checks == [(17, "/health", 8080, "web")] * 4
+    assert execute_single_case_reproduction(
+        frozen, "rejection", _Session(), vuln_class="access_control",
+        liveness_probe_path="/health", liveness_port=8080, process_name="web",
+    ) == (True, ALIVE)
+
+
+def test_candidate_filters_only_recurring_user_signals(tmp_path: Path) -> None:
+    class Guest(_Session):
+        def check_service_alive(self, *, serial_offset: int) -> ServiceLivenessObservation:
+            signals = ("SIGSEGV",) if self.events[-1] == "/normal" else ("SIGSEGV", "Kernel panic")
+            return replace(ALIVE, serial_crash_signals=signals, service_alive_after=False)
+
+    baseline = calibrate_baseline(
+        _freeze(tmp_path), _Session(), baseline_sha256="a" * 64, vuln_class="access_control",
+    )
+    baseline = replace(baseline, baseline_normal_serial_signals=("SIGSEGV", "Kernel panic"))
+    _, normal, safety, _ = collect_candidate_trials(baseline, Guest())
+    assert normal[0].liveness == ALIVE
+    assert safety[0].liveness.serial_crash_signals == ("Kernel panic",)
+    assert not safety[0].liveness.service_alive_after
+
+
+def test_qa_prompt_includes_configured_markers_and_readiness(qa_case: PipelineCaseSpec) -> None:
+    spec = replace(qa_case, marker_paths=("/tmp/a", "/tmp/b"), ready_port=8080, ready_path="/health")
+    prompt = build_phase0b_prompt(spec, "", artifact_kind="elf", round_index=1)
+    assert "Configured marker paths: /tmp/a, /tmp/b" in prompt
+    assert "ready_port=8080" in prompt and "ready_path=/health" in prompt
 
 
 def test_single_case_replay_rejects_unknown_or_missing_exchange(tmp_path):
