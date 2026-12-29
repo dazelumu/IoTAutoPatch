@@ -39,7 +39,9 @@ def _rpc(server: RepairTools, method: str, **params: object) -> dict:
 
 
 def _tools(server: RepairTools) -> set[str]:
-    listed = _rpc(server, "tools/list")["result"]["tools"]
+    result = _rpc(server, "tools/list")["result"]
+    assert "nextCursor" not in result
+    listed = result["tools"]
     names = {tool["name"] for tool in listed}
     assert len(names) == len(listed) and names == set(server.active_tools())
     return names
@@ -71,13 +73,14 @@ def test_qa_guide() -> None:
 
 
 def test_default_and_mode_mismatches(tmp_path: Path) -> None:
-    """Keep the original twelve tools and reject incompatible repair modes."""
+    """Check the full ELF repair tool set and reject incompatible repair modes."""
     target, web, state = tmp_path / "target", tmp_path / "web", tmp_path / "state"
     web.mkdir()
     target.write_bytes(call_elf())
     server = RepairTools(state, target, web)
     assert _tools(server) == _ELF_READ | {
-        "emit_reference_primitive", "compile_and_implant", "sandbox_smoke_test", "submit_candidate",
+        "emit_reference_primitive", "compile_and_implant", "apply_custom_elf_patch",
+        "sandbox_smoke_test", "submit_candidate",
     }
     with pytest.raises(ValueError, match="Use mode='repair' for ELF targets"):
         RepairTools(state, target, web, mode="text_repair")

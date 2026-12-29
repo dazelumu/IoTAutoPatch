@@ -90,6 +90,10 @@ Pass all edits to `compile_and_implant` with site, mode and source. The
 controller fills in the checked original bytes when omitted. Inspect compiler
 and ABI diagnostics and every machine-level Check 3 violation. Correct the
 source and rebuild the full set. Check 3 alone cannot establish behavior.
+For sites outside `compile_and_implant` (e.g. direct format-string, rodata or
+branch edits or function-entry detours), you may use `apply_custom_elf_patch`
+with verified `byte_edits` and optionally `helper_c_source` or `helper_code_hex` with `branch_to_helper`.
+Check 3 still strictly audits every modified byte and the ELF structure.
 If available, use `sandbox_smoke_test` for ordinary valid requests of your own.
 Call `submit_candidate` with the passing candidate ID, every implanted address,
 a concise summary and a rationale grounded in the observed bounds and ABI.

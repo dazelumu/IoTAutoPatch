@@ -19,6 +19,8 @@ from ..arch.registry import backend_for_target_bytes
 from ..errors import RepairError
 from ..paths import resolve_under
 from ..storage import save_json, sha
+from .custom_elf_patch import BRANCH_NAMES, build_custom_elf_candidate
+from .elf_structural_audit import audit_elf_pair
 from .ep_suite import discover_suite_source, validate_inventory
 from .ghidra_index import GhidraIndex
 from .implant import build_candidate
@@ -53,6 +55,12 @@ def _array(items, limit, minimum=1):
 
 _WORD = _int(0xffffffff, 0)
 _ADDRESS = {"anyOf": [_WORD, _string(10, pattern=r"0[xX][0-9a-fA-F]{1,8}")]}
+_ELF_ADDRESS = {"anyOf": [_int(0xffffffffffffffff, 0),
+                          _string(20, pattern=r"(?:0[xX][0-9a-fA-F]{1,16}|[0-9]{1,20})")]}
+_BYTE_EDIT = _obj("vaddr expected_hex", vaddr=_ELF_ADDRESS,
+                  expected_hex=_string(512, pattern=r"(?:[0-9a-fA-F]{2})+"),
+                  replacement_hex=_string(512, pattern=r"(?:[0-9a-fA-F]{2})+"),
+                  branch_to_helper=_string(enum=list(BRANCH_NAMES)), reason=_string(4096, 0))
 _OPTIONAL_ADDRESS = {"anyOf": [*_ADDRESS["anyOf"], {"type": "null"}]}
 _ID = _string(12, pattern=r"cand-[0-9]{3,8}")
 _EDIT = _obj("site mode source", site=_ADDRESS, mode=_string(enum=["wrapper", "leaf"]),
@@ -103,8 +111,13 @@ _ELF_REPAIR = {
                            _obj("candidate_id requests", candidate_id=_ID, requests=_array(_REQUEST, 8))),
     "submit_candidate": ("Submit a verified candidate with its complete list of edited addresses.",
                          _obj("candidate_id covered_sites summary", candidate_id=_ID,
-                              covered_sites=_array(_ADDRESS, 32), summary=_string(4096),
+                              covered_sites=_array(_ELF_ADDRESS, 32), summary=_string(4096),
                               rationale=_string(8192, 0))),
+    "apply_custom_elf_patch": (
+        "Apply baseline-checked ELF byte edits with an optional shared RX helper and run Check 3.",
+        _obj("byte_edits", byte_edits=_array(_BYTE_EDIT, 32),
+             helper_c_source=_string(32768, 0, default=""),
+             helper_code_hex=_string(131072, 0, default="", pattern=r"(?:[0-9a-fA-F]{2})*"))),
 }
 _TEXT_REPAIR = {
     "propose_text_patch": ("Apply unique text replacements to the original and run Check 3.",
@@ -155,6 +168,10 @@ def _validate(value, schema, key="arguments"):
 
 def _addr(value):
     return int(value, 16) if isinstance(value, str) else value
+
+
+def _elf_addr(value):
+    return int(value) if isinstance(value, str) and value.isdecimal() else _addr(value)
 
 
 def _call_annotations(view, start, stop):
@@ -306,7 +323,12 @@ class RepairTools:
         self.backend = None
         if self.artifact_kind == "elf":
             with self.target.open("rb") as stream:
-                self.backend = backend_for_target_bytes(stream.read(64))
+                header = stream.read(64)
+            if header[4:5] == b"\x02":
+                data = self.target.read_bytes()
+                audit_elf_pair(data, data, declared_edits=[], record={})
+            else:
+                self.backend = backend_for_target_bytes(header)
         self.smoke = smoke_config
         self.ghidra = None
         self._ghidra_reason = "ghidra_index_not_configured"
@@ -317,8 +339,13 @@ class RepairTools:
                 self._ghidra_reason = "ghidra_index_invalid"
 
     def active_tools(self) -> dict[str, tuple[str, dict]]:
-        """Return the schemas allowed for this mode and target kind."""
+        """Return all tools available for this mode and target."""
         readers = _ELF_READ if self.artifact_kind == "elf" else _TEXT_READ
+        if self.artifact_kind == "elf" and self.backend is None:
+            readers = {"inspect_webroot": readers["inspect_webroot"]}
+            if self.mode == "repair":
+                return readers | {name: _ELF_REPAIR[name] for name in
+                                  ("apply_custom_elf_patch", "sandbox_smoke_test", "submit_candidate")}
         if self.mode == "qa":
             return readers | _QA
         return readers | (_ELF_REPAIR if self.mode == "repair" else _TEXT_REPAIR)
@@ -565,14 +592,25 @@ class RepairTools:
                     candidate_sha256=check.candidate_sha256, artifact_kind=self.artifact_kind,
                     size_delta_bytes=candidate.stat().st_size - self.target.stat().st_size)
 
+    def apply_custom_elf_patch(self, byte_edits, helper_c_source="", helper_code_hex=""):
+        """Build a general ELF repair and publish its measured Check 3 evidence."""
+        def build(folder, sources):
+            if helper_c_source:
+                _source_guard(helper_c_source)
+                sources[0] = helper_c_source
+            edits = [dict(e, vaddr=_elf_addr(e["vaddr"])) for e in byte_edits]
+            return build_custom_elf_candidate(
+                self.target, folder, byte_edits=edits, helper_c_source=helper_c_source,
+                helper_code_hex=helper_code_hex, deadline=time.monotonic() + 120)
+
+        result = self._build_elf(build)
+        result.setdefault("helper_vaddr", None)
+        return result
+
     def compile_and_implant(self, edits):
         """Build against verified call bytes and immediately check the final machine code."""
-        folder = self._allocate()
-        result = dict(candidate_id=folder.name, built_ok=False, check3_passed=False,
-                      check3_fail_tag=None, check3_violations=[], size_delta_bytes=None,
-                      candidate_sha256=None, implanted_sites=[])
-        resolved, sources = [], {}
-        try:
+        def build(folder, sources):
+            resolved = []
             with self.backend.analyze_elf(self.target) as view:
                 for edit in edits:
                     address = _addr(edit["site"])
@@ -583,8 +621,19 @@ class RepairTools:
                         raise ValueError(f"Stale expected_hex for {address:#x}")
                     resolved.append(dict(edit, site=address, expected_hex=expected))
                     sources[address] = edit["source"]
+            return build_candidate(self.target, resolved, folder, deadline=time.monotonic()+120)
+
+        return self._build_elf(build)
+
+    def _build_elf(self, build):
+        folder = self._allocate()
+        sources = {}
+        result = dict(candidate_id=folder.name, built_ok=False, check3_passed=False,
+                      check3_fail_tag=None, check3_violations=[], size_delta_bytes=None,
+                      candidate_sha256=None, implanted_sites=[])
+        try:
+            built = build(folder, sources)
             save_json(folder / "c_sources.json", sources)
-            built = build_candidate(self.target, resolved, folder, deadline=time.monotonic()+120)
         except (RepairError, ValueError, OSError) as exc:
             violations = [v for src in sources.values() for v in source_violations(src)]
             result.update(diagnostics=str(exc), check3_violations=violations,
@@ -600,6 +649,8 @@ class RepairTools:
                       check3_violations=list(check.violations), candidate_sha256=check.candidate_sha256,
                       size_delta_bytes=candidate.stat().st_size-self.target.stat().st_size,
                       implanted_sites=[row["site"] for row in record["implants"]])
+        if record.get("verified_helpers"):
+            result["helper_vaddr"] = record["verified_helpers"][0]["vaddr"]
         return result
 
     def _checked(self, candidate_id: str) -> tuple[Path, dict]:
@@ -629,7 +680,7 @@ class RepairTools:
                          rationale: str = "") -> dict[str, object]:
         """Publish a checked candidate with exact ELF sites or an empty text site list."""
         candidate, check = self._checked(candidate_id)
-        sites = list(map(_addr, covered_sites))
+        sites = list(map(_elf_addr, covered_sites))
         elf = self.artifact_kind == "elf"
         actual = [row["site"] for row in check["per_site"]] if elf else []
         if not summary.strip() or sorted(actual) != sorted(sites):

@@ -18,8 +18,10 @@ from elftools.common.exceptions import ELFError
 from elftools.elf.elffile import ELFFile
 
 from ..arch.names import ARM32LE
+from ..arch.platforms import architecture_for_elf_bytes
 from ..arch.registry import backend_for_target_bytes
 from ..errors import RepairError
+from .custom_elf_patch import audit_custom_elf
 from .elf_structural_audit import audit_elf_pair
 from .source_preservation import source_violations
 from .v3_contracts import FrozenEndpointManifest, is_site_vaddr, validate_sha256
@@ -203,6 +205,9 @@ def _check_digests(record, baseline_sha, candidate_sha, violations):
 def verify_general_elf_candidate(
     baseline_binary: Path, candidate_binary: Path, *, declared_edits: Sequence,
     appended_region: Mapping | None = None, patch_record: Mapping | None = None,
+    c_sources_by_site: Mapping[int, str] | None = None,
+    expected_sites: Sequence[int] | None = None,
+    manifest: FrozenEndpointManifest | None = None,
 ) -> LocalPreservationVerdict:
     """Audit structural preservation independently of call-site and ABI contracts.
 
@@ -210,6 +215,8 @@ def verify_general_elf_candidate(
     or vaddr. Optional helper_regions use the same schema in the candidate.
     An appended RX segment requires phdr_index, offset, vaddr, filesz and memsz
     in appended_region or the patch record's appended_pt_load.
+    General repairs bind each site to both byte strings and the helper digest.
+    Source key zero denotes a shared helper.
     """
     baseline_sha = candidate_sha = ""
     rows, violations = [], []
@@ -220,9 +227,58 @@ def verify_general_elf_candidate(
         candidate_sha = hashlib.sha256(after).hexdigest()
         record = {} if patch_record is None else patch_record
         _check_digests(record, baseline_sha, candidate_sha, violations)
-        edits = audit_elf_pair(before, after, declared_edits=declared_edits,
-                               record=record, appended_region=appended_region)
-        rows = [dict(offset=start, size=end - start) for start, end in edits]
+        custom = record.get("patch_strategy") == "general_elf"
+        if custom:
+            if record["declared_edits"] != declared_edits:
+                raise ValueError("Conflicting declared_edits")
+            for key in ("target_sha256", "candidate_sha256"):
+                validate_sha256(record[key], key)
+        if custom or "verified_helpers" in record or any(
+                isinstance(e, Mapping) and "site" in e and "replacement_hex" in e
+                for e in declared_edits):
+            edits = audit_custom_elf(before, after, declared_edits, record, appended_region)
+        else:
+            # Make the audit resolve a supplied site even when an offset is also present.
+            windows = [dict(e, vaddr=e["site"]) if isinstance(e, Mapping) and "site" in e
+                       and "vaddr" not in e else e for e in declared_edits]
+            edits = audit_elf_pair(before, after, declared_edits=windows,
+                                   record=record, appended_region=appended_region)
+        sites = set()
+        for edit, (start, end) in zip(declared_edits, edits):
+            site = edit.get("site", edit.get("vaddr")) if isinstance(edit, Mapping) else None
+            if site is None:
+                rows.append(dict(offset=start, size=end - start))
+                continue
+            if (not is_site_vaddr(site, bits=64, align=1) or site in sites
+                    or edit.get("vaddr", site) != site):
+                raise ValueError("Invalid or duplicate declared site")
+            sites.add(site)
+            rows.append(dict(site=site, file_offset=start, length=end - start,
+                             passed=True, violations=[]))
+        if manifest is not None:
+            if (type(manifest) is not FrozenEndpointManifest or manifest.binary_sha256 != baseline_sha
+                    or manifest.architecture != architecture_for_elf_bytes(before, strict_abi=False)
+                    or record.get("manifest_sha256", manifest.manifest_sha256) != manifest.manifest_sha256):
+                raise ValueError("Endpoint manifest does not match baseline")
+            if set(manifest.required_sites) != sites or len(sites) != len(rows):
+                raise ValueError("Patch does not match manifest sites")
+        if expected_sites is not None and (
+                any(not is_site_vaddr(s, bits=64, align=1) for s in expected_sites)
+                or len(expected_sites) != len(rows) or len(sites) != len(rows)
+                or set(expected_sites) != sites):
+            raise ValueError("Patch does not match expected sites")
+        if c_sources_by_site is not None:
+            if not isinstance(c_sources_by_site, Mapping):
+                raise ValueError("Invalid C source inventory")
+            for site, source in c_sources_by_site.items():
+                if type(site) is not int or (site != 0 and site not in sites):
+                    raise ValueError("C source references an unedited site")
+                problems = source_violations(source)
+                violations.extend(f"{site:#x}: {msg}" for msg in problems)
+                if problems:
+                    for row in rows:
+                        if site == 0 or row.get("site") == site:
+                            row.update(passed=False, violations=list(problems))
     except _INPUT_ERRORS as exc:
         violations.append(f"ELF verification failed: {exc}")
     return LocalPreservationVerdict(not violations, "FAIL_LOCAL_EQUIV" if violations else None,
@@ -279,6 +335,11 @@ def verify_final_elf_preservation(
     primitive_ids_by_site: Mapping[int, str] | None = None,
 ) -> LocalPreservationVerdict:
     """Check actual ELF bytes and optional source evidence for arbitrary C repairs."""
+    if isinstance(patch_record, Mapping) and patch_record.get("patch_strategy") == "general_elf":
+        return verify_general_elf_candidate(
+            baseline_binary, candidate_binary, declared_edits=patch_record.get("declared_edits", ()),
+            patch_record=patch_record, c_sources_by_site=c_sources_by_site,
+            expected_sites=expected_sites, manifest=manifest)
     rows, violations = [], []
     baseline_sha = candidate_sha = ""
     try:
