@@ -41,6 +41,7 @@ from .local_preservation import (
     ArtifactKind, LocalPreservationVerdict, detect_artifact_kind, verify_artifact_preservation,
     verify_final_elf_preservation,
 )
+from .phase0r_rehost import RehostRepairResult, boot_failure_diagnostics, run_phase0r_rehost_repair
 from .runtime_observations import (
     HttpObservation,
     MarkerObservation,
@@ -188,10 +189,15 @@ class PipelineCaseSpec:
     qa_require_full_roles: bool = True
     case_timeout_seconds: float = 30.0
     strict_sealed_holdout: bool = True
+    enable_phase0r_rehost: bool = False
+    phase0r_max_rounds: int = 3
+    phase0r_proposer: Callable[[Mapping[str, Any]], Sequence[Mapping[str, str]] | None] | None = None
 
     def __post_init__(self) -> None:
         if type(self.strict_sealed_holdout) is not bool:
             raise TypeError("strict_sealed_holdout must be a boolean")
+        if type(self.enable_phase0r_rehost) is not bool:
+            raise TypeError("enable_phase0r_rehost must be a boolean")
         if not math.isfinite(self.case_timeout_seconds) or self.case_timeout_seconds <= 0:
             raise ValueError("Invalid case timeout")
         if not self.enable_phase0b_qa and (not self.safety_probes or not self.normal_probes):
@@ -397,6 +403,7 @@ class PipelineRunResult:
     final_candidate_path: Path | None
     final_candidate_sha256: str | None
     phase0b: Phase0BArtifacts | None = None
+    phase0r: RehostRepairResult | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a detached JSON tree compatible with rq_metrics aggregation."""
@@ -410,6 +417,7 @@ class PipelineRunResult:
             "rounds_used": self.rounds_used,
             "duration_seconds": self.duration_seconds,
             "phase0": self.phase0.to_dict(),
+            **({"phase0r": self.phase0r.to_dict()} if self.phase0r else {}),
             "phase0b": self.phase0b.to_dict() if self.phase0b else None,
             "rounds": [item.to_dict() for item in self.rounds],
             "final_candidate_path": str(self.final_candidate_path) if self.final_candidate_path else None,
@@ -739,17 +747,27 @@ def _start_baseline(session: FirmAELiveSession, case_spec: PipelineCaseSpec) -> 
     _settle_after_ready(case_spec)
 
 
+class _BaselineBootFailure(RuntimeError):
+    """Preserve offline evidence and diagnostics across failed session cleanup."""
+
+    def __init__(self, artifacts: Phase0Artifacts, diagnostics: dict[str, str]):
+        super().__init__(diagnostics["error"])
+        self.artifacts = artifacts
+        self.diagnostics = diagnostics
+
+
 def run_phase0_baseline(
     case_spec: PipelineCaseSpec,
     workdir: Path,
     *,
     session_factory: _SessionFactory | None = None,
+    _sealed_retry: bool = False,
 ) -> Phase0Artifacts:
     """Extract read-only target/webroot assets and measure baseline guest behavior."""
     workdir = Path(workdir).resolve()
     workdir.mkdir(parents=True, exist_ok=True)
-    extract_dir = workdir / "extracted"
-    sandbox_dir = workdir / "sandbox_phase0"
+    extract_dir = workdir / ("extracted_sealed" if _sealed_retry else "extracted")
+    sandbox_dir = workdir / ("sandbox_sealed" if _sealed_retry else "sandbox_phase0")
     factory = session_factory or _default_session_factory
 
     with closing(factory(case_spec, sandbox_dir)) as session:
@@ -761,11 +779,27 @@ def run_phase0_baseline(
         webroot_dir = Path(extracted.get("webroot_dir") or extract_dir).resolve()
         baseline_sha = sha(target_binary)
 
-        if case_spec.normal_probes or case_spec.safety_probes:
-            _start_baseline(session, case_spec)
-            baseline_nvram = session.snapshot_nvram()
-        else:
-            baseline_nvram = NvramSnapshot(False, False, "unknown", "unknown", False, {}, {})
+        baseline_nvram = NvramSnapshot(False, False, "unknown", "unknown", False, {}, {})
+        rehost = case_spec.enable_phase0r_rehost and case_spec.phase0r_proposer is not None
+        probes = case_spec.normal_probes or case_spec.safety_probes
+        if probes or rehost:
+            try:
+                _start_baseline(session, case_spec)
+            except (TimeoutError, RuntimeError) as exc:
+                if not rehost:
+                    raise
+                diagnostics = boot_failure_diagnostics(session, exc)
+                if hasattr(session, "stop"):
+                    session.stop()
+                partial = Phase0Artifacts(
+                    target_binary=target_binary, webroot_dir=webroot_dir, baseline_sha256=baseline_sha,
+                    baseline_normal_observations=MappingProxyType({}),
+                    baseline_safety_observations=MappingProxyType({}), baseline_nvram=baseline_nvram,
+                    baseline_defect_reproduced=False, extracted_web_files=int(extracted.get("web_file_count", 0)),
+                )
+                raise _BaselineBootFailure(partial, diagnostics) from exc
+            if probes:
+                baseline_nvram = session.snapshot_nvram()
         normal_obs: dict[str, HttpObservation] = {}
         normal_signals: set[str] = set()
         for probe in case_spec.normal_probes:
@@ -1426,9 +1460,36 @@ def run_end_to_end_pipeline(
     output_dir.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
 
-    phase0 = run_phase0_baseline(
-        case_spec, output_dir / "phase0", session_factory=session_factory
-    )
+    phase0r: RehostRepairResult | None = None
+    boot_failed = False
+    try:
+        phase0 = run_phase0_baseline(
+            case_spec, output_dir / "phase0", session_factory=session_factory
+        )
+    except _BaselineBootFailure as failure:
+        phase0 = failure.artifacts
+        factory = session_factory or _default_session_factory
+        phase0r = run_phase0r_rehost_repair(
+            config=case_spec.firmae_config, target_rel=case_spec.target_rel,
+            readiness=case_spec.readiness_spec(), work_dir=output_dir / "phase0r",
+            propose_hooks_fn=case_spec.phase0r_proposer,
+            session_factory=lambda config, path: factory(replace(case_spec, firmae_config=config), path),
+            initial_diagnostics=failure.diagnostics, process_name=case_spec.process_name,
+            max_rounds=case_spec.phase0r_max_rounds, mount_backend=case_spec.mount_backend,
+        )
+        boot_failed = True
+        if (phase0r.succeeded and phase0r.sealed_image_path
+                and phase0r.target_sha256 == phase0.baseline_sha256):
+            sealed = replace(case_spec.firmae_config, image_path=Path(phase0r.sealed_image_path),
+                             image_source="raw_base")
+            case_spec = replace(case_spec, firmae_config=sealed)
+            try:
+                phase0 = run_phase0_baseline(
+                    case_spec, output_dir / "phase0", session_factory=session_factory, _sealed_retry=True,
+                )
+                boot_failed = phase0.baseline_sha256 != phase0r.target_sha256
+            except _BaselineBootFailure as retry:
+                phase0 = retry.artifacts
     phase0b: Phase0BArtifacts | None = None
     calibrated: CalibratedBaselineRecord | None = None
     rounds: list[RoundResult] = []
@@ -1447,6 +1508,7 @@ def run_end_to_end_pipeline(
             duration_seconds=time.monotonic() - started,
             phase0=phase0,
             phase0b=phase0b,
+            phase0r=phase0r,
             rounds=tuple(rounds),
             final_candidate_path=submission.candidate_path if submission else None,
             final_candidate_sha256=submission.candidate_sha256 if submission else None,
@@ -1454,6 +1516,8 @@ def run_end_to_end_pipeline(
         save_json(output_dir / "pipeline_result.json", result.to_dict())
         return result
 
+    if boot_failed:
+        return finish("FAIL", "FAIL_INFRA", ("FAIL_INFRA",))
     if case_spec.enable_phase0b_qa:
         phase0b, calibrated = run_phase0b_qa_synthesis(
             case_spec, phase0, output_dir / "phase0b", cli_cfg,
@@ -1517,3 +1581,6 @@ def run_end_to_end_pipeline(
 
     final = rounds[-1].verdict
     return finish(final.verdict, final.fail_tag, final.fail_tags)
+
+
+run_v3_patch_pipeline = run_end_to_end_pipeline
