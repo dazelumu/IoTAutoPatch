@@ -76,6 +76,7 @@ def test_webroot_order_and_safe_sorted_discovery(tmp_path: Path):
     assert WEBROOT_DIRS == (
         "www", "www.eng", "htdocs", "web", "var/www", "usr/www", "usr/share/www",
         "home/www", "etc_ro/web", "etc_ro/www", "webroot_ro", "usr/local/www", "rom/www",
+        "boaroot",
     )
     root = tmp_path / "root"
     (root / "www" / "z").mkdir(parents=True)
