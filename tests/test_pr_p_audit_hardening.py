@@ -182,7 +182,8 @@ def test_redeploy_rejects_absent_required_control(calibrated, baseline_case, tmp
     guest = Mock()
     guest.rollback_and_reboot.return_value = dict(live_verified=True, sha256="a" * 64)
     guest.replace_target_and_reboot.return_value = dict(live_verified=True, sha256="b" * 64)
-    monkeypatch.setattr(pipeline, "replay_causal_cases", Mock(side_effect=[(True, True), (True, None)]))
+    monkeypatch.setattr("repair_tool.firmware.phase2_verification.replay_causal_cases",
+                        Mock(side_effect=[(True, True), (True, None)]))
     record = pipeline.verify_causal_redeploy(
         guest, baseline_case, SimpleNamespace(baseline_sha256="a" * 64), tmp_path / "candidate",
         "b" * 64, calibrated_baseline=calibrated)

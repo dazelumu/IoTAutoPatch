@@ -364,10 +364,15 @@ def run_execution_witness_session(
         probe = readiness or ReadinessSpec()
         legacy = dict(ready_path=probe.path, ready_port=probe.port,
                       ready_timeout=probe.timeout_seconds)
-        deploy(target_rel, twin_path, **{k: v for k, v in legacy.items()
-                                         if k in signature.parameters})
+        deployed = deploy(target_rel, twin_path, **{k: v for k, v in legacy.items()
+                                                    if k in signature.parameters})
     else:
-        deploy(target_rel, twin_path, readiness=readiness)
+        deployed = deploy(target_rel, twin_path, readiness=readiness)
+    # Legacy reboot callbacks return None. FirmAE returns live identity evidence.
+    if deployed is not None and (not isinstance(deployed, Mapping)
+                                 or deployed.get("live_verified") is not True
+                                 or deployed.get("sha256") != digest):
+        raise OSError("Live guest digest did not match witness twin")
     offset = session.serial_offset()
     if reset_state_fn is not None:
         reset_state_fn(session)

@@ -303,7 +303,8 @@ def test_check3_rejects_witness_object_even_with_matching_record(tmp_path, arch)
 
 
 def test_qemu_execution_and_adjudication(arch, compiled):
-    qemu = shutil.which(architecture_backend(arch).qemu_user)
+    backend = architecture_backend(arch)
+    qemu = shutil.which(backend.qemu_user) or shutil.which(f"{backend.qemu_user}-static")
     if not qemu:
         pytest.skip(f"requires QEMU user mode for {arch}")
     baseline, candidate, _, twin, expected = compiled

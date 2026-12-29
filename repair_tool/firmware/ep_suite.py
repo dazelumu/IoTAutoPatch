@@ -352,3 +352,55 @@ def freeze_suite(source_path: Path, dest_dir: Path, *, provenance: str = "indepe
         json.dump(record.to_dict(), output, indent=2)
     manifest.chmod(0o444)
     return record
+
+
+def _extension_body(source: str) -> list[ast.stmt]:
+    # Role exceptions are compared separately, since adding a role may retire one.
+    body = []
+    for stmt in ast.parse(source).body:
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            if len(targets) == 1 and isinstance(targets[0], ast.Name) and targets[0].id == "INAPPLICABLE_ROLES":
+                continue
+        body.append(stmt)
+    return body
+
+
+def verify_append_only_dev_extension(
+    original: FrozenSuiteRecord, extended_source: str, *, require_full_roles: bool = True,
+) -> tuple[SuiteInventory, tuple[str, ...]]:
+    """Prove the original cases, their shared helpers and the sealed split are unchanged."""
+    path = Path(original.suite_path)
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != original.suite_sha256:
+        raise ValueError("Frozen suite digest mismatch")
+    source = data.decode("utf-8")
+    old, new = discover_suite_source(source), discover_suite_source(extended_source)
+    for inventory in (old, new):
+        ok, issues = validate_inventory(inventory, require_full_roles=require_full_roles)
+        if not ok:
+            raise ValueError("; ".join(issues))
+    if old != original.inventory:
+        raise ValueError("Frozen inventory disagrees with source")
+    if new.holdout_case_ids != old.holdout_case_ids:
+        raise ValueError("Holdout partition changed")
+    if not new.inapplicable_roles.items() <= old.inapplicable_roles.items():
+        raise ValueError("Cannot relax role coverage")
+    if new.cases[:len(old.cases)] != old.cases:
+        raise ValueError("Existing case declarations changed")
+    added = new.cases[len(old.cases):]
+    if not added or any(c.holdout or c.role not in VALID_ROLES or c.case_id not in new.dev_case_ids
+                        for c in added):
+        raise ValueError("Append one or more valid Dev cases only")
+
+    before, after = _extension_body(source), _extension_body(extended_source)
+    if len(after) != len(before) + len(added) or any(
+            ast.dump(a, include_attributes=False) != ast.dump(b, include_attributes=False)
+            for a, b in zip(before, after)):
+        raise ValueError("Existing suite code changed or unexpected top-level statements added")
+    reserved = {node.id for stmt in before for node in ast.walk(stmt) if isinstance(node, ast.Name)}
+    reserved.update(stmt.name for stmt in before if isinstance(stmt, (ast.FunctionDef, ast.ClassDef)))
+    for fn in after[len(before):]:
+        if not isinstance(fn, ast.FunctionDef) or fn.name in reserved:
+            raise ValueError("New case would shadow existing suite code")
+    return new, tuple(c.case_id for c in added)

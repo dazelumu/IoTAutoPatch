@@ -206,6 +206,7 @@ def baseline_case(tmp_path):
     image.write_bytes(call_elf())
     return PipelineCaseSpec(
         case_id="baseline", vuln_class="buffer_overflow", endpoint="/apply",
+        require_execution_witness=False,
         target_rel="bin/service", firmware_sha256="1" * 64,
         firmae_config=FirmAECaseConfig(ARM32LE, "raw_scratch", image, tmp_path, "192.0.2.1"),
         case_brief="Check service availability.",
@@ -224,7 +225,7 @@ def valid_submission(tmp_path, baseline_case, monkeypatch):
     local = LocalPreservationVerdict(
         True, None, sha(baseline_case.firmae_config.image_path), sha(candidate), (), (),
     )
-    monkeypatch.setattr("repair_tool.firmware.cli_patch_pipeline.verify_final_elf_preservation",
+    monkeypatch.setattr("repair_tool.firmware.phase2_verification.verify_final_elf_preservation",
                         lambda **kwargs: local)
     return SubmissionRecord("test", candidate, sha(candidate), patch, tmp_path / "sources", (), "")
 
@@ -389,8 +390,9 @@ def test_phase2_infra_retries_same_submission_once(
     runner = Mock(return_value=subprocess.CompletedProcess([], 0, stdout="{}", stderr=""))
     monkeypatch.setattr("repair_tool.firmware.cli_patch_pipeline._load_submission",
                         lambda _: valid_submission)
-    verify = Mock(wraps=run_phase2_independent_verify)
-    monkeypatch.setattr("repair_tool.firmware.cli_patch_pipeline.run_phase2_independent_verify", verify)
+    from repair_tool.firmware.phase2_verification import run_phase2_state_machine
+    verify = Mock(wraps=run_phase2_state_machine)
+    monkeypatch.setattr("repair_tool.firmware.cli_patch_pipeline.run_phase2_state_machine", verify)
 
     def session_factory(spec, sandbox):
         session = _FakeSession(spec.firmae_config.image_path.read_bytes(),
@@ -417,7 +419,7 @@ def test_phase2_infra_retries_same_submission_once(
     assert result.fail_tags == (() if retry_passes else ("FAIL_INFRA",))
 
 
-def test_two_round_pipeline_non_leaky_feedback_and_causal_pass(tmp_path: Path, monkeypatch):
+def test_two_round_pipeline_non_leaky_feedback_and_causal_pass(tmp_path: Path, monkeypatch, baseline_case):
     arm_clang = bool(
         shutil.which("clang")
         and "arm " in subprocess.run(["clang", "-print-targets"], capture_output=True, text=True).stdout
@@ -432,7 +434,8 @@ def test_two_round_pipeline_non_leaky_feedback_and_causal_pass(tmp_path: Path, m
 
     # Pre-compute the two candidate digests via RepairTools so the fake VM knows which fails Check 2.
     secret_normal_query = "SECRET_NORMAL_PAYLOAD_999"
-    spec = PipelineCaseSpec(
+    spec = replace(
+        baseline_case,
         case_id="CASE-01",
         vuln_class="buffer_overflow",
         endpoint="/apply",

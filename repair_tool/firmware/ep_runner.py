@@ -22,7 +22,7 @@ from types import MappingProxyType
 from typing import Any, Protocol, Self, TypeVar
 from urllib.parse import urlsplit
 
-from .ep_suite import VALID_ROLES, CaseSpec, FrozenSuiteRecord
+from .ep_suite import VALID_ROLES, CaseSpec, FrozenSuiteRecord, verify_append_only_dev_extension
 from .runtime_observations import (
     MAX_TCP_EXCHANGE_STEPS, HttpObservation, MarkerObservation, NvramSemanticDelta, NvramSnapshot,
     ProtocolObservation, ServiceLivenessObservation, nvram_deltas_match, nvram_semantic_delta,
@@ -460,7 +460,8 @@ def execute_case_isolated(
                 timer.join()
         if time.monotonic() >= deadline:
             raise TimeoutError
-    except Exception as exc:
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError,
+            OverflowError, subprocess.SubprocessError) as exc:
         expired = time.monotonic() >= deadline
         error = "Case timeout" if expired else f"{type(exc).__name__}: {exc}"
         return CaseExecution(tuple(observations), tuple(expectations), error, expired)
@@ -797,6 +798,61 @@ def calibrate_baseline(
     liveness_readiness: ReadinessSpec | None = None,
 ) -> CalibratedBaselineRecord:
     """Run two complete passes, reusing a supplied session or opening one per pass."""
+    return _calibrate(
+        frozen, session, baseline_sha256=baseline_sha256, vuln_class=vuln_class,
+        session_factory=session_factory, reset_state_fn=reset_state_fn, dest_dir=dest_dir,
+        require_persistent_nvram_check=require_persistent_nvram_check,
+        case_timeout_seconds=case_timeout_seconds, host=host, default_marker_paths=default_marker_paths,
+        liveness_probe_path=liveness_probe_path, liveness_port=liveness_port,
+        process_name=process_name, liveness_readiness=liveness_readiness,
+    )
+
+
+def calibrate_appended_dev_cases(
+    original: CalibratedBaselineRecord, extended_frozen: FrozenSuiteRecord, added_case_ids: Sequence[str],
+    *, session_factory: Callable[[], _Session | AbstractContextManager[_Session]],
+    reset_state_fn: Callable[[_Session], object] | None = None, dest_dir: Path,
+    case_timeout_seconds: float = 30.0, default_marker_paths: Sequence[str] = (),
+    liveness_probe_path: str | None = None, liveness_port: int | None = None,
+    process_name: str | None = None, liveness_readiness: ReadinessSpec | None = None,
+) -> CalibratedBaselineRecord:
+    """Measure only the new valid Dev cases on two clean baseline sessions."""
+    ids = tuple(added_case_ids)
+    if not original.usable or not ids or len(set(ids)) != len(ids):
+        raise ValueError("Expected a usable baseline and distinct new Dev cases")
+    source = Path(extended_frozen.suite_path).read_bytes()
+    if hashlib.sha256(source).hexdigest() != extended_frozen.suite_sha256:
+        raise ValueError("Extended suite digest mismatch")
+    inventory, added = verify_append_only_dev_extension(
+        original.frozen_suite, source.decode("utf-8"), require_full_roles=False)
+    if (inventory != extended_frozen.inventory or set(ids) != set(added)
+            or set(ids).intersection(original.valid_baselines)
+            or set(ids).intersection(original.frozen_suite.inventory.holdout_case_ids)):
+        raise ValueError("Expected exactly the appended valid Dev cases")
+    return _calibrate(
+        extended_frozen, original=original, case_ids=ids,
+        baseline_sha256=original.baseline_sha256, vuln_class=original.vuln_class,
+        require_persistent_nvram_check=original.require_persistent_nvram_check,
+        session_factory=session_factory, reset_state_fn=reset_state_fn, dest_dir=dest_dir,
+        case_timeout_seconds=case_timeout_seconds, default_marker_paths=default_marker_paths,
+        liveness_probe_path=liveness_probe_path, liveness_port=liveness_port,
+        process_name=process_name, liveness_readiness=liveness_readiness,
+    )
+
+
+def _calibrate(
+    frozen: FrozenSuiteRecord, session: _Session | None = None, *, baseline_sha256: str,
+    vuln_class: str,
+    session_factory: Callable[[], _Session | AbstractContextManager[_Session]] | None = None,
+    reset_state_fn: Callable[[_Session], object] | None = None, dest_dir: Path | None = None,
+    require_persistent_nvram_check: bool = True, case_timeout_seconds: float = 30.0,
+    host: str | None = None,
+    default_marker_paths: Sequence[str] = (), liveness_probe_path: str | None = None,
+    liveness_port: int | None = None, process_name: str | None = None,
+    liveness_readiness: ReadinessSpec | None = None,
+    original: CalibratedBaselineRecord | None = None, case_ids: Sequence[str] | None = None,
+) -> CalibratedBaselineRecord:
+    """Apply identical evidence checks to full and incremental calibration."""
     validate_sha256(baseline_sha256, "baseline_sha256")
     if (session is None) == (session_factory is None):
         raise ValueError("Supply one session or session_factory")
@@ -823,7 +879,7 @@ def calibrate_baseline(
                 frozen, current, reset_state_fn, case_timeout_seconds, host,
                 default_marker_paths=default_marker_paths, liveness_probe_path=liveness_probe_path,
                 liveness_port=liveness_port, process_name=process_name,
-                liveness_readiness=liveness_readiness,
+                liveness_readiness=liveness_readiness, case_ids=case_ids,
             ))
 
     first, second = passes
@@ -876,7 +932,13 @@ def calibrate_baseline(
             a.execution.business_observation, a.normalized_digest, a.nvram_before, a.nvram_after,
             a.postcondition_ok and b.postcondition_ok, not failures, a.execution.expectations, runs,
             normalized_digests=a.normalized_digests)
-    if not any(c.role == "invalid_repro" and c.case_id in reproduced for c in first):
+    if original is not None:
+        valid = {**original.valid_baselines, **valid}
+        reproduced = list(original.reproduced_case_ids)
+        # Keep the original signal policy for held-out trials. Dev signals
+        # are derived from the per-case traces when a holdout exists.
+        signals = set(original.baseline_normal_serial_signals)
+    elif not any(c.role == "invalid_repro" and c.case_id in reproduced for c in first):
         issues.append("No invalid_repro reproduced in both passes")
     record = CalibratedBaselineRecord(
         frozen, baseline_sha256, not issues, tuple(dict.fromkeys(issues)), valid, tuple(reproduced),

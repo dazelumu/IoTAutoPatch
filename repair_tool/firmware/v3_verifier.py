@@ -9,6 +9,7 @@ from types import MappingProxyType
 from typing import Literal, Self
 
 from .endpoint_coverage import EndpointCoverageVerdict
+from .execution_witness import ExecutionWitnessReport
 from .local_preservation import LocalPreservationVerdict
 from .runtime_observations import (
     HttpObservation, MarkerObservation, NvramSnapshot, ServiceLivenessObservation, diff_nvram,
@@ -406,6 +407,7 @@ def adjudicate_binary_verdict(
     check1: CheckResult, check2: CheckResult, check3: LocalPreservationVerdict,
     coverage_verdict: EndpointCoverageVerdict | None = None,
     causal_redeploy: CausalRedeployRecord | None = None,
+    execution_witness: ExecutionWitnessReport | None = None,
 ) -> BinaryVerdict:
     """Combine all supplied checks, binding local evidence to this exact binary pair."""
     require_bool(structural_ok, "structural_ok")
@@ -423,6 +425,18 @@ def adjudicate_binary_verdict(
     elif (baseline_sha256, candidate_sha256) != (check3.baseline_sha256, check3.candidate_sha256):
         local.append(("FAIL_EVIDENCE", "Local verification used a different binary pair"))
     checks["check3"] = _result("check3", local, **check3.to_dict())
+    if execution_witness is not None:
+        if type(execution_witness) is not ExecutionWitnessReport:
+            raise TypeError("Expected execution witness report")
+        report = execution_witness
+        if report.passed and (baseline_sha256, candidate_sha256) != (
+                report.baseline_sha256, report.candidate_sha256):
+            checks["execution_witness"] = CheckResult(
+                "execution_witness", False, "FAIL_EVIDENCE",
+                ("Execution witness used a different binary pair",), report.to_dict())
+        else:
+            checks["execution_witness"] = CheckResult(
+                "execution_witness", report.passed, report.fail_tag, report.reasons, report.to_dict())
     if coverage_verdict is not None:
         if type(coverage_verdict) is not EndpointCoverageVerdict:
             raise TypeError("Expected endpoint coverage verdict")
