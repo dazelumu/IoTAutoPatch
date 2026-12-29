@@ -110,7 +110,7 @@ def read_step(sock, step, data, start):
         data.extend(chunk)
 
 data = bytearray()
-consumed = completed = 0
+consumed = completed = post_send_offset = 0
 cause = "connect_error"
 try:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -121,6 +121,8 @@ try:
             if step["op"] == "send":
                 sock.settimeout(remaining(deadline))
                 sock.sendall(base64.b64decode(step["data_b64"]))
+                if completed == q["last_send_index"]:
+                    post_send_offset = consumed
             else:
                 consumed, cause = read_step(sock, step, data, consumed)
                 if cause:
@@ -130,7 +132,7 @@ except TimeoutError:
     cause = cause or "timeout"
 except OSError:
     cause = cause or "reset"
-print(json.dumps(dict(completed=completed, cause=cause,
+print(json.dumps(dict(completed=completed, cause=cause, post_send_offset=post_send_offset,
                       body_b64=base64.b64encode(data[:consumed]).decode("ascii"))))
 """
 
@@ -275,7 +277,7 @@ def deliver_tcp_exchange_in_netns(
     last_send_index = max((i for i, step in enumerate(normalized) if step["op"] == "send"),
                           default=-1)
     request = dict(host=str(ipaddress.IPv4Address(host)), port=port, steps=normalized,
-                   cap=MAX_TCP_EXCHANGE_TOTAL_BYTES)
+                   cap=MAX_TCP_EXCHANGE_TOTAL_BYTES, last_send_index=last_send_index)
     command = [*netns_prefix(ns), sys.executable, "-I", "-c", _TCP_EXCHANGE_WORKER]
     start = time.monotonic()
     request["deadline"] = start + timeout
@@ -290,12 +292,13 @@ def deliver_tcp_exchange_in_netns(
 
     completed = result.get("completed", 0)
     receive = result["cause"] or "complete"
-    # A failed step has index 'completed'. Connection failure precedes step zero.
-    failed_index = -1 if receive == "connect_error" else completed
-    incomplete = failed_index < last_send_index
+    # completed counts only successful steps, so equality means the send failed.
+    last_send_completed = completed > last_send_index and receive != "connect_error"
+    incomplete = last_send_index >= 0 and not last_send_completed
     if incomplete and receive != "connect_error":
         receive = "handshake_incomplete"
     headers = {"X-Steps-Completed": str(completed), "X-Steps-Total": str(len(normalized)),
+               "X-Post-Send-Offset": str(result.get("post_send_offset", 0)),
                "X-Handshake-Status": "incomplete" if incomplete else "complete"}
     encoded = result.get("body_b64", "")
     data = base64.b64decode(encoded, validate=True)

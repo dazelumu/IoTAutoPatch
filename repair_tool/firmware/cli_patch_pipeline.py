@@ -32,6 +32,7 @@ from .ep_runner import (
     apply_baseline_liveness as _apply_baseline_liveness,
     calibrate_baseline,
     collect_candidate_trials,
+    dev_control_id,
     filter_trials_by_ids,
     replay_causal_cases,
 )
@@ -1260,9 +1261,12 @@ def verify_causal_redeploy(
     rd = session.replace_target_and_reboot(case_spec.target_rel, candidate_path, **boot)
     rd_sha_ok = bool(rd.get("live_verified") and rd.get("sha256") == candidate_sha256)
     blocked, rd_normal = replay(True)
+    control_required = (calibrated_baseline is not None
+                        and dev_control_id(calibrated_baseline.frozen_suite) is not None)
+    normal_ok = rd_normal is True if control_required else rd_normal is not False
     return CausalRedeployRecord(
         rollback_baseline_sha_matched=rb_sha_ok, rollback_fault_reproduced=reproduced,
-        redeploy_candidate_sha_matched=rd_sha_ok, redeploy_checks_passed=blocked and rd_normal is not False,
+        redeploy_candidate_sha_matched=rd_sha_ok, redeploy_checks_passed=blocked and normal_ok,
         rollback_normal_passed=rb_normal, redeploy_normal_passed=rd_normal,
         redeploy_fault_blocked=blocked if calibrated_baseline is not None else None,
     )
@@ -1462,6 +1466,8 @@ def run_end_to_end_pipeline(
 
     phase0r: RehostRepairResult | None = None
     boot_failed = False
+    image_path = case_spec.firmae_config.image_path
+    pre_boot_image_sha = sha(image_path) if image_path.is_file() else None
     try:
         phase0 = run_phase0_baseline(
             case_spec, output_dir / "phase0", session_factory=session_factory
@@ -1478,10 +1484,13 @@ def run_end_to_end_pipeline(
             max_rounds=case_spec.phase0r_max_rounds, mount_backend=case_spec.mount_backend,
         )
         boot_failed = True
-        if (phase0r.succeeded and phase0r.sealed_image_path
-                and phase0r.target_sha256 == phase0.baseline_sha256):
-            sealed = replace(case_spec.firmae_config, image_path=Path(phase0r.sealed_image_path),
-                             image_source="raw_base")
+        sealed_path = Path(phase0r.sealed_image_path) if phase0r.sealed_image_path else None
+        if (phase0r.succeeded and pre_boot_image_sha is not None
+                and phase0r.original_image_sha256 == pre_boot_image_sha
+                and phase0r.target_sha256 == phase0.baseline_sha256
+                and sealed_path is not None and sealed_path.is_file()
+                and sha(sealed_path) == phase0r.sealed_image_sha256):
+            sealed = replace(case_spec.firmae_config, image_path=sealed_path, image_source="raw_base")
             case_spec = replace(case_spec, firmae_config=sealed)
             try:
                 phase0 = run_phase0_baseline(

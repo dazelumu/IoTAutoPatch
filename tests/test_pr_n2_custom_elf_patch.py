@@ -117,7 +117,7 @@ def test_bad_edits(tmp_path, bad):
 
 @pytest.mark.parametrize("machine,order,branch,opcode", [
     (MIPS, ">", "mips_jal", 0x0C000000), (MIPS, "<", "mips_j", 0x08000000),
-    (ARM, "<", "arm_bl", 0xEB000000), (ARM, ">", "arm_b", 0xEA000000),
+    (ARM, "<", "arm_bl", 0xEB000000), (ARM, "<", "arm_b", 0xEA000000),
     (A64, "<", "aarch64_bl", 0x94000000), (A64, "<", "aarch64_b", 0x14000000),
 ])
 @pytest.mark.parametrize("slot", [0, 4])

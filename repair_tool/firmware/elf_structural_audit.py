@@ -69,6 +69,8 @@ def _parse(data: bytes) -> _Image:
     bits = 32 if data[4] == 1 else 64
     endian = "<" if data[5] == 1 else ">"
     header = struct.Struct(endian + ("16sHHIIIIIHHHHHH" if bits == 32 else "16sHHIQQQIHHHHHH"))
+    if len(data) < header.size:
+        raise ValueError(f"Truncated ELF{bits} header")
     phdr = struct.Struct(endian + ("8I" if bits == 32 else "II6Q"))
     (_, kind, machine, version, _, phoff, shoff, _, ehsize, entsize,
      count, shentsize, shnum, shstrndx) = header.unpack_from(data)
@@ -90,6 +92,8 @@ def _parse(data: bytes) -> _Image:
             fields = (fields[0], fields[6], *fields[1:6], fields[7])
         p = _Segment(*fields)
         entries.append(p)
+        if p.kind == _PT_PHDR and (p.offset != phoff or p.filesz != count * entsize):
+            raise ValueError(f"PT_PHDR does not cover the program-header table at PHDR[{index}]")
         if p.kind != _PT_NULL and p.filesz and p.end > len(data):
             raise ValueError(f"PHDR[{index}] outside file")
         if p.kind != _PT_LOAD:

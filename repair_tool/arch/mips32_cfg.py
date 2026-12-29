@@ -30,6 +30,14 @@ def _unconditional(op: int, rs: int, rt: int) -> bool:
             or (op == 1 and rs == 0 and rt in {1, 3}))
 
 
+def _has_delay_slot(word: int) -> bool:
+    op, rs, rt = word >> 26, (word >> 21) & 31, (word >> 16) & 31
+    return (op in BRANCH_OPCODES or op in {OPCODE_J, OPCODE_JAL, 29}  # JALX
+            or (op == 1 and rt in {0, 1, 2, 3, 16, 17, 18, 19})
+            or (op in {16, 17, 18} and rs == 8)  # coprocessor branches
+            or (op == OPCODE_SPECIAL and (word & 63) in {FUNCT_JR, FUNCT_JALR}))
+
+
 def is_linear_call(read_word: Callable[[int], int | None], load: int,
                    lw_target: int, jalr: int) -> bool:
     """Recognize old load-keyed sites, including a shortcut to the same call.
@@ -44,7 +52,7 @@ def is_linear_call(read_word: Callable[[int], int | None], load: int,
             return False
         op, rs, rt = word >> 26, (word >> 21) & 31, (word >> 16) & 31
         if op in BRANCH_OPCODES or op == 1:
-            if (op not in {4, 5, 6, 7} or _unconditional(op, rs, rt)
+            if (not has_t9 or op not in {4, 5, 6, 7} or _unconditional(op, rs, rt)
                     or pc + 4 + (sign_extend16(word & 0xFFFF) << 2) != jalr):
                 return False
             continue
@@ -66,6 +74,10 @@ def find_reached_jalr_sites(
     end = min(seg_end, start + 4 * max_window_words)
     if lw_vaddr < seg_start or start >= end:
         return []
+    if lw_vaddr >= seg_start + 4:
+        previous = read_word(lw_vaddr - 4)
+        if previous is not None and _has_delay_slot(previous):
+            return []
     pending = [(start, lw_target == REG_T9)]
     visited: set[tuple[int, bool]] = set()
     reached: set[int] = set()

@@ -145,9 +145,18 @@ def _denied(obs: ProtocolObservation) -> bool:
         }
     if not obs.timed_out and obs.response_bytes_len == 0 and obs.receive in ("eof_empty", "closed", "rejected"):
         return True
-    return obs.transport in ("tcp", "udp") and bool(
-        re.search(r"denied|rejected|unauthorized|forbidden|failed", obs.response_text, re.I)
-    )
+    if obs.transport not in ("tcp", "udp"):
+        return False
+    text = obs.response_text
+    if "X-Post-Send-Offset" in obs.headers:
+        offset = int(obs.headers["X-Post-Send-Offset"])
+        if not 0 <= offset <= obs.response_bytes_len:
+            raise ValueError("Invalid post-send response offset")
+        text = obs.raw_bytes()[offset:].decode("utf-8", "replace")
+    return bool(re.search(
+        r"denied|rejected|unauthorized|forbidden|failed|login\s+incorrect|"
+        r"invalid\s+(?:login|password|user|credentials)|authentication\s+fail", text, re.I,
+    ))
 
 
 def _regex_matches(pattern: str, text: str) -> bool:
@@ -651,11 +660,10 @@ def _run_suite(
 
 def _reproduced(run: _CaseRun, vuln_class: str) -> bool:
     obs, live = run.execution.final_observation, run.liveness
-    if run.execution.error or not obs:
+    if (run.execution.error or not obs or obs.receive == "handshake_incomplete"
+            or obs.headers.get("X-Handshake-Status") == "incomplete"):
         return False
     if vuln_class == "buffer_overflow":
-        if obs.receive == "handshake_incomplete":
-            return False
         return (not obs.transport_ok or obs.timed_out
                 or obs.receive in {"eof", "eof_empty", "reset", "timeout", "upstream_error"}
                 or bool(live.serial_crash_signals) or (live.available and not live.service_alive_after))
@@ -865,12 +873,20 @@ def _trial_records(baseline: CalibratedBaselineRecord, runs: Mapping[CaseSpec, _
     normal: list[NormalTrialRecord] = []
     safety: list[SafetyTrialRecord] = []
     details: dict[str, Any] = {}
+    dev = set(frozen.inventory.dev_case_ids)
+    # Keep the serialized aggregate for full calibration and legacy unsplit suites.
+    dev_signals = baseline.baseline_normal_serial_signals
+    if frozen.inventory.holdout_case_ids:
+        dev_signals = tuple(sorted({
+            signal for cid, reference in baseline.valid_baselines.items() if cid in dev
+            for trial in reference.runs for signal in trial.liveness.serial_crash_signals
+        }))
     for spec, run in runs.items():
         key, execution = spec.case_id, run.execution
-        if baseline.baseline_normal_serial_signals:
+        signals = dev_signals if key in dev else baseline.baseline_normal_serial_signals
+        if signals:
             run = replace(run, liveness=apply_baseline_liveness(
-                run.liveness, vuln_class=baseline.vuln_class,
-                baseline_normal_signals=baseline.baseline_normal_serial_signals,
+                run.liveness, vuln_class=baseline.vuln_class, baseline_normal_signals=signals,
             ))
         details[key] = run.to_dict()
         obs = execution.business_observation if spec.role in VALID_ROLES else execution.final_observation
@@ -921,6 +937,13 @@ def filter_trials_by_ids(
             [t for t in normal_trials if t.case_id in selected])
 
 
+def dev_control_id(frozen: FrozenSuiteRecord) -> str | None:
+    """Select the typical Dev case required as a causal replay control."""
+    dev = set(frozen.inventory.dev_case_ids)
+    return next((c.case_id for c in frozen.inventory.cases
+                 if c.role == "valid_typical" and c.case_id in dev), None)
+
+
 def replay_causal_cases(
     baseline: CalibratedBaselineRecord, session: _Session, *, candidate: bool,
     reset_state_fn: Callable[[_Session], object] | None = None, case_timeout_seconds: float = 30.0,
@@ -935,10 +958,10 @@ def replay_causal_cases(
     """
     frozen = baseline.frozen_suite
     dev = set(frozen.inventory.dev_case_ids)
-    fault = next((k for k in baseline.reproduced_case_ids if k in dev),
-                 baseline.reproduced_case_ids[0])
-    control = next((c.case_id for c in frozen.inventory.cases
-                    if c.role == "valid_typical" and c.case_id in dev), None)
+    fault = next((k for k in baseline.reproduced_case_ids if k in dev), None)
+    if fault is None:
+        raise ValueError("No reproduced Dev case for causal replay")
+    control = dev_control_id(frozen)
     runs = _run_suite(
         frozen, session, reset_state_fn, case_timeout_seconds, None,
         default_marker_paths=default_marker_paths, liveness_probe_path=liveness_probe_path,
@@ -947,10 +970,12 @@ def replay_causal_cases(
     )
     inventory, normal, safety, _ = _trial_records(baseline, runs)
     control_ok = None
-    if control:
-        control_ok = evaluate_check2_functional_equivalence(
+    if control is not None:
+        # Keep the fault verdict independent even if the control produced no evidence.
+        observed = any(trial.case_id == control for trial in normal)
+        control_ok = observed and evaluate_check2_functional_equivalence(
             replace(inventory, normal_case_ids=(control,)), normal,
-        ).passed
+        ).passed is True
     run = next(run for case, run in runs.items() if case.case_id == fault)
     reproduced = _reproduced(run, baseline.vuln_class)
     if not candidate:

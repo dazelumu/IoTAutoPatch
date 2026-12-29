@@ -101,26 +101,32 @@ def test_http_readiness_requires_every_substring(protocol):
 @pytest.mark.parametrize("protocol", ["http", "https"])
 def test_http_ready_and_alive(session, protocol):
     spec = ReadinessSpec(protocol, 8080, "/status", expect_substrings=("ready",))
-    ready = _http(protocol)
+    raw = b"ready\xff"
+    ready = ProtocolObservation.from_http_observation(
+        _http(protocol, raw.decode(errors="replace"), body_bytes=len(raw)), raw_bytes=raw)
     partial = replace(ready, receive="partial")
-    failed = replace(ready, http_status=503)
-    session.deliver_http.side_effect = [partial, failed, _http(protocol, "boot"), ready, ready]
-    assert session.wait_for_ready(spec, poll_interval=0) == ProtocolObservation.from_http_observation(ready)
-    session.deliver_http.assert_called_with("GET", "/status", port=8080, scheme=protocol,
-                                             timeout_seconds=5.0)
+    failed = replace(ready, status_code=503)
+    boot = ProtocolObservation.from_http_observation(_http(protocol, "boot"))
+    session.deliver_protocol.side_effect = [partial, failed, boot, ready, ready]
+    assert session.wait_for_ready(spec, poll_interval=0).raw_bytes() == raw
+    session.deliver_protocol.assert_called_with(
+        scheme=protocol, port=8080, method="GET", path="/status", timeout_seconds=5.0)
     live = session.check_service_alive(readiness=spec)
     assert live.probe_protocol == protocol
     assert live.http_alive and live.probe_ok and live.service_alive_after
     assert not readiness_probe_healthy(spec, _reply())
     for obs in (partial, failed):
-        assert not readiness_probe_healthy(spec, ProtocolObservation.from_http_observation(obs))
+        assert not readiness_probe_healthy(spec, obs)
 
 
 def test_legacy_http_ready_identity_and_defaults(session):
     ready = _http()
-    session.deliver_http.side_effect = [ready, ready, ready]
+    session.deliver_http.side_effect = [ready, ready]
+    session.deliver_protocol.side_effect = [ProtocolObservation.from_http_observation(ready)]
     assert session.wait_for_http_ready() is ready
     assert session.wait_for_ready() == ProtocolObservation.from_http_observation(ready)
+    session.deliver_protocol.assert_called_once_with(
+        scheme="http", port=80, method="GET", path="/", timeout_seconds=5.0)
     live = session.check_service_alive(probe_path="/status", port=8080)
     assert live.probe_protocol == "http" and live.probe_ok and live.http_alive
 
@@ -317,7 +323,8 @@ def test_tcp_multi_turn(loopback, coalesced):
         "tcp", "TCP_EXCHANGE", "", port, None)
     assert obs.receive == "complete" and obs.transport_ok and not obs.timed_out
     assert obs.headers == {"X-Steps-Completed": "5", "X-Steps-Total": "5",
-                           "X-Handshake-Status": "complete"}
+                           "X-Handshake-Status": "complete",
+                           "X-Post-Send-Offset": str(len(b"hello\r\nready>"))}
     assert obs.raw_bytes() == b"hello\r\nready>\xffdone!"
     assert obs.response_text == "hello\r\nready>\ufffddone!"
     assert obs.duration_ms > 0

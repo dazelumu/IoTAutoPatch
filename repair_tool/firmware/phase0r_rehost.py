@@ -266,11 +266,15 @@ def run_phase0r_rehost_repair(
     target_sha = ""
 
     def finish(reason: str, sealed: str | None = None) -> RehostRepairResult:
+        applied = {edit.path for edit in hooks} if sealed else set()
+        if _FIXES in applied:
+            # The mounted editor also installs the invocation in postFixInit.
+            applied.add(_POST)
         result = RehostRepairResult(
             attempted=True, succeeded=sealed is not None, rounds_used=round_idx,
             original_image_sha256=original, sealed_image_path=str(final) if sealed else None,
             sealed_image_sha256=sealed, target_sha256=target_sha,
-            applied_hooks=tuple(edit.path for edit in hooks) if sealed else (), reason=reason,
+            applied_hooks=tuple(sorted(applied)), reason=reason,
         )
         save_json(report, result.to_dict())
         report.chmod(0o444)

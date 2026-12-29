@@ -192,7 +192,7 @@ class ProtocolObservation(_Record):
 
 def readiness_probe_healthy(spec: ReadinessSpec, obs: ProtocolObservation) -> bool:
     """Require a response over the configured transport."""
-    if obs.transport != spec.protocol or not obs.transport_ok:
+    if obs.transport != spec.protocol or not obs.transport_ok or obs.timed_out:
         return False
     if spec.protocol in ("http", "https"):
         if obs.receive != "complete" or (obs.status_code is not None and obs.status_code >= 500):
@@ -385,7 +385,9 @@ class ServiceLivenessObservation(_Record):
 
     def probe_healthy(self) -> bool:
         """Fall back to the HTTP result for records predating protocol probes."""
-        return self.probe_ok if self.probe_ok is not None else self.http_alive
+        if self.probe_ok is not None:
+            return self.probe_ok
+        return self.probe_protocol in ("http", "https") and self.http_alive
 
 
 _BEGIN = "__V3_NVRAM_BEGIN__"

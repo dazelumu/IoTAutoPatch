@@ -113,9 +113,11 @@ def _thumb_branch(kind, site, target):
 
 
 def _branch(image, kind, site, target):
+    if kind not in ("mips_jal", "mips_j") and image.endian != "<":
+        raise ValueError(f"{kind} requires a little-endian ELF architecture")
     if kind in _THUMB or kind in _X86:
-        expected = (40, 32, "<") if kind in _THUMB else (62, 64, "<")
-        if (image.machine, image.bits, image.endian) != expected:
+        expected = (40, 32) if kind in _THUMB else (62, 64)
+        if (image.machine, image.bits) != expected:
             raise ValueError(f"{kind} does not match ELF architecture")
         if kind in _THUMB:
             return _thumb_branch(kind, site, target)

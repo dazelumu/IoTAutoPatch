@@ -497,7 +497,7 @@ class FirmAELiveSession:
         if timeout_seconds <= 0:
             raise TimeoutError("Guest HTTP readiness timed out")
         spec = self.ReadinessSpec(path=path, port=port, timeout_seconds=timeout_seconds)
-        probe = self._wait_ready(spec, poll_interval)
+        probe = self._wait_ready(spec, poll_interval, legacy_http=True)
         assert isinstance(probe, HttpObservation)
         return probe
 
@@ -507,28 +507,31 @@ class FirmAELiveSession:
         """Wait for the configured service to answer after guest initialization."""
         spec = readiness or self.ReadinessSpec(path=path, port=port, timeout_seconds=timeout_seconds)
         probe = self._wait_ready(spec, poll_interval)
-        if isinstance(probe, HttpObservation):
-            return ProtocolObservation.from_http_observation(probe)
+        assert isinstance(probe, ProtocolObservation)
         return probe
 
+    def _probe_http(self, spec: ReadinessSpec, timeout_seconds: float) -> tuple[HttpObservation, bool]:
+        """Preserve the original observation for the legacy HTTP interface."""
+        http = self.deliver_http("GET", spec.path, port=spec.port, timeout_seconds=timeout_seconds)
+        healthy = (http.transport_ok and not http.timed_out and http.receive == "complete"
+                   and (http.http_status is None or http.http_status < 500))
+        return http, healthy
+
     def _probe_service(
-        self, spec: ReadinessSpec, timeout: float,
-    ) -> tuple[HttpObservation | ProtocolObservation, bool]:
+        self, spec: ReadinessSpec, timeout_seconds: float,
+    ) -> tuple[ProtocolObservation, bool]:
         from ..runtime_observations import readiness_probe_healthy
 
         if spec.protocol in ("http", "https"):
-            http = self.deliver_http("GET", spec.path, port=spec.port, timeout_seconds=timeout,
-                                     scheme=spec.protocol)
-            healthy = (http.transport_ok and http.receive == "complete"
-                       and (http.http_status is None or http.http_status < 500)
-                       and all(s in http.body_text for s in spec.expect_substrings))
-            return http, healthy
-        probe = self.deliver_protocol(scheme=spec.protocol, port=spec.port,
-                                      body=spec.probe_bytes(), timeout_seconds=timeout)
+            probe = self.deliver_protocol(scheme=spec.protocol, port=spec.port, method="GET",
+                                          path=spec.path, timeout_seconds=timeout_seconds)
+        else:
+            probe = self.deliver_protocol(scheme=spec.protocol, port=spec.port,
+                                          body=spec.probe_bytes(), timeout_seconds=timeout_seconds)
         return probe, readiness_probe_healthy(spec, probe)
 
     def _wait_ready(
-        self, spec: ReadinessSpec, poll_interval: float,
+        self, spec: ReadinessSpec, poll_interval: float, *, legacy_http: bool = False,
     ) -> HttpObservation | ProtocolObservation:
         timeout_seconds = spec.timeout_seconds
         start = time.monotonic()
@@ -542,8 +545,9 @@ class FirmAELiveSession:
                 if obs.available and obs.markers.get(_POSTFIX_DONE, {}).get("present"):
                     break
                 time.sleep(max(0, min(poll_interval, postfix_deadline - time.monotonic())))
+        check = self._probe_http if legacy_http else self._probe_service
         while (remaining := deadline - time.monotonic()) > 0:
-            probe, healthy = self._probe_service(spec, min(remaining, 5.0))
+            probe, healthy = check(spec, min(remaining, 5.0))
             if healthy:
                 return probe
             time.sleep(max(0, min(poll_interval, deadline - time.monotonic())))
@@ -610,7 +614,8 @@ class FirmAELiveSession:
         spec = readiness or self.ReadinessSpec(path=probe_path, port=port)
         proc = (self.telemetry.check_process_alive(process_name, timeout_seconds)
                 if process_name is not None else None)
-        _, healthy = self._probe_service(spec, timeout_seconds)
+        check = self._probe_http if readiness is None else self._probe_service
+        _, healthy = check(spec, timeout_seconds)
         http = spec.protocol in ("http", "https") and healthy
         signals = tuple(row["signal_name"] for row in self.serial_crash_signals(serial_offset))
         alive = healthy and (process_name is None or proc is True) and not signals
