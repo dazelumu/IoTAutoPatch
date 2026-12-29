@@ -72,10 +72,18 @@ return a success status. Use `client.expect_nvram_changed(key=None)` for a persi
 change and `client.expect_policy_denied()` for an expected denial.
 Never rely on `assert True` or a function return value.
 
+`expect_body_regex` requires a non-empty match except for anchored patterns like `^$`,
+so when a CGI write returns an empty body, prefer an HTTP 200 check followed by a
+readback query with `expect_body_contains` over a negative lookahead.
+
 In `invalid_*` cases, the controller enforces `expect_*` calls **post-repair** to check
 service health, clean rejection, or a missing marker (404).
 Never assert HTTP 200 or marker text on an exploit-created file because the controller
 checks `marker_paths` automatically.
+
+Any follow-up health probe in an `invalid_*` case must call a read-only endpoint,
+never a state-mutating write endpoint, because the verifier checks that persistent
+NVRAM remains unchanged when the service rejects invalid input.
 
 For volatile timings, RTTs or counters, keep queries consistent and check stable
 structural text with `expect_body_contains`. Allow for small response length changes

@@ -12,7 +12,7 @@ from unittest.mock import patch
 import pytest
 
 from repair_tool.firmware.ep_runner import (
-    CalibratedBaselineRecord, Expectation, calibrate_baseline, collect_candidate_trials,
+    CalibratedBaselineRecord, Expectation, _regex_matches, calibrate_baseline, collect_candidate_trials,
     evaluate_non_vacuity, execute_case_isolated, filter_trials_by_ids, normalize_response_text,
     normalized_observation_digest,
 )
@@ -349,6 +349,20 @@ def test_diagnostic_values_only() -> None:
         "uptime: <uptime> uptime=<uptime>")
     business = 'runtime=12ms start_time=5 ms time=42 billable-uptime=45 {"value": 42}'
     assert normalize_response_text(business) == business
+
+
+@pytest.mark.parametrize("pattern, text, expected", [
+    ("^$", "", True),
+    (r"\A\Z", "", True),
+    ("^$", "x", False),
+    (".*", "", False),
+    ("^.*$", "", False),
+    (r"(?s)\A(?!.*uid=).*", "", False),
+    (r"saved \d+", "OK: saved 42 settings", True),
+    (r"(?=saved)", "saved", False),
+])
+def test_regex_matches(pattern: str, text: str, expected: bool) -> None:
+    assert _regex_matches(pattern, text) is expected
 
 
 def test_expectation_binding_and_legacy_fallback() -> None:

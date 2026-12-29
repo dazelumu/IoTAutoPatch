@@ -149,8 +149,16 @@ def _denied(obs: ProtocolObservation) -> bool:
 
 def _regex_matches(pattern: str, text: str) -> bool:
     # Never let a suite-supplied regex block the controller through backtracking.
-    script = ("import json,re,sys; p,t=json.load(sys.stdin); m=re.search(p,t); "
-              "sys.exit(0 if m and m[0] else 1)")
+    script = """
+import json, re, sys
+
+p, t = json.load(sys.stdin)
+m = re.search(p, t)
+explicit_empty = (
+    t == "" and re.fullmatch(p, "") is not None and re.fullmatch(p, "nonempty") is None
+)
+sys.exit(0 if (m and m[0]) or explicit_empty else 1)
+"""
     try:
         return subprocess.run(
             [sys.executable, "-I", "-S", "-c", script], input=json.dumps([pattern, text]),
