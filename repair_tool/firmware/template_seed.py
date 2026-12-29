@@ -2,10 +2,15 @@
 from __future__ import annotations
 
 import re
+import os
+import stat
 from pathlib import Path
 from urllib.parse import parse_qsl, urlparse
 
-_TEMPLATE_DIRS = ("usr/www", "www", "htdocs", "web", "etc_ro/web", "home/www")
+from ..paths import RepairError, resolve_under
+from .webroots import WEBROOT_DIRS
+
+_TEMPLATE_DIRS = WEBROOT_DIRS
 _TEMPLATE_DIRECTIVE_RE = re.compile(
     r"(<%.*?%>|<#.*?#>|<!--#.*?-->)", re.DOTALL
 )
@@ -81,31 +86,44 @@ def _extract_route_context(
 
 
 def _find_template_files(rootfs: Path, basenames: list[str]) -> list[Path]:
-    matches: list[Path] = []
     target_names = set(basenames)
-    seen: set[Path] = set()
-    for rel_dir in _TEMPLATE_DIRS:
-        root = rootfs / rel_dir
-        if not root.is_dir():
-            continue
-        for candidate in root.rglob("*"):
-            if len(seen) >= _MAX_SCAN_FILES:
-                break
-            seen.add(candidate)
-            if candidate.is_file() and candidate.name in target_names:
-                matches.append(candidate)
-    if matches:
-        return matches[:4]
-    scanned = 0
-    for candidate in rootfs.rglob("*"):
-        scanned += 1
-        if scanned > _MAX_SCAN_FILES:
-            break
-        if candidate.is_file() and candidate.name in target_names:
-            matches.append(candidate)
-            if len(matches) >= 4:
-                break
-    return matches
+    visited: set[Path] = set()
+
+    def scan(start_dirs: tuple[str, ...]) -> list[Path]:
+        matches: list[Path] = []
+        for rel_dir in start_dirs:
+            try:
+                directory = resolve_under(rootfs, rel_dir) if rel_dir else rootfs
+                info = directory.lstat()
+            except (RepairError, RuntimeError, OSError, ValueError):
+                continue
+            if not stat.S_ISDIR(info.st_mode):
+                continue
+            for current, dirs, names in os.walk(directory, followlinks=False):
+                dirs[:] = sorted(name for name in dirs if not (Path(current) / name).is_symlink())
+                for name in sorted(names):
+                    candidate = Path(current) / name
+                    if candidate in visited:
+                        continue
+                    if len(visited) >= _MAX_SCAN_FILES:
+                        return matches
+                    visited.add(candidate)
+                    try:
+                        relative = candidate.relative_to(rootfs).as_posix()
+                        safe = resolve_under(rootfs, relative)
+                        file_info = safe.lstat()
+                    except (RepairError, RuntimeError, OSError, ValueError):
+                        continue
+                    if not stat.S_ISREG(file_info.st_mode) or file_info.st_size > _MAX_TEMPLATE_BYTES:
+                        continue
+                    if safe.name in target_names:
+                        matches.append(safe)
+                        if len(matches) >= 4:
+                            return matches
+        return matches
+
+    preferred = scan(_TEMPLATE_DIRS)
+    return preferred if preferred else scan(("",))
 
 
 def _extract_binary_template_tokens(
@@ -198,9 +216,10 @@ def seed_rootfs_template_context(
     seeded_files: list[str] = []
     for template_file in files:
         try:
-            if template_file.stat().st_size > _MAX_TEMPLATE_BYTES:
+            with template_file.open("rb") as stream:
+                raw = stream.read(_MAX_TEMPLATE_BYTES + 1)
+            if len(raw) > _MAX_TEMPLATE_BYTES:
                 continue
-            raw = template_file.read_bytes()
         except OSError:
             continue
         if b"\x00" in raw:

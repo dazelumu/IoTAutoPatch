@@ -69,7 +69,7 @@ Pass all decorator options after `role` by keyword. Use bytes for UDP and TCP pa
 @case(role, holdout=False, description="", expect_rejected_cleanly=True,
       expected_policy_denied=False, marker_paths=(), response_marker_substrings=(),
       post_probe_settle_seconds=0.0, expected_status_codes=(), length_tolerance=0.15,
-      ignored_nvram_keys=())
+      ignored_nvram_keys=(), policy_observation_index=None)
 TargetClient.http(method, path, *, port=80, headers=None, body=None, timeout=10.0,
                   scheme="http", save_cookies=True) -> ClientResponse
 TargetClient.udp(port, payload, *, timeout=5.0) -> ClientResponse
@@ -80,6 +80,14 @@ TargetClient.tcp_exchange(port, steps, *, timeout=10.0) -> ClientResponse
     - {"op": "recv_until", "delim": "login:" | b"login:", "timeout_seconds": 5.0} (or "delim_b64", optional "max_bytes")
     - {"op": "recv_some", "max_bytes": 4096, "idle_seconds": 0.5}
 ```
+
+Call `client.expect_policy_denied()` immediately after each protected exchange.
+These assertions take precedence over the optional zero-based `policy_observation_index`
+on `@case(...)`. Without assertions, the index selects one exchange in the case.
+A `tcp_exchange` counts as one exchange. An assertion before the first exchange
+or an out-of-range index fails the case. If neither is supplied, the controller
+requires a single unambiguous protected exchange after excluding receive-only
+TCP probes and logout cleanup.
 
 Read-only `ClientResponse` attributes include `status_code`, `headers`, `text`,
 `raw_bytes`, `transport_ok` and `timed_out`.
@@ -103,6 +111,9 @@ Pair `client.expect_status_in(codes)` with `client.expect_body_contains(text)` o
 return a success status. Use `client.expect_nvram_changed(key=None)` for a persisted
 change and `client.expect_policy_denied()` for an expected denial.
 Never rely on `assert True` or a function return value.
+For a protected action, call `client.expect_policy_denied()` immediately after
+that request. Place it before any trailing read-only health probe or logout so
+the denial is bound to the protected exchange.
 Assert the actual protocol reply or read back the changed value. An unrelated
 index page proves nothing about the action. Never accept both success and error
 with a regex such as `Success|Invalid`. Never assert on a trailing `/logout` request.
@@ -115,6 +126,18 @@ In `invalid_*` cases, the controller enforces `expect_*` calls **post-repair** t
 service health, clean rejection, or a missing marker (404).
 Never assert HTTP 200 or marker text on an exploit-created file because the controller
 checks `marker_paths` automatically.
+
+For privileged-access `access_control` cases, declare filesystem `marker_paths`
+when the action can create a marker. Use fresh pre-request and post-request
+marker evidence with a complete snapshot, and check the protected exchange for
+non-privileged output. A response substring alone does not establish that the
+filesystem policy held.
+
+When a valid-case diagnostic reports `SIGSEGV` or `eof_empty`, inspect the legal
+input boundary at each stage, including intermediate staging buffers and
+upstream copies. If an unpatched sibling crashes under an authorized boundary
+probe, replace or separately repair that sibling. Do not blindly retry the same
+probe or weaken the valid-case assertion to hide the crash.
 
 Any follow-up health probe in an `invalid_*` case must call a read-only endpoint,
 never a state-mutating write endpoint, because the verifier checks that persistent

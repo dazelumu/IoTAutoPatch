@@ -15,26 +15,32 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, Protocol, Self, TypeVar
 from urllib.parse import urlsplit
 
+from ..errors import RepairError
+from .access_policy import (
+    access_denied as _denied, baseline_access, candidate_access, exchange_completed,
+    filesystem_marker_evidence, service_alive,
+)
 from .ep_suite import (
     VALID_ROLES, CaseSpec, FrozenSuiteRecord, authenticate_frozen_suite, verify_append_only_dev_extension,
 )
 from .response_normalization import normalize_response_text, normalized_observation_digest
 from .runtime_observations import (
-    KERNEL_SIGNALS, MAX_TCP_EXCHANGE_STEPS, http_denied, HttpObservation, MarkerObservation, NvramSemanticDelta, NvramSnapshot,
+    CRASH_SIGNAL_NAMES, KERNEL_SIGNALS, MAX_TCP_EXCHANGE_STEPS, HttpObservation, MarkerObservation,
+    NvramSemanticDelta, NvramSnapshot, validate_send_metadata,
     NvramVolatilityPolicy, ProtocolObservation, ServiceLivenessObservation, effective_nvram_delta,
     is_eligible_volatile_nvram_key, nvram_deltas_match, nvram_semantic_delta, usable_response as _usable,
 )
 from .v3_contracts import validate_sha256
 from .v3_verifier import (
     ExpectedTestInventory, NormalTrialRecord, SafetyTrialRecord,
-    evaluate_check1_safety_and_state, evaluate_check2_functional_equivalence, service_alive,
+    evaluate_check1_safety_and_state, evaluate_check2_functional_equivalence,
 )
 from .verification_records import VerificationRecord, as_record, require_bool
 
@@ -51,11 +57,13 @@ class Expectation(VerificationRecord):
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> Self:
-        """Read legacy assertions as referring to the final exchange."""
+        """Read legacy response assertions, preserving unbound policy assertions for rejection."""
         return super(Expectation, cls).from_dict({"observation_index": None, **data})
 
     def _index(self, count: int) -> int:
         index = self.observation_index
+        if self.kind == "policy_denied" and (index is None or not 0 <= index < count):
+            raise ValueError("Unbound policy expectation")
         return index if index is not None and 0 <= index < count else count - 1
 
     def __post_init__(self) -> None:
@@ -75,25 +83,6 @@ class Expectation(VerificationRecord):
         elif self.kind == "policy_denied" and value is None:
             return
         raise ValueError(f"Invalid expectation {self.kind}")
-
-
-def _denied(obs: ProtocolObservation) -> bool:
-    if obs.status_code is not None:
-        return obs.transport_ok and not obs.timed_out and http_denied(obs.status_code, obs.headers)
-    if not obs.timed_out and obs.response_bytes_len == 0 and obs.receive in ("eof_empty", "closed", "rejected"):
-        return True
-    if obs.transport not in ("tcp", "udp"):
-        return False
-    text = obs.response_text
-    if "X-Post-Send-Offset" in obs.headers:
-        offset = int(obs.headers["X-Post-Send-Offset"])
-        if not 0 <= offset <= obs.response_bytes_len:
-            raise ValueError("Invalid post-send response offset")
-        text = obs.raw_bytes()[offset:].decode("utf-8", "replace")
-    return bool(re.search(
-        r"denied|rejected|unauthorized|forbidden|failed|login\s+incorrect|"
-        r"invalid\s+(?:login|password|user|credentials)|authentication\s+fail", text, re.I,
-    ))
 
 
 def _regex_matches(pattern: str, text: str) -> bool:
@@ -220,9 +209,40 @@ def _primary_index(
     return last_asserted if last_asserted is not None else count - 1
 
 
+def _policy_observation_indices(
+    spec: CaseSpec | None, observations: Sequence[ProtocolObservation], expectations: Sequence[Expectation],
+) -> tuple[tuple[int, ...], str]:
+    """Choose protected exchanges independently of response-oriented assertions."""
+    selected = spec.policy_observation_index if spec is not None else None
+    if selected is not None and not 0 <= selected < len(observations):
+        return (), "policy_observation_index is outside the observed exchange range"
+    try:
+        explicit = {item._index(len(observations)) for item in expectations if item.kind == "policy_denied"}
+    except ValueError:
+        return (), "expect_policy_denied requires a preceding exchange in range"
+    if explicit:
+        if selected is not None and selected not in explicit:
+            return (), "policy_observation_index conflicts with explicit policy_denied expectations"
+        return tuple(sorted(explicit)), "explicit policy_denied expectations"
+    if selected is not None:
+        return (selected,), "case policy_observation_index"
+    if not observations:
+        return (), "no protected observation was recorded"
+    eligible = tuple(index for index, obs in enumerate(observations)
+                     if not (obs.transport == "tcp" and validate_send_metadata(obs) is None)
+                     and not _LOGOUT.search(obs.target))
+    if len(observations) == 1 and eligible:
+        return eligible, "single exchange"
+    if len(eligible) == 1:
+        return eligible, "unique non-cleanup exchange"
+    return (), ("ambiguous protected exchange; call client.expect_policy_denied() immediately "
+                "after the protected request or pass policy_observation_index")
+
+
 def _check_expectations(
     observations: Sequence[ProtocolObservation], nvram_delta: NvramSemanticDelta | None,
     expectations: Sequence[Expectation], *, volatility_policy: NvramVolatilityPolicy | None = None,
+    policy_decision: bool | None = None,
 ) -> tuple[bool, str]:
     if nvram_delta is not None:
         nvram_delta = effective_nvram_delta(nvram_delta, volatility_policy)
@@ -233,7 +253,11 @@ def _check_expectations(
                       nvram_delta.override_changed):
             changed.update(group)
     for item in expectations:
-        obs = observations[item._index(len(observations))]
+        try:
+            index = item._index(len(observations))
+        except ValueError:
+            return False, "Unbound policy expectation"
+        obs = observations[index]
         value = item.value
         if item.kind == "body_contains":
             matched = isinstance(value, str) and value in obs.response_text
@@ -244,15 +268,49 @@ def _check_expectations(
         elif item.kind == "status_in":
             matched = isinstance(value, tuple) and obs.status_code in value
         else:
-            matched = _denied(obs)
+            matched = _denied(obs) if policy_decision is None else policy_decision
         if not matched:
             return False, f"Unsatisfied {item.kind} expectation"
     return True, ""
 
 
+def _protected_observations(run: _CaseRun) -> tuple[ProtocolObservation, ...]:
+    observations = run.execution.observations
+    if any(index >= len(observations) for index in run.protected_observation_indices):
+        return ()
+    return tuple(observations[index] for index in run.protected_observation_indices)
+
+
+def _access_baseline_decision(run: _CaseRun, spec: CaseSpec | None = None) -> tuple[bool, str]:
+    protected = _protected_observations(run)
+    if not protected:
+        return False, run.policy_selection_reason or "No protected exchange selected"
+    paths = tuple(dict.fromkeys((*(spec.marker_paths if spec else ()), *run.filesystem_marker_paths)))
+    if paths and not filesystem_marker_evidence(run.marker_before, run.marker, paths, transition=True):
+        return False, "Missing fresh filesystem marker transition"
+    if not baseline_access(protected, marker_transition=bool(paths)):
+        return False, "Baseline lacked protected action evidence"
+    return True, "Baseline protected exchange succeeded"
+
+
+def _access_candidate_decision(
+    run: _CaseRun, *, marker_backed: bool, response_markers: Sequence[str] = (),
+) -> tuple[bool, str]:
+    paths = run.filesystem_marker_paths or tuple(
+        path for path in (run.marker_before.markers if run.marker_before else {})
+        if not path.startswith("response:"))
+    if response_markers and any(needle in text for text in _marker_texts(run.execution.observations)
+                                for needle in response_markers):
+        return False, "Privileged response marker observed"
+    return candidate_access(
+        _protected_observations(run), marker_backed=marker_backed, liveness=run.liveness,
+        before=run.marker_before, after=run.marker, paths=paths)
+
+
 def evaluate_non_vacuity(
     observations: Sequence[ProtocolObservation], nvram_delta: NvramSemanticDelta | None,
     expectations: Sequence[Expectation], *, volatility_policy: NvramVolatilityPolicy | None = None,
+    policy_decision: bool | None = None,
 ) -> tuple[bool, str]:
     """Verify assertions at their exchanges and check the business response for auth walls."""
     if any(item.kind == "body_regex" and isinstance(item.value, str) and is_vacuous_regex(item.value)
@@ -266,7 +324,7 @@ def evaluate_non_vacuity(
         return False, "Unusable business observation"
     if nvram_delta is not None:
         nvram_delta = effective_nvram_delta(nvram_delta, volatility_policy)
-    ok, reason = _check_expectations(observations, nvram_delta, expectations)
+    ok, reason = _check_expectations(observations, nvram_delta, expectations, policy_decision=policy_decision)
     changed = nvram_delta and nvram_delta.comparable and nvram_delta.has_changes
     business = ok and any(e.kind in ("body_contains", "body_regex")
                           and e._index(len(observations)) == primary for e in expectations)
@@ -460,6 +518,8 @@ def execute_case_isolated(
                             break
                         if op.startswith("expect_"):
                             index = len(observations) - 1 if observations else None
+                            if op == "expect_policy_denied" and index is None:
+                                raise ValueError("expect_policy_denied requires a preceding exchange")
                             expectations.append(Expectation(op[7:], args.get("value"), index))
                             reply = {}
                         else:
@@ -501,11 +561,21 @@ class _CaseRun(VerificationRecord):
     reason: str
     normalized_digests: tuple[str, ...]
     marker_before: MarkerObservation | None = None
+    protected_observation_indices: tuple[int, ...] = ()
+    policy_selection_reason: str = ""
+    marker_backed_access_control: bool = False
+    filesystem_marker_paths: tuple[str, ...] = ()
+    policy_decision: bool | None = None
+    policy_decision_reason: str = ""
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> Self:
         """Allow traces captured before pre-case marker checks were recorded."""
-        return super(_CaseRun, cls).from_dict({"marker_before": None, **data})
+        return super(_CaseRun, cls).from_dict({
+            "marker_before": None, "protected_observation_indices": (),
+            "policy_selection_reason": "", "marker_backed_access_control": False,
+            "filesystem_marker_paths": (), "policy_decision": None, "policy_decision_reason": "", **data,
+        })
 
     def __post_init__(self) -> None:
         self._strings("normalized_digests")
@@ -516,6 +586,19 @@ class _CaseRun(VerificationRecord):
         self._nested("liveness", ServiceLivenessObservation)
         self._nested("marker", MarkerObservation, optional=True)
         self._nested("marker_before", MarkerObservation, optional=True)
+        if (not isinstance(self.protected_observation_indices, (tuple, list))
+                or any(type(index) is not int or index < 0 for index in self.protected_observation_indices)):
+            raise ValueError("Invalid protected observation indices")
+        object.__setattr__(self, "protected_observation_indices", tuple(self.protected_observation_indices))
+        if self.policy_decision is not None:
+            require_bool(self.policy_decision, "policy_decision")
+        if type(self.policy_decision_reason) is not str or type(self.policy_selection_reason) is not str:
+            raise TypeError("policy_selection_reason must be a string")
+        require_bool(self.marker_backed_access_control, "marker_backed_access_control")
+        if (not isinstance(self.filesystem_marker_paths, (tuple, list))
+                or any(type(path) is not str or not path for path in self.filesystem_marker_paths)):
+            raise ValueError("Invalid filesystem marker paths")
+        object.__setattr__(self, "filesystem_marker_paths", tuple(self.filesystem_marker_paths))
 
     @property
     def normalized_digest(self) -> str | None:
@@ -618,6 +701,11 @@ class CalibratedBaselineRecord(VerificationRecord):
     idle_nvram_drift_samples: tuple[tuple[str, ...], ...] = ()
     idle_nvram_sample_status: Literal["not_requested", "ok", "degraded"] = "not_requested"
     effective_baseline_path: str | None = None
+    protected_observation_indices: Mapping[str, tuple[int, ...]] | None = None
+    protected_observation_transports: Mapping[str, tuple[str, ...]] | None = None
+    marker_backed_access_control_case_ids: tuple[str, ...] = ()
+    marker_backed_access_control_marker_paths: Mapping[str, tuple[str, ...]] | None = None
+    legacy_policy: bool = False
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> Self:
@@ -625,7 +713,13 @@ class CalibratedBaselineRecord(VerificationRecord):
         return super(CalibratedBaselineRecord, cls).from_dict({
             "execution_isolation": "shared", "dev_extension_case_ids": (),
             "nvram_volatility_policy": NvramVolatilityPolicy(), "idle_nvram_drift_samples": (),
-            "idle_nvram_sample_status": "not_requested", "effective_baseline_path": None, **data,
+            "idle_nvram_sample_status": "not_requested", "effective_baseline_path": None,
+            "legacy_policy": not any(key in data for key in (
+                "protected_observation_indices", "protected_observation_transports",
+                "marker_backed_access_control_case_ids", "marker_backed_access_control_marker_paths")),
+            "protected_observation_indices": {}, "protected_observation_transports": {},
+            "marker_backed_access_control_case_ids": (),
+            "marker_backed_access_control_marker_paths": {}, **data,
         })
 
     def __post_init__(self) -> None:
@@ -637,6 +731,7 @@ class CalibratedBaselineRecord(VerificationRecord):
                 or self.execution_isolation not in ("shared", "partition_isolated")):
             raise ValueError("Invalid execution_isolation")
         self._strings("dev_extension_case_ids")
+        self._strings("marker_backed_access_control_case_ids")
         self.validate_extension()
         ids = self.dev_extension_case_ids
         inventory = self.frozen_suite.inventory
@@ -655,12 +750,14 @@ class CalibratedBaselineRecord(VerificationRecord):
             raise ValueError("Expected zero or two idle NVRAM drift samples")
         normalized = tuple(NvramVolatilityPolicy(row).changed_keys for row in samples)
         independent = self.execution_isolation == "partition_isolated"
+        if self.idle_nvram_sample_status == "not_requested" and normalized:
+            raise ValueError("Unexpected idle NVRAM samples")
         if self.idle_nvram_sample_status == "ok" and not normalized:
             raise ValueError("Missing idle NVRAM samples")
         if self.nvram_volatility_policy.changed_keys and (not independent or self.idle_nvram_sample_status != "ok"):
             raise ValueError("NVRAM volatility requires successful independent samples")
         eligible = (set(normalized[0]) & set(normalized[1])
-                    if normalized and self.idle_nvram_sample_status != "degraded" else set())
+                    if len(normalized) == 2 and self.idle_nvram_sample_status == "ok" else set())
         if set(self.nvram_volatility_policy.changed_keys) != eligible:
             raise ValueError("NVRAM policy disagrees with idle samples")
         object.__setattr__(self, "idle_nvram_drift_samples", normalized)
@@ -670,6 +767,91 @@ class CalibratedBaselineRecord(VerificationRecord):
             key: as_record(v, ValidCaseBaseline)
             for key, v in self.valid_baselines.items()
         }))
+        indices = {} if self.protected_observation_indices is None else self.protected_observation_indices
+        transports = {} if self.protected_observation_transports is None else self.protected_observation_transports
+        require_bool(self.legacy_policy, "legacy_policy")
+        if not isinstance(indices, Mapping) or not isinstance(transports, Mapping) or set(indices) != set(transports):
+            raise ValueError("Protected observation metadata keys differ")
+        normalized_indices: dict[str, tuple[int, ...]] = {}
+        normalized_transports: dict[str, tuple[str, ...]] = {}
+        case_ids = {case.case_id for case in inventory.cases}
+        for key, values in indices.items():
+            if (key not in case_ids or not isinstance(values, (list, tuple))
+                    or not values or any(type(value) is not int or value < 0 for value in values)
+                    or tuple(values) != tuple(sorted(set(values)))):
+                raise ValueError("Invalid protected observation indices")
+            protocols = transports[key]
+            if (not isinstance(protocols, (list, tuple)) or len(protocols) != len(values)
+                    or any(protocol not in ("http", "https", "tcp", "udp") for protocol in protocols)):
+                raise ValueError("Invalid protected observation transports")
+            normalized_indices[key] = tuple(values)
+            normalized_transports[key] = tuple(protocols)
+        object.__setattr__(self, "protected_observation_indices", MappingProxyType(normalized_indices))
+        object.__setattr__(self, "protected_observation_transports", MappingProxyType(normalized_transports))
+        if not set(self.marker_backed_access_control_case_ids).issubset(normalized_indices):
+            raise ValueError("Marker-backed case lacks protected observation metadata")
+        marker_paths = self.marker_backed_access_control_marker_paths
+        if marker_paths is None:
+            marker_paths = {}
+        if (not isinstance(marker_paths, Mapping) or len(marker_paths) != len(self.marker_backed_access_control_case_ids)
+                or set(marker_paths) != set(self.marker_backed_access_control_case_ids)):
+            raise ValueError("Marker-backed case IDs and marker path provenance differ")
+        normalized_paths: dict[str, tuple[str, ...]] = {}
+        for key, paths in marker_paths.items():
+            if (type(key) is not str or not key or not isinstance(paths, (list, tuple)) or not paths
+                    or any(type(path) is not str or not path or path.startswith("response:") for path in paths)
+                    or len(set(paths)) != len(paths)):
+                raise ValueError("Invalid marker-backed filesystem path provenance")
+            normalized_paths[key] = tuple(paths)
+        object.__setattr__(self, "marker_backed_access_control_marker_paths", MappingProxyType(normalized_paths))
+
+    def validate_policy(self) -> None:
+        """Bind policy metadata to inventory roles and both retained valid-case traces."""
+        indices = self.protected_observation_indices
+        paths = self.marker_backed_access_control_marker_paths
+        if self.vuln_class != "access_control":
+            if indices or paths:
+                raise ValueError("Unexpected access-control metadata")
+            return
+        for spec in self.frozen_suite.inventory.cases:
+            key = spec.case_id
+            if self.legacy_policy and key not in self.dev_extension_case_ids:
+                if key in indices or spec.policy_observation_index is not None:
+                    raise ValueError("Conflicting legacy policy metadata")
+                continue
+            if spec.role in VALID_ROLES:
+                ref = self.valid_baselines.get(key)
+                runs = ref.runs if ref else ()
+                required = spec.expected_policy_denied or spec.policy_observation_index is not None or any(
+                    item.kind == "policy_denied" for run in runs for item in run.execution.expectations)
+                if required != (key in indices):
+                    raise ValueError("Valid-case policy metadata disagrees with frozen inventory")
+                if not required:
+                    continue
+                if len(runs) != 2:
+                    raise ValueError("Missing valid-case policy traces")
+                for run in runs:
+                    selected, _ = _policy_observation_indices(spec, run.execution.observations, run.execution.expectations)
+                    if (selected != indices[key] or run.protected_observation_indices != selected
+                            or tuple(obs.transport for obs in _protected_observations(run))
+                            != self.protected_observation_transports[key]):
+                        raise ValueError("Protected metadata disagrees with valid-case traces")
+                    if (paths.get(key, ()) != run.filesystem_marker_paths
+                            or (key in paths and not filesystem_marker_evidence(
+                                run.marker_before, run.marker, paths[key], transition=True))):
+                        raise ValueError("Marker provenance disagrees with valid-case traces")
+            if key not in indices or not set(spec.marker_paths).issubset(paths.get(key, ())):
+                raise ValueError("Missing frozen access-control provenance")
+
+    def preserves_policy(self, original: CalibratedBaselineRecord) -> bool:
+        """Compare original policy evidence exactly, excluding only newly appended cases."""
+        keys = {case.case_id for case in original.frozen_suite.inventory.cases}
+        return (self.legacy_policy == original.legacy_policy
+                and tuple(k for k in self.marker_backed_access_control_case_ids if k in keys)
+                == original.marker_backed_access_control_case_ids
+                and all({k: v for k, v in getattr(self, name).items() if k in keys} == getattr(original, name)
+                        for name in ("protected_observation_indices", "protected_observation_transports",
+                                     "marker_backed_access_control_marker_paths")))
 
     def validate_extension(self) -> None:
         """Require exact agreement with the frozen inventory's Dev extension."""
@@ -678,16 +860,46 @@ class CalibratedBaselineRecord(VerificationRecord):
             raise ValueError("Dev suffix disagrees with extension provenance")
 
 
+def _marker_response_complete(obs: ProtocolObservation) -> bool:
+    """Require a reply beyond any bytes already buffered at the final send."""
+    if obs.send_count or any(k.lower() == "x-post-send-offset" for k in obs.headers):
+        offsets = validate_send_metadata(obs)
+        if offsets is not None:
+            if obs.peer_closed and obs.receive == "complete":
+                return exchange_completed(obs)
+            if obs.response_bytes_len <= offsets[1] and not obs.unconsumed_tail_b64:
+                return False
+        elif obs.send_count:
+            return False
+    if not _usable(obs) or obs.receive == "eof_empty":
+        return False
+    if obs.receive == "response":
+        obs = replace(obs, receive="complete")
+    return exchange_completed(obs)
+
+
+def _marker_texts(trace: Sequence[ProtocolObservation]) -> Iterator[str]:
+    for obs in trace:
+        yield obs.response_text
+        if obs.unconsumed_tail_b64:
+            # A marker or UTF-8 character can straddle the final delimiter.
+            tail = base64.b64decode(obs.unconsumed_tail_b64, validate=True)
+            yield (obs.raw_bytes() + tail).decode("utf-8", "replace")
+
+
 def _markers(
-    fs: MarkerObservation | None, spec: CaseSpec, obs: ProtocolObservation | None,
+    fs: MarkerObservation | None, spec: CaseSpec,
+    observations: Sequence[ProtocolObservation] | ProtocolObservation | None,
 ) -> MarkerObservation | None:
     if not spec.response_marker_substrings:
         return fs
+    trace = (observations,) if isinstance(observations, ProtocolObservation) else observations or ()
     markers = dict(fs.markers) if fs else {}
+    texts = tuple(_marker_texts(trace))
     for needle in spec.response_marker_substrings:
-        present = obs is not None and needle in obs.response_text
+        present = any(needle in text for text in texts)
         markers[f"response:{needle}"] = {"present": present, "size": len(needle) if present else None}
-    complete = bool(obs and _usable(obs) and (not fs or fs.complete))
+    complete = bool(trace and (not fs or fs.complete) and all(_marker_response_complete(obs) for obs in trace))
     return MarkerObservation(True, complete, any(m["present"] for m in markers.values()), markers)
 
 
@@ -759,6 +971,9 @@ def _run_case(
     liveness_port: int | None = None, process_name: str | None = None,
     liveness_readiness: ReadinessSpec | None = None,
     volatility_policy: NvramVolatilityPolicy | None = None,
+    policy_required: bool = False,
+    marker_backed: bool = False, baseline_signals: tuple[str, ...] = (),
+    vuln_class: str = "access_control", legacy_policy: bool = False,
 ) -> _CaseRun:
     snapshot = getattr(session, "snapshot_nvram", lambda: _UNAVAILABLE)
     offset = getattr(session, "serial_offset", lambda: 0)()
@@ -769,7 +984,7 @@ def _run_case(
         paths = tuple(dict.fromkeys((*paths, *default_marker_paths)))
     check_markers: Callable[[Sequence[str]], MarkerObservation] | None = (
         getattr(session, "check_markers") if paths else None)
-    marker_before = check_markers(paths) if check_markers and not valid else None
+    marker_before = check_markers(paths) if check_markers and (not valid or bool(spec.marker_paths)) else None
     execution = execute_case_isolated(frozen, spec, session, case_timeout_seconds=case_timeout_seconds,
                                       host=host)
     if spec.post_probe_settle_seconds:
@@ -777,21 +992,42 @@ def _run_case(
     after = snapshot()
     delta = nvram_semantic_delta(before, after)
     obs = execution.business_observation if valid else execution.final_observation
-    marker_after = _markers(check_markers(paths) if check_markers else None, spec, obs)
+    marker_after = _markers(check_markers(paths) if check_markers else None, spec, execution.observations)
     live = _check_alive(session, offset, probe_path=liveness_probe_path, port=liveness_port,
                         liveness_readiness=liveness_readiness,
                         process_name=process_name)
+    live = apply_baseline_liveness(live, vuln_class=vuln_class, baseline_normal_signals=baseline_signals)
+    explicit = any(item.kind == "policy_denied" for item in execution.expectations)
+    required = policy_required or spec.expected_policy_denied or explicit
+    indices: tuple[int, ...] = ()
+    reason = ""
+    if required or spec.policy_observation_index is not None:
+        indices, reason = _policy_observation_indices(spec, execution.observations, execution.expectations)
+        if (legacy_policy and not indices and obs and not explicit
+                and spec.policy_observation_index is None):
+            indices, reason = (len(execution.observations) - 1,), "legacy final exchange"
+    run = _CaseRun(
+        execution, before, after, delta, live, marker_after, False, reason,
+        tuple(map(normalized_observation_digest, execution.observations)),
+        marker_before=marker_before, protected_observation_indices=indices,
+        policy_selection_reason=reason, marker_backed_access_control=marker_backed,
+        filesystem_marker_paths=tuple(paths))
     if execution.error or not obs:
-        ok, reason = False, execution.error or "No exchange"
-    elif spec.expected_status_codes and obs.status_code not in spec.expected_status_codes:
-        ok, reason = False, "Unexpected status code"
-    else:
-        check = evaluate_non_vacuity if valid else _check_expectations
-        ok, reason = check(execution.observations, delta, execution.expectations,
-                           volatility_policy=volatility_policy)
-    digests = tuple(map(normalized_observation_digest, execution.observations))
-    return _CaseRun(execution, before, after, delta, live, marker_after, ok, reason, digests,
-                    marker_before=marker_before)
+        return replace(run, reason=execution.error or "No exchange")
+    if reason and not indices:
+        return run
+    if required:
+        decision, explanation = _access_candidate_decision(run, marker_backed=marker_backed)
+        run = replace(run, policy_decision=decision, policy_decision_reason=explanation)
+    targets = _protected_observations(run) if required else (obs,)
+    if spec.expected_status_codes and any(o.status_code not in spec.expected_status_codes for o in targets):
+        return replace(run, reason="Unexpected protected status code" if required else "Unexpected status code")
+    check = evaluate_non_vacuity if valid else _check_expectations
+    ok, reason = check(execution.observations, delta, execution.expectations,
+                       volatility_policy=volatility_policy, policy_decision=run.policy_decision)
+    if required and not run.policy_decision and ok:
+        ok, reason = False, run.policy_decision_reason
+    return replace(run, postcondition_ok=ok, reason=reason)
 
 
 def _ordered_cases(frozen: FrozenSuiteRecord) -> list[CaseSpec]:
@@ -809,7 +1045,11 @@ def _run_suite(
     case_ids: Sequence[str] | None = None,
     volatility_policy: NvramVolatilityPolicy | None = None,
     runs_out: dict[CaseSpec, _CaseRun] | None = None,
+    policy_required: bool = False,
+    baseline: CalibratedBaselineRecord | None = None,
+    recover_session: Callable[[_Session], _Session] | None = None,
 ) -> dict[CaseSpec, _CaseRun]:
+    signals = _partition_signal_map(baseline) if baseline else {}
     cases = _ordered_cases(frozen)
     if case_ids is not None:
         selected = set(case_ids)
@@ -817,20 +1057,38 @@ def _run_suite(
         if len(cases) != len(case_ids):
             raise ValueError("Unknown or duplicate case ID")
     runs: dict[CaseSpec, _CaseRun] = runs_out if runs_out is not None else {}
-    for spec in cases:
+    for index, spec in enumerate(cases):
         if runs and reset_state_fn:
             reset_state_fn(session)
         runs[spec] = _run_case(
             frozen, spec, session, case_timeout_seconds, host,
             default_marker_paths=default_marker_paths, liveness_probe_path=liveness_probe_path,
             liveness_port=liveness_port, process_name=process_name, volatility_policy=volatility_policy,
+            policy_required=policy_required and spec.role not in VALID_ROLES,
+            marker_backed=spec.case_id in getattr(baseline, "marker_backed_access_control_case_ids", ()),
+            baseline_signals=signals.get(spec.case_id, ()),
+            vuln_class=baseline.vuln_class if baseline else "access_control",
+            legacy_policy=policy_required and getattr(baseline, "legacy_policy", False),
         )
+        if (recover_session is not None and spec.role not in VALID_ROLES
+                and not runs[spec].liveness.service_alive_after
+                and any(remaining.role not in VALID_ROLES for remaining in cases[index + 1:])):
+            session = recover_session(session)
     return runs
 
 
-def _reproduced(run: _CaseRun, vuln_class: str) -> bool:
+def _reproduced(run: _CaseRun, vuln_class: str, spec: CaseSpec | None = None) -> bool:
     obs, live = run.execution.final_observation, run.liveness
-    if (run.execution.error or not obs or obs.receive == "handshake_incomplete"
+    if run.execution.error:
+        return False
+    if ((spec is not None and spec.policy_observation_index is not None)
+            or any(item.kind == "policy_denied" for item in run.execution.expectations)):
+        indices, _ = _policy_observation_indices(spec, run.execution.observations, run.execution.expectations)
+        if not indices:
+            return False
+    if vuln_class == "access_control":
+        return _access_baseline_decision(run, spec)[0]
+    if (not obs or obs.receive == "handshake_incomplete"
             or obs.headers.get("X-Handshake-Status") == "incomplete"):
         return False
     if vuln_class == "buffer_overflow":
@@ -847,8 +1105,6 @@ def _reproduced(run: _CaseRun, vuln_class: str) -> bool:
                 and path in before.markers and not before.markers[path]["present"]))
             for path, entry in after.markers.items()
         )
-    if vuln_class == "access_control" and obs.transport in ("tcp", "udp"):
-        return _usable(obs) and not _denied(obs)
     return _usable(obs) and obs.status_code is not None and 200 <= obs.status_code < 300
 
 
@@ -871,10 +1127,11 @@ def execute_single_case_reproduction(
         default_marker_paths=default_marker_paths, liveness_probe_path=liveness_probe_path,
         liveness_port=liveness_port, process_name=process_name,
         liveness_readiness=liveness_readiness,
+        policy_required=vuln_class == "access_control" and spec.role not in VALID_ROLES,
     )
     if run.execution.error or not run.execution.final_observation:
         raise RuntimeError(run.execution.error or "No exchange during causal replay")
-    return _reproduced(run, vuln_class), run.liveness
+    return _reproduced(run, vuln_class, spec), run.liveness
 
 
 def _asserts_marker_presence(run: _CaseRun, marker_names: set[str]) -> bool:
@@ -889,12 +1146,60 @@ def _asserts_marker_presence(run: _CaseRun, marker_names: set[str]) -> bool:
     return False
 
 
-
-
 def _case_signals(a: _CaseRun, b: _CaseRun) -> set[str]:
     if any(not live.probe_healthy() or live.process_alive is False for live in (a.liveness, b.liveness)):
         return set()
-    return set(a.liveness.serial_crash_signals).intersection(b.liveness.serial_crash_signals) - KERNEL_SIGNALS
+    return set(CRASH_SIGNAL_NAMES.intersection(
+        a.liveness.serial_crash_signals, b.liveness.serial_crash_signals) - KERNEL_SIGNALS)
+
+
+def _diagnostic_value(value: bool | int | None) -> str:
+    if value is None:
+        return "null"
+    if type(value) is bool:
+        return "true" if value else "false"
+    return str(value)
+
+
+def _failure_code(run: _CaseRun) -> str:
+    if run.execution.timed_out:
+        return "worker_timeout"
+    if run.execution.error:
+        return "worker_failed"
+    if not run.execution.observations:
+        return "no_exchange"
+    return {
+        "Unexpected status code": "unexpected_status",
+        "Unexpected protected status code": "unexpected_protected_status",
+        "Vacuous regex expectation": "vacuous_regex",
+        "Missing or unusable final observation": "unusable_final_response",
+        "Unusable business observation": "unusable_business_response",
+        "Response matched generic auth-wall or error fallback without business postcondition": "auth-wall",
+    }.get(run.reason, "postcondition_failed")
+
+
+def _valid_pass_diagnostic(case_id: str, pass_idx: int, run: _CaseRun) -> str:
+    obs = run.execution.business_observation
+    live = run.liveness
+    status = obs.status_code if obs is not None else None
+    safe_receives = {
+        "complete", "upstream_error", "eof", "eof_empty", "reset", "timeout",
+        "connect_error", "delimiter_not_found", "handshake_incomplete", "closed", "rejected",
+    }
+    receive = obs.receive if obs is not None and obs.receive in safe_receives else (
+        "unknown" if obs is not None else "missing")
+    values = (
+        f"{case_id}: pass={pass_idx} status_code={_diagnostic_value(status)} "
+        f"receive={receive} http_alive={_diagnostic_value(live.http_alive) if live.available else 'null'} "
+        f"process_alive={_diagnostic_value(live.process_alive)} "
+        f"service_alive_after={_diagnostic_value(live.service_alive_after)} "
+        f"serial_crash_signals={json.dumps(sorted(CRASH_SIGNAL_NAMES.intersection(live.serial_crash_signals)), separators=(',', ':'))}"
+    )
+    if live.probe_protocol != "http":
+        protocol = live.probe_protocol if live.probe_protocol in {"tcp", "udp", "https"} else "unknown"
+        values += (f" probe_protocol={protocol} "
+                   f"probe_ok={_diagnostic_value(live.probe_ok)}")
+    return values
 
 
 def _recurrent_valid_signals(
@@ -980,6 +1285,7 @@ def validate_calibration(record: CalibratedBaselineRecord, *, require_full_roles
     inventory = record.frozen_suite.inventory
     suffix = record.dev_extension_case_ids
     record.validate_extension()
+    record.validate_policy()
     valid = {case.case_id for case in inventory.cases if case.role in VALID_ROLES}
     if suffix and (inventory.dev_case_ids[-len(suffix):] != suffix or not valid.issuperset(suffix)
                    or any(case.holdout and case.case_id in suffix for case in inventory.cases)):
@@ -1033,8 +1339,12 @@ def _finalize_postcondition(run: _CaseRun, policy: NvramVolatilityPolicy) -> _Ca
     if not run.postcondition_ok:
         return run
     ok, reason = evaluate_non_vacuity(
-        run.execution.observations, run.delta, run.execution.expectations, volatility_policy=policy)
+        run.execution.observations, run.delta, run.execution.expectations, volatility_policy=policy,
+        policy_decision=run.policy_decision)
     return replace(run, postcondition_ok=ok, reason=reason)
+
+
+_GUEST_ERRORS = (OSError, RuntimeError, ValueError, TypeError, AttributeError, RepairError, subprocess.SubprocessError)
 
 
 @contextmanager
@@ -1047,16 +1357,32 @@ def _calibration_session(
             raise ValueError("Missing baseline session")
         yield session
         return
-    resource = factory()
-    if isinstance(resource, AbstractContextManager):
-        with resource as current:
-            yield current
-        return
+    resources = ExitStack()
     try:
-        yield resource
+        resource = factory()
+        if isinstance(resource, AbstractContextManager):
+            current = resources.enter_context(resource)
+        else:
+            current = resource
+            if callable(close := getattr(resource, "close", None)):
+                resources.callback(close)
+    except _GUEST_ERRORS as exc:
+        raise _CalibrationInfrastructureError("guest_start_failed") from exc
+    completed = False
+    try:
+        yield current
+        completed = True
     finally:
-        if callable(close := getattr(resource, "close", None)):
-            close()
+        failure = (None, None, None) if completed else sys.exc_info()
+        try:
+            resources.__exit__(*failure)
+        except _GUEST_ERRORS as exc:
+            if completed:
+                raise _CalibrationInfrastructureError("guest_close_failed") from exc
+
+
+class _CalibrationInfrastructureError(RuntimeError):
+    """A factory-owned guest could not be started or released during calibration."""
 
 
 def _calibrate(
@@ -1094,43 +1420,109 @@ def _calibrate(
         original.idle_nvram_sample_status if original else "not_requested")
     passes: list[dict[CaseSpec, _CaseRun]] = []
     sample_sessions: list[tuple[_Session, object | None]] = []
+    infrastructure_issues: list[str] = []
     for attempt in range(2):
         batch: dict[CaseSpec, _CaseRun] = {}
-        for index, ids in enumerate(groups):
-            with _calibration_session(session, session_factory) as current:
-                if attempt and session_factory is None and reset_state_fn:
-                    reset_state_fn(current)
-                if original is None and index == 0 and delay is not None:
-                    raw_sandbox = getattr(current, "sandbox_dir", None)
-                    sandbox = (Path(raw_sandbox).resolve()
-                               if isinstance(raw_sandbox, (str, os.PathLike)) else raw_sandbox)
-                    reused = any(current is prior or (sandbox is not None and sandbox == directory)
-                                 for prior, directory in sample_sessions)
-                    sample_sessions.append((current, sandbox))
-                    sample = _idle_drift(current, delay)
-                    if sample is None or not isolated or reused:
-                        status = "degraded"
-                    elif status != "degraded":
-                        status = "ok"
-                    samples += (sample or (),)
-                batch.update(_run_suite(
-                    frozen, current, reset_state_fn, case_timeout_seconds, host,
-                    default_marker_paths=default_marker_paths, liveness_probe_path=liveness_probe_path,
-                    liveness_port=liveness_port, process_name=process_name, volatility_policy=policy,
-                    liveness_readiness=liveness_readiness, case_ids=ids,
-                ))
+        try:
+            for index, ids in enumerate(groups):
+                with ExitStack() as active:
+                    current = active.enter_context(_calibration_session(session, session_factory))
+                    if attempt and session_factory is None and reset_state_fn:
+                        reset_state_fn(current)
+                    if original is None and index == 0 and delay is not None:
+                        raw_sandbox = getattr(current, "sandbox_dir", None)
+                        sandbox = (Path(raw_sandbox).resolve()
+                                   if isinstance(raw_sandbox, (str, os.PathLike)) else raw_sandbox)
+                        reused = any(current is prior or (sandbox is not None and sandbox == directory)
+                                     for prior, directory in sample_sessions)
+                        sample_sessions.append((current, sandbox))
+                        sample = _idle_drift(current, delay)
+                        if sample is None or not isolated or reused:
+                            status = "degraded"
+                        elif status != "degraded":
+                            status = "ok"
+                        samples += (sample or (),)
+
+                    def recover_session(_dead: _Session) -> _Session:
+                        active.close()
+                        return active.enter_context(_calibration_session(None, session_factory))
+
+                    batch.update(_run_suite(
+                        frozen, current, reset_state_fn, case_timeout_seconds, host,
+                        default_marker_paths=default_marker_paths,
+                        liveness_probe_path=liveness_probe_path, liveness_port=liveness_port,
+                        process_name=process_name, volatility_policy=policy,
+                        liveness_readiness=liveness_readiness, case_ids=ids,
+                        policy_required=vuln_class == "access_control",
+                        recover_session=recover_session if isolated else None,
+                    ))
+        except _CalibrationInfrastructureError as exc:
+            infrastructure_issues.append(f"Calibration infrastructure failure: {exc}")
         passes.append(batch)
-    if original is None and status == "ok":
+        if infrastructure_issues:
+            break
+    while len(passes) < 2:
+        passes.append({})
+    if original is None and delay is not None and len(samples) != 2:
+        samples, status = (), "degraded"
+    if original is None and status == "ok" and len(samples) == 2:
         policy = NvramVolatilityPolicy(tuple(sorted(set(samples[0]).intersection(samples[1]))))
 
     first, second = passes
-    issues: list[str] = []
+    issues: list[str] = list(infrastructure_issues)
     valid: dict[str, ValidCaseBaseline] = {}
     reproduced: list[str] = []
+    protected_indices: dict[str, tuple[int, ...]] = {}
+    protected_transports: dict[str, tuple[str, ...]] = {}
+    marker_backed_ids: set[str] = set()
+    marker_path_provenance: dict[str, tuple[str, ...]] = {}
+    if vuln_class == "access_control":
+        for spec, a in first.items():
+            b = second.get(spec)
+            if b is None:
+                issues.append(f"{spec.case_id}: missing second calibration pass")
+                continue
+            needs_policy = (spec.role not in VALID_ROLES or spec.policy_observation_index is not None
+                            or spec.expected_policy_denied
+                            or any(item.kind == "policy_denied" for item in a.execution.expectations))
+            if not needs_policy:
+                continue
+            if a.protected_observation_indices:
+                protected_indices[spec.case_id] = a.protected_observation_indices
+                protected_transports[spec.case_id] = tuple(
+                    a.execution.observations[index].transport for index in a.protected_observation_indices)
+                other = tuple(b.execution.observations[index].transport
+                              for index in b.protected_observation_indices
+                              if index < len(b.execution.observations))
+                if (a.protected_observation_indices != b.protected_observation_indices
+                        or protected_transports[spec.case_id] != other):
+                    issues.append(f"{spec.case_id}: protected observation index or transport drift")
+                    continue
+            else:
+                issues.append(f"{spec.case_id}: {a.policy_selection_reason or 'missing protected exchange'}")
+                continue
+            if a.filesystem_marker_paths:
+                marker_ok = (a.filesystem_marker_paths == b.filesystem_marker_paths
+                             and bool(a.filesystem_marker_paths)
+                             and all(filesystem_marker_evidence(
+                                 run.marker_before, run.marker, run.filesystem_marker_paths, transition=True) for run in (a, b)))
+                if marker_ok:
+                    marker_backed_ids.add(spec.case_id)
+                    marker_path_provenance[spec.case_id] = a.filesystem_marker_paths
+                else:
+                    issues.append(
+                        f"{spec.case_id}: marker-backed access control requires complete absent-to-present "
+                        "filesystem evidence in both passes")
     for spec, a in first.items():
-        b = second[spec]
         key = spec.case_id
+        b = second.get(spec)
+        if b is None:
+            issues.append(f"{key}: missing second calibration pass")
+            continue
         runs = (a, b)
+        for run in runs:
+            if not run.execution.error and run.policy_selection_reason and not run.protected_observation_indices:
+                issues.append(f"{key}: {run.policy_selection_reason}")
         if spec.role not in VALID_ROLES:
             marker_names: set[str] = set()
             if vuln_class in ("command_injection", "unrestricted_command"):
@@ -1138,27 +1530,34 @@ def _calibrate(
                 marker_names.discard("")
             for run in runs:
                 if run.execution.error or not run.execution.observations:
-                    issues.append(f"{key}: {run.execution.error or 'no exchange'}")
+                    issues.append(f"{key}: {_failure_code(run)}")
                 elif _asserts_marker_presence(run, marker_names):
                     issues.append(
                         f"{key}: invalid-case expectation asserts exploit marker presence on baseline; "
                         "expectations in invalid cases are enforced post-repair")
-            if all(_reproduced(run, vuln_class) for run in runs):
+            if vuln_class == "access_control" and spec.case_id in marker_backed_ids:
+                runs = tuple(replace(run, marker_backed_access_control=True) for run in runs)
+            if all(_reproduced(run, vuln_class, spec) for run in runs):
                 reproduced.append(key)
             continue
         failures: list[str] = []
+        failed_passes: list[tuple[int, _CaseRun]] = []
         if policy.changed_keys and original is None:
             a, b = (_finalize_postcondition(run, policy) for run in runs)
             runs = (a, b)
         recurrent = tuple(sorted(_case_signals(a, b)))
-        for run in runs:
+        for pass_idx, run in enumerate(runs, 1):
+            pass_failed = not run.postcondition_ok
             if not run.postcondition_ok:
-                failures.append(run.reason)
+                failures.append(_failure_code(run))
             health = apply_baseline_liveness(
                 run.liveness, vuln_class=vuln_class, baseline_normal_signals=recurrent)
             if (not health.available or not health.probe_healthy() or health.process_alive is False
                     or not health.service_alive_after or health.serial_crash_signals):
                 failures.append("Service unhealthy")
+                pass_failed = True
+            if pass_failed:
+                failed_passes.append((pass_idx, run))
         if a.normalized_digests != b.normalized_digests:
             failures.append("Unstable normalized response")
         if a.execution.expectations != b.execution.expectations:
@@ -1167,10 +1566,12 @@ def _calibrate(
             _, reasons = nvram_deltas_match(
                 effective_nvram_delta(a.delta, policy), effective_nvram_delta(b.delta, policy),
                 ignored_keys=spec.ignored_nvram_keys, changed_only=True)
-            failures.extend(reasons)
+            if reasons:
+                failures.append("nvram_state_or_digest_mismatch")
         if a.execution.business_observation is None or b.execution.business_observation is None:
             failures.append("Missing valid observation")
         issues.extend(f"{key}: {reason}" for reason in failures)
+        issues.extend(_valid_pass_diagnostic(key, pass_idx, run) for pass_idx, run in failed_passes)
         valid[key] = ValidCaseBaseline(
             a.execution.business_observation, a.normalized_digest, a.nvram_before, a.nvram_after,
             a.postcondition_ok and b.postcondition_ok, not failures, a.execution.expectations, runs,
@@ -1184,6 +1585,12 @@ def _calibrate(
         signals = original.baseline_normal_serial_signals
         isolation = original.execution_isolation
         extensions = original.dev_extension_case_ids + tuple(case_ids or ())
+        protected_indices = {**dict(original.protected_observation_indices), **protected_indices}
+        protected_transports = {**dict(original.protected_observation_transports), **protected_transports}
+        marker_backed_ids.update(original.marker_backed_access_control_case_ids)
+        marker_path_provenance = {
+            **dict(original.marker_backed_access_control_marker_paths), **marker_path_provenance,
+        }
     else:
         signals = _recurrent_valid_signals(valid)
         isolation = "partition_isolated" if isolated else "shared"
@@ -1197,7 +1604,12 @@ def _calibrate(
         frozen, baseline_sha256, not issues, tuple(dict.fromkeys(issues)), valid, tuple(reproduced),
         signals, vuln_class, require_persistent_nvram_check, execution_isolation=isolation,
         dev_extension_case_ids=extensions, nvram_volatility_policy=policy, idle_nvram_drift_samples=samples,
-        idle_nvram_sample_status=status, effective_baseline_path=str(path))
+        idle_nvram_sample_status=status, effective_baseline_path=str(path),
+        protected_observation_indices=protected_indices,
+        protected_observation_transports=protected_transports,
+        marker_backed_access_control_case_ids=tuple(sorted(marker_backed_ids)),
+        marker_backed_access_control_marker_paths=marker_path_provenance,
+        legacy_policy=original.legacy_policy if original else False)
     directory.mkdir(parents=True, exist_ok=True)
     with path.open("x", encoding="utf-8") as stream:
         json.dump(record.to_dict(), stream, indent=2)
@@ -1241,6 +1653,8 @@ def collect_candidate_trials(
     """
     if not baseline.usable:
         raise ValueError("Cannot verify against an unusable baseline")
+    if isinstance(baseline, CalibratedBaselineRecord):
+        baseline.validate_policy()
     runs: dict[CaseSpec, _CaseRun] = {}
     completed = False
     try:
@@ -1249,6 +1663,8 @@ def collect_candidate_trials(
             default_marker_paths=default_marker_paths, liveness_probe_path=liveness_probe_path,
             liveness_port=liveness_port, process_name=process_name, case_ids=case_ids,
             volatility_policy=baseline.nvram_volatility_policy, runs_out=runs,
+            policy_required=baseline.vuln_class == "access_control",
+            baseline=baseline,
         )
         completed = True
     finally:
@@ -1265,6 +1681,19 @@ def partition_signals(baseline: CalibratedBaselineRecord, case_ids: Collection[s
     return _recurrent_valid_signals(baseline.valid_baselines, case_ids=case_ids)
 
 
+def _partition_signal_map(baseline: CalibratedBaselineRecord) -> dict[str, tuple[str, ...]]:
+    frozen = baseline.frozen_suite
+    dev = set(frozen.inventory.dev_case_ids)
+    appended = set(baseline.dev_extension_case_ids)
+    original = dev - appended
+    holdout = tuple(frozen.inventory.holdout_case_ids)
+    signals_by_id: dict[str, tuple[str, ...]] = {}
+    signals_by_id.update(dict.fromkeys(original, partition_signals(baseline, original)))
+    signals_by_id.update(dict.fromkeys(appended, partition_signals(baseline, appended)))
+    signals_by_id.update(dict.fromkeys(holdout, partition_signals(baseline, original | set(holdout))))
+    return signals_by_id
+
+
 def _trial_records(
     baseline: CalibratedBaselineRecord, runs: Mapping[CaseSpec, _CaseRun],
 ) -> tuple[ExpectedTestInventory, list[NormalTrialRecord], list[SafetyTrialRecord], dict[str, Any]]:
@@ -1278,22 +1707,37 @@ def _trial_records(
     normal: list[NormalTrialRecord] = []
     safety: list[SafetyTrialRecord] = []
     details: dict[str, Any] = {}
-    dev = set(frozen.inventory.dev_case_ids)
-    appended = set(baseline.dev_extension_case_ids)
-    original = dev - appended
-    holdout = tuple(frozen.inventory.holdout_case_ids)
-    signals_by_id: dict[str, tuple[str, ...]] = {}
-    signals_by_id.update(dict.fromkeys(original, partition_signals(baseline, original)))
-    signals_by_id.update(dict.fromkeys(appended, partition_signals(baseline, appended)))
-    signals_by_id.update(dict.fromkeys(holdout, partition_signals(baseline, original | set(holdout))))
+    baseline_protected_indices = getattr(baseline, "protected_observation_indices", {})
+    baseline_protected_transports = getattr(baseline, "protected_observation_transports", {})
+    marker_backed_ids = getattr(baseline, "marker_backed_access_control_case_ids", ())
+    marker_path_provenance = getattr(baseline, "marker_backed_access_control_marker_paths", {})
+    signals_by_id = _partition_signal_map(baseline)
     for spec, run in runs.items():
         key, execution = spec.case_id, run.execution
+        if (not run.protected_observation_indices and not run.policy_selection_reason
+                and (key in baseline_protected_indices or (spec.role not in VALID_ROLES
+                     and baseline.vuln_class == "access_control"))):
+            selected, selection_reason = _policy_observation_indices(
+                spec, execution.observations, execution.expectations)
+            run = replace(run, protected_observation_indices=selected,
+                          policy_selection_reason=selection_reason)
         signals = signals_by_id[key]
-        if signals:
+        if signals and run.policy_decision is None:
             run = replace(run, liveness=apply_baseline_liveness(
                 run.liveness, vuln_class=baseline.vuln_class, baseline_normal_signals=signals,
             ))
         details[key] = run.to_dict()
+        frozen_indices = baseline_protected_indices.get(key)
+        frozen_transports = baseline_protected_transports.get(key)
+        if frozen_indices is not None:
+            observed_transports = tuple(
+                execution.observations[index].transport for index in run.protected_observation_indices
+                if index < len(execution.observations))
+            if (not execution.error and (run.protected_observation_indices != frozen_indices
+                    or observed_transports != frozen_transports)):
+                raise ValueError(f"Protected observation index or transport drift for {key}")
+        if frozen_indices is not None and run.filesystem_marker_paths != marker_path_provenance.get(key, ()):
+            raise ValueError(f"Marker path provenance drift for {key}")
         obs = execution.business_observation if spec.role in VALID_ROLES else execution.final_observation
         worker_failed = bool(execution.error)
         if obs is None:
@@ -1325,14 +1769,26 @@ def _trial_records(
         else:
             denied = (spec.expected_policy_denied or baseline.vuln_class == "access_control"
                       or any(e.kind == "policy_denied" for e in execution.expectations))
-            policy = _denied(obs) if denied and obs is not None else None
+            protected = _protected_observations(run) if denied else ()
+            business = protected[0].to_http_observation() if protected else None
+            policy, policy_reason = run.policy_decision, run.policy_decision_reason
+            if denied and policy is None and not worker_failed:
+                policy, policy_reason = _access_candidate_decision(
+                    run, marker_backed=key in marker_backed_ids,
+                    response_markers=spec.response_marker_substrings)
             if worker_failed or not run.postcondition_ok:
                 policy = False
+                policy_reason = run.reason or policy_reason or "case postcondition failed"
             safety.append(SafetyTrialRecord(
                 key, spec.site_vaddr, http, run.marker, run.liveness,
                 run.nvram_before, run.nvram_after, spec.expect_rejected_cleanly,
                 expected_tier2_literal_accepted=spec.expected_tier2_literal_accepted,
-                expected_policy_denied=denied, policy_satisfied=policy, worker_failed=worker_failed))
+                expected_policy_denied=denied, policy_satisfied=policy, worker_failed=worker_failed,
+                business_observation=business if len(execution.observations) > 1 else None,
+                protected_observation_indices=run.protected_observation_indices if denied else (),
+                policy_decision_reason=policy_reason, marker_backed_access_control=key in marker_backed_ids,
+                observations=tuple(o.to_http_observation() for o in execution.observations),
+                marker_before=run.marker_before, filesystem_marker_paths=run.filesystem_marker_paths))
     return inventory, normal, safety, details
 
 
@@ -1370,6 +1826,7 @@ def replay_causal_cases(
     independent control verdict. Run the control first in case the fault
     terminates the baseline service.
     """
+    baseline.validate_policy()
     frozen = baseline.frozen_suite
     dev = set(frozen.inventory.dev_case_ids)
     repro = {c.case_id for c in frozen.inventory.cases if c.role == "invalid_repro"}
@@ -1383,6 +1840,8 @@ def replay_causal_cases(
         liveness_port=liveness_port, process_name=process_name,
         case_ids=(control, fault) if control else (fault,),
         volatility_policy=baseline.nvram_volatility_policy,
+        policy_required=baseline.vuln_class == "access_control",
+        baseline=baseline,
     )
     inventory, normal, safety, _ = _trial_records(baseline, runs)
     control_ok = None
@@ -1393,7 +1852,8 @@ def replay_causal_cases(
             replace(inventory, normal_case_ids=(control,)), normal,
         ).passed is True
     run = next(run for case, run in runs.items() if case.case_id == fault)
-    reproduced = _reproduced(run, baseline.vuln_class)
+    fault_spec = next(case for case in frozen.inventory.cases if case.case_id == fault)
+    reproduced = _reproduced(run, baseline.vuln_class, fault_spec)
     if not candidate:
         return reproduced, control_ok
     safe = evaluate_check1_safety_and_state(

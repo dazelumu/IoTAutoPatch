@@ -111,7 +111,7 @@ def test_policy_and_marker_evidence(mode):
     assert check("unrestricted_command", marker=MarkerObservation(True, True, False, {})).passed
     assert check("access_control").passed == (mode == "legacy")
     assert check("access_control", expected_policy_denied=True).fail_tag == "FAIL_SAFETY"
-    assert check("access_control", expected_policy_denied=True, policy_satisfied=True).passed
+    assert check("access_control", expected_policy_denied=True, policy_satisfied=True).fail_tag == "FAIL_SAFETY"
     assert check("access_control", http=replace(_HTTP, http_status=403)).passed
 
 

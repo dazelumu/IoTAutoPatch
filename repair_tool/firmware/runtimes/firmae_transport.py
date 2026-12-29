@@ -10,14 +10,14 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Literal
 
 from ..runtime_observations import (
-    MAX_TCP_EXCHANGE_STEPS, HttpObservation, ProtocolObservation, Transport,
+    MAX_TCP_EXCHANGE_STEPS, MAX_TCP_EXCHANGE_TOTAL_BYTES, MAX_TCP_SENT_LINE_BYTES, MAX_TCP_SENT_LINES,
+    HttpObservation, ProtocolObservation, Transport,
 )
 
-MAX_TCP_EXCHANGE_TOTAL_BYTES = 262144
 _MAX_STEP_BYTES = 65536
 
 _WORKER = """
@@ -27,6 +27,9 @@ body = base64.b64decode(q["body"]) if q["body"] is not None else None
 peer = (q["host"], q["port"])
 timeout = q["timeout"]
 try:
+    send_count = 0
+    peer_closed = False
+    first_send_offset = first_send_readahead_offset = None
     if q["scheme"] in ("udp", "tcp"):
         udp = q["scheme"] == "udp"
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM) as s:
@@ -36,7 +39,11 @@ try:
                 s.send(body or b"")
             else:
                 s.sendall(body or b"")
+            if body:
+                send_count = 1
+                first_send_offset = first_send_readahead_offset = 0
             data = s.recv(65535)
+            peer_closed = q["scheme"] == "tcp" and bool(body) and not data
             status, headers = None, {}
     else:
         cls = http.client.HTTPSConnection if q["scheme"] == "https" else http.client.HTTPConnection
@@ -50,7 +57,10 @@ try:
     result = dict(http_status=status, headers=headers, body_bytes=len(data),
                   body_b64=base64.b64encode(data).decode("ascii"),
                   body_text=data.decode("utf-8", "replace"),
-                  receive="upstream_error" if status and status >= 500 else "complete")
+                  receive="upstream_error" if status and status >= 500 else "complete",
+                  first_send_offset=first_send_offset,
+                  first_send_readahead_offset=first_send_readahead_offset,
+                  peer_closed=peer_closed, send_count=send_count, has_send=send_count > 0)
     if q["scheme"] == "tcp" and not data:
         result["receive"] = "eof_empty"
 except http.client.RemoteDisconnected:
@@ -89,28 +99,32 @@ def read_step(sock, step, data, start):
         if delim is not None:
             pos = data.find(delim, search, limit)
             if pos >= 0:
-                return pos + len(delim), None
+                return pos + len(delim), None, False
             # A delimiter can straddle two reads.
             search = max(start, len(data) - len(delim) + 1)
         if len(data) >= limit:
-            return limit, "delimiter_not_found" if delim is not None else None
+            return limit, "delimiter_not_found" if delim is not None else None, False
         draining = delim is None and len(data) > start
         try:
             wait = remaining(end)
             sock.settimeout(min(wait, step["idle_seconds"]) if draining else wait)
             chunk = sock.recv(limit - len(data))
         except TimeoutError:
-            return len(data), None if draining else "timeout"
+            return len(data), None if draining else "timeout", False
         except OSError:
-            return len(data), "reset"
+            return len(data), "reset", False
         if not chunk:
             if len(data) == start:
-                return start, "eof_empty"
-            return len(data), "delimiter_not_found" if delim is not None else None
+                return start, "eof_empty", True
+            return len(data), "delimiter_not_found" if delim is not None else None, True
         data.extend(chunk)
 
 data = bytearray()
-consumed = completed = post_send_offset = 0
+consumed = completed = 0
+send_starts = []
+post_send_offset = post_send_readahead_offset = None
+first_send_offset = first_send_readahead_offset = None
+peer_closed = False
 cause = "connect_error"
 try:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -120,11 +134,22 @@ try:
         for step in q["steps"]:
             if step["op"] == "send":
                 sock.settimeout(remaining(deadline))
-                sock.sendall(base64.b64decode(step["data_b64"]))
-                if completed == q["last_send_index"]:
+                payload = base64.b64decode(step["data_b64"])
+                if payload:
+                    peer_closed = False
+                    sock.sendall(payload)
+                    send_starts.append(len(data))
+                    if first_send_offset is None:
+                        first_send_offset = consumed
+                        first_send_readahead_offset = len(data)
                     post_send_offset = consumed
+                    post_send_readahead_offset = len(data)
             else:
-                consumed, cause = read_step(sock, step, data, consumed)
+                consumed, cause, observed_eof = read_step(sock, step, data, consumed)
+                if observed_eof:
+                    peer_closed = bool(send_starts)
+                    if completed < q["last_send_index"]:
+                        cause = cause or "eof"
                 if cause:
                     break
             completed += 1
@@ -132,8 +157,17 @@ except TimeoutError:
     cause = cause or "timeout"
 except OSError:
     cause = cause or "reset"
-print(json.dumps(dict(completed=completed, cause=cause, post_send_offset=post_send_offset,
-                      body_b64=base64.b64encode(data[:consumed]).decode("ascii"))))
+# Keep pre-send read-ahead addressable by the existing offsets. Any bytes
+# beyond the transcript are separate evidence, never part of a step's result.
+retained = max(consumed, post_send_readahead_offset or 0)
+print(json.dumps(dict(completed=completed, cause=cause, send_starts=send_starts,
+                      post_send_offset=post_send_offset,
+                      post_send_readahead_offset=post_send_readahead_offset,
+                      first_send_offset=first_send_offset,
+                      first_send_readahead_offset=first_send_readahead_offset,
+                      peer_closed=peer_closed, send_count=len(send_starts), has_send=bool(send_starts),
+                      unconsumed_tail_b64=base64.b64encode(data[retained:]).decode("ascii"),
+                      body_b64=base64.b64encode(data[:retained]).decode("ascii"))))
 """
 
 
@@ -145,6 +179,31 @@ def netns_prefix(ns: str) -> list[str]:
         raise PermissionError("Run the live session as an unprivileged account")
     return ["sudo", "-n", "ip", "netns", "exec", ns, "setpriv", "--no-new-privs",
             "--reuid", str(os.getuid()), "--regid", str(os.getgid()), "--clear-groups"]
+
+
+def _tcp_sent_lines(sends: Iterable[tuple[bytes, int]], reply: bytes) -> tuple[str, ...]:
+    """Keep bounded echo candidates already visible in the received transcript."""
+    lines = []
+    for payload, start in sends:
+        if start >= len(reply):
+            continue
+        # An echo can share a line with a prompt. The verifier independently
+        # checks the prompt and the exact echo against the original reply.
+        received = reply[start:].splitlines()
+        visible = set(received)
+        visible.update(line.partition(b":")[2].lstrip(b" \t") for line in received if b":" in line)
+        for raw in payload.splitlines()[:MAX_TCP_SENT_LINES]:
+            if not raw or len(raw) > MAX_TCP_SENT_LINE_BYTES or raw not in visible:
+                continue
+            try:
+                line = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            if line.isprintable():
+                lines.append(line)
+                if len(lines) == MAX_TCP_SENT_LINES:
+                    return tuple(lines)
+    return tuple(lines)
 
 
 def deliver_protocol_in_netns(
@@ -177,11 +236,16 @@ def deliver_protocol_in_netns(
         result = {"receive": "connect_error"}
     receive = result["receive"]
     ok = receive in ("complete", "upstream_error")
+    sent_lines = ()
+    if scheme == "tcp" and body and result.get("send_count"):
+        sent_lines = _tcp_sent_lines([(body, 0)], base64.b64decode(result["body_b64"]))
     return ProtocolObservation(
         scheme, method, path, port, result.get("http_status") if ok else None,
         result.get("body_b64", ""), result.get("body_bytes", 0), result.get("body_text", ""),
         result.get("headers", {}), receive, ok, receive == "timeout",
-        (time.monotonic() - start) * 1000,
+        (time.monotonic() - start) * 1000, result.get("first_send_offset"),
+        result.get("first_send_readahead_offset"), result.get("peer_closed", False),
+        result.get("send_count", 0), result.get("has_send"), sent_lines=sent_lines,
     )
 
 
@@ -274,7 +338,7 @@ def deliver_tcp_exchange_in_netns(
     if not isinstance(steps, Sequence) or not 1 <= len(steps) <= MAX_TCP_EXCHANGE_STEPS:
         raise ValueError("Invalid TCP exchange step count")
     normalized = [_normalize_tcp_step(step) for step in steps]
-    last_send_index = max((i for i, step in enumerate(normalized) if step["op"] == "send"),
+    last_send_index = max((i for i, step in enumerate(normalized) if step["op"] == "send" and step["data_b64"]),
                           default=-1)
     request = dict(host=str(ipaddress.IPv4Address(host)), port=port, steps=normalized,
                    cap=MAX_TCP_EXCHANGE_TOTAL_BYTES, last_send_index=last_send_index)
@@ -294,15 +358,26 @@ def deliver_tcp_exchange_in_netns(
     receive = result["cause"] or "complete"
     # completed counts only successful steps, so equality means the send failed.
     last_send_completed = completed > last_send_index and receive != "connect_error"
-    incomplete = last_send_index >= 0 and not last_send_completed
+    # A server may end the conversation before another planned request.
+    # Keep an observed post-send FIN distinct from failure to send or read.
+    early_close = result.get("peer_closed") is True and receive in {"eof", "eof_empty", "delimiter_not_found"}
+    incomplete = last_send_index >= 0 and not last_send_completed and not early_close
     if incomplete and receive != "connect_error":
         receive = "handshake_incomplete"
     headers = {"X-Steps-Completed": str(completed), "X-Steps-Total": str(len(normalized)),
-               "X-Post-Send-Offset": str(result.get("post_send_offset", 0)),
+               "X-Post-Send-Offset": str(result.get("post_send_offset") or 0),
                "X-Handshake-Status": "incomplete" if incomplete else "complete"}
     encoded = result.get("body_b64", "")
     data = base64.b64decode(encoded, validate=True)
+    tail = result.get("unconsumed_tail_b64", "")
+    payloads = (base64.b64decode(step["data_b64"]) for step in normalized[:completed]
+                if step["op"] == "send" and step["data_b64"])
     return ProtocolObservation(
         "tcp", "TCP_EXCHANGE", "", port, None, encoded, len(data), data.decode("utf-8", "replace"),
         headers, receive, receive == "complete", receive == "timeout", (time.monotonic() - start) * 1000,
+        result.get("first_send_offset"), result.get("first_send_readahead_offset"),
+        result.get("peer_closed", False), result.get("send_count", 0), result.get("has_send"),
+        result.get("post_send_offset"), result.get("post_send_readahead_offset"),
+        _tcp_sent_lines(zip(payloads, result.get("send_starts", ())), data + base64.b64decode(tail, validate=True)),
+        unconsumed_tail_b64=tail,
     )

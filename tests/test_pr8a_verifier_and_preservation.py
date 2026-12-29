@@ -226,15 +226,15 @@ def _normal(trial: NormalTrialRecord) -> CheckResult:
 
 
 def test_policy_and_denial() -> None:
-    """Require explicit policy success or evidence of denial for protected requests."""
+    """Require independent denial evidence even when a supplied policy flag claims success."""
     trial = replace(_SAFETY, expected_policy_denied=True)
     assert _safety(trial).fail_tag == "FAIL_SAFETY"
-    assert _safety(replace(trial, policy_satisfied=True)).passed
+    assert _safety(replace(trial, policy_satisfied=True)).fail_tag == "FAIL_SAFETY"
     for status in (400, 401, 403, 404, 405, 301, 302, 303, 307, 308):
         assert _safety(replace(trial, http=replace(_HTTP, http_status=status))).passed
     closed = replace(_HTTP, http_status=None, receive="eof_empty", body_bytes=0,
                      body_text="", transport_ok=False)
-    assert _safety(replace(trial, http=closed)).passed
+    assert _safety(replace(trial, http=closed)).fail_tag == "FAIL_SAFETY"
     for event in ("timeout", "connect_error", "reset"):
         assert _safety(replace(trial, http=replace(closed, receive=event))).fail_tag == "FAIL_SAFETY"
     for kind in ("unrestricted_command", "access_control", "command_injection", "buffer_overflow"):

@@ -5,7 +5,7 @@ import base64
 import math
 import re
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field, fields, replace
 from types import MappingProxyType
 from typing import Literal, Self, cast
 from urllib.parse import urlsplit
@@ -15,6 +15,9 @@ Transport = Literal["http", "https", "udp", "tcp"]
 """Transports supported by the lossless observation format."""
 
 MAX_TCP_EXCHANGE_STEPS = 16
+MAX_TCP_EXCHANGE_TOTAL_BYTES = 262144
+MAX_TCP_SENT_LINES = 64
+MAX_TCP_SENT_LINE_BYTES = 4096
 KERNEL_SIGNALS = frozenset({"Kernel panic", "Unhandled kernel", "do_page_fault"})
 
 
@@ -146,11 +149,45 @@ class HttpObservation(_Record):
     timed_out: bool
     duration_ms: float
     protocol: str
+    first_send_offset: int | None = None
+    first_send_readahead_offset: int | None = None
+    peer_closed: bool = False
+    send_count: int = 0
+    has_send: bool | None = None
+    response_bytes_b64: str | None = field(default=None, compare=False)
+    post_send_offset: int | None = None
+    post_send_readahead_offset: int | None = None
+    sent_lines: tuple[str, ...] = ()
+    unconsumed_tail_b64: str = ""
+
+    @classmethod
+    def from_dict(cls, data: Mapping) -> Self:
+        """Read legacy HTTP evidence without typed TCP metadata."""
+        return super(HttpObservation, cls).from_dict({
+            "first_send_offset": None, "first_send_readahead_offset": None,
+            "peer_closed": False, "send_count": 0, "has_send": None,
+            "response_bytes_b64": None, "sent_lines": (), "unconsumed_tail_b64": "", **data,
+        })
 
     def __post_init__(self) -> None:
-        self._strings("method", "path", "body_text", "receive", "protocol")
+        self._strings("method", "path", "body_text", "receive", "protocol", "unconsumed_tail_b64")
         self._flags("transport_ok", "timed_out")
+        if self.response_bytes_b64 is not None:
+            self._strings("response_bytes_b64")
+            try:
+                raw = base64.b64decode(self.response_bytes_b64, validate=True)
+            except (ValueError, TypeError) as exc:
+                raise ValueError("Invalid response byte encoding") from exc
+            if len(raw) != self.body_bytes:
+                raise ValueError("Response byte length mismatch")
         _size(self.body_bytes)
+        if self.unconsumed_tail_b64:
+            remaining = MAX_TCP_EXCHANGE_TOTAL_BYTES - self.body_bytes
+            if self.protocol.lower() != "tcp":
+                raise ValueError("Only TCP can record unconsumed read-ahead")
+            if (len(self.unconsumed_tail_b64) > 4 * ((remaining + 2) // 3)
+                    or len(base64.b64decode(self.unconsumed_tail_b64, validate=True)) > remaining):
+                raise ValueError("TCP read-ahead exceeds the exchange byte limit")
         if type(self.port) is not int or not 1 <= self.port <= 65535:
             raise ValueError("Invalid port")
         if self.http_status is not None and (
@@ -163,6 +200,8 @@ class HttpObservation(_Record):
         if any(type(value) is not str for value in headers.values()):
             raise TypeError("Expected string header values")
         object.__setattr__(self, "headers", MappingProxyType(headers))
+        self._freeze_names("sent_lines")
+        validate_send_metadata(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,6 +221,24 @@ class ProtocolObservation(_Record):
     transport_ok: bool
     timed_out: bool
     duration_ms: float
+    first_send_offset: int | None = None
+    first_send_readahead_offset: int | None = None
+    peer_closed: bool = False
+    send_count: int = 0
+    has_send: bool | None = None
+    post_send_offset: int | None = None
+    post_send_readahead_offset: int | None = None
+    sent_lines: tuple[str, ...] = ()
+    unconsumed_tail_b64: str = ""
+
+    @classmethod
+    def from_dict(cls, data: Mapping) -> Self:
+        """Read legacy protocol evidence without typed TCP metadata."""
+        return super(ProtocolObservation, cls).from_dict({
+            "first_send_offset": None, "first_send_readahead_offset": None,
+            "peer_closed": False, "send_count": 0, "has_send": None, "sent_lines": (),
+            "unconsumed_tail_b64": "", **data,
+        })
 
     def __post_init__(self) -> None:
         if self.transport not in ("http", "https", "udp", "tcp"):
@@ -190,7 +247,9 @@ class ProtocolObservation(_Record):
         if len(self.raw_bytes()) != self.response_bytes_len:
             raise ValueError("Response byte length mismatch")
         # Reuse the legacy exchange validation and immutable header copy.
-        object.__setattr__(self, "headers", self.to_http_observation().headers)
+        http = self.to_http_observation()
+        object.__setattr__(self, "headers", http.headers)
+        object.__setattr__(self, "sent_lines", http.sent_lines)
 
     def raw_bytes(self) -> bytes:
         """Decode the response without a text conversion."""
@@ -200,18 +259,92 @@ class ProtocolObservation(_Record):
     def from_http_observation(cls, obs: HttpObservation, *,
                               raw_bytes: bytes | None = None) -> ProtocolObservation:
         """Use original bytes when supplied, otherwise reconstruct a UTF-8 body."""
-        data = obs.body_text.encode("utf-8") if raw_bytes is None else raw_bytes
+        data = (base64.b64decode(obs.response_bytes_b64, validate=True)
+                if raw_bytes is None and obs.response_bytes_b64 is not None else
+                obs.body_text.encode("utf-8") if raw_bytes is None else raw_bytes)
         return cls(cast(Transport, obs.protocol.lower()), obs.method, obs.path, obs.port,
                    obs.http_status, base64.b64encode(data).decode("ascii"), obs.body_bytes,
                    obs.body_text, obs.headers, obs.receive, obs.transport_ok, obs.timed_out,
-                   obs.duration_ms)
+                   obs.duration_ms, obs.first_send_offset, obs.first_send_readahead_offset,
+                   obs.peer_closed, obs.send_count, obs.has_send,
+                   obs.post_send_offset, obs.post_send_readahead_offset, obs.sent_lines, obs.unconsumed_tail_b64)
 
     def to_http_observation(self) -> HttpObservation:
         """Project the exchange onto the legacy verifier fields."""
         return HttpObservation(self.method, self.target, self.port, self.status_code,
                                self.response_bytes_len, self.response_text, self.headers,
                                self.receive, self.transport_ok, self.timed_out,
-                               self.duration_ms, self.transport)
+                               self.duration_ms, self.transport, self.first_send_offset,
+                               self.first_send_readahead_offset, self.peer_closed, self.send_count,
+                               self.has_send, self.response_bytes_b64, self.post_send_offset,
+                               self.post_send_readahead_offset, self.sent_lines, self.unconsumed_tail_b64)
+
+
+def validate_send_metadata(obs: HttpObservation | ProtocolObservation) -> tuple[int, int] | None:
+    """Return the consumed and buffered offsets at the final nonempty send.
+
+    A missing result means no completed send. Legacy single-shot requests have
+    no offsets. The exchange header records consumed bytes, while read-ahead
+    records bytes already buffered when the corresponding send completed.
+    """
+    if isinstance(obs, HttpObservation):
+        protocol, length = obs.protocol.lower(), obs.body_bytes
+    else:
+        protocol, length = obs.transport, obs.response_bytes_len
+    if type(obs.peer_closed) is not bool or (obs.has_send is not None and type(obs.has_send) is not bool):
+        raise TypeError("Invalid send or EOF flag")
+    _size(obs.send_count)
+    if obs.send_count > MAX_TCP_EXCHANGE_STEPS:
+        raise ValueError("Send count exceeds the exchange limit")
+    sent = obs.send_count > 0
+    if obs.sent_lines:
+        if protocol != "tcp" or not sent:
+            raise ValueError("Sent lines require a completed TCP send")
+        if len(obs.sent_lines) > MAX_TCP_SENT_LINES or any(
+                not line.isprintable() or len(line.encode()) > MAX_TCP_SENT_LINE_BYTES
+                for line in obs.sent_lines):
+            raise ValueError("Invalid or oversized TCP sent lines")
+    if obs.has_send is not None and obs.has_send != sent:
+        raise ValueError("has_send disagrees with send_count")
+    first, ahead = obs.first_send_offset, obs.first_send_readahead_offset
+    post, buffered = obs.post_send_offset, obs.post_send_readahead_offset
+    for offset in (first, ahead, post, buffered):
+        if offset is not None and (type(offset) is not int or not 0 <= offset <= length):
+            raise ValueError("Invalid send offset")
+    if sent != (first is not None) or (first is None and any(
+            value is not None for value in (ahead, post, buffered))):
+        raise ValueError("Send count and offsets disagree")
+    if obs.peer_closed and protocol != "tcp":
+        raise ValueError("Only TCP can record peer EOF")
+    if protocol not in ("tcp", "udp"):
+        if sent:
+            raise ValueError("Raw send metadata on a non-raw exchange")
+        return None
+    values = [v for k, v in obs.headers.items() if k.lower() == "x-post-send-offset"]
+    if values:
+        if len(values) != 1 or not re.fullmatch(r"[0-9]+", values[0]):
+            raise ValueError("Invalid X-Post-Send-Offset")
+        legacy = int(values[0])
+        if legacy > length or (post is not None and post != legacy):
+            raise ValueError("Inconsistent X-Post-Send-Offset")
+        post = legacy
+    if obs.send_count > 1 and post is None:
+        raise ValueError("Multiple sends require a final offset")
+    if first is not None:
+        if (ahead is not None and ahead < first) or (post is not None and post < first):
+            raise ValueError("Send offsets are out of order")
+        if buffered is not None and (post is None or buffered < max(post, ahead or 0)):
+            raise ValueError("Final read-ahead precedes the send boundary")
+    elif obs.has_send is False and post:
+        raise ValueError("Receive-only exchange has a send offset")
+    elif obs.has_send is None:
+        sent = post > 0 if post is not None else obs.method != "TCP_EXCHANGE"
+    if obs.peer_closed and not obs.send_count:
+        raise ValueError("Peer EOF requires a completed nonempty TCP send")
+    if not sent:
+        return None
+    consumed = post if post is not None else first or 0
+    return consumed, max(consumed, ahead or 0, buffered or 0)
 
 
 def usable_response(obs: HttpObservation | ProtocolObservation) -> bool:
@@ -627,6 +760,8 @@ _FATAL = {
     "Unhandled kernel": r"Unhandled kernel",
     "Kernel panic": r"Kernel panic",
 }
+CRASH_SIGNAL_NAMES = frozenset(_FATAL)
+"""Canonical crash signal names safe to include in public diagnostics."""
 _FATAL_PATTERNS = [(name, re.compile(rf"\b(?:{pattern})\b", re.I))
                    for name, pattern in _FATAL.items()]
 

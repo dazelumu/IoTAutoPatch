@@ -8,6 +8,7 @@ from dataclasses import dataclass, fields
 from types import MappingProxyType
 from typing import Literal, Self
 
+from .access_policy import access_denied as _denied, candidate_access, service_alive
 from .endpoint_coverage import EndpointCoverageVerdict
 from .execution_witness import ExecutionWitnessReport
 from .local_preservation import LocalPreservationVerdict
@@ -15,7 +16,7 @@ from .response_normalization import normalized_location
 from .runtime_observations import (
     HttpObservation, MarkerObservation, NvramSnapshot, NvramVolatilityPolicy,
     ServiceLivenessObservation, diff_nvram, effective_nvram_delta, effective_nvram_diff,
-    http_denied, nvram_deltas_match, nvram_semantic_delta, usable_response as _usable,
+    nvram_deltas_match, nvram_semantic_delta, usable_response as _usable,
 )
 from .v3_contracts import is_site_vaddr, validate_sha256
 from .verification_records import (
@@ -78,12 +79,22 @@ class SafetyTrialRecord(VerificationRecord):
     expected_policy_denied: bool = False
     policy_satisfied: bool | None = None
     worker_failed: bool = False
+    business_observation: HttpObservation | None = None
+    protected_observation_indices: tuple[int, ...] = ()
+    policy_decision_reason: str = ""
+    marker_backed_access_control: bool = False
+    observations: tuple[HttpObservation, ...] = ()
+    marker_before: MarkerObservation | None = None
+    filesystem_marker_paths: tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> Self:
         """Accept earlier safety records without policy evidence."""
         return super(SafetyTrialRecord, cls).from_dict({
-            "expected_policy_denied": False, "policy_satisfied": None, "worker_failed": False, **data,
+            "expected_policy_denied": False, "policy_satisfied": None, "worker_failed": False,
+            "business_observation": None, "protected_observation_indices": (),
+            "policy_decision_reason": "", "marker_backed_access_control": False,
+            "observations": (), "marker_before": None, "filesystem_marker_paths": (), **data,
         })
 
     def __post_init__(self) -> None:
@@ -97,10 +108,20 @@ class SafetyTrialRecord(VerificationRecord):
         if self.policy_satisfied is not None:
             require_bool(self.policy_satisfied, "policy_satisfied")
         self._nested("http", HttpObservation)
+        self._nested("business_observation", HttpObservation, optional=True)
+        self._nested("marker_before", MarkerObservation, optional=True)
+        self._strings("filesystem_marker_paths")
+        object.__setattr__(self, "observations", tuple(as_record(o, HttpObservation) for o in self.observations))
         self._nested("marker", MarkerObservation, optional=True)
         self._nested("liveness", ServiceLivenessObservation)
         self._nested("nvram_before", NvramSnapshot)
         self._nested("nvram_after", NvramSnapshot)
+        if (not isinstance(self.protected_observation_indices, (tuple, list))
+                or any(type(index) is not int or index < 0 for index in self.protected_observation_indices)):
+            raise ValueError("Invalid protected observation indices")
+        object.__setattr__(self, "protected_observation_indices", tuple(self.protected_observation_indices))
+        require_text(self.policy_decision_reason, "policy_decision_reason") if self.policy_decision_reason else None
+        require_bool(self.marker_backed_access_control, "marker_backed_access_control")
 
 
 @dataclass(frozen=True, slots=True)
@@ -294,19 +315,28 @@ def _checked_trials(expected, trials, cls):
     return valid, failures
 
 
-def _denied(http: HttpObservation, *, allow_headerless: bool = False) -> bool:
-    if http.timed_out:
-        return False
-    if http.http_status is not None:
-        return http.transport_ok and http_denied(http.http_status, http.headers, allow_headerless=allow_headerless)
-    return http.body_bytes == 0 and http.receive in ("eof_empty", "closed", "rejected")
-
-
-def service_alive(probe: ServiceLivenessObservation) -> bool:
-    """Require independent service health and no unaccounted crash signals."""
-    return (probe.available and probe.probe_healthy() and probe.process_alive is not False
-            and (probe.process_required is not True or probe.process_alive is True)
-            and probe.service_alive_after and not probe.serial_crash_signals)
+def _safety_evidence(
+    trial: SafetyTrialRecord,
+) -> tuple[tuple[HttpObservation, ...], tuple[HttpObservation, ...]]:
+    """Keep every safety check independent of protected response selection."""
+    trace = trial.observations
+    business = trial.business_observation
+    indices = trial.protected_observation_indices
+    if not trace:
+        # Only unindexed legacy records can use the standalone replies as evidence.
+        trace = (business, trial.http) if business else (trial.http,)
+        protected = () if indices else (business or trial.http,)
+    elif (not indices or any(not 0 <= i < len(trace) for i in indices)
+          or tuple(sorted(set(indices))) != indices):
+        protected = ()
+    else:
+        protected = tuple(trace[i] for i in indices)
+        if business and business.to_dict() != protected[0].to_dict():
+            protected = ()
+    if trace[-1].to_dict() != trial.http.to_dict():
+        trace = (*trace, trial.http)
+        protected = ()
+    return trace, protected
 
 
 def evaluate_check1_safety_and_state(
@@ -324,19 +354,32 @@ def evaluate_check1_safety_and_state(
         case, http, marker = trial.case_id, trial.http, trial.marker
         if not service_alive(trial.liveness):
             failures.append(("FAIL_SAFETY", f"{case}: service unavailable, dead or crashed"))
-        if strict and (http.http_status or 0) >= 500:
-            failures.append(("FAIL_SAFETY", f"{case}: HTTP server error {http.http_status}"))
-        redirect = strict and 300 <= (http.http_status or 0) < 400
-        denial_required = trial.expected_policy_denied or (strict and vuln_class == "access_control")
+        denial_required = trial.expected_policy_denied or (
+            vuln_class == "access_control" and (strict or bool(trial.protected_observation_indices)))
+        trace, protected = _safety_evidence(trial)
+        if trial.protected_observation_indices and not protected:
+            failures.append(("FAIL_SAFETY", f"{case}: protected observation indices disagree with the trace"))
+        for obs in trace:
+            if strict and obs.http_status is not None and obs.http_status >= 500:
+                failures.append(("FAIL_SAFETY", f"{case}: HTTP server error {obs.http_status}"))
+            elif strict and obs.http_status is not None and not obs.transport_ok:
+                # A reported status on a failed transport is inconsistent HTTP evidence.
+                failures.append(("FAIL_SAFETY", f"{case}: incomplete HTTP response ({obs.receive})"))
+            elif vuln_class == "buffer_overflow" and (
+                    not obs.transport_ok or obs.timed_out
+                    or (obs.peer_closed and obs.receive != "complete") or obs.receive in {
+                        "eof", "eof_empty", "reset", "upstream_error", "timeout",
+                        "handshake_incomplete", "connect_error", "delimiter_not_found"}):
+                failures.append(("FAIL_SAFETY", f"{case}: failed transport exchange ({obs.receive})"))
         if trial.policy_satisfied is False:
             failures.append(("FAIL_SAFETY", f"{case}: policy not satisfied"))
-        elif (denial_required and (redirect or (vuln_class == "access_control" and trial.policy_satisfied is None))
-              and not _denied(http, allow_headerless=not strict)):
-            failures.append(("FAIL_SAFETY", f"{case}: expected access denial"))
-        if vuln_class == "buffer_overflow":
-            if not http.transport_ok or http.timed_out or http.receive in {
-                    "eof_empty", "reset", "upstream_error", "timeout"}:
-                failures.append(("FAIL_SAFETY", f"{case}: failed HTTP exchange ({http.receive})"))
+        if denial_required:
+            denied, _ = candidate_access(
+                protected, marker_backed=trial.marker_backed_access_control, liveness=trial.liveness,
+                before=trial.marker_before, after=marker, paths=trial.filesystem_marker_paths,
+                allow_headerless=not strict and not trial.protected_observation_indices)
+            if not denied:
+                failures.append(("FAIL_SAFETY", f"{case}: expected access denial"))
         if require_marker or marker is not None:
             if marker is None or not marker.available or not marker.complete:
                 failures.append(("FAIL_INFRA", f"{case}: marker channel missing or incomplete"))

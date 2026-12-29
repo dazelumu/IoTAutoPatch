@@ -92,6 +92,12 @@ Preserve bytes after the terminator. Preserve negative formatting errors
 and the would-have-written length. Never unconditionally clamp a `snprintf`
 return value to `N - 1`. Check how the caller handles truncation.
 
+For `bof_sprintf_str_guard`, pass the original literal with exactly one bare `%s`
+as `format_string` when available. The controller counts fixed UTF-8 bytes,
+including whitespace and escaped `%%`, and rejects other format specifiers. You
+may pass `fixed_literal_bytes` instead when only a verified byte count is known.
+If both are supplied, they must agree exactly.
+
 ## Command operands
 
 Verify the exact fixed command prefix and suffix, operand boundaries, quoting

@@ -44,6 +44,12 @@ class CaseSpec(VerificationRecord):
     expected_status_codes: tuple[int, ...] = ()
     length_tolerance: float = 0.15
     ignored_nvram_keys: tuple[str, ...] = ()
+    policy_observation_index: int | None = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> Self:
+        """Read case manifests written before policy index selection was added."""
+        return super(CaseSpec, cls).from_dict({"policy_observation_index": None, **data})
 
     def __post_init__(self) -> None:
         if not isinstance(self.case_id, str) or not self.case_id.strip():
@@ -56,6 +62,9 @@ class CaseSpec(VerificationRecord):
                      self.expected_tier2_literal_accepted):
             if type(flag) is not bool:
                 raise ValueError("Expected a boolean case flag")
+        if self.policy_observation_index is not None and (
+                type(self.policy_observation_index) is not int or self.policy_observation_index < 0):
+            raise ValueError("policy_observation_index must be a nonnegative integer or None")
         for number in (self.length_tolerance, self.post_probe_settle_seconds):
             if type(number) not in (float, int) or not math.isfinite(number) or number < 0:
                 raise ValueError("Expected a finite nonnegative tolerance or delay")
@@ -149,6 +158,7 @@ class _CaseOptions(TypedDict, total=False):
     description: str
     expect_rejected_cleanly: bool
     expected_policy_denied: bool
+    policy_observation_index: int | None
     expected_tier2_literal_accepted: bool
     site_vaddr: int | None
     marker_paths: Sequence[str]
@@ -272,7 +282,7 @@ class TargetClient:
         self._rpc("expect_status_in", {"value": list(codes)})
 
     def expect_policy_denied(self) -> None:
-        """Require independent evidence of access denial."""
+        """Require independent denial evidence for the immediately preceding exchange."""
         self._rpc("expect_policy_denied", {})
 
 

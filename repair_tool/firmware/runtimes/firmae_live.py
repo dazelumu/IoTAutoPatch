@@ -26,6 +26,7 @@ from ..runtime_observations import (
     HttpObservation, MarkerObservation, NvramSnapshot, ProtocolObservation,
     ServiceLivenessObservation, parse_serial_crash_signals,
 )
+from ..webroots import WEBROOT_DIRS
 from .firmae_authoritative import (
     FirmAECaseConfig, MountBackend, SandboxImageManager, derive_host_cidr,
     firmae_boot_artifacts, write_guest_text,
@@ -329,14 +330,21 @@ def _copy_out(source: Path, output: Path, relative: str, limit: int, use_sudo: b
 def _extract(root: Path, target_rel: str, output: Path, count: int, limit: int,
              use_sudo: bool) -> dict:
     target = resolve_under(root, target_rel)
-    if not target.is_file() or target.stat().st_size > 128 << 20:
+    try:
+        target_info = target.lstat()
+    except OSError as exc:
+        raise ValueError("Invalid extraction target") from exc
+    if not stat.S_ISREG(target_info.st_mode) or target_info.st_size > 128 << 20:
         raise ValueError("Invalid target or target too large")
-    if output.is_symlink() or output.resolve().is_relative_to(root.resolve()):
+    resolved_output = output.resolve()
+    if output.is_symlink() or resolved_output.is_relative_to(root.resolve()):
         raise ValueError("Expected a separate output directory")
+    output = resolved_output
     output.mkdir(mode=0o700, exist_ok=True, parents=True)
     binary = _copy_out(target, output, target_rel, 128 << 20, use_sudo)
     files = []
-    for web in ("www", "www.eng", "htdocs", "web", "var/www", "usr/www", "usr/share/www", "home/www"):
+    seen: set[str] = set()
+    for web in WEBROOT_DIRS:
         try:
             directory = resolve_under(root, web)
         except (RepairError, RuntimeError, OSError):
@@ -344,17 +352,25 @@ def _extract(root: Path, target_rel: str, output: Path, count: int, limit: int,
         if not directory.is_dir():
             continue
         for current, dirs, names in os.walk(directory, followlinks=False):
-            dirs.sort()
+            dirs[:] = sorted(name for name in dirs if not (Path(current) / name).is_symlink())
             for name in sorted(names):
                 if len(files) >= count:
                     break
                 path = Path(current) / name
-                if path == target or path.suffix.lower() not in _WEB_SUFFIXES:
-                    continue
-                info = path.lstat()
-                if stat.S_ISREG(info.st_mode) and info.st_size <= limit:
+                try:
                     rel = path.relative_to(root).as_posix()
-                    _copy_out(resolve_under(root, rel), output, rel, limit, use_sudo)
+                    contained = resolve_under(root, rel)
+                except (RepairError, RuntimeError, OSError, ValueError):
+                    continue
+                if rel in seen or path == target or path.suffix.lower() not in _WEB_SUFFIXES:
+                    continue
+                try:
+                    info = contained.lstat()
+                except OSError:
+                    continue
+                if stat.S_ISREG(info.st_mode) and info.st_size <= limit:
+                    _copy_out(contained, output, rel, limit, use_sudo)
+                    seen.add(rel)
                     files.append(rel)
             if len(files) >= count:
                 break

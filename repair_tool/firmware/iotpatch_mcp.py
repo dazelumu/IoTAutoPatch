@@ -598,8 +598,11 @@ class RepairTools:
             schema = managed_primitive_schema(primitive_id)
             required = ", ".join(sorted(schema["required"]))
             optional = ", ".join(sorted(schema["optional"]))
+            alternatives = schema.get("input_alternatives")
+            alternative_text = (f"; accepted input alternatives: {alternatives}"
+                                if alternatives else "")
             raise ValueError(f"{exc}. Expected keys for {primitive_id} (required: {required}, "
-                             f"optional: {optional})") from exc
+                             f"optional: {optional}{alternative_text})") from exc
         return dict(primitive_id=item.primitive_id, params=dict(item.params),
                     mode=item.mode, source=item.source)
 

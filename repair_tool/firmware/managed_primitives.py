@@ -66,7 +66,10 @@ def _parameter_layout(name):
             required.add("fixed_literal_bytes")
         defaults = _BOF[name]
         # Source-only guards accept an explicit destination without binding one by default.
-        return required, defaults, defaults.keys() | {"dst_arg"}
+        optional = defaults.keys() | {"dst_arg"}
+        if name == "bof_sprintf_str_guard":
+            optional = optional | {"format_string"}
+        return required, defaults, optional
 
     defaults = dict(arg_idx=0, suffix="", forbid_leading_dash=True, max_operand_len=256)
     if name == _TIER1:
@@ -83,7 +86,8 @@ def _parameter_layout(name):
 def managed_primitive_schema(primitive_id: str) -> dict:
     """Describe the JSON parameters accepted by the managed primitive normalizer."""
     required, defaults, optional = _parameter_layout(primitive_id)
-    examples = dict(n_obj=64, fixed_literal_bytes=4, prefix="tool ", grammar="uint",
+    examples = dict(n_obj=64, fixed_literal_bytes=4, format_string="prefix %s",
+                    prefix="tool ", grammar="uint",
                     buffer_capacity_bytes=512)
     types = {int: "integer", str: "string", bool: "boolean"}
     fields = {k: types[type(v)] for k, v in {**examples, **defaults}.items() if v is not None}
@@ -96,6 +100,11 @@ def managed_primitive_schema(primitive_id: str) -> dict:
         schema["enum_values_rule"] = "Required for enum grammar only"
     elif primitive_id == _TIER2:
         schema["quoting_context_choices"] = list(_QUOTING_CONTEXTS)
+    elif primitive_id == "bof_sprintf_str_guard":
+        schema["input_alternatives"] = [["n_obj", "fixed_literal_bytes"],
+                                        ["n_obj", "format_string"]]
+        schema["format_string_rule"] = (
+            "Exactly one bare %s substitution; ordinary UTF-8 bytes and %% each count one byte")
     return schema
 
 
@@ -140,13 +149,28 @@ def normalize_primitive_params(primitive_id: str, params: Mapping) -> dict:
     if not isinstance(params, Mapping) or any(type(key) is not str for key in params):
         raise ValueError("expected parameter object")
     required, defaults, optional = _parameter_layout(primitive_id)
-    if not required <= params.keys() <= required | optional:
+    if primitive_id == "bof_sprintf_str_guard":
+        allowed = {"n_obj", "fixed_literal_bytes", "format_string"} | set(optional)
+        if ("n_obj" not in params or set(params) - allowed
+                or not ({"fixed_literal_bytes", "format_string"} & params.keys())):
+            raise ValueError(
+                "bof_sprintf_str_guard requires n_obj and either fixed_literal_bytes or format_string")
+    elif not required <= params.keys() <= required | optional:
         kind = "buffer" if primitive_id in _BOF else "command"
         raise ValueError(f"missing or unknown {kind} parameter")
     p = {**defaults, **params}
     if primitive_id not in _BOF:
         return _ci_params(primitive_id, p)
     n = _integer(p["n_obj"], "n_obj")
+    if primitive_id == "bof_sprintf_str_guard":
+        if "format_string" in p:
+            count = count_sprintf_fixed_literal_bytes(p["format_string"])
+            if "fixed_literal_bytes" in params:
+                supplied = _integer(params["fixed_literal_bytes"], "fixed_literal_bytes", 0, n - 1)
+                if supplied != count:
+                    raise ValueError("fixed_literal_bytes does not match format_string UTF-8 byte count")
+            p["fixed_literal_bytes"] = count
+            p.pop("format_string", None)
     if "fixed_literal_bytes" in p:
         # Literal bytes exclude NUL. One byte must always remain for it.
         _integer(p["fixed_literal_bytes"], "fixed_literal_bytes", 0, n - 1)
@@ -163,6 +187,36 @@ def normalize_primitive_params(primitive_id: str, params: Mapping) -> dict:
         if type(p["skip_to_eq"]) is not bool or p["eq_byte"] == p["delim_byte"]:
             raise ValueError("invalid token layout")
     return p
+
+
+def count_sprintf_fixed_literal_bytes(format_string: str) -> int:
+    """Count fixed UTF-8 bytes around exactly one bare ``%s`` substitution."""
+    if type(format_string) is not str:
+        raise ValueError("format_string must be a string")
+    if "\x00" in format_string:
+        raise ValueError("format_string must not contain NUL")
+    try:
+        raw = format_string.encode("utf-8", "strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError("format_string must contain valid UTF-8 text") from exc
+    count = substitutions = 0
+    index = 0
+    while index < len(raw):
+        if raw[index] != ord("%"):
+            count += 1
+            index += 1
+            continue
+        if index + 1 < len(raw) and raw[index + 1] == ord("%"):
+            count += 1
+            index += 2
+        elif index + 1 < len(raw) and raw[index + 1] == ord("s"):
+            substitutions += 1
+            index += 2
+        else:
+            raise ValueError("format_string permits only %% and one bare %s specifier")
+    if substitutions != 1:
+        raise ValueError("format_string must contain exactly one bare %s substitution")
+    return count
 
 
 def _bof_source(name, p):

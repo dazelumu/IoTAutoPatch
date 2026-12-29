@@ -253,7 +253,8 @@ def _extension_ids(original: CalibratedBaselineRecord, extended: CalibratedBasel
     validate_calibration(extended, require_full_roles=require_full_roles)
     added = verified_extension_ids(
         original.frozen_suite, extended.frozen_suite, require_full_roles=require_full_roles)
-    if (extended.idle_nvram_sample_status != original.idle_nvram_sample_status
+    if (not extended.preserves_policy(original)
+            or extended.idle_nvram_sample_status != original.idle_nvram_sample_status
             or extended.nvram_volatility_policy != original.nvram_volatility_policy
             or extended.idle_nvram_drift_samples != original.idle_nvram_drift_samples
             or extended.execution_isolation != original.execution_isolation

@@ -47,7 +47,7 @@ class _TcpSession(_Session):
 
 
 @pytest.mark.parametrize(("reply", "denied", "reproduced"), [
-    (replace(_obs(b"", scheme="tcp"), receive="closed", transport_ok=False), True, False),
+    (replace(_obs(b"", scheme="tcp"), receive="closed", transport_ok=False), False, False),
     (_obs(b"Access DENIED", scheme="tcp"), True, False),
     (_obs(b"record", scheme="tcp"), False, True),
     (replace(_obs(b"", scheme="tcp"), receive="timeout", timed_out=True), False, False),

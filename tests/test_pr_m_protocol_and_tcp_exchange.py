@@ -353,8 +353,14 @@ def test_tcp_incomplete_handshake(loopback, failure):
              {"op": "send", "data": "next"}]
     with _server(serve) as port:
         obs = loopback.deliver_tcp_exchange(port, steps, timeout_seconds=2)
-    assert obs.receive == "handshake_incomplete"
-    assert obs.headers["X-Handshake-Status"] == "incomplete"
+    if failure in ("eof", "partial"):
+        assert obs.peer_closed
+        assert obs.receive == ("eof_empty" if failure == "eof" else "delimiter_not_found")
+        assert obs.headers["X-Handshake-Status"] == "complete"
+    else:
+        assert not obs.peer_closed
+        assert obs.receive == "handshake_incomplete"
+        assert obs.headers["X-Handshake-Status"] == "incomplete"
     assert obs.headers["X-Steps-Completed"] == "1"
     assert not obs.transport_ok and not obs.timed_out
     assert obs.raw_bytes() == (b"abc" if failure in ("partial", "limit") else b"")
