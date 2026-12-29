@@ -811,7 +811,8 @@ class GoRtAc750Supervisor:
                     reply = {"ok": True}
                 else:
                     raise ValueError(f"unknown command: {command}")
-            except Exception as exc:  # noqa: BLE001 - RPC boundary
+            except (OSError, RuntimeError, ValueError, TypeError, LookupError,
+                    AttributeError, OverflowError, subprocess.SubprocessError) as exc:
                 reply = {"ok": False, "error": str(exc)}
             finally:
                 if mutation_guard is not None:

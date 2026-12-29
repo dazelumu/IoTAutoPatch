@@ -24,7 +24,9 @@ from ..paths import resolve_under
 from ..storage import save_json, sha
 from .custom_elf_patch import BRANCH_NAMES, build_custom_elf_candidate
 from .elf_structural_audit import audit_elf_pair
-from .ep_suite import discover_suite_source, validate_inventory
+from .ep_suite import (
+    FrozenSuiteRecord, discover_suite_source, validate_inventory, verify_append_only_dev_extension,
+)
 from .ghidra_index import GhidraIndex
 from .implant import build_candidate
 from .local_preservation import (
@@ -37,6 +39,8 @@ from .text_patcher import apply_text_edits
 from .wrapper_sanity import analyze_wrapper_c_source
 
 _MAX_FRAME = 1 << 20
+# Even six-byte JSON escapes leave space for the summary and RPC envelope.
+_MAX_SUITE_BYTES = 128 << 10
 _MODES = ("repair", "qa", "text_repair")
 
 
@@ -111,7 +115,7 @@ _TEXT_READ = {
 }
 _QA = {
     "submit_ep_suite": ("Validate and save a Python regression suite without running it.",
-                        _obj("source summary", source=_string(_MAX_FRAME, 0), summary=_string(4096),
+                        _obj("source summary", source=_string(_MAX_SUITE_BYTES, 0), summary=_string(4096),
                              require_full_roles={"type": "boolean", "default": True})),
 }
 _ELF_REPAIR = {
@@ -315,9 +319,14 @@ class RepairTools:
 
     def __init__(self, state_dir: str | Path, target_binary: str | Path, webroot_dir: str | Path,
                  smoke_config: dict | None = None, ghidra_index_dir: Path | None = None,
-                 mode: Literal["repair", "qa", "text_repair"] = "repair") -> None:
+                 mode: Literal["repair", "qa", "text_repair"] = "repair",
+                 extension_parent_suite: FrozenSuiteRecord | None = None) -> None:
         if mode not in _MODES:
             raise ValueError("Unknown server mode")
+        if extension_parent_suite is not None and (
+                mode != "qa" or not isinstance(extension_parent_suite, FrozenSuiteRecord)):
+            raise ValueError("Extension parent requires a frozen suite in QA mode")
+        self.extension_parent_suite = extension_parent_suite
         self.mode = mode
         self.state = Path(state_dir).resolve()
         self.target = Path(target_binary).resolve(strict=True)
@@ -515,9 +524,16 @@ class RepairTools:
                         require_full_roles: bool = True) -> dict[str, object]:
         """Validate literal case declarations and publish the exact submitted UTF-8 bytes."""
         try:
-            inventory = discover_suite_source(source)
+            data = source.encode("utf-8")
+            if len(data) > _MAX_SUITE_BYTES:
+                raise ValueError(f"Suite source exceeds {_MAX_SUITE_BYTES} UTF-8 bytes")
+            if self.extension_parent_suite is None:
+                inventory = discover_suite_source(source)
+            else:
+                inventory, _ = verify_append_only_dev_extension(
+                    self.extension_parent_suite, source, require_full_roles=require_full_roles)
             valid, issues = validate_inventory(inventory, require_full_roles=require_full_roles)
-        except (ValueError, TypeError, OverflowError, RecursionError) as exc:
+        except (ValueError, TypeError, OverflowError, RecursionError, OSError) as exc:
             return dict(submitted=False, valid=False, issues=[str(exc)])
         if not valid:
             return dict(submitted=False, valid=False, issues=list(issues))
@@ -527,10 +543,11 @@ class RepairTools:
             raise ValueError("Separate the target and QA output files")
         with tempfile.TemporaryDirectory(dir=self.state) as staging:
             staged = Path(staging) / path.name
-            staged.write_bytes(source.encode("utf-8"))
+            staged.write_bytes(data)
             staged.replace(path)
         details = dict(suite_sha256=sha(path), dev_case_ids=list(inventory.dev_case_ids),
-                       holdout_case_ids=list(inventory.holdout_case_ids))
+                       holdout_case_ids=list(inventory.holdout_case_ids),
+                       dev_extension=inventory.dev_extension.to_dict() if inventory.dev_extension else None)
         if inventory.handler_obligations is not None:
             details["handler_obligations"] = inventory.handler_obligations.to_dict()
         save_json(manifest, dict(suite_path=str(path), summary=summary, **details,
@@ -822,9 +839,16 @@ def main() -> None:
     parser.add_argument("--smoke-endpoint-config", type=json.loads)
     parser.add_argument("--ghidra-index-dir", type=Path)
     parser.add_argument("--mode", choices=_MODES, default="repair")
+    parser.add_argument("--extension-parent-suite", type=Path)
     args = parser.parse_args()
+    parent = None
+    if args.extension_parent_suite is not None:
+        if args.mode != "qa":
+            parser.error("--extension-parent-suite requires --mode qa")
+        parent = FrozenSuiteRecord.from_dict(json.loads(args.extension_parent_suite.read_bytes()))
     server = RepairTools(args.state_dir, args.target_binary, args.webroot_dir, args.smoke_endpoint_config,
-                         ghidra_index_dir=args.ghidra_index_dir, mode=args.mode)
+                         ghidra_index_dir=args.ghidra_index_dir, mode=args.mode,
+                         extension_parent_suite=parent)
     serve(server, sys.stdin.buffer, sys.stdout.buffer)
 
 

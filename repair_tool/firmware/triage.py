@@ -12,6 +12,7 @@ import time
 import traceback
 from pathlib import Path
 
+from ..errors import RUNTIME_ERRORS
 from ..config import RepairError, TRIAGE_BACKENDS, public_config
 from ..credentials import model_secret, redact
 from ..paths import contains_or_equals
@@ -507,7 +508,7 @@ def run_auto_rehost_workflow(cfg: dict, firmware: Path | str, *,
         return _run_auto_rehost_workflow(
             cfg, firmware, brand=brand, service=service,
             output_root=output_root)
-    except Exception as exc:
+    except RUNTIME_ERRORS as exc:
         # This boundary must persist a final report even for an unexpected backend failure.
         status, message = _exception_detail(cfg, exc, log_expected=True)
         result = {

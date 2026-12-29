@@ -5,15 +5,39 @@ import base64
 import math
 import re
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from types import MappingProxyType
 from typing import Literal, Self, cast
+from urllib.parse import urlsplit
 
 PersistenceScope = Literal["persistent_disk", "volatile_tmpfs", "unknown"]
 Transport = Literal["http", "https", "udp", "tcp"]
 """Transports supported by the lossless observation format."""
 
 MAX_TCP_EXCHANGE_STEPS = 16
+KERNEL_SIGNALS = frozenset({"Kernel panic", "Unhandled kernel", "do_page_fault"})
+
+
+def http_denied(status: int, headers: Mapping[str, str], *, allow_headerless: bool = False) -> bool:
+    """Accept explicit denials and redirects to a recognizable denial destination."""
+    if status not in (301, 302, 303, 307, 308):
+        return status in (400, 401, 403, 404, 405)
+    for name, value in headers.items():
+        if name.lower() != "location":
+            continue
+        try:
+            target = urlsplit(value.strip())
+        except ValueError:
+            return False
+        if target.scheme and target.scheme.lower() not in ("http", "https"):
+            return False
+        path = target.path.rstrip("/").lower()
+        if not path:
+            return target.path == "/" or bool(target.netloc)
+        leaf = path.rsplit("/", 1)[-1].split(".", 1)[0]
+        return leaf in {"auth", "login", "logon", "signin", "error", "denied", "forbidden",
+                        "access_denied", "access-denied", "unauthorized", "401", "403"}
+    return allow_headerless
 
 
 def _plain(value):
@@ -190,12 +214,25 @@ class ProtocolObservation(_Record):
                                self.duration_ms, self.transport)
 
 
+def usable_response(obs: HttpObservation | ProtocolObservation) -> bool:
+    """Require a completed transport and usable status or raw payload."""
+    if not obs.transport_ok or obs.timed_out:
+        return False
+    if isinstance(obs, ProtocolObservation):
+        protocol, status, size = obs.transport, obs.status_code, obs.response_bytes_len
+    else:
+        protocol, status, size = obs.protocol.lower(), obs.http_status, obs.body_bytes
+    if protocol in ("udp", "tcp"):
+        return size > 0
+    return protocol in ("http", "https") and status is not None and status < 500
+
+
 def readiness_probe_healthy(spec: ReadinessSpec, obs: ProtocolObservation) -> bool:
     """Require a response over the configured transport."""
     if obs.transport != spec.protocol or not obs.transport_ok or obs.timed_out:
         return False
     if spec.protocol in ("http", "https"):
-        if obs.receive != "complete" or (obs.status_code is not None and obs.status_code >= 500):
+        if obs.receive != "complete" or obs.status_code is None or obs.status_code >= 500:
             return False
     elif not obs.response_bytes_len:
         return False
@@ -358,6 +395,70 @@ class NvramSemanticDelta(_Record):
                   0, self.persistence_scope_before, self.persistence_scope_after)
 
 
+_PROTECTED_STEMS = (
+    "pass pwd user admin login auth token cookie session csrf key secret cert ssh telnet "
+    "firewall rule filter port ip dns gw gateway mask route vlan mac ssid wpa wep psk url "
+    "host server cmd exec script wizard mode enable disable status config setting dev name "
+    "lan wan_ip dhcp ntp_server ddns upnp acl policy fw"
+).split()
+_TELEMETRY_NAME = re.compile(
+    r"(?:(?:sys|system|wan|telemetry)[_-]?)?"
+    r"(?:link[_-]?up[_-]?time|up[_-]?time|(?:up[_-]?)?link[_-]?time|tick|timer|time[_-]?stamp|counter)"
+    r"(?:s|[_-](?:s|secs?|seconds?|ms)|ms|secs?|seconds?)?"
+)
+
+
+def is_eligible_volatile_nvram_key(name: str) -> bool:
+    """Allow only named telemetry forms, with protected stems excluded anywhere."""
+    if type(name) is not str or not name.isascii():
+        return False
+    key = name.lower()
+    return (not any(stem in key for stem in _PROTECTED_STEMS)
+            and _TELEMETRY_NAME.fullmatch(key) is not None)
+
+
+@dataclass(frozen=True, slots=True)
+class NvramVolatilityPolicy(_Record):
+    """Controller-approved ordinary key changes, kept in canonical name order."""
+
+    changed_keys: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        self._freeze_names("changed_keys")
+        if len(set(self.changed_keys)) != len(self.changed_keys):
+            raise ValueError("changed_keys must be unique")
+        if not all(map(is_eligible_volatile_nvram_key, self.changed_keys)):
+            raise ValueError("Ineligible volatile NVRAM key in changed_keys")
+        object.__setattr__(self, "changed_keys", tuple(sorted(self.changed_keys)))
+
+
+def _has_changes(raw: NvramSemanticDelta | NvramDiff, changed: Collection[str]) -> bool:
+    return any((raw.added, raw.removed, changed, raw.override_added,
+                raw.override_removed, raw.override_changed))
+
+
+def effective_nvram_delta(
+    raw: NvramSemanticDelta, policy: NvramVolatilityPolicy | None,
+) -> NvramSemanticDelta:
+    """Discount approved value changes while preserving all other mutations."""
+    if not policy or not policy.changed_keys or not raw.changed:
+        return raw
+    approved = set(policy.changed_keys)
+    changed = {k: v for k, v in raw.changed.items() if k not in approved}
+    return replace(raw, changed=changed, has_changes=_has_changes(raw, changed))
+
+
+def effective_nvram_diff(raw: NvramDiff, policy: NvramVolatilityPolicy | None) -> NvramDiff:
+    """Count approved ordinary value changes as unchanged for this comparison."""
+    if not policy or not policy.changed_keys or not raw.changed:
+        return raw
+    approved = set(policy.changed_keys)
+    changed = tuple(k for k in raw.changed if k not in approved)
+    discounted = len(raw.changed) - len(changed)
+    return replace(raw, changed=changed, has_changes=_has_changes(raw, changed),
+                   unchanged_count=raw.unchanged_count + discounted)
+
+
 @dataclass(frozen=True, slots=True)
 class ServiceLivenessObservation(_Record):
     """Separate independent service probes from the final liveness decision."""
@@ -369,6 +470,7 @@ class ServiceLivenessObservation(_Record):
     service_alive_after: bool
     probe_protocol: Transport = "http"
     probe_ok: bool | None = None
+    process_required: bool | None = None
 
     def __post_init__(self) -> None:
         self._flags("available", "http_alive", "service_alive_after")
@@ -378,6 +480,10 @@ class ServiceLivenessObservation(_Record):
             self._flags("probe_ok")
         if self.process_alive is not None:
             self._flags("process_alive")
+        if self.process_required is not None:
+            self._flags("process_required")
+        if self.process_required and self.process_alive is not True and self.service_alive_after:
+            raise ValueError("Required process liveness was not established")
         self._freeze_names("serial_crash_signals")
         if not self.available and (self.service_alive_after or self.http_alive
                                    or self.process_alive or self.probe_ok is True):
@@ -485,7 +591,7 @@ def nvram_semantic_delta(before: NvramSnapshot, after: NvramSnapshot) -> NvramSe
 
 def nvram_deltas_match(
     baseline: NvramSemanticDelta, candidate: NvramSemanticDelta, *,
-    ignored_keys: Collection[str] = (),
+    ignored_keys: Collection[str] = (), changed_only: bool = False,
 ) -> tuple[bool, tuple[str, ...]]:
     """Compare mutation types, persistence and complete resulting value metadata."""
     reasons = [f"{label} incomparable: {delta.incomparable_reason}"
@@ -500,7 +606,8 @@ def nvram_deltas_match(
     for group in ("added", "removed", "changed", "override_added", "override_removed",
                   "override_changed"):
         expected, actual = getattr(baseline, group), getattr(candidate, group)
-        wanted, found = set(expected) - ignored, set(actual) - ignored
+        exempt = ignored if not changed_only or group == "changed" else set()
+        wanted, found = set(expected) - exempt, set(actual) - exempt
         reasons.extend(f"missing expected {group} key {k}" for k in sorted(wanted - found))
         reasons.extend(f"unexpected {group} key {k}" for k in sorted(found - wanted))
         if isinstance(expected, Mapping):
@@ -534,6 +641,5 @@ def parse_serial_crash_signals(serial_text: str, *, start_offset: int = 0) -> li
             if pattern.search(line):
                 result.append({"signal_name": signal_name, "source": "serial",
                                "offset": offset, "line": line.rstrip("\r\n")})
-                break
         offset += len(line)
     return result

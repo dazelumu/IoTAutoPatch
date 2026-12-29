@@ -75,8 +75,10 @@ TargetClient.http(method, path, *, port=80, headers=None, body=None, timeout=10.
 TargetClient.udp(port, payload, *, timeout=5.0) -> ClientResponse
 TargetClient.tcp(port, payload, *, timeout=5.0) -> ClientResponse
 TargetClient.tcp_exchange(port, steps, *, timeout=10.0) -> ClientResponse
-    For multi-turn TCP protocols, pass up to 16 declarative step dictionaries.
-    Each step uses send, recv_until, or recv_some on the same connection.
+    For multi-turn TCP protocols, pass up to 16 declarative step dictionaries:
+    - {"op": "send", "data": "..." | b"..."} (or "data_b64")
+    - {"op": "recv_until", "delim": "login:" | b"login:", "timeout_seconds": 5.0} (or "delim_b64", optional "max_bytes")
+    - {"op": "recv_some", "max_bytes": 4096, "idle_seconds": 0.5}
 ```
 
 Read-only `ClientResponse` attributes include `status_code`, `headers`, `text`,

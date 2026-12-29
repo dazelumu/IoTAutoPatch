@@ -41,10 +41,10 @@ _DEV = ["/normal", "/related"]
 _EXTRA_PATH = "/limit-91"
 
 
-def _freeze(tmp_path, source, name="original"):
+def _freeze(tmp_path, source, name="original", *, extension_of=None):
     path = tmp_path / f"{name}.py"
     path.write_text(source)
-    return freeze_suite(path, tmp_path / name)
+    return freeze_suite(path, tmp_path / name, extension_of=extension_of)
 
 
 def _json(path):
@@ -80,6 +80,8 @@ class _TrackedGuest(_Guest):
 
     def check_markers(self, paths):
         assert self.name.startswith("sandbox_witness")
+        if not self.requests:
+            return observation()
         status = next(self.owner.statuses)
         if status == "infra":
             return MarkerObservation(False, False, False, {})
@@ -239,7 +241,7 @@ def test_unexercised_without_extension(tmp_path, spec):
 
 @pytest.mark.parametrize("regression", [False, True])
 def test_extension_calibrates_only_new_dev_on_baseline_and_carries_forward(tmp_path, spec, regression, monkeypatch):
-    agents = _Harness("missing", "pass")
+    agents = _Harness("missing", "pass", "pass")
     agents.reject_extra = regression
     index = tmp_path / "ghidra" / "baseline"
     monkeypatch.setattr(pipeline, "ensure_ghidra_index", Mock(return_value=index))
@@ -270,26 +272,27 @@ def test_extension_calibrates_only_new_dev_on_baseline_and_carries_forward(tmp_p
     assert after["valid_baselines"] == before["valid_baselines"]
     assert "private_edge_73" in before["valid_baselines"]
     assert _trials(tmp_path)["qa_extended"]
-    extended, = [g for g in agents.guests if g.name == "sandbox_dev_extended"]
-    assert extended.requests == [(result.rounds[0].phase1.submission.candidate_sha256, _EXTRA_PATH)]
+    extended = [g for g in agents.guests if g.name == "sandbox_dev_extended"]
+    assert [g.requests for g in extended] == [
+        [(r.phase1.submission.candidate_sha256, _EXTRA_PATH)] for r in result.rounds]
     assert agents.paths("sandbox_holdout").count("/private") == 1
     if regression:
         assert result.rounds_used == 2 and result.rounds[0].verdict.fail_tags == ("FAIL_FUNCTIONAL",)
         assert not _trials(tmp_path)["holdout_started"]
-        assert not agents.paths("sandbox_witness_extended")
-        assert agents.paths("sandbox_witness") == _DEV + _DEV + [_EXTRA_PATH]
-        assert _EXTRA_PATH in agents.paths("sandbox_phase2")
+        assert agents.paths("sandbox_witness_extended") == [_EXTRA_PATH]
+        assert agents.paths("sandbox_witness") == _DEV * 2
+        assert _EXTRA_PATH not in agents.paths("sandbox_phase2")
         assert _trials(tmp_path, 2)["holdout_started"]
     else:
         assert result.rounds_used == 1 and _trials(tmp_path)["holdout_started"]
-        assert agents.paths("sandbox_witness_extended") == [*_DEV, _EXTRA_PATH]
+        assert agents.paths("sandbox_witness_extended") == [_EXTRA_PATH]
         assert _trials(tmp_path)["execution_witness"]["passed"]
 
 
 @pytest.mark.parametrize("invalid_extension", [False, True])
 def test_one_attempt_even_if_extension_rejected_or_insufficient(tmp_path, spec, invalid_extension):
     source = _EXTENDED.replace("/private", "/changed") if invalid_extension else _EXTENDED
-    agents = _Harness("missing", "missing", "missing", extension=source)
+    agents = _Harness(*(["missing"] * 4), extension=source)
     result = agents.run(spec, tmp_path, rounds=2)
     assert result.fail_tags == ("FAIL_EVIDENCE",) and result.rounds_used == 2
     assert len(agents.qa_prompts) == 2 and not agents.paths("sandbox_holdout")
@@ -297,8 +300,8 @@ def test_one_attempt_even_if_extension_rejected_or_insufficient(tmp_path, spec, 
     assert not _trials(tmp_path, 2)["qa_extended"]
     assert not any(_trials(tmp_path, i)["holdout_started"] for i in (1, 2))
     if not invalid_extension:
-        assert agents.paths("sandbox_witness_extended") == [*_DEV, _EXTRA_PATH]
-        assert agents.paths("sandbox_witness")[-1] == _EXTRA_PATH
+        assert agents.paths("sandbox_witness_extended") == [_EXTRA_PATH] * 2
+        assert agents.paths("sandbox_witness") == _DEV * 2
 
 
 def test_dev_regression_stops_before_witness(tmp_path, spec):
@@ -331,11 +334,12 @@ def test_live_digest_failure_does_not_reopen_sealed_checks(tmp_path, spec, where
     elif where in ("sandbox_phase2", "sandbox_witness"):
         assert result.fail_tag == "FAIL_INFRA" and not agents.paths("sandbox_witness")
     else:
-        assert result.verdict == "PASS" and len(agents.qa_prompts) == 2
+        assert result.fail_tag == "FAIL_INFRA" and len(agents.qa_prompts) == 2
         assert result.rounds_used == 1
         assert _json(tmp_path / "round_01/phase2/verdict.json")["fail_tags"] == ["FAIL_INFRA"]
         assert (tmp_path / "round_01/phase2_retry/verdict.json").exists()
-        assert _EXTRA_PATH in agents.paths("sandbox_phase2")
+        assert _EXTRA_PATH not in agents.paths("sandbox_phase2")
+        assert len([g for g in agents.guests if g.name == where]) == 2
 
 
 def test_sealed_regression_is_terminal_and_skips_causal(tmp_path, spec):
@@ -392,7 +396,8 @@ def test_append_only_rejections(tmp_path, bad):
 
 def test_calibration_rejects_non_dev_selection_before_boot_and_checks_nonvacuity(tmp_path):
     original = _freeze(tmp_path, _SUITE)
-    extended = _freeze(tmp_path, _EXTENDED.replace(_EXTRA_PATH, "/wall"), "extended")
+    extended = _freeze(tmp_path, _EXTENDED.replace(_EXTRA_PATH, "/wall"), "extended",
+                       extension_of=original)
     guest = _Guest(b"base", None)
     baseline = calibrate_baseline(original, guest, baseline_sha256=guest._baseline_sha,
                                   vuln_class="buffer_overflow")
@@ -437,18 +442,20 @@ def test_general_elf_declared_only_single_production_session(tmp_path, baseline_
     outcome = phase2.run_phase2_state_machine(
         spec, phase0, sub, tmp_path / "phase2", session_factory=agents.session_factory)
     assert outcome.verdict.verdict == "PASS", outcome.verdict.reasons
-    assert outcome.witness_report is None and outcome.holdout_started
+    assert outcome.witness_report is None and not outcome.holdout_started
     assert len(agents.phase2_guests()) == 1
     assert _json(tmp_path / "phase2/phase2_trials.json")["execution_witness"]["status"] == "not_applicable"
 
 
 def test_text_not_applicable(tmp_path, baseline_case):
     agents = _Harness()
-    spec = replace(baseline_case, target_rel="etc/example.conf", require_execution_witness=True)
+    spec = replace(baseline_case, target_rel="etc/example.conf", require_execution_witness=True,
+                   enable_phase0b_qa=True, normal_probes=(), safety_probes=())
     spec.firmae_config.image_path.write_text("policy=allow\n")
     result = agents.run(spec, tmp_path)
     assert result.verdict == "PASS"
-    assert len(agents.phase2_guests()) == 1
+    assert [g.name for g in agents.phase2_guests()] == ["sandbox_phase2", "sandbox_holdout"]
+    assert agents.paths("sandbox_holdout")[0] == "/private"
     assert _trials(tmp_path)["execution_witness_status"] == "not_applicable"
 
 

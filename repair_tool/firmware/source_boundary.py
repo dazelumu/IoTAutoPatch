@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import sys
 import time
 from pathlib import Path
 
@@ -1315,11 +1316,9 @@ class SourceBoundaryMixin:
             deadline=self.deadline)
         save_json(directory / "patch-record.json", built["record"])
         audit_path = directory / "probe-audit.jsonl"
-        mutation_attempted = False
-        primary_error: Exception | None = None
+        outer_error = sys.exception()
         state = {}
         try:
-            mutation_attempted = True
             self._deploy_verified_target(
                 built["candidate"], built["record"]["candidate_sha256"],
                 phase="deploy_source_boundary_probe", layer="source-boundary",
@@ -1366,10 +1365,10 @@ class SourceBoundaryMixin:
             }
             if state["status"] != "completed":
                 state["outcome"] = None
-        except Exception as exc:  # Rollback receives any primary error, which still propagates.
-            primary_error = exc
-            raise
         finally:
+            primary_error = sys.exception()
+            if primary_error is outer_error:
+                primary_error = None
             self._restore_baseline_preserving_primary(
                 audit_path, primary_error)
             state["baseline_restored"] = True
@@ -1496,10 +1495,8 @@ class SourceBoundaryMixin:
             self.baseline_bytes, proposal["edits"],
             directory / "build", deadline=self.deadline)
         audit_path = directory / "probe-audit.jsonl"
-        mutation_attempted = False
-        primary_error: Exception | None = None
+        outer_error = sys.exception()
         try:
-            mutation_attempted = True
             self._deploy_verified_target(
                 built["candidate"], built["record"]["candidate_sha256"],
                 phase="deploy_multi_site_transaction",
@@ -1519,10 +1516,10 @@ class SourceBoundaryMixin:
                 "failure_kind": observation.get("failure_kind"),
                 "failed_steps": observation.get("failed_steps", []),
             }
-        except Exception as exc:  # Preserve the error for rollback diagnostics and the caller.
-            primary_error = exc
-            raise
         finally:
+            primary_error = sys.exception()
+            if primary_error is outer_error:
+                primary_error = None
             self._restore_baseline_preserving_primary(
                 audit_path, primary_error)
         evidence_id = self.ledger_for_target().add(

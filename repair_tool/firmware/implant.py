@@ -18,12 +18,14 @@ import subprocess
 import hashlib
 import time
 from collections import Counter
+from collections.abc import Mapping
+from typing import Any
 from itertools import pairwise
 from pathlib import Path
 
 from ..arch.compiler import CLANG, compile_c_object
 from ..arch.names import MIPS32BE, MIPS32LE
-from ..arch.registry import (ARCHITECTURE_BACKENDS, AnalysisView as ElfAnalysis,
+from ..arch.registry import (ARCHITECTURE_BACKENDS, ArchitectureBackend, AnalysisView as ElfAnalysis,
                              architecture_backend, backend_for_target_bytes)
 from ..config import RepairError
 from ..storage import sha
@@ -327,6 +329,25 @@ def _validated_spans(analysis: ElfAnalysis, edits: list[dict]) -> dict[int, dict
     return spans
 
 
+def _expand_wrapper(backend: ArchitectureBackend, analysis: ElfAnalysis, site: int,
+                    span: Mapping[str, Any], source: str) -> str:
+    return backend.wrapper_source(
+        source, replayed_gap_hex=span.get("replayed_gap_hex", ""),
+        replayed_delay_hex=span.get("replayed_delay_hex", ""), sequence=span.get("sequence", ""),
+        position_independent=analysis.elf.header["e_type"] == "ET_DYN",
+        redirect_vaddr=span.get("redirect_vaddr"), return_vaddr=site + len(span["bytes_hex"]) // 2)
+
+
+def legacy_wrapper_source(target: Path, site: int, source: str) -> str:
+    """Reconstruct the translation unit hashed by pre-input-digest wrapper builds."""
+    backend = backend_for_target_bytes(target.read_bytes())
+    with backend.analyze_elf(target) as analysis:
+        span = analysis.indirect_call_at(site)
+        if span.get("sequence") in ("direct_jal", "direct_bl"):
+            return source
+        return _expand_wrapper(backend, analysis, site, span, source)
+
+
 def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                     code_hex_by_site: dict[int, str] | None = None,
                     deadline: float | None = None,
@@ -494,18 +515,7 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                         else None)
                     direct_jal_wrapper = original_target is not None
                     if not direct_jal_wrapper:
-                        source = backend.wrapper_source(
-                            source,
-                            replayed_gap_hex=original_span.get("replayed_gap_hex", ""),
-                            replayed_delay_hex=original_span.get(
-                                "replayed_delay_hex", ""),
-                            sequence=original_span.get("sequence", ""),
-                            position_independent=(
-                                analysis.elf.header["e_type"] == "ET_DYN"),
-                            redirect_vaddr=original_span.get(
-                                "redirect_vaddr"),
-                            return_vaddr=(edit["site"]
-                                          + len(original_span["bytes_hex"]) // 2))
+                        source = _expand_wrapper(backend, analysis, edit["site"], original_span, source)
                 else:
                     direct_jal_wrapper = False
                     original_target = None

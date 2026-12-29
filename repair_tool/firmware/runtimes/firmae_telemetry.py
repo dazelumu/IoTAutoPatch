@@ -63,7 +63,10 @@ echo "$state"'''
 
 # _frame redirects stderr for the whole subshell. On a failed batch (including
 # E2BIG), exit without an end marker so a partial dump cannot look complete.
-_NVRAM = _BB + """
+_NVRAM = _BB + r"""
+sizes() {
+    z=$($BB stat -c '%s %n' "$@" || $BB wc -c "$@") || exit
+}
 echo __V3_NVRAM_BEGIN__
 d=/firmadyne/libnvram
 mt=
@@ -85,16 +88,29 @@ for s in NVRAM OVERRIDE; do
     done
     [ "$#" = 0 ] && continue
     echo COUNT:$#
+    sizes "$@"
+    pre=$z
     a=sha256
     $BB sha256sum "$@" || {
         a=md5
         $BB md5sum "$@" || exit
     }
+    set --
+    for f in "$d"/* "$d"/.[!.]* "$d"/..?*; do
+        [ -f "$f" ] && [ ! -L "$f" ] && set -- "$@" "$f"
+    done
+    [ "$#" -gt 0 ] || exit
+    sizes "$@"
+    [ "$pre" = "$z" ] || exit
     echo ALG:$a
-    $BB stat -c '%s %n' "$@" || $BB wc -c "$@" || exit
+    printf '%s\n' "$z"
 done
 echo __V3_NVRAM_END__"""
 
+EMPTY_DIGEST = {
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "md5": "d41d8cd98f00b204e9800998ecf8427e",
+}
 _KEY_NAME = r"[a-zA-Z0-9._:+@=-]{1,255}"
 _CANONICAL_KEY = re.compile(rf"KEY([:\t])({_KEY_NAME})\1[0-9]+\1(?:sha256|md5)\1[a-fA-F0-9]+")
 
@@ -158,7 +174,12 @@ def _parse_nvram(raw: str) -> NvramSnapshot:
         rows.append(lines[-1])
     except ValueError:
         return parse_nvram_dump("")
-    return parse_nvram_dump("\n".join(rows))
+    snapshot = parse_nvram_dump("\n".join(rows))
+    for namespace in (snapshot.keys, snapshot.override_keys):
+        for entry in namespace.values():
+            if (entry.size == 0) != (entry.digest == EMPTY_DIGEST[entry.digest_alg]):
+                return parse_nvram_dump("")
+    return snapshot
 
 
 def _path(value: str, *, marker: bool = False) -> str:

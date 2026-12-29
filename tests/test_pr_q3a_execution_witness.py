@@ -115,7 +115,7 @@ def test_session_deploys_once_and_checks_boot_scoped_crashes(tmp_path, legacy):
 
         def check_markers(self, paths):
             log.append(paths)
-            return observation(*paths)
+            return observation(*paths) if 'run' in log else observation()
 
         def serial_crash_signals(self, *, start_offset):
             log.append(start_offset)
@@ -133,8 +133,8 @@ def test_session_deploys_once_and_checks_boot_scoped_crashes(tmp_path, legacy):
     report = run_execution_witness_session(
         session, "bin/app", twin, (A,), run, **HASHES, readiness=ready,
         reset_state_fn=lambda current: log.append("reset"))
-    assert log == [("bin/app", twin, None if legacy else ready), "offset", "reset", "run",
-                   [A.hit_marker, A.allow_marker], 41]
+    assert log == [("bin/app", twin, None if legacy else ready), "offset", "reset",
+                   [A.hit_marker, A.allow_marker], "run", [A.hit_marker, A.allow_marker], 41]
     assert report.sites[0].case_ids_allowed == ("valid",)
     assert report.twin_sha256 == sha(twin)
     assert report.fail_tag == ("FAIL_FUNCTIONAL" if legacy else None)

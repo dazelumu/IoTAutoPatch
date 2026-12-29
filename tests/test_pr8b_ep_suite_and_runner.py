@@ -541,7 +541,7 @@ def test_factory_detects_state_instability(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("kind", ["buffer_overflow", "command_injection", "unrestricted_command"])
 def test_exact_reproduction_ids(tmp_path: Path, kind: str) -> None:
-    """Run repro first and never credit its leftover marker to the following variant."""
+    """Keep the Dev reproduction and its markers isolated from held-out variants."""
     class Markers(_Session):
         def check_markers(self, paths: tuple[str, ...]) -> MarkerObservation:
             present = "/closed" in self.events
@@ -558,11 +558,11 @@ def repro(c):
 def response(c):
     c.http("GET", "/restricted")
 """
-    sessions = [Markers(), Markers()]
+    sessions = [Markers() for _ in range(4)]
     guests = iter(sessions)
     baseline = calibrate_baseline(_freeze(tmp_path, invalid=invalid), session_factory=lambda: next(guests),
                                   baseline_sha256=_SHA, vuln_class=kind)
-    assert all(s.events == ["/normal", "/closed", "/edge", "/restricted"] for s in sessions)
+    assert [s.events for s in sessions] == [["/normal", "/closed"], ["/edge", "/restricted"]] * 2
     expected = ("repro",) if kind == "buffer_overflow" else ("repro", "response")
     assert baseline.usable and baseline.reproduced_case_ids == expected
 

@@ -38,6 +38,7 @@ from pathlib import Path
 from .. import __version__
 from ..arch.registry import AnalysisView as ElfAnalysis
 from ..arch.registry import architecture_backend
+from ..errors import RUNTIME_ERRORS
 from ..config import RepairError, model_secret, public_config
 from ..model import ModelClient, redact_data
 from ..storage import save_json, sha
@@ -1305,7 +1306,7 @@ class FirmwareWorkflow(
             failure = getattr(exc, "failure", None)
             if isinstance(failure, dict):
                 self.report["failure"] = failure
-        except Exception as exc:  # The run entry point persists a final report for unexpected stage errors.
+        except RUNTIME_ERRORS as exc:
             self.report.update({"status": "infrastructure_failed",
                                 "error": f"{type(exc).__name__}: {exc}"})
         finally:
@@ -1576,7 +1577,7 @@ def run_firmware_source_boundary_probe(
 def _cleanup_with_warning(warnings: list[str], label: str, action: Callable[[], None]) -> None:
     try:
         action()
-    except Exception as exc:  # Cleanup callbacks must preserve the primary error and run later callbacks.
+    except RUNTIME_ERRORS as exc:
         warnings.append(f"{label} failed: {exc}")
 
 

@@ -5,6 +5,7 @@ import copy
 import hashlib
 import json
 import re
+import sys
 import time
 from pathlib import Path
 
@@ -340,10 +341,8 @@ class SiteProbesMixin:
         save_json(directory / "patch-record.json", built["record"])
         audit_path = directory / "probe-audit.jsonl"
         marker_site = int(edit["site"])
-        mutation_attempted = False
-        primary_error: Exception | None = None
+        outer_error = sys.exception()
         try:
-            mutation_attempted = True
             layers = []
             redirect_built = None
             marker_observation: dict | None = None
@@ -492,10 +491,10 @@ class SiteProbesMixin:
                 stable_identity=stable_identity)
             observation = self._refine_patch_probe_observation(observation)
             return observation
-        except Exception as exc:  # Rollback must retain the original error if cleanup also fails.
-            primary_error = exc
-            raise
         finally:
+            primary_error = sys.exception()
+            if primary_error is outer_error:
+                primary_error = None
             unexpected_marker = (self._find_patch_site_hit(marker_site)
                                  if primary_error is not None
                                  or marker_observation is None else

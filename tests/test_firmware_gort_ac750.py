@@ -8,6 +8,7 @@ import json
 import socket
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -395,26 +396,12 @@ def test_gort_replace_does_not_wait_for_pending_cgi(
     try:
         replacement = tmp_path / "replacement"
         replacement.write_bytes(minimal_elf32())
-        completed = threading.Event()
-        error: list[BaseException] = []
-
-        def replace():
-            try:
-                supervisor.replace(replacement)
-            except BaseException as exc:  # noqa: BLE001 - test capture
-                error.append(exc)
-            finally:
-                completed.set()
-
-        worker = threading.Thread(target=replace, daemon=True)
-        worker.start()
-        assert completed.wait(1.5)
-        assert supervisor.stop_requested is False
-        assert error == []
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(supervisor.replace, replacement).result(timeout=1.5)
+            assert supervisor.stop_requested is False
     finally:
         release.set()
         pending.join(2)
-        worker.join(2)
 
 
 def test_gort_vendor_response_gets_transport_framing_without_body_changes() -> None:

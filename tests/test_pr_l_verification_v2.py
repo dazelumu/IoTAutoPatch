@@ -237,7 +237,8 @@ def test_causal_replay_disqualifies_otherwise_passing_candidate(tmp_path, qa_cas
 
     monkeypatch.setattr(_Guest, "deliver_http", replay)
     result = _run(replace(qa_case, strict_sealed_holdout=True), tmp_path / "run", agents, max_rounds=3)
-    assert result.verdict == "FAIL" and result.fail_tags == ("FAIL_INFRA",)
+    expected_tag = "FAIL_EVIDENCE" if failure == "rollback_fault_reproduced" else "FAIL_FUNCTIONAL"
+    assert result.verdict == "FAIL" and result.fail_tags == (expected_tag,)
     assert result.rounds_used == 1
     guest = agents.guests[-1]
     assert (guest.rollbacks, guest.redeploys) == (1, 2)

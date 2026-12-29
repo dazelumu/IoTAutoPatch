@@ -13,6 +13,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from . import __version__
+from .errors import RUNTIME_ERRORS
 from .config import model_secret, RepairError, public_config
 from .contracts import (CONTEXT_BATCHES, CONTEXT_TEXT, HELPER_FORBIDDEN, TEST_KINDS, TEST_ID,
                         HELPER_MAX_FILES, HELPER_MAX_BYTES, ANALYSIS_CONTRACT, analysis_contract_decision,
@@ -968,7 +969,7 @@ class Workflow:
             self.report.update({"status": "interrupted", "error": "User interrupted; process group terminated"})
         except RepairError as exc:
             self.report.update({"status": exc.status, "error": str(exc)})
-        except Exception as exc:
+        except RUNTIME_ERRORS as exc:
             self.report.update({"status": "infrastructure_failed", "error": f"{type(exc).__name__}: {exc}"})
         finally:
             self.finish()

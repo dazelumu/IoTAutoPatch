@@ -264,7 +264,8 @@ class PrivateNetnsTap:
         if self._identity is not None:
             raise RuntimeError("Namespace already created")
         _ip("netns", "add", self.ns)
-        try:
+        with ExitStack() as cleanup:
+            cleanup.callback(self._cancel_creation)
             self._identity = self._identity_on_disk()
             prefix = ("-n", self.ns)
             _ip(*prefix, "link", "set", "lo", "up")
@@ -272,13 +273,14 @@ class PrivateNetnsTap:
                 "user", str(os.getuid()))
             _ip(*prefix, "addr", "add", self.host_cidr, "dev", self.tap_name)
             _ip(*prefix, "link", "set", self.tap_name, "up")
-        except BaseException:
-            if self._identity is None:
-                _ip("netns", "del", self.ns)
-            else:
-                self.close()
-            raise
+            cleanup.pop_all()
         return self
+
+    def _cancel_creation(self) -> None:
+        if self._identity is None:
+            _ip("netns", "del", self.ns)
+        else:
+            self.close()
 
     def close(self) -> None:
         """Delete only the namespace created by this instance and its contained TAP."""
@@ -418,11 +420,11 @@ class FirmAELiveSession:
 
     def __enter__(self) -> FirmAELiveSession:
         """Start a fresh guest and wait for the default web endpoint."""
-        try:
-            return self.start()
-        except BaseException:
-            self.close()
-            raise
+        with ExitStack() as cleanup:
+            cleanup.callback(self.close)
+            session = self.start()
+            cleanup.pop_all()
+            return session
 
     def __exit__(self, *exc) -> None:
         """Release the emulator, network and optional sandbox."""
@@ -452,7 +454,8 @@ class FirmAELiveSession:
         """Boot a new private network and stop it on launch or readiness failure."""
         if self._process is not None or self.network is not None:
             raise RuntimeError("Stop the previous guest first")
-        try:
+        with ExitStack() as cleanup:
+            cleanup.callback(self.stop)
             if os.geteuid() == 0:
                 raise PermissionError("Run QEMU as an unprivileged user")
             if self._socket_dir is None and self.serial1_sock.parent != self.sandbox_dir:
@@ -480,10 +483,8 @@ class FirmAELiveSession:
                     self.wait_for_http_ready(ready_path, ready_port, ready_timeout)
                 else:
                     self.wait_for_ready(readiness)
+            cleanup.pop_all()
             return self
-        except BaseException:
-            self.stop()
-            raise
 
     def _peer(self) -> tuple[str, str]:
         if not self._process or self._process.poll() is not None or not self.network:
@@ -514,7 +515,7 @@ class FirmAELiveSession:
         """Preserve the original observation for the legacy HTTP interface."""
         http = self.deliver_http("GET", spec.path, port=spec.port, timeout_seconds=timeout_seconds)
         healthy = (http.transport_ok and not http.timed_out and http.receive == "complete"
-                   and (http.http_status is None or http.http_status < 500))
+                   and http.http_status is not None and http.http_status < 500)
         return http, healthy
 
     def _probe_service(
@@ -619,7 +620,8 @@ class FirmAELiveSession:
         http = spec.protocol in ("http", "https") and healthy
         signals = tuple(row["signal_name"] for row in self.serial_crash_signals(serial_offset))
         alive = healthy and (process_name is None or proc is True) and not signals
-        return ServiceLivenessObservation(True, http, proc, signals, alive, spec.protocol, healthy)
+        return ServiceLivenessObservation(True, http, proc, signals, alive, spec.protocol, healthy,
+                                          process_required=process_name is not None)
 
     def verify_live_target_digest(self, target_rel: str, expected_sha256: str,
                                   expected_md5: str | None = None) -> bool:
@@ -651,16 +653,16 @@ class FirmAELiveSession:
                 raise OSError("Published target digest mismatch")
             md5 = images.guest_digest(root, target_rel, "md5")
         self.start(wait_ready=False)
-        try:
+        with ExitStack() as cleanup:
+            cleanup.callback(self.stop)
             ready = (self.wait_for_http_ready(path, port, timeout) if readiness is None
                      else self.wait_for_ready(readiness))
             if not _digest_matches(self._wait_for_live_digest(target_rel), expected, md5):
                 raise OSError("Live guest digest unavailable or mismatched")
-            return {"ok": True, "target": target_rel, "sha256": expected,
-                    "live_verified": True, "ready": ready.to_dict()}
-        except BaseException:
-            self.stop()
-            raise
+            result = {"ok": True, "target": target_rel, "sha256": expected,
+                      "live_verified": True, "ready": ready.to_dict()}
+            cleanup.pop_all()
+            return result
 
     def replace_target_and_reboot(self, target_rel: str, candidate_binary: Path, *,
                                   ready_path: str = "/", ready_port: int = 80,

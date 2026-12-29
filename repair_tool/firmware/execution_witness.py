@@ -2,18 +2,20 @@
 from __future__ import annotations
 
 import inspect
+import os
 import re
 import secrets
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Literal, get_args
+from typing import Any, Literal, Self, TypedDict, cast, get_args
 
+from ..errors import RUNTIME_ERRORS
 from ..storage import sha
 from .implant import build_candidate
-from .runtime_observations import MarkerObservation, ReadinessSpec
-from .v3_contracts import validate_site_vaddr
+from .runtime_observations import KERNEL_SIGNALS, MarkerObservation, ReadinessSpec
+from .v3_contracts import validate_sha256, validate_site_vaddr
 from .verification_records import VerificationRecord, as_record, require_bool, require_text
 from .wrapper_sanity import declarator_identifier, parse_repair_entry
 
@@ -21,7 +23,7 @@ _Mode = Literal["wrapper", "leaf", "custom_elf", "text"]
 _Status = Literal["witnessed", "hit_never_allowed", "unexercised", "inconsistent",
                   "unavailable", "not_applicable"]
 _Failure = Literal["FAIL_FUNCTIONAL", "FAIL_EVIDENCE", "FAIL_INFRA"]
-_FAILURES = {"unavailable": "FAIL_INFRA", "inconsistent": "FAIL_INFRA",
+_FAILURES: dict[str, _Failure] = {"unavailable": "FAIL_INFRA", "inconsistent": "FAIL_INFRA",
              "hit_never_allowed": "FAIL_FUNCTIONAL", "unexercised": "FAIL_EVIDENCE"}
 
 
@@ -44,7 +46,8 @@ class WitnessMarkerSpec(VerificationRecord):
     hit_marker: str
     allow_marker: str
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
+        validate_site_vaddr(self.site_vaddr)
         require_text(self.hit_marker, "hit_marker")
         require_text(self.allow_marker, "allow_marker")
         if self.hit_marker == self.allow_marker or self.mode not in get_args(_Mode):
@@ -65,10 +68,23 @@ class SiteExecutionWitness(VerificationRecord):
     case_ids_hit: tuple[str, ...] = ()
     case_ids_allowed: tuple[str, ...] = ()
     detail: str = ""
+    marker_prefix: str = ""
+    hit_path: str = ""
+    allow_path: str = ""
 
-    def __post_init__(self):
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> Self:
+        """Read site observations recorded before marker paths were retained."""
+        return super(SiteExecutionWitness, cls).from_dict({
+            "marker_prefix": "", "hit_path": "", "allow_path": "", **data,
+        })
+
+    def __post_init__(self) -> None:
+        validate_site_vaddr(self.site_vaddr)
         for name in ("hit", "allow", "marker_available", "marker_complete"):
             require_bool(getattr(self, name), name)
+        if not all(isinstance(value, str) for value in (self.marker_prefix, self.hit_path, self.allow_path)):
+            raise TypeError("Expected string marker paths")
         self._strings("case_ids_hit")
         self._strings("case_ids_allowed")
         if self.mode not in get_args(_Mode) or self.status not in get_args(_Status):
@@ -76,6 +92,13 @@ class SiteExecutionWitness(VerificationRecord):
         if self.status != "not_applicable" and self.status != _status(
                 self.hit, self.allow, self.marker_available, self.marker_complete):
             raise ValueError("Witness status disagrees with marker observations")
+
+
+def _mandatory_site_fail_tags(sites: Sequence[SiteExecutionWitness]) -> set[_Failure]:
+    tags = {_FAILURES[s.status] for s in sites if s.status in _FAILURES}
+    if any(not s.marker_available or not s.marker_complete for s in sites):
+        tags.add("FAIL_INFRA")
+    return tags
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,10 +114,36 @@ class ExecutionWitnessReport(VerificationRecord):
     unexercised_sites: tuple[int, ...]
     rejected_sites: tuple[int, ...]
     reasons: tuple[str, ...]
+    executed_case_ids: tuple[str, ...] = ()
+    fail_tags: tuple[_Failure, ...] = ()
 
-    def __post_init__(self):
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> Self:
+        """Accept reports predating explicit batch membership."""
+        fields: dict[str, object] = {"executed_case_ids": (), **data}
+        if "fail_tags" not in data:
+            raw = data.get("sites")
+            if not isinstance(raw, (tuple, list)):
+                raise ValueError("Expected witness sites")
+            sites = tuple(as_record(site, SiteExecutionWitness) for site in raw)
+            tags = _mandatory_site_fail_tags(sites)
+            primary = data.get("fail_tag")
+            if primary is not None:
+                if primary not in get_args(_Failure):
+                    raise ValueError("Invalid witness failure tag")
+                tags.add(cast(_Failure, primary))
+            reasons = data.get("reasons")
+            if isinstance(reasons, (list, tuple)) and any(
+                    isinstance(r, str) and r.startswith("Serial crash signal ") for r in reasons):
+                tags.add("FAIL_FUNCTIONAL")
+            ordered = tuple(tag for tag in ("FAIL_INFRA", "FAIL_EVIDENCE", "FAIL_FUNCTIONAL") if tag in tags)
+            fields.update(sites=sites, fail_tags=ordered, fail_tag=ordered[0] if ordered else None)
+        return super(ExecutionWitnessReport, cls).from_dict(fields)
+
+    def __post_init__(self) -> None:
         require_bool(self.passed, "passed")
         self._strings("reasons")
+        self._strings("executed_case_ids")
         sites = tuple(as_record(site, SiteExecutionWitness) for site in self.sites)
         object.__setattr__(self, "sites", sites)
         for name, status in (("unexercised_sites", "unexercised"),
@@ -103,11 +152,88 @@ class ExecutionWitnessReport(VerificationRecord):
             if tuple(getattr(self, name)) != addresses:
                 raise ValueError(f"Inconsistent {name}")
             object.__setattr__(self, name, addresses)
-        if self.fail_tag is not None and self.fail_tag not in get_args(_Failure):
-            raise ValueError("Invalid witness failure tag")
-        if self.passed != (self.fail_tag is None) or (self.passed and (
-                not sites or any(s.status != "witnessed" for s in sites))):
+        self._strings("fail_tags")
+        mandatory = _mandatory_site_fail_tags(sites)
+        if any(r.startswith("Serial crash signal ") for r in self.reasons):
+            mandatory.add("FAIL_FUNCTIONAL")
+        if (self.fail_tag != (self.fail_tags[0] if self.fail_tags else None)
+                or not mandatory <= set(self.fail_tags)
+                or len(set(self.fail_tags)) != len(self.fail_tags)
+                or any(tag not in get_args(_Failure) for tag in self.fail_tags)):
+            raise ValueError("Inconsistent witness failure tags")
+        if (self.passed != (self.fail_tag is None) or self.passed == bool(self.reasons)
+                or (self.passed and (not sites or any(s.status != "witnessed" for s in sites)))):
             raise ValueError("Inconsistent execution witness verdict")
+
+
+def _ordered_union(first: tuple[str, ...], second: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(first + second))
+
+
+def witness_tags(failures: Sequence[_Failure] | set[_Failure]) -> tuple[_Failure, ...]:
+    """Order batch failures with incomplete telemetry first."""
+    priority: tuple[_Failure, ...] = ("FAIL_INFRA", "FAIL_FUNCTIONAL", "FAIL_EVIDENCE")
+    return tuple(tag for tag in priority if tag in failures)
+
+
+def combine_execution_witness_reports(
+    first: ExecutionWitnessReport, second: ExecutionWitnessReport,
+) -> ExecutionWitnessReport:
+    """Union coverage on one twin. Only a resolved coverage gap can be forgiven."""
+    if not isinstance(first, ExecutionWitnessReport) or not isinstance(second, ExecutionWitnessReport):
+        raise ValueError("Expected two execution witness reports")
+    validate_sha256(first.twin_sha256, "twin_sha256")
+    validate_sha256(second.twin_sha256, "twin_sha256")
+    if (first.candidate_sha256 != second.candidate_sha256 or first.baseline_sha256 != second.baseline_sha256
+            or first.twin_sha256 != second.twin_sha256
+            or tuple(s.site_vaddr for s in first.sites) != tuple(s.site_vaddr for s in second.sites)):
+        raise ValueError("Witness batches must measure the same candidate, baseline, twin and sites")
+
+    sites: list[SiteExecutionWitness] = []
+    for a, b in zip(first.sites, second.sites, strict=True):
+        if (a.mode, a.hit_path, a.allow_path) != (b.mode, b.hit_path, b.allow_path):
+            raise ValueError("Witness batches use different marker specifications")
+        # Never synthesize successful execution from two incomplete observations.
+        rank = {"hit_never_allowed": 3, "witnessed": 2, "unexercised": 1}
+        selected = max((a, b), key=lambda site: rank.get(site.status, 0))
+        sites.append(replace(
+            selected, case_ids_hit=_ordered_union(a.case_ids_hit, b.case_ids_hit),
+            case_ids_allowed=(() if selected.status == "hit_never_allowed"
+                              else _ordered_union(a.case_ids_allowed, b.case_ids_allowed)),
+            detail="; ".join(dict.fromkeys(filter(None, (a.detail, b.detail)))),
+        ))
+    missing = tuple(s.site_vaddr for s in sites if s.status == "unexercised")
+    rejected = tuple(s.site_vaddr for s in sites if s.status == "hit_never_allowed")
+    reasons: list[str] = []
+    failures: set[_Failure] = set()
+    for report in (first, second):
+        gaps = {f"Site {site:#x} unexercised" for site in report.unexercised_sites}
+        other = [r for r in report.reasons if r not in gaps]
+        reasons.extend(other)
+        for tag in report.fail_tags:
+            if tag == "FAIL_EVIDENCE" and gaps and not other:
+                continue
+            failures.add(tag)
+            if not other:
+                reasons.append(f"Witness batch failed ({tag})")
+        for site in report.sites:
+            if site.status == "hit_never_allowed":
+                failures.add("FAIL_FUNCTIONAL")
+                reasons.append(f"Site {site.site_vaddr:#x} hit_never_allowed")
+            elif site.status in ("unavailable", "inconsistent"):
+                failures.add("FAIL_INFRA")
+                reasons.append(f"Site {site.site_vaddr:#x} {site.status}")
+    if missing:
+        failures.add("FAIL_EVIDENCE")
+        reasons.extend(f"Site {site:#x} unexercised" for site in missing)
+    if reasons and not failures:
+        failures.add("FAIL_EVIDENCE")
+    tags = witness_tags(failures)
+    tag = tags[0] if tags else None
+    return ExecutionWitnessReport(
+        first.candidate_sha256, first.baseline_sha256, first.twin_sha256, tag is None, tag,
+        tuple(sites), missing, rejected, tuple(dict.fromkeys(reasons)),
+        _ordered_union(first.executed_case_ids, second.executed_case_ids), tags)
 
 
 # Force inlining even at -O0. The object contract permits only repair_entry
@@ -232,11 +358,22 @@ def instrument_c_source_for_witness(
             + data[fn.end_byte:].decode())
 
 
+class WitnessTwin(TypedDict):
+    """Artifacts and immutable identities shared across witness batches."""
+
+    twin_path: Path
+    twin_sha256: str
+    baseline_sha256: str
+    candidate_sha256: str
+    run_token: str
+    specs: tuple[WitnessMarkerSpec, ...]
+
+
 def build_execution_witness_twin(
     baseline_binary: Path, candidate_binary: Path, patch_record: Mapping[str, Any],
     c_sources_by_site: Mapping[int, str], out_dir: Path, *, run_token: str | None = None,
     deadline: float | None = None,
-) -> dict:
+) -> WitnessTwin:
     """Rebuild the recorded sites from the baseline and publish only the traced twin."""
     baseline, candidate = sha(baseline_binary), sha(candidate_binary)
     recorded = [patch_record[key] for key in ("target_sha256", "baseline_sha256")
@@ -285,25 +422,36 @@ def build_execution_witness_twin(
         binary.chmod(0o755)
         digest = sha(binary)
         binary.replace(twin)
-    return dict(twin_path=twin, twin_sha256=digest, baseline_sha256=baseline,
-                candidate_sha256=candidate, run_token=token, specs=tuple(specs))
+    return WitnessTwin(twin_path=twin, twin_sha256=digest, baseline_sha256=baseline,
+                       candidate_sha256=candidate, run_token=token, specs=tuple(specs))
 
 
 def adjudicate_execution_witness(
     *, candidate_sha256: str, baseline_sha256: str, twin_sha256: str | None,
     specs: Sequence[WitnessMarkerSpec], per_case_markers: Mapping[str, MarkerObservation],
-    serial_crash_signals: Sequence[str] = (),
+    serial_crash_signals: Sequence[str] = (), pre_markers: MarkerObservation | None = None,
 ) -> ExecutionWitnessReport:
     """Combine observations across valid cases, prioritizing unreliable telemetry."""
     available = all(obs.available for obs in per_case_markers.values())
     complete = all(obs.complete for obs in per_case_markers.values())
 
-    def present(path):
+    stale = {path for path, entry in pre_markers.markers.items() if entry["present"]} if pre_markers else set()
+
+    def present(path: str) -> tuple[str, ...]:
+        if path in stale:
+            return ()
         return tuple(sorted(cid for cid, obs in per_case_markers.items()
                             if obs.markers.get(path, {}).get("present")))
 
     sites, reasons = [], []
-    failures = set()
+    failures: set[_Failure] = set()
+    if pre_markers and not (pre_markers.available and pre_markers.complete):
+        available = complete = False
+        failures.add("FAIL_INFRA")
+        reasons.append("Pre-workload marker channel unavailable or incomplete")
+    if stale:
+        failures.add("FAIL_EVIDENCE")
+        reasons.extend(f"Marker path pre-populated before valid workload: {path}" for path in sorted(stale))
     if not specs:
         reasons.append("No execution witness sites")
         failures.add("FAIL_EVIDENCE")
@@ -315,19 +463,34 @@ def adjudicate_execution_witness(
         reasons.extend(f"Serial crash signal {signal}" for signal in serial_crash_signals)
     for spec in specs:
         hits, allowed = present(spec.hit_marker), present(spec.allow_marker)
+        if stale.intersection((spec.hit_marker, spec.allow_marker)):
+            hits = allowed = ()
         status = _status(bool(hits), bool(allowed), available, complete)
         if status in _FAILURES:
             failures.add(_FAILURES[status])
             reasons.append(f"Site {spec.site_vaddr:#x} {status}")
         sites.append(SiteExecutionWitness(spec.site_vaddr, spec.mode, bool(hits), bool(allowed),
-                                          available, complete, status, hits, allowed))
+                                          available, complete, status, hits, allowed,
+                                          marker_prefix=os.path.commonprefix((spec.hit_marker, spec.allow_marker)),
+                                          hit_path=spec.hit_marker, allow_path=spec.allow_marker))
 
-    priority = ("FAIL_INFRA", "FAIL_FUNCTIONAL", "FAIL_EVIDENCE")
-    tag = next((item for item in priority if item in failures), None)
+    tags = witness_tags(failures)
+    tag = tags[0] if tags else None
     return ExecutionWitnessReport(
         candidate_sha256, baseline_sha256, twin_sha256, tag is None, tag, tuple(sites),
         tuple(s.site_vaddr for s in sites if s.status == "unexercised"),
-        tuple(s.site_vaddr for s in sites if s.status == "hit_never_allowed"), tuple(reasons))
+        tuple(s.site_vaddr for s in sites if s.status == "hit_never_allowed"), tuple(reasons),
+        tuple(per_case_markers), tags)
+
+
+class WitnessWorkloadError(RuntimeError):
+    """Retain serial evidence and chain the original callback failure."""
+
+    def __init__(self, cause: BaseException, crashes: tuple[str, ...], serial_error: str = "") -> None:
+        self.crashes = crashes
+        self.serial_error = serial_error
+        details = serial_error or ", ".join(crashes)
+        super().__init__(f"{cause} (serial telemetry: {details})")
 
 
 def run_execution_witness_session(
@@ -335,8 +498,9 @@ def run_execution_witness_session(
     run_valid_cases_fn: Callable[[Any], Sequence[str]], *, candidate_sha256: str,
     baseline_sha256: str, readiness: ReadinessSpec | None = None,
     reset_state_fn: Callable[[Any], Any] | None = None,
+    baseline_normal_serial_signals: Sequence[str] = (), vuln_class: str = "",
 ) -> ExecutionWitnessReport:
-    """Run a valid-case batch after reboot and sample its cumulative markers once."""
+    """Measure cumulative marker changes across one valid workload after reboot."""
     digest = sha(twin_path)
     deploy = session.replace_target_and_reboot
     signature = inspect.signature(deploy)
@@ -358,15 +522,39 @@ def run_execution_witness_session(
     offset = session.serial_offset()
     if reset_state_fn is not None:
         reset_state_fn(session)
-    cases = tuple(run_valid_cases_fn(session))
     paths = [path for s in specs for path in (s.hit_marker, s.allow_marker)]
+
+    def abort(tag: _Failure, reason: str) -> ExecutionWitnessReport:
+        return ExecutionWitnessReport(candidate_sha256, baseline_sha256, digest, False, tag,
+                                      (), (), (), (reason,), executed_case_ids=(), fail_tags=(tag,))
+
+    def serial_crashes() -> tuple[str, ...]:
+        signals = session.serial_crash_signals(start_offset=offset)
+        crashes = tuple(str(s.get("signal_name", s) if isinstance(s, Mapping) else s) for s in signals)
+        recurring = set(baseline_normal_serial_signals) - KERNEL_SIGNALS
+        return tuple(s for s in crashes if vuln_class == "buffer_overflow" or s not in recurring)
+
+    pre_markers = session.check_markers(paths)
+    if type(pre_markers) is not MarkerObservation or not (pre_markers.available and pre_markers.complete):
+        return abort("FAIL_INFRA", "Pre-workload marker channel unavailable or incomplete")
+    if pre_markers.any_present:
+        return abort("FAIL_EVIDENCE", "Marker path pre-populated before valid workload")
+    try:
+        cases = tuple(run_valid_cases_fn(session))
+    except RUNTIME_ERRORS as exc:
+        try:
+            crashes = serial_crashes()
+        except RUNTIME_ERRORS as error:
+            raise WitnessWorkloadError(exc, (), f"{type(error).__name__}: {error}") from exc
+        if crashes:
+            raise WitnessWorkloadError(exc, crashes) from exc
+        raise
     observation = session.check_markers(paths)
-    signals = session.serial_crash_signals(start_offset=offset)
-    crashes = tuple(str(s.get("signal_name", s) if isinstance(s, Mapping) else s)
-                    for s in signals)
+    crashes = serial_crashes()
     # A cumulative sample cannot prove which individual case touched a site.
     label = cases[0] if len(cases) == 1 else "batch[" + ",".join(cases) + "]"
     samples = {label: observation} if cases or not observation.complete else {}
-    return adjudicate_execution_witness(
+    report = adjudicate_execution_witness(
         candidate_sha256=candidate_sha256, baseline_sha256=baseline_sha256, twin_sha256=digest,
-        specs=specs, per_case_markers=samples, serial_crash_signals=crashes)
+        specs=specs, per_case_markers=samples, serial_crash_signals=crashes, pre_markers=pre_markers)
+    return replace(report, executed_case_ids=cases)

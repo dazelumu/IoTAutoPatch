@@ -986,7 +986,8 @@ class Dir825Supervisor:
                             reply = {"ok": True}
                         else:
                             raise ValueError(f"unknown command: {command}")
-                    except Exception as exc:    # noqa: BLE001 - reported to caller
+                    except (OSError, RuntimeError, ValueError, TypeError, LookupError,
+                            AttributeError, OverflowError, subprocess.SubprocessError) as exc:
                         reply = {"ok": False, "error": str(exc)}
                         failure = getattr(exc, "failure", None)
                         if isinstance(failure, dict):

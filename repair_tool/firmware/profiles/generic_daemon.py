@@ -1205,10 +1205,11 @@ class GenericDaemonSupervisor(DaemonRuntimeMixin):
                 if handler is None:
                     raise ValueError(f"unknown command: {command}")
                 reply = getattr(self, handler)(request)
-            except Exception as exc:  # noqa: BLE001 - RPC boundary
+            except (OSError, RuntimeError, ValueError, TypeError, LookupError,
+                    AttributeError, OverflowError, subprocess.SubprocessError) as exc:
                 reply = {"ok": False, "error": str(exc)}
-                if isinstance(getattr(exc, "failure", None), dict):
-                    reply["failure"] = exc.failure
+                if isinstance(failure := getattr(exc, "failure", None), dict):
+                    reply["failure"] = failure
             finally:
                 if guard is not None:
                     os.close(guard)

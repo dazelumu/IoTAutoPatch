@@ -3,10 +3,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 import yaml
 
 from repair_tool.config import load_firmae_execute_config
-from scripts.firmae_route_a_wizard import CommandRunner, RouteAState, RouteAWizard
+from scripts.firmae_route_a_wizard import CommandRunner, RouteAState, RouteAWizard, WizardError
 
 
 class FakeRunner(CommandRunner):
@@ -190,12 +191,8 @@ def test_wizard_cannot_skip_input_check(tmp_path):
         color=False,
     )
     assert wizard.next_action() == "configure"
-    try:
+    with pytest.raises(WizardError, match="第 1 步"):
         wizard.run_firmae_analysis()
-    except Exception as exc:
-        assert "第 1 步" in str(exc)
-    else:
-        raise AssertionError("wizard allowed FirmAE before input validation")
     assert wizard.runner.calls == []
 
 
@@ -282,12 +279,8 @@ def test_wizard_diagnoses_failure_before_allowing_explicit_retry(
         color=False,
     )
 
-    try:
+    with pytest.raises(WizardError, match="不要直接重试"):
         wizard.run_repair()
-    except Exception as exc:
-        assert "不要直接重试" in str(exc)
-    else:
-        raise AssertionError("wizard accepted infrastructure_failed as success")
 
     assert wizard.state.repair_status == "infrastructure_failed"
     assert wizard.state.repair_stage == "generate-tests"

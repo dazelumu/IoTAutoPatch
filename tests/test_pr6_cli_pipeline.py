@@ -266,7 +266,7 @@ def test_settle_after_each_probe_before_observations(
         "snapshot_nvram", *normal, "serial_crash_signals", *safety,  # baseline
         "snapshot_nvram", *normal, "check_service_alive", "snapshot_nvram",
         "snapshot_nvram", *safety, "snapshot_nvram",
-        *safety, *safety,  # rollback and redeploy
+        *safety, "snapshot_nvram", *safety, "snapshot_nvram",  # rollback and redeploy
     ]
 
 
@@ -536,7 +536,8 @@ def test_two_round_pipeline_non_leaky_feedback_and_causal_pass(tmp_path: Path, m
         if index == 1:
             assert trials["causal_redeploy"] is None
         else:
-            assert trials["causal_redeploy"] == CausalRedeployRecord(True, True, True, True).to_dict()
+            assert trials["causal_redeploy"] == CausalRedeployRecord(
+                True, True, True, True, redeploy_fault_blocked=True).to_dict()
 
     class InterruptedSession(_FakeSession):
         def rollback_and_reboot(self, *args, **kwargs):

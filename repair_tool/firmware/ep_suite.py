@@ -85,6 +85,21 @@ class ClientResponse:
 
 
 @dataclass(frozen=True, slots=True)
+class DevExtensionProvenance(VerificationRecord):
+    """Bind one appended development suffix to the original frozen suite."""
+
+    parent_suite_sha256: str
+    original_case_count: int
+    appended_dev_case_ids: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        validate_sha256(self.parent_suite_sha256, "parent_suite_sha256")
+        if type(self.original_case_count) is not int or self.original_case_count <= 0:
+            raise ValueError("Expected a positive original_case_count")
+        self._strings("appended_dev_case_ids", inventory=True)
+
+
+@dataclass(frozen=True, slots=True)
 class SuiteInventory(VerificationRecord):
     """Ordered cases, coverage exceptions and the fixed feedback partition."""
 
@@ -93,13 +108,14 @@ class SuiteInventory(VerificationRecord):
     dev_case_ids: tuple[str, ...]
     holdout_case_ids: tuple[str, ...]
     handler_obligations: HandlerObligations | None = None
+    dev_extension: DevExtensionProvenance | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> Self:
-        """Accept inventories frozen before handler declarations were supported."""
-        if isinstance(data, Mapping) and "handler_obligations" not in data:
-            data = {"handler_obligations": None, **data}
-        return super(SuiteInventory, cls).from_dict(data)
+        """Read manifests predating handler declarations or development extensions."""
+        return super(SuiteInventory, cls).from_dict({
+            "handler_obligations": None, "dev_extension": None, **data,
+        })
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "cases", tuple(
@@ -108,6 +124,7 @@ class SuiteInventory(VerificationRecord):
         self._strings("dev_case_ids")
         self._strings("holdout_case_ids")
         self._nested("handler_obligations", HandlerObligations, optional=True)
+        self._nested("dev_extension", DevExtensionProvenance, optional=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,7 +241,19 @@ class TargetClient:
         self, port: int, steps: Sequence[Mapping[str, Any]], *, timeout: float = 10.0,
     ) -> ClientResponse:
         """Run all steps on one TCP connection and return the consumed response bytes."""
-        return self._request("tcp_exchange", {"port": port, "steps": list(steps), "timeout": timeout})
+        encoded_steps: list[dict[str, Any]] = []
+        for step in steps:
+            if not isinstance(step, Mapping):
+                raise ValueError("Expected a TCP step dictionary")
+            item = dict(step)
+            for key in ("data", "delim"):
+                encoded_key = key + "_b64"
+                if key in item and encoded_key in item:
+                    raise ValueError(f"Specify only one of {key} and {encoded_key}")
+                if isinstance(item.get(key), bytes):
+                    item[encoded_key] = base64.b64encode(item.pop(key)).decode("ascii")
+            encoded_steps.append(item)
+        return self._request("tcp_exchange", {"port": port, "steps": encoded_steps, "timeout": timeout})
 
     def expect_body_contains(self, text: str) -> None:
         """Require a literal in the final response."""
@@ -299,6 +328,13 @@ def discover_suite_source(source: str) -> SuiteInventory:
 
 
 def _discover_suite(source: str) -> tuple[SuiteInventory, dict[str, str]]:
+    cases, exceptions, obligations, functions = _parse_declarations(source)
+    return SuiteInventory(cases, exceptions, *split_dev_holdout(cases), obligations), functions
+
+
+def _parse_declarations(source: str) -> tuple[
+    tuple[CaseSpec, ...], dict[str, str], HandlerObligations | None, dict[str, str],
+]:
     try:
         tree = ast.parse(source)
     except SyntaxError as exc:
@@ -353,12 +389,35 @@ def _discover_suite(source: str) -> tuple[SuiteInventory, dict[str, str]]:
             functions[spec.case_id] = node.name
     if not cases:
         raise ValueError("No top-level cases")
-    return SuiteInventory(tuple(cases), exceptions or {}, *split_dev_holdout(cases), obligations), functions
+    return tuple(cases), exceptions or {}, obligations, functions
 
 
 def discover_suite_file(path: Path) -> SuiteInventory:
     """Discover cases from a UTF-8 Python file without importing it."""
     return discover_suite_source(path.read_text(encoding="utf-8"))
+
+
+def _appended_dev_ids(cases: tuple[CaseSpec, ...], original_count: int) -> tuple[str, ...]:
+    if not 0 < original_count < len(cases):
+        raise ValueError("Expected a nonempty development extension")
+    if len({c.case_id for c in cases}) != len(cases):
+        raise ValueError("Duplicate case ID")
+    added = cases[original_count:]
+    if any(c.holdout or c.role not in VALID_ROLES for c in added):
+        raise ValueError("Append valid Dev cases only")
+    return tuple(c.case_id for c in added)
+
+
+def _expected_partition(inventory: SuiteInventory) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    extension = inventory.dev_extension
+    if extension is None:
+        return split_dev_holdout(inventory.cases)
+    count = extension.original_case_count
+    added = _appended_dev_ids(inventory.cases, count)
+    if added != extension.appended_dev_case_ids:
+        raise ValueError("Appended case IDs disagree with extension provenance")
+    dev, held = split_dev_holdout(inventory.cases[:count])
+    return dev + added, held
 
 
 def validate_inventory(
@@ -381,27 +440,42 @@ def validate_inventory(
         if role not in roles and (role in _REQUIRED or role not in inventory.inapplicable_roles):
             issues.append(f"Missing role {role}")
     try:
-        if split_dev_holdout(inventory.cases) != (inventory.dev_case_ids, inventory.holdout_case_ids):
+        if _expected_partition(inventory) != (inventory.dev_case_ids, inventory.holdout_case_ids):
             issues.append("Invalid development/holdout partition")
     except ValueError as exc:
         issues.append(str(exc))
     return not issues, tuple(issues)
 
 
-def freeze_suite(source_path: Path, dest_dir: Path, *, provenance: str = "independent_qa_phase0b",
-                 require_full_roles: bool = True) -> FrozenSuiteRecord:
-    """Validate and exclusively create a read-only suite and its digest manifest."""
-    data = source_path.read_bytes()
-    inventory = discover_suite_source(data.decode("utf-8"))
+def _require_valid_inventory(inventory: SuiteInventory, require_full_roles: bool) -> None:
     ok, issues = validate_inventory(inventory, require_full_roles=require_full_roles)
     if not ok:
         raise ValueError("; ".join(issues))
+
+
+def freeze_suite(source_path: Path, dest_dir: Path, *, provenance: str = "independent_qa_phase0b",
+                 require_full_roles: bool = True,
+                 extension_of: FrozenSuiteRecord | None = None) -> FrozenSuiteRecord:
+    """Validate and exclusively create a read-only suite and its digest manifest."""
+    data = source_path.read_bytes()
+    source = data.decode("utf-8")
+    if extension_of is None:
+        inventory = discover_suite_source(source)
+        _require_valid_inventory(inventory, require_full_roles)
+    else:
+        inventory, _ = verify_append_only_dev_extension(
+            extension_of, source, require_full_roles=require_full_roles)
     dest_dir.mkdir(parents=True, exist_ok=True)
     path = dest_dir.resolve() / "ep_suite.py"
     record = FrozenSuiteRecord(str(path), hashlib.sha256(data).hexdigest(), inventory, provenance)
     with path.open("xb") as stream:
         stream.write(data)
     path.chmod(0o444)
+    if extension_of is not None:
+        parent = dest_dir / "parent_frozen_suite.json"
+        with parent.open("x", encoding="utf-8") as output:
+            json.dump(extension_of.to_dict(), output, indent=2)
+        parent.chmod(0o444)
     manifest = dest_dir / "frozen_suite.json"
     with manifest.open("x", encoding="utf-8") as output:
         json.dump(record.to_dict(), output, indent=2)
@@ -422,6 +496,8 @@ def _extension_body(source: str) -> list[ast.stmt]:
 
 
 def _simple_annotation(node: ast.expr | None) -> bool:
+    if isinstance(node, ast.Constant) and node.value is None:
+        return True
     while isinstance(node, ast.Attribute):
         node = node.value
     return node is None or isinstance(node, ast.Name)
@@ -431,29 +507,31 @@ def verify_append_only_dev_extension(
     original: FrozenSuiteRecord, extended_source: str, *, require_full_roles: bool = True,
 ) -> tuple[SuiteInventory, tuple[str, ...]]:
     """Prove the original cases, their shared helpers and the sealed split are unchanged."""
+    if original.inventory.dev_extension is not None:
+        raise ValueError("Only one development extension layer is supported")
     path = Path(original.suite_path)
     data = path.read_bytes()
     if hashlib.sha256(data).hexdigest() != original.suite_sha256:
         raise ValueError("Frozen suite digest mismatch")
     source = data.decode("utf-8")
     old, functions = _discover_suite(source)
-    new = discover_suite_source(extended_source)
-    for inventory in (old, new):
-        ok, issues = validate_inventory(inventory, require_full_roles=require_full_roles)
-        if not ok:
-            raise ValueError("; ".join(issues))
     if old != original.inventory:
         raise ValueError("Frozen inventory disagrees with source")
-    if new.holdout_case_ids != old.holdout_case_ids:
-        raise ValueError("Holdout partition changed")
-    if not new.inapplicable_roles.items() <= old.inapplicable_roles.items():
-        raise ValueError("Cannot relax role coverage")
-    if new.cases[:len(old.cases)] != old.cases:
+    _require_valid_inventory(old, require_full_roles)
+
+    cases, exceptions, obligations, _ = _parse_declarations(extended_source)
+    count = len(old.cases)
+    if cases[:count] != old.cases:
         raise ValueError("Existing case declarations changed")
-    added = new.cases[len(old.cases):]
-    if not added or any(c.holdout or c.role not in VALID_ROLES or c.case_id not in new.dev_case_ids
-                        for c in added):
-        raise ValueError("Append one or more valid Dev cases only")
+    added = _appended_dev_ids(cases, count)
+    if obligations != old.handler_obligations:
+        raise ValueError("Handler obligations changed")
+    if not exceptions.items() <= old.inapplicable_roles.items():
+        raise ValueError("Cannot relax role coverage")
+    provenance = DevExtensionProvenance(original.suite_sha256, count, added)
+    new = SuiteInventory(cases, exceptions, old.dev_case_ids + added, old.holdout_case_ids,
+                         obligations, dev_extension=provenance)
+    _require_valid_inventory(new, require_full_roles)
 
     before, after = _extension_body(source), _extension_body(extended_source)
     if len(after) != len(before) + len(added) or any(
@@ -466,6 +544,13 @@ def verify_append_only_dev_extension(
     for fn in after[len(before):]:
         if not isinstance(fn, ast.FunctionDef) or fn.name in reserved:
             raise ValueError("New case would shadow existing suite code")
+        if len(fn.decorator_list) != 1 or not isinstance(fn.decorator_list[0], ast.Call):
+            raise ValueError("Expected exactly one @case(...) decorator")
+        target = fn.decorator_list[0].func
+        if not ((isinstance(target, ast.Name) and target.id == "case")
+                or (isinstance(target, ast.Attribute) and target.attr == "case"
+                    and isinstance(target.value, ast.Name) and target.value.id == "ep_suite")):
+            raise ValueError("Expected @case(...) or @ep_suite.case(...)")
         args = fn.args
         if (len(args.args) != 1 or args.posonlyargs or args.defaults or args.kwonlyargs
                 or args.vararg or args.kwarg or not _simple_annotation(args.args[0].annotation)
@@ -473,4 +558,29 @@ def verify_append_only_dev_extension(
             raise ValueError("Expected one positional Dev case parameter and simple annotations")
         if any(isinstance(node, ast.Name) and node.id in held for node in ast.walk(fn)):
             raise ValueError("Dev case references a holdout function")
-    return new, tuple(c.case_id for c in added)
+    return new, added
+
+
+def authenticate_frozen_suite(frozen: FrozenSuiteRecord, *, require_full_roles: bool) -> None:
+    """Rebuild the declared contract and authenticate any frozen parent before boot."""
+    inventory = frozen.inventory
+    _require_valid_inventory(inventory, require_full_roles)
+    path = Path(frozen.suite_path)
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != frozen.suite_sha256:
+        raise ValueError("Frozen suite digest mismatch")
+    source = data.decode("utf-8")
+    if inventory.dev_extension is None:
+        if discover_suite_source(source) != inventory:
+            raise ValueError("Frozen inventory disagrees with source")
+        return
+
+    # Earlier controllers stored the parent one level above the frozen directory.
+    manifests = [folder / "parent_frozen_suite.json" for folder in (path.parent, path.parent.parent)]
+    parents = [FrozenSuiteRecord.from_dict(json.loads(p.read_bytes())) for p in manifests if p.is_file()]
+    if not parents or any(parent != parents[0] for parent in parents):
+        raise ValueError("Missing or conflicting parent suite provenance")
+    parent = parents[0]
+    canonical, _ = verify_append_only_dev_extension(parent, source, require_full_roles=require_full_roles)
+    if frozen.provenance != parent.provenance or inventory != canonical:
+        raise ValueError("Extension disagrees with frozen parent")

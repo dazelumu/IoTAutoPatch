@@ -1,4 +1,5 @@
 """Shared failure type for configuration, storage and workflow boundaries."""
+import subprocess
 
 
 class RepairError(Exception):
@@ -7,3 +8,7 @@ class RepairError(Exception):
         super().__init__(message)
         self.status = status
         self.details = {}
+
+
+RUNTIME_ERRORS = (OSError, RuntimeError, ValueError, TypeError, LookupError, RepairError,
+                  subprocess.SubprocessError, AssertionError, AttributeError, StopIteration, ArithmeticError)

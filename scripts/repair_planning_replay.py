@@ -9,6 +9,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from repair_tool.errors import RepairError
 from repair_tool.firmware.repair_graph import build_repair_graph
 from repair_tool.firmware.property_probe import classify_graph_property_probes
 from repair_tool.firmware.repair_plan import property_gate
@@ -304,12 +305,12 @@ def diagnose_run(run: Path) -> dict[str, Any]:
             },
             diagnosis["property_probe_reports"],
         )
-    except Exception as exc:
+    except RepairError as exc:
         # A graph is analytical context, never a replacement for the run facts.
-        if getattr(exc, "status", None) != "repair_graph_invalid":
+        if exc.status != "repair_graph_invalid":
             raise
         diagnosis["repair_graph_error"] = {
-            "status": getattr(exc, "status", "repair_graph_invalid"),
+            "status": exc.status,
             "message": str(exc),
         }
     return diagnosis

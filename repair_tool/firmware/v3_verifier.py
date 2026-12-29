@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from types import MappingProxyType
 from typing import Literal, Self
@@ -11,9 +11,11 @@ from typing import Literal, Self
 from .endpoint_coverage import EndpointCoverageVerdict
 from .execution_witness import ExecutionWitnessReport
 from .local_preservation import LocalPreservationVerdict
+from .response_normalization import normalized_location
 from .runtime_observations import (
-    HttpObservation, MarkerObservation, NvramSnapshot, ServiceLivenessObservation, diff_nvram,
-    nvram_deltas_match, nvram_semantic_delta,
+    HttpObservation, MarkerObservation, NvramSnapshot, NvramVolatilityPolicy,
+    ServiceLivenessObservation, diff_nvram, effective_nvram_delta, effective_nvram_diff,
+    http_denied, nvram_deltas_match, nvram_semantic_delta, usable_response as _usable,
 )
 from .v3_contracts import is_site_vaddr, validate_sha256
 from .verification_records import (
@@ -36,11 +38,24 @@ class ExpectedTestInventory(VerificationRecord):
     normal_case_ids: tuple[str, ...]
     normal_corpus_provenance: str
     require_persistent_nvram_check: bool
+    evidence_mode: Literal["legacy", "live", "ep"] = "legacy"
+    nvram_volatility_policy: NvramVolatilityPolicy = NvramVolatilityPolicy()
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> Self:
+        """Read inventories recorded before evidence modes and volatility policies."""
+        return super(ExpectedTestInventory, cls).from_dict({
+            "evidence_mode": "legacy", "nvram_volatility_policy": NvramVolatilityPolicy().to_dict(),
+            **data,
+        })
 
     def __post_init__(self):
         self._strings("safety_case_ids", inventory=True)
         self._strings("normal_case_ids", inventory=True)
         require_bool(self.require_persistent_nvram_check, "require_persistent_nvram_check")
+        if type(self.evidence_mode) is not str or self.evidence_mode not in ("legacy", "live", "ep"):
+            raise ValueError("Invalid evidence_mode")
+        self._nested("nvram_volatility_policy", NvramVolatilityPolicy)
         require_text(self.normal_corpus_provenance, "normal_corpus_provenance")
         source = self.normal_corpus_provenance.casefold()
         if "generator_capacity" in source or "inferred_n_obj" in source:
@@ -62,12 +77,13 @@ class SafetyTrialRecord(VerificationRecord):
     expected_tier2_literal_accepted: bool = False
     expected_policy_denied: bool = False
     policy_satisfied: bool | None = None
+    worker_failed: bool = False
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> Self:
         """Accept earlier safety records without policy evidence."""
         return super(SafetyTrialRecord, cls).from_dict({
-            "expected_policy_denied": False, "policy_satisfied": None, **data,
+            "expected_policy_denied": False, "policy_satisfied": None, "worker_failed": False, **data,
         })
 
     def __post_init__(self) -> None:
@@ -77,6 +93,7 @@ class SafetyTrialRecord(VerificationRecord):
         require_bool(self.expect_rejected_cleanly, "expect_rejected_cleanly")
         require_bool(self.expected_tier2_literal_accepted, "expected_tier2_literal_accepted")
         require_bool(self.expected_policy_denied, "expected_policy_denied")
+        require_bool(self.worker_failed, "worker_failed")
         if self.policy_satisfied is not None:
             require_bool(self.policy_satisfied, "policy_satisfied")
         self._nested("http", HttpObservation)
@@ -107,6 +124,7 @@ class NormalTrialRecord(VerificationRecord):
     ignored_nvram_keys: tuple[str, ...] = ()
     baseline_step_digests: tuple[str, ...] = ()
     candidate_step_digests: tuple[str, ...] = ()
+    worker_failed: bool = False
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> Self:
@@ -115,13 +133,14 @@ class NormalTrialRecord(VerificationRecord):
             "baseline_nvram_before": None, "baseline_nvram_after": None,
             "baseline_postcondition_ok": None, "candidate_postcondition_ok": None,
             "normalized_baseline_digest": None, "normalized_candidate_digest": None,
-            "ignored_nvram_keys": (), "baseline_step_digests": (), "candidate_step_digests": (),
+            "ignored_nvram_keys": (), "baseline_step_digests": (), "candidate_step_digests": (), "worker_failed": False,
             **data,
         })
 
     def __post_init__(self) -> None:
         require_text(self.case_id, "case_id")
         self._nested("baseline_http", HttpObservation)
+        require_bool(self.worker_failed, "worker_failed")
         self._nested("patched_http", HttpObservation)
         self._nested("liveness", ServiceLivenessObservation)
         self._nested("nvram_before", NvramSnapshot, optional=True)
@@ -158,16 +177,20 @@ class CausalRedeployRecord(VerificationRecord):
     rollback_normal_passed: bool | None = None
     redeploy_normal_passed: bool | None = None
     redeploy_fault_blocked: bool | None = None
+    redeploy_telemetry_complete: bool | None = None
+    redeploy_state_preserved: bool | None = None
+    redeploy_safety_passed: bool | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> Self:
         """Read older records that only captured the aggregate redeployment result."""
         return super(CausalRedeployRecord, cls).from_dict({
             "rollback_normal_passed": None, "redeploy_normal_passed": None,
-            "redeploy_fault_blocked": None, **data,
+            "redeploy_fault_blocked": None, "redeploy_telemetry_complete": None,
+            "redeploy_state_preserved": None, "redeploy_safety_passed": None, **data,
         })
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         for field in fields(self):
             if field.default is None and getattr(self, field.name) is None:
                 continue
@@ -256,35 +279,34 @@ def _result(name: str, failures: list[tuple[str, str]], *,
                        tuple(reason for _, reason in failures), {**details, "fail_tags": tags})
 
 
-def _inventory_errors(expected, trials, cls):
-    if not isinstance(trials, Sequence) or any(type(t) is not cls for t in trials):
-        return [("FAIL_INFRA", f"Missing or invalid {cls.__name__} records")]
-    actual = Counter(t.case_id for t in trials)
+def _checked_trials(expected, trials, cls):
+    """Keep observed evidence even when the trial collection is malformed."""
+    valid = [t for t in trials if type(t) is cls] if isinstance(trials, Iterable) else []
+    failures = []
+    if not isinstance(trials, Sequence) or len(valid) != len(trials):
+        failures.append(("FAIL_INFRA", f"Missing or invalid {cls.__name__} records"))
+    actual = Counter(t.case_id for t in valid)
     required = Counter(expected)
-    return [("FAIL_INFRA", f"{key}: expected {required[key]} trial, received {actual[key]}")
-            for key in sorted(required.keys() | actual.keys()) if actual[key] != required[key]]
+    for key in sorted(required.keys() | actual.keys()):
+        if actual[key] != required[key]:
+            failures.append(("FAIL_INFRA", f"{key}: expected {required[key]} trial, received {actual[key]}"))
+    failures.extend(("FAIL_INFRA", f"{t.case_id}: case worker failed") for t in valid if t.worker_failed)
+    return valid, failures
 
 
-def _usable(http: HttpObservation) -> bool:
-    if not http.transport_ok or http.timed_out:
-        return False
-    if http.protocol in ("udp", "tcp"):
-        return http.body_bytes > 0
-    return http.http_status is not None and http.http_status < 500
-
-
-def _denied(http: HttpObservation) -> bool:
+def _denied(http: HttpObservation, *, allow_headerless: bool = False) -> bool:
     if http.timed_out:
         return False
     if http.http_status is not None:
-        return http.transport_ok and http.http_status in {
-            400, 401, 403, 404, 405, 301, 302, 303, 307, 308,
-        }
+        return http.transport_ok and http_denied(http.http_status, http.headers, allow_headerless=allow_headerless)
     return http.body_bytes == 0 and http.receive in ("eof_empty", "closed", "rejected")
 
 
-def _alive(probe):
-    return probe.available and probe.service_alive_after and not probe.serial_crash_signals
+def service_alive(probe: ServiceLivenessObservation) -> bool:
+    """Require independent service health and no unaccounted crash signals."""
+    return (probe.available and probe.probe_healthy() and probe.process_alive is not False
+            and (probe.process_required is not True or probe.process_alive is True)
+            and probe.service_alive_after and not probe.serial_crash_signals)
 
 
 def evaluate_check1_safety_and_state(
@@ -293,62 +315,84 @@ def evaluate_check1_safety_and_state(
     """Require every safety observation and reject side effects in either namespace."""
     if type(inventory) is not ExpectedTestInventory:
         return _result("check1", [("FAIL_INFRA", "Missing safety inventory")])
-    failures = _inventory_errors(inventory.safety_case_ids, trials, SafetyTrialRecord)
-    if failures:
-        return _result("check1", failures)
+    trials, failures = _checked_trials(inventory.safety_case_ids, trials, SafetyTrialRecord)
     require_text(vuln_class, "vuln_class")
+    strict = inventory.evidence_mode in ("live", "ep")
+    require_marker = vuln_class == "command_injection" or (strict and vuln_class == "unrestricted_command")
     diffs = {}
     for trial in trials:
         case, http, marker = trial.case_id, trial.http, trial.marker
-        if not _alive(trial.liveness):
+        if not service_alive(trial.liveness):
             failures.append(("FAIL_SAFETY", f"{case}: service unavailable, dead or crashed"))
+        if strict and (http.http_status or 0) >= 500:
+            failures.append(("FAIL_SAFETY", f"{case}: HTTP server error {http.http_status}"))
+        redirect = strict and 300 <= (http.http_status or 0) < 400
+        denial_required = trial.expected_policy_denied or (strict and vuln_class == "access_control")
         if trial.policy_satisfied is False:
             failures.append(("FAIL_SAFETY", f"{case}: policy not satisfied"))
-        elif (vuln_class == "access_control" and trial.policy_satisfied is None
-              and trial.expected_policy_denied and not _denied(http)):
+        elif (denial_required and (redirect or (vuln_class == "access_control" and trial.policy_satisfied is None))
+              and not _denied(http, allow_headerless=not strict)):
             failures.append(("FAIL_SAFETY", f"{case}: expected access denial"))
         if vuln_class == "buffer_overflow":
             if not http.transport_ok or http.timed_out or http.receive in {
                     "eof_empty", "reset", "upstream_error", "timeout"}:
                 failures.append(("FAIL_SAFETY", f"{case}: failed HTTP exchange ({http.receive})"))
-        elif vuln_class == "command_injection" or marker is not None:
+        if require_marker or marker is not None:
             if marker is None or not marker.available or not marker.complete:
                 failures.append(("FAIL_INFRA", f"{case}: marker channel missing or incomplete"))
-            elif marker.any_present:
+            if marker is not None and marker.any_present:
                 failures.append(("FAIL_SAFETY", f"{case}: unexpected marker observed"))
             if (vuln_class == "command_injection" and trial.expected_tier2_literal_accepted
                     and not _usable(http)):
                 failures.append(("FAIL_SAFETY", f"{case}: missing valid literal response"))
-        diff = diff_nvram(trial.nvram_before, trial.nvram_after)
-        diffs[case] = diff.to_dict()
+        raw_diff = diff_nvram(trial.nvram_before, trial.nvram_after)
+        diffs[case] = raw_diff.to_dict()
+        diff = effective_nvram_diff(raw_diff, inventory.nvram_volatility_policy)
         if inventory.require_persistent_nvram_check and not diff.comparable:
             failures.append(("FAIL_INFRA", f"{case}: {diff.incomparable_reason}"))
-        if trial.expect_rejected_cleanly and diff.comparable and diff.has_changes:
-            changes = ", ".join(f"{k}={v}" for k, v in diffs[case].items() if v and isinstance(v, list))
-            failures.append(("FAIL_STATE_CORRUPTION", f"{case}: NVRAM changed on rejection ({changes})"))
+        if trial.expect_rejected_cleanly and diff.comparable:
+            if diff.has_changes:
+                changes = ", ".join(f"{k}={v}" for k, v in diff.to_dict().items() if v and isinstance(v, list))
+                failures.append(("FAIL_STATE_CORRUPTION", f"{case}: NVRAM changed on rejection ({changes})"))
+            if (inventory.require_persistent_nvram_check
+                    and diff.persistence_scope_before != diff.persistence_scope_after):
+                failures.append(("FAIL_STATE_CORRUPTION", f"{case}: persistence scope changed"))
     # An explicit policy violation is decisive even if another channel is missing.
     primary = "FAIL_SAFETY" if any(t.policy_satisfied is False for t in trials) else None
     return _result("check1", failures, primary=primary, nvram_diffs=diffs)
 
 
-def _normal_state_errors(trial: NormalTrialRecord) -> list[tuple[str, str]]:
+def _normal_state_errors(
+    trial: NormalTrialRecord, *, require_persistent: bool, evidence_mode: str,
+    volatility_policy: NvramVolatilityPolicy,
+) -> list[tuple[str, str]]:
+    baseline_supplied = trial.baseline_nvram_before is not None or trial.baseline_nvram_after is not None
+    require_baseline = require_persistent and evidence_mode == "ep"
+    require_candidate = baseline_supplied or (require_persistent and evidence_mode in ("live", "ep"))
+    failures = []
     deltas = {}
-    for name, before, after in (
-        ("baseline", trial.baseline_nvram_before, trial.baseline_nvram_after),
-        ("candidate", trial.nvram_before, trial.nvram_after),
+    for name, before, after, required in (
+        ("baseline", trial.baseline_nvram_before, trial.baseline_nvram_after, require_baseline),
+        ("candidate", trial.nvram_before, trial.nvram_after, require_candidate),
     ):
-        if before is None and after is None:
+        if not required and before is None and after is None:
             continue
         if before is None or after is None:
-            return [("FAIL_INFRA", f"{trial.case_id}: incomplete {name} NVRAM pair")]
+            failures.append(("FAIL_INFRA", f"{trial.case_id}: missing or incomplete {name} NVRAM pair"))
+            continue
         delta = nvram_semantic_delta(before, after)
         if not delta.comparable:
-            return [("FAIL_INFRA", f"{trial.case_id}: {name} {delta.incomparable_reason}")]
-        deltas[name] = delta
+            failures.append(("FAIL_INFRA", f"{trial.case_id}: {name} {delta.incomparable_reason}"))
+            continue
+        deltas[name] = effective_nvram_delta(delta, volatility_policy)
     if len(deltas) != 2:
-        return []
+        candidate = deltas.get("candidate")
+        if (candidate and evidence_mode == "live" and require_persistent
+                and candidate.persistence_scope_before != candidate.persistence_scope_after):
+            failures.append(("FAIL_FUNCTIONAL", f"{trial.case_id}: NVRAM persistence scope changed"))
+        return failures
     _, reasons = nvram_deltas_match(deltas["baseline"], deltas["candidate"],
-                                    ignored_keys=trial.ignored_nvram_keys)
+                                    ignored_keys=trial.ignored_nvram_keys, changed_only=evidence_mode in ("ep", "live"))
     return [("FAIL_FUNCTIONAL", f"{trial.case_id}: NVRAM {reason}") for reason in reasons]
 
 
@@ -358,12 +402,13 @@ def evaluate_check2_functional_equivalence(
     """Compare normal behavior only against a usable independent baseline."""
     if type(inventory) is not ExpectedTestInventory:
         return _result("check2", [("FAIL_INFRA", "Missing normal inventory")])
-    failures = _inventory_errors(inventory.normal_case_ids, trials, NormalTrialRecord)
-    if failures:
-        return _result("check2", failures)
+    trials, failures = _checked_trials(inventory.normal_case_ids, trials, NormalTrialRecord)
     for trial in trials:
         case, base, patched = trial.case_id, trial.baseline_http, trial.patched_http
-        failures.extend(_normal_state_errors(trial))
+        failures.extend(_normal_state_errors(
+            trial, require_persistent=inventory.require_persistent_nvram_check,
+            evidence_mode=inventory.evidence_mode, volatility_policy=inventory.nvram_volatility_policy,
+        ))
         if trial.baseline_postcondition_ok is False:
             failures.append(("FAIL_EVIDENCE", f"{case}: baseline postcondition failed"))
         if trial.candidate_postcondition_ok is False:
@@ -374,15 +419,15 @@ def evaluate_check2_functional_equivalence(
             failures.append(("FAIL_FUNCTIONAL", f"{case}: normalized response digest mismatch"))
         if trial.baseline_step_digests and trial.candidate_step_digests != trial.baseline_step_digests:
             failures.append(("FAIL_FUNCTIONAL", f"{case}: multi-step response digest mismatch"))
-        raw = base.protocol in ("udp", "tcp")
+        if not service_alive(trial.liveness):
+            failures.append(("FAIL_FUNCTIONAL", f"{case}: service unavailable, dead or crashed"))
+        raw = base.protocol.lower() in ("udp", "tcp")
         if not _usable(base):
             detail = f"{base.protocol} {base.receive}" if raw else f"HTTP {base.http_status}"
             failures.append(("FAIL_INFRA", f"{case}: unusable baseline {detail}"))
             continue
-        if not _alive(trial.liveness):
-            failures.append(("FAIL_FUNCTIONAL", f"{case}: service unavailable, dead or crashed"))
         if raw:
-            if patched.protocol != base.protocol or not _usable(patched):
+            if patched.protocol.lower() != base.protocol.lower() or not _usable(patched):
                 failures.append(("FAIL_FUNCTIONAL", f"{case}: invalid {base.protocol} response"))
         else:
             status = base.http_status
@@ -392,6 +437,10 @@ def evaluate_check2_functional_equivalence(
             if trial.expected_status_codes and patched.http_status not in trial.expected_status_codes:
                 failures.append(("FAIL_FUNCTIONAL",
                                  f"{case}: status outside {trial.expected_status_codes}"))
+            if (inventory.evidence_mode == "live" and 300 <= (status or 0) < 400
+                    and 300 <= (patched.http_status or 0) < 400
+                    and normalized_location(base.headers) != normalized_location(patched.headers)):
+                failures.append(("FAIL_FUNCTIONAL", f"{case}: redirect Location mismatch"))
             if status == 204 or (status is not None and 300 <= status < 400):
                 continue
         limit = max(16, base.body_bytes * trial.length_tolerance)
@@ -440,7 +489,8 @@ def adjudicate_binary_verdict(
             checks["execution_witness"] = _result("execution_witness", failures, **report.to_dict())
         else:
             checks["execution_witness"] = CheckResult(
-                "execution_witness", report.passed, report.fail_tag, report.reasons, report.to_dict())
+                "execution_witness", report.passed, report.fail_tag, report.reasons,
+                {**report.to_dict(), "fail_tags": report.fail_tags})
     if coverage_verdict is not None:
         if type(coverage_verdict) is not EndpointCoverageVerdict:
             raise TypeError("Expected endpoint coverage verdict")
@@ -456,7 +506,21 @@ def adjudicate_binary_verdict(
         if type(causal_redeploy) is not CausalRedeployRecord:
             raise TypeError("Expected causal redeployment record")
         flags = causal_redeploy.to_dict()
-        failures = [("FAIL_INFRA", f"Causal check failed: {k}") for k, v in flags.items() if v is False]
+        classifications = {
+            "redeploy_normal_passed": "FAIL_FUNCTIONAL",
+            "redeploy_fault_blocked": "FAIL_SAFETY",
+            "redeploy_safety_passed": "FAIL_SAFETY",
+            "redeploy_state_preserved": "FAIL_STATE_CORRUPTION",
+            "rollback_fault_reproduced": "FAIL_EVIDENCE",
+        }
+        if causal_redeploy.redeploy_normal_passed is False or causal_redeploy.redeploy_fault_blocked is False:
+            # The aggregate flag repeats the granular failure.
+            classifications["redeploy_checks_passed"] = ""
+        if False in (causal_redeploy.redeploy_telemetry_complete, causal_redeploy.redeploy_state_preserved,
+                     causal_redeploy.redeploy_safety_passed):
+            classifications["redeploy_fault_blocked"] = ""
+        failures = [(tag, f"Causal check failed: {key}") for key, value in flags.items()
+                    if value is False and (tag := classifications.get(key, "FAIL_INFRA"))]
         checks["causal_redeploy"] = _result("causal_redeploy", failures, **flags)
     tags = _failure_tags(checks)
     reasons = tuple(f"{name}: {reason}" for name, check in checks.items() for reason in check.reasons)

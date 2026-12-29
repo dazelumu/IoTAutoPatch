@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -213,7 +214,7 @@ class ModelClient:
                             break
                         publish(("data", chunk))
                 publish(("end", None))
-            except Exception as exc:
+            except (OSError, http.client.HTTPException, RepairError, ValueError, TypeError, RuntimeError) as exc:
                 publish(("error", exc))
             finally:
                 with handle_lock:

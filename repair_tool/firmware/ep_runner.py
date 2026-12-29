@@ -14,84 +14,31 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractContextManager, ExitStack
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Protocol, Self, TypeVar
+from typing import Any, Literal, Protocol, Self, TypeVar
 from urllib.parse import urlsplit
 
-from .ep_suite import VALID_ROLES, CaseSpec, FrozenSuiteRecord, verify_append_only_dev_extension
+from .ep_suite import (
+    VALID_ROLES, CaseSpec, FrozenSuiteRecord, authenticate_frozen_suite, verify_append_only_dev_extension,
+)
+from .response_normalization import normalize_response_text, normalized_observation_digest
 from .runtime_observations import (
-    MAX_TCP_EXCHANGE_STEPS, HttpObservation, MarkerObservation, NvramSemanticDelta, NvramSnapshot,
-    ProtocolObservation, ServiceLivenessObservation, nvram_deltas_match, nvram_semantic_delta,
+    KERNEL_SIGNALS, MAX_TCP_EXCHANGE_STEPS, http_denied, HttpObservation, MarkerObservation, NvramSemanticDelta, NvramSnapshot,
+    NvramVolatilityPolicy, ProtocolObservation, ServiceLivenessObservation, effective_nvram_delta,
+    is_eligible_volatile_nvram_key, nvram_deltas_match, nvram_semantic_delta, usable_response as _usable,
 )
 from .v3_contracts import validate_sha256
 from .v3_verifier import (
     ExpectedTestInventory, NormalTrialRecord, SafetyTrialRecord,
-    evaluate_check1_safety_and_state, evaluate_check2_functional_equivalence,
+    evaluate_check1_safety_and_state, evaluate_check2_functional_equivalence, service_alive,
 )
-from .verification_records import VerificationRecord, as_record
+from .verification_records import VerificationRecord, as_record, require_bool
 
-# Only replace the volatile value. Field names, delimiters and adjacent data matter.
-_DATE = re.compile(
-    r"\b(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),\s+)?\d{1,2}\s+"
-    r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{4}\s+"
-    r"\d{2}:\d{2}:\d{2}\s+(?:GMT|UTC|[+-]\d{4})\b"
-    r"|\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b", re.I)
-_TOKEN = r"(?:csrf(?:[_-]?token)?|session[_-]?(?:id|key)|challenge|nonce|sid|token)"
-# A business endpoint can carry a token in its query string.
-_TOKEN_ENDPOINT = re.compile(rf"^[^?#]*?(?<![a-z0-9]){_TOKEN}(?![a-z0-9])", re.I)
-_BARE_TOKEN_BODY = re.compile(r"\s*[A-Za-z0-9._+/=-]{4,128}\s*")
-_ASSIGN = re.compile(
-    rf"""(?<![\w.-])(["']?{_TOKEN}["']?\s*[:=]\s*["']?)[\w.+/%~=-]+""", re.I)
-_HTML_QUERY_ID = re.compile(
-    r"""(<[a-zA-Z](?:[^<>"']|"[^"<>]*"|'[^'<>]*')*?\s(?i:action|href)\s*=\s*(["'])"""
-    r"""[^"'<>?#]*\?(?:[^"'<>#]*&)?id=)[0-9a-fA-F]{6,64}(?=(?:[&#][^"'<>]*)?\2)""")
-_EPOCH = re.compile(
-    r"""(?<![\w.-])(["']?(?:timestamp|unix_time|ts|time)["']?\s*[:=]\s*["']?)\d{10}(?![\w.])""", re.I)
-_LATENCY = r"\d+(?:\.\d+)?"
-_RTT = re.compile(rf"(?<![\w.-])(time[ \t]*[=<][ \t]*){_LATENCY}(?=[ \t]*(?:ms|us)\b)", re.I)
-_RTT_STATS = re.compile(
-    rf"(?<![\w.-])(min/avg/max(?P<mdev>/mdev)?[ \t]*=[ \t]*)"
-    rf"{_LATENCY}/{_LATENCY}/{_LATENCY}(?(mdev)/{_LATENCY})(?=[ \t]*(?:ms|us)\b)", re.I)
-_UPTIME = re.compile(
-    r"(?<![\w.-])(uptime[ \t]*[:=][ \t]*)(?:\d+[ \t]+days?[ \t]+\d{2}:\d{2}:\d{2}|\d+)(?![\w.:])", re.I)
-_INPUT = re.compile(r"<input\b[^>]*>", re.I)
-_NAME = re.compile(rf"""\sname\s*=\s*["']?{_TOKEN}(?=["'\s/>])""", re.I)
-_VALUE = re.compile(r"""(\svalue\s*=\s*["']?)[\w.+/%~=-]+""", re.I)
 _PASSWORD = re.compile(r"""<input\b[^>]*\stype\s*=\s*["']?password\b""", re.I)
-
-
-def normalize_response_text(text: str, *, extra_patterns: Sequence[str] = ()) -> str:
-    """Mask only curated metadata and any explicitly supplied caller patterns."""
-    text = _HTML_QUERY_ID.sub(r"\1<token>", text)
-    text = _DATE.sub("<date>", text)
-    text = _RTT.sub(r"\1<rtt>", text)
-    text = _RTT_STATS.sub(r"\1<rtt_stats>", text)
-    text = _UPTIME.sub(r"\1<uptime>", text)
-    text = _EPOCH.sub(r"\1<epoch>", text)
-    text = _ASSIGN.sub(r"\1<token>", text)
-    text = _INPUT.sub(lambda m: _VALUE.sub(r"\1<token>", m[0]) if _NAME.search(m[0]) else m[0], text)
-    for pattern in extra_patterns:
-        text = re.sub(pattern, "<volatile>", text)
-    return text
-
-
-def normalized_observation_digest(obs: ProtocolObservation) -> str:
-    """Hash normalized HTTP status and text, or the exact raw transport bytes."""
-    digest = hashlib.sha256(obs.transport.encode("ascii") + b"\0")
-    if obs.transport in ("http", "https"):
-        digest.update(f"{obs.status_code}\0".encode("ascii"))
-        body = obs.response_text
-        if (obs.status_code is not None and 200 <= obs.status_code < 300
-                and _TOKEN_ENDPOINT.search(obs.target) and _BARE_TOKEN_BODY.fullmatch(body)):
-            body = "<token>"
-        digest.update(normalize_response_text(body).encode("utf-8"))
-    else:
-        digest.update(obs.raw_bytes())
-    return digest.hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,19 +77,9 @@ class Expectation(VerificationRecord):
         raise ValueError(f"Invalid expectation {self.kind}")
 
 
-def _usable(obs: ProtocolObservation) -> bool:
-    if not obs.transport_ok or obs.timed_out:
-        return False
-    if obs.transport in ("udp", "tcp"):
-        return obs.response_bytes_len > 0
-    return obs.status_code is not None and obs.status_code < 500
-
-
 def _denied(obs: ProtocolObservation) -> bool:
     if obs.status_code is not None:
-        return obs.transport_ok and not obs.timed_out and obs.status_code in {
-            400, 401, 403, 404, 405, 301, 302, 303, 307, 308,
-        }
+        return obs.transport_ok and not obs.timed_out and http_denied(obs.status_code, obs.headers)
     if not obs.timed_out and obs.response_bytes_len == 0 and obs.receive in ("eof_empty", "closed", "rejected"):
         return True
     if obs.transport not in ("tcp", "udp"):
@@ -285,8 +222,10 @@ def _primary_index(
 
 def _check_expectations(
     observations: Sequence[ProtocolObservation], nvram_delta: NvramSemanticDelta | None,
-    expectations: Sequence[Expectation],
+    expectations: Sequence[Expectation], *, volatility_policy: NvramVolatilityPolicy | None = None,
 ) -> tuple[bool, str]:
+    if nvram_delta is not None:
+        nvram_delta = effective_nvram_delta(nvram_delta, volatility_policy)
     changed: set[str] = set()
     if nvram_delta and nvram_delta.comparable:
         for group in (nvram_delta.added, nvram_delta.removed, nvram_delta.changed,
@@ -313,7 +252,7 @@ def _check_expectations(
 
 def evaluate_non_vacuity(
     observations: Sequence[ProtocolObservation], nvram_delta: NvramSemanticDelta | None,
-    expectations: Sequence[Expectation],
+    expectations: Sequence[Expectation], *, volatility_policy: NvramVolatilityPolicy | None = None,
 ) -> tuple[bool, str]:
     """Verify assertions at their exchanges and check the business response for auth walls."""
     if any(item.kind == "body_regex" and isinstance(item.value, str) and is_vacuous_regex(item.value)
@@ -325,6 +264,8 @@ def evaluate_non_vacuity(
     obs = observations[primary]
     if not _usable(obs):
         return False, "Unusable business observation"
+    if nvram_delta is not None:
+        nvram_delta = effective_nvram_delta(nvram_delta, volatility_policy)
     ok, reason = _check_expectations(observations, nvram_delta, expectations)
     changed = nvram_delta and nvram_delta.comparable and nvram_delta.has_changes
     business = ok and any(e.kind in ("body_contains", "body_regex")
@@ -444,6 +385,19 @@ def _stop_worker(worker: subprocess.Popen[str]) -> None:
         pass
 
 
+def _worker_stderr_tail(stderr_path: Path, limit: int = 240) -> str:
+    try:
+        with stderr_path.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            size = stream.tell()
+            stream.seek(max(0, size - 4096))
+            text = stream.read(4096).decode("utf-8", "replace")
+    except OSError:
+        return ""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return lines[-1][-limit:] if lines else ""
+
+
 def execute_case_isolated(
     frozen: FrozenSuiteRecord, case_spec: CaseSpec, session: object, *,
     case_timeout_seconds: float = 30.0, host: str | None = None,
@@ -468,42 +422,63 @@ def execute_case_isolated(
     deadline = time.monotonic() + case_timeout_seconds
     command = [sys.executable, "-I", "-S", "-c", _WORKER, str(Path(__file__).resolve().parents[2])]
     try:
-        with tempfile.TemporaryDirectory() as cwd, subprocess.Popen(
-            command, cwd=cwd, env={}, start_new_session=True, stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
-        ) as worker:
-            assert worker.stdin and worker.stdout
-            timer = threading.Timer(deadline - time.monotonic(), _stop_worker, (worker,))
-            timer.start()
-            try:
-                reply: object = [source.decode("utf-8"), case_spec.case_id, host]
-                while True:
-                    print(json.dumps(reply), file=worker.stdin, flush=True)
-                    line = worker.stdout.readline(8 << 20)
-                    if not line.endswith("\n"):
-                        raise RuntimeError("Worker exited or exceeded the message limit")
-                    op, args = json.loads(line)
-                    if not isinstance(op, str) or not isinstance(args, dict):
-                        raise ValueError("Invalid RPC")
-                    if op == "done":
-                        if worker.wait(timeout=max(0, deadline - time.monotonic())):
-                            raise RuntimeError("Worker exited unsuccessfully")
-                        break
-                    if op.startswith("expect_"):
-                        index = len(observations) - 1 if observations else None
-                        expectations.append(Expectation(op[7:], args.get("value"), index))
-                        reply = {}
-                    else:
-                        obs = _exchange(session, op, args, deadline - time.monotonic())
-                        observations.append(obs)
-                        reply = dict(transport=obs.transport, status_code=obs.status_code,
-                                     headers=dict(obs.headers), text=obs.response_text,
-                                     raw_b64=obs.response_bytes_b64, transport_ok=obs.transport_ok,
-                                     timed_out=obs.timed_out)
-            finally:
-                timer.cancel()
-                _stop_worker(worker)
-                timer.join()
+        with tempfile.TemporaryDirectory() as cwd:
+            stderr_path = Path(cwd) / "worker_stderr.log"
+            with stderr_path.open("wb") as stderr_file, subprocess.Popen(
+                command, cwd=cwd, env={}, start_new_session=True, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=stderr_file, text=True, encoding="utf-8",
+            ) as worker:
+                assert worker.stdin and worker.stdout
+                timer = threading.Timer(deadline - time.monotonic(), _stop_worker, (worker,))
+                timer.start()
+                try:
+                    reply: object = [source.decode("utf-8"), case_spec.case_id, host]
+                    while True:
+                        try:
+                            print(json.dumps(reply), file=worker.stdin, flush=True)
+                        except BrokenPipeError as exc:
+                            if worker.poll() is None:
+                                _stop_worker(worker)
+                            detail = _worker_stderr_tail(stderr_path)
+                            msg = "Worker exited or exceeded the message limit"
+                            raise RuntimeError(f"{msg}: {detail}" if detail else msg) from exc
+                        line = worker.stdout.readline(8 << 20)
+                        if not line.endswith("\n"):
+                            if worker.poll() is None:
+                                _stop_worker(worker)
+                            detail = _worker_stderr_tail(stderr_path)
+                            msg = "Worker exited or exceeded the message limit"
+                            raise RuntimeError(f"{msg}: {detail}" if detail else msg)
+                        op, args = json.loads(line)
+                        if not isinstance(op, str) or not isinstance(args, dict):
+                            raise ValueError("Invalid RPC")
+                        if op == "done":
+                            if worker.wait(timeout=max(0, deadline - time.monotonic())):
+                                detail = _worker_stderr_tail(stderr_path)
+                                msg = "Worker exited unsuccessfully"
+                                raise RuntimeError(f"{msg}: {detail}" if detail else msg)
+                            break
+                        if op.startswith("expect_"):
+                            index = len(observations) - 1 if observations else None
+                            expectations.append(Expectation(op[7:], args.get("value"), index))
+                            reply = {}
+                        else:
+                            obs = _exchange(session, op, args, deadline - time.monotonic())
+                            observations.append(obs)
+                            reply = dict(transport=obs.transport, status_code=obs.status_code,
+                                         headers=dict(obs.headers), text=obs.response_text,
+                                         raw_b64=obs.response_bytes_b64, transport_ok=obs.transport_ok,
+                                         timed_out=obs.timed_out)
+                finally:
+                    timer.cancel()
+                    _stop_worker(worker)
+                    timer.join()
+                    if worker.stdin is not None:
+                        try:
+                            worker.stdin.close()
+                        except OSError:
+                            pass
+                        worker.stdin = None
         if time.monotonic() >= deadline:
             raise TimeoutError
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError,
@@ -551,6 +526,10 @@ class _CaseRun(VerificationRecord):
                                self.execution.observations)
         return self.normalized_digests[index]
 
+    def recomputed_digests(self) -> tuple[str, ...]:
+        """Rebuild every step from the controller's stored observations."""
+        return tuple(map(normalized_observation_digest, self.execution.observations))
+
 
 @dataclass(frozen=True, slots=True)
 class ValidCaseBaseline(VerificationRecord):
@@ -565,11 +544,21 @@ class ValidCaseBaseline(VerificationRecord):
     expectations: tuple[Expectation, ...]
     runs: tuple[_CaseRun, _CaseRun]
     normalized_digests: tuple[str, ...] = ()
+    digest_version: int = 2
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> Self:
         """Accept baselines saved before per-step digests were serialized here."""
-        record = super(ValidCaseBaseline, cls).from_dict({"normalized_digests": (), **data})
+        record = super(ValidCaseBaseline, cls).from_dict({
+            "normalized_digests": (), "digest_version": 1, **data,
+        })
+        if record.digest_version == 1 and record.runs:
+            runs = tuple(replace(run, normalized_digests=run.recomputed_digests()) for run in record.runs)
+            first = runs[0]
+            stable = record.stable and len(runs) == 2 and first.normalized_digests == runs[1].normalized_digests
+            return replace(record, digest_version=2, runs=runs, stable=stable,
+                           observation=first.execution.business_observation,
+                           normalized_digests=first.normalized_digests, normalized_digest=first.normalized_digest)
         # Older baselines could pair logout with a replay that now selects the action.
         if ("normalized_digests" not in data and record.runs and record.observation is not None
                 and _LOGOUT.search(record.observation.target)):
@@ -591,11 +580,23 @@ class ValidCaseBaseline(VerificationRecord):
 
     def __post_init__(self) -> None:
         self._strings("normalized_digests")
+        if type(self.digest_version) is not int or self.digest_version not in (1, 2):
+            raise ValueError("Invalid digest version")
+        require_bool(self.stable, "stable")
         self._nested("observation", ProtocolObservation, optional=True)
         self._nested("nvram_before", NvramSnapshot)
         self._nested("nvram_after", NvramSnapshot)
         object.__setattr__(self, "expectations", tuple(as_record(e, Expectation) for e in self.expectations))
         object.__setattr__(self, "runs", tuple(as_record(r, _CaseRun) for r in self.runs))
+
+    def has_stable_evidence(self) -> bool:
+        """Bind the selected response and every digest to both calibration traces."""
+        if not (self.stable and self.observation and len(self.runs) == 2
+                and self.normalized_digest and self.normalized_digests):
+            return False
+        return (self.observation == self.runs[0].execution.business_observation
+                and all(run.normalized_digests == self.normalized_digests == run.recomputed_digests()
+                        and run.normalized_digest == self.normalized_digest for run in self.runs))
 
 
 @dataclass(frozen=True, slots=True)
@@ -611,10 +612,58 @@ class CalibratedBaselineRecord(VerificationRecord):
     baseline_normal_serial_signals: tuple[str, ...]
     vuln_class: str
     require_persistent_nvram_check: bool
+    execution_isolation: Literal["shared", "partition_isolated"] = "shared"
+    dev_extension_case_ids: tuple[str, ...] = ()
+    nvram_volatility_policy: NvramVolatilityPolicy = NvramVolatilityPolicy()
+    idle_nvram_drift_samples: tuple[tuple[str, ...], ...] = ()
+    idle_nvram_sample_status: Literal["not_requested", "ok", "degraded"] = "not_requested"
+    effective_baseline_path: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> Self:
+        """Keep shared execution and exact state comparison for older baselines."""
+        return super(CalibratedBaselineRecord, cls).from_dict({
+            "execution_isolation": "shared", "dev_extension_case_ids": (),
+            "nvram_volatility_policy": NvramVolatilityPolicy(), "idle_nvram_drift_samples": (),
+            "idle_nvram_sample_status": "not_requested", "effective_baseline_path": None, **data,
+        })
 
     def __post_init__(self) -> None:
         validate_sha256(self.baseline_sha256, "baseline_sha256")
         self._nested("frozen_suite", FrozenSuiteRecord)
+        require_bool(self.usable, "usable")
+        require_bool(self.require_persistent_nvram_check, "require_persistent_nvram_check")
+        if (type(self.execution_isolation) is not str
+                or self.execution_isolation not in ("shared", "partition_isolated")):
+            raise ValueError("Invalid execution_isolation")
+        self._strings("dev_extension_case_ids")
+        self.validate_extension()
+        ids = self.dev_extension_case_ids
+        inventory = self.frozen_suite.inventory
+        valid_ids = {c.case_id for c in inventory.cases if c.role in VALID_ROLES}
+        if ids and (inventory.dev_case_ids[-len(ids):] != ids or len(set(ids)) != len(ids)
+                    or not valid_ids.issuperset(ids)):
+            raise ValueError("Expected ordered, distinct appended valid Dev cases")
+        self._nested("nvram_volatility_policy", NvramVolatilityPolicy)
+        if self.effective_baseline_path is not None and (
+                not isinstance(self.effective_baseline_path, str) or not self.effective_baseline_path.strip()):
+            raise ValueError("Invalid baseline evidence path")
+        if self.idle_nvram_sample_status not in ("not_requested", "ok", "degraded"):
+            raise ValueError("Invalid idle NVRAM sample status")
+        samples = self.idle_nvram_drift_samples
+        if not isinstance(samples, (list, tuple)) or len(samples) not in (0, 2):
+            raise ValueError("Expected zero or two idle NVRAM drift samples")
+        normalized = tuple(NvramVolatilityPolicy(row).changed_keys for row in samples)
+        independent = self.execution_isolation == "partition_isolated"
+        if self.idle_nvram_sample_status == "ok" and not normalized:
+            raise ValueError("Missing idle NVRAM samples")
+        if self.nvram_volatility_policy.changed_keys and (not independent or self.idle_nvram_sample_status != "ok"):
+            raise ValueError("NVRAM volatility requires successful independent samples")
+        eligible = (set(normalized[0]) & set(normalized[1])
+                    if normalized and self.idle_nvram_sample_status != "degraded" else set())
+        if set(self.nvram_volatility_policy.changed_keys) != eligible:
+            raise ValueError("NVRAM policy disagrees with idle samples")
+        object.__setattr__(self, "idle_nvram_drift_samples", normalized)
         for name in ("issues", "reproduced_case_ids", "baseline_normal_serial_signals"):
             self._strings(name)
         object.__setattr__(self, "valid_baselines", MappingProxyType({
@@ -622,17 +671,23 @@ class CalibratedBaselineRecord(VerificationRecord):
             for key, v in self.valid_baselines.items()
         }))
 
+    def validate_extension(self) -> None:
+        """Require exact agreement with the frozen inventory's Dev extension."""
+        extension = self.frozen_suite.inventory.dev_extension
+        if self.dev_extension_case_ids != (extension.appended_dev_case_ids if extension else ()):
+            raise ValueError("Dev suffix disagrees with extension provenance")
+
 
 def _markers(
     fs: MarkerObservation | None, spec: CaseSpec, obs: ProtocolObservation | None,
 ) -> MarkerObservation | None:
-    if not spec.response_marker_substrings or (fs and not fs.available):
+    if not spec.response_marker_substrings:
         return fs
     markers = dict(fs.markers) if fs else {}
     for needle in spec.response_marker_substrings:
         present = obs is not None and needle in obs.response_text
         markers[f"response:{needle}"] = {"present": present, "size": len(needle) if present else None}
-    complete = bool(obs and obs.transport_ok and not obs.timed_out and (not fs or fs.complete))
+    complete = bool(obs and _usable(obs) and (not fs or fs.complete))
     return MarkerObservation(True, complete, any(m["present"] for m in markers.values()), markers)
 
 
@@ -703,6 +758,7 @@ def _run_case(
     default_marker_paths: Sequence[str] = (), liveness_probe_path: str | None = None,
     liveness_port: int | None = None, process_name: str | None = None,
     liveness_readiness: ReadinessSpec | None = None,
+    volatility_policy: NvramVolatilityPolicy | None = None,
 ) -> _CaseRun:
     snapshot = getattr(session, "snapshot_nvram", lambda: _UNAVAILABLE)
     offset = getattr(session, "serial_offset", lambda: 0)()
@@ -729,10 +785,10 @@ def _run_case(
         ok, reason = False, execution.error or "No exchange"
     elif spec.expected_status_codes and obs.status_code not in spec.expected_status_codes:
         ok, reason = False, "Unexpected status code"
-    elif valid:
-        ok, reason = evaluate_non_vacuity(execution.observations, delta, execution.expectations)
     else:
-        ok, reason = _check_expectations(execution.observations, delta, execution.expectations)
+        check = evaluate_non_vacuity if valid else _check_expectations
+        ok, reason = check(execution.observations, delta, execution.expectations,
+                           volatility_policy=volatility_policy)
     digests = tuple(map(normalized_observation_digest, execution.observations))
     return _CaseRun(execution, before, after, delta, live, marker_after, ok, reason, digests,
                     marker_before=marker_before)
@@ -751,6 +807,8 @@ def _run_suite(
     default_marker_paths: Sequence[str] = (), liveness_probe_path: str | None = None,
     liveness_port: int | None = None, process_name: str | None = None,
     case_ids: Sequence[str] | None = None,
+    volatility_policy: NvramVolatilityPolicy | None = None,
+    runs_out: dict[CaseSpec, _CaseRun] | None = None,
 ) -> dict[CaseSpec, _CaseRun]:
     cases = _ordered_cases(frozen)
     if case_ids is not None:
@@ -758,14 +816,14 @@ def _run_suite(
         cases = [case for case in cases if case.case_id in selected]
         if len(cases) != len(case_ids):
             raise ValueError("Unknown or duplicate case ID")
-    runs: dict[CaseSpec, _CaseRun] = {}
+    runs: dict[CaseSpec, _CaseRun] = runs_out if runs_out is not None else {}
     for spec in cases:
         if runs and reset_state_fn:
             reset_state_fn(session)
         runs[spec] = _run_case(
             frozen, spec, session, case_timeout_seconds, host,
             default_marker_paths=default_marker_paths, liveness_probe_path=liveness_probe_path,
-            liveness_port=liveness_port, process_name=process_name,
+            liveness_port=liveness_port, process_name=process_name, volatility_policy=volatility_policy,
         )
     return runs
 
@@ -783,11 +841,10 @@ def _reproduced(run: _CaseRun, vuln_class: str) -> bool:
         before, after = run.marker_before, run.marker
         if not after or not after.available or not after.any_present:
             return False
-        if not before or not before.available:
-            return True
         return any(
-            entry["present"] and (path.startswith("response:") or
-                                  (path in before.markers and not before.markers[path]["present"]))
+            entry["present"] and (path.startswith("response:") or (
+                before is not None and before.available and before.complete
+                and path in before.markers and not before.markers[path]["present"]))
             for path, entry in after.markers.items()
         )
     if vuln_class == "access_control" and obs.transport in ("tcp", "udp"):
@@ -832,26 +889,108 @@ def _asserts_marker_presence(run: _CaseRun, marker_names: set[str]) -> bool:
     return False
 
 
+
+
+def _case_signals(a: _CaseRun, b: _CaseRun) -> set[str]:
+    if any(not live.probe_healthy() or live.process_alive is False for live in (a.liveness, b.liveness)):
+        return set()
+    return set(a.liveness.serial_crash_signals).intersection(b.liveness.serial_crash_signals) - KERNEL_SIGNALS
+
+
+def _recurrent_valid_signals(
+    valid_baselines: Mapping[str, ValidCaseBaseline], *, case_ids: Collection[str] | None = None,
+) -> tuple[str, ...]:
+    signals: set[str] = set()
+    for key, baseline in valid_baselines.items():
+        if (case_ids is None or key in case_ids) and len(baseline.runs) == 2:
+            signals.update(_case_signals(*baseline.runs))
+    return tuple(sorted(signals))
+
+
+def _idle_drift(session: _Runtime, seconds: float) -> tuple[str, ...] | None:
+    snapshot: Callable[[], NvramSnapshot] = getattr(session, "snapshot_nvram", lambda: _UNAVAILABLE)
+    before = snapshot()
+    if seconds > 0:
+        time.sleep(seconds)
+    after = snapshot()
+    delta = nvram_semantic_delta(before, after)
+    if not delta.comparable or delta.persistence_scope_before != delta.persistence_scope_after:
+        return None
+    return tuple(sorted(
+        k for k in delta.changed if is_eligible_volatile_nvram_key(k)
+        and before.keys[k].digest_alg == after.keys[k].digest_alg
+        and before.keys[k].size > 0 and after.keys[k].size > 0))
+
+
 def calibrate_baseline(
     frozen: FrozenSuiteRecord, session: _Session | None = None, *, baseline_sha256: str,
     vuln_class: str,
     session_factory: Callable[[], _Session | AbstractContextManager[_Session]] | None = None,
     reset_state_fn: Callable[[_Session], object] | None = None, dest_dir: Path | None = None,
     require_persistent_nvram_check: bool = True, case_timeout_seconds: float = 30.0,
+    idle_nvram_sample_seconds: float | None = None,
     host: str | None = None,
     default_marker_paths: Sequence[str] = (), liveness_probe_path: str | None = None,
     liveness_port: int | None = None, process_name: str | None = None,
     liveness_readiness: ReadinessSpec | None = None,
 ) -> CalibratedBaselineRecord:
-    """Run two complete passes, reusing a supplied session or opening one per pass."""
+    """Run two passes, separating Dev and Holdout on disposable boots when possible."""
     return _calibrate(
         frozen, session, baseline_sha256=baseline_sha256, vuln_class=vuln_class,
         session_factory=session_factory, reset_state_fn=reset_state_fn, dest_dir=dest_dir,
         require_persistent_nvram_check=require_persistent_nvram_check,
+        idle_nvram_sample_seconds=idle_nvram_sample_seconds,
         case_timeout_seconds=case_timeout_seconds, host=host, default_marker_paths=default_marker_paths,
         liveness_probe_path=liveness_probe_path, liveness_port=liveness_port,
         process_name=process_name, liveness_readiness=liveness_readiness,
     )
+
+
+def _canonical_extension(
+    parent: FrozenSuiteRecord, frozen: FrozenSuiteRecord, *, require_full_roles: bool,
+) -> tuple[FrozenSuiteRecord, tuple[str, ...]]:
+    """Upgrade legacy manifests only when all declarations and partitions agree."""
+    source = Path(frozen.suite_path).read_bytes()
+    if hashlib.sha256(source).hexdigest() != frozen.suite_sha256:
+        raise ValueError("Extended suite digest mismatch")
+    canonical, added = verify_append_only_dev_extension(
+        parent, source.decode("utf-8"), require_full_roles=require_full_roles)
+    if frozen.provenance != parent.provenance:
+        raise ValueError("Extended suite provenance changed")
+    if frozen.inventory not in (canonical, replace(canonical, dev_extension=None)):
+        raise ValueError("Extended inventory disagrees with the frozen suite")
+    return replace(frozen, inventory=canonical), added
+
+
+def verified_extension_ids(
+    parent: FrozenSuiteRecord, frozen: FrozenSuiteRecord, *, require_full_roles: bool,
+) -> tuple[str, ...]:
+    """Require the promoted inventory to retain its exact parent and partition."""
+    canonical, added = _canonical_extension(parent, frozen, require_full_roles=require_full_roles)
+    if frozen != canonical:
+        raise ValueError("Missing canonical extension provenance")
+    return added
+
+
+def validate_calibration(record: CalibratedBaselineRecord, *, require_full_roles: bool) -> None:
+    """Authenticate all frozen evidence required to run a candidate against this suite."""
+    if not record.usable or record.issues:
+        raise ValueError("Unusable calibration")
+    authenticate_frozen_suite(record.frozen_suite, require_full_roles=require_full_roles)
+    inventory = record.frozen_suite.inventory
+    suffix = record.dev_extension_case_ids
+    record.validate_extension()
+    valid = {case.case_id for case in inventory.cases if case.role in VALID_ROLES}
+    if suffix and (inventory.dev_case_ids[-len(suffix):] != suffix or not valid.issuperset(suffix)
+                   or any(case.holdout and case.case_id in suffix for case in inventory.cases)):
+        raise ValueError("Invalid Dev extension cases")
+    if set(record.valid_baselines) != valid or any(
+            not ref.has_stable_evidence() for ref in record.valid_baselines.values()):
+        raise ValueError("Incomplete valid-case calibration")
+    repro = {case.case_id for case in inventory.cases
+             if case.role == "invalid_repro" and case.case_id in inventory.dev_case_ids}
+    if repro and repro.isdisjoint(record.reproduced_case_ids):
+        raise ValueError("Missing reproduced Dev invalid_repro")
 
 
 def calibrate_appended_dev_cases(
@@ -866,15 +1005,19 @@ def calibrate_appended_dev_cases(
     ids = tuple(added_case_ids)
     if not original.usable or not ids or len(set(ids)) != len(ids):
         raise ValueError("Expected a usable baseline and distinct new Dev cases")
-    source = Path(extended_frozen.suite_path).read_bytes()
-    if hashlib.sha256(source).hexdigest() != extended_frozen.suite_sha256:
-        raise ValueError("Extended suite digest mismatch")
-    inventory, added = verify_append_only_dev_extension(
-        original.frozen_suite, source.decode("utf-8"), require_full_roles=False)
-    if (inventory != extended_frozen.inventory or set(ids) != set(added)
+    validate_calibration(original, require_full_roles=False)
+    extended_frozen, added = _canonical_extension(
+        original.frozen_suite, extended_frozen, require_full_roles=False)
+    if (ids != added
             or set(ids).intersection(original.valid_baselines)
             or set(ids).intersection(original.frozen_suite.inventory.holdout_case_ids)):
         raise ValueError("Expected exactly the appended valid Dev cases")
+    parent = Path(extended_frozen.suite_path).with_name("parent_frozen_suite.json")
+    if not parent.exists():
+        with parent.open("x", encoding="utf-8") as stream:
+            json.dump(original.frozen_suite.to_dict(), stream, indent=2)
+        parent.chmod(0o444)
+    authenticate_frozen_suite(extended_frozen, require_full_roles=False)
     return _calibrate(
         extended_frozen, original=original, case_ids=ids,
         baseline_sha256=original.baseline_sha256, vuln_class=original.vuln_class,
@@ -886,12 +1029,43 @@ def calibrate_appended_dev_cases(
     )
 
 
+def _finalize_postcondition(run: _CaseRun, policy: NvramVolatilityPolicy) -> _CaseRun:
+    if not run.postcondition_ok:
+        return run
+    ok, reason = evaluate_non_vacuity(
+        run.execution.observations, run.delta, run.execution.expectations, volatility_policy=policy)
+    return replace(run, postcondition_ok=ok, reason=reason)
+
+
+@contextmanager
+def _calibration_session(
+    session: _Session | None, factory: Callable[[], _Session | AbstractContextManager[_Session]] | None,
+) -> Iterator[_Session]:
+    """Leave caller-owned sessions open and release each factory guest before the next boot."""
+    if factory is None:
+        if session is None:
+            raise ValueError("Missing baseline session")
+        yield session
+        return
+    resource = factory()
+    if isinstance(resource, AbstractContextManager):
+        with resource as current:
+            yield current
+        return
+    try:
+        yield resource
+    finally:
+        if callable(close := getattr(resource, "close", None)):
+            close()
+
+
 def _calibrate(
     frozen: FrozenSuiteRecord, session: _Session | None = None, *, baseline_sha256: str,
     vuln_class: str,
     session_factory: Callable[[], _Session | AbstractContextManager[_Session]] | None = None,
     reset_state_fn: Callable[[_Session], object] | None = None, dest_dir: Path | None = None,
     require_persistent_nvram_check: bool = True, case_timeout_seconds: float = 30.0,
+    idle_nvram_sample_seconds: float | None = None,
     host: str | None = None,
     default_marker_paths: Sequence[str] = (), liveness_probe_path: str | None = None,
     liveness_port: int | None = None, process_name: str | None = None,
@@ -905,33 +1079,53 @@ def _calibrate(
     if vuln_class not in ("buffer_overflow", "command_injection", "unrestricted_command", "access_control"):
         raise ValueError("Unsupported vulnerability class")
 
+    delay = idle_nvram_sample_seconds
+    if delay is not None and (type(delay) not in (int, float) or not math.isfinite(delay) or delay < 0):
+        raise ValueError("idle_nvram_sample_seconds must be finite and nonnegative")
+    isolated = session_factory is not None and reset_state_fn is None
+    inventory = frozen.inventory
+    groups: tuple[Sequence[str] | None, ...] = (case_ids,)
+    if original is None and isolated and inventory.holdout_case_ids:
+        groups = (inventory.dev_case_ids, inventory.holdout_case_ids)
+
+    policy = original.nvram_volatility_policy if original else NvramVolatilityPolicy()
+    samples = original.idle_nvram_drift_samples if original else ()
+    status: Literal["not_requested", "ok", "degraded"] = (
+        original.idle_nvram_sample_status if original else "not_requested")
     passes: list[dict[CaseSpec, _CaseRun]] = []
+    sample_sessions: list[tuple[_Session, object | None]] = []
     for attempt in range(2):
-        with ExitStack() as stack:
-            current = session
-            if session_factory is not None:
-                resource = session_factory()
-                if isinstance(resource, AbstractContextManager):
-                    current = stack.enter_context(resource)
-                else:
-                    current = resource
-                    if callable(close := getattr(current, "close", None)):
-                        stack.callback(close)
-            elif attempt and reset_state_fn and current is not None:
-                reset_state_fn(current)
-            if current is None:
-                raise ValueError("Missing baseline session")
-            passes.append(_run_suite(
-                frozen, current, reset_state_fn, case_timeout_seconds, host,
-                default_marker_paths=default_marker_paths, liveness_probe_path=liveness_probe_path,
-                liveness_port=liveness_port, process_name=process_name,
-                liveness_readiness=liveness_readiness, case_ids=case_ids,
-            ))
+        batch: dict[CaseSpec, _CaseRun] = {}
+        for index, ids in enumerate(groups):
+            with _calibration_session(session, session_factory) as current:
+                if attempt and session_factory is None and reset_state_fn:
+                    reset_state_fn(current)
+                if original is None and index == 0 and delay is not None:
+                    raw_sandbox = getattr(current, "sandbox_dir", None)
+                    sandbox = (Path(raw_sandbox).resolve()
+                               if isinstance(raw_sandbox, (str, os.PathLike)) else raw_sandbox)
+                    reused = any(current is prior or (sandbox is not None and sandbox == directory)
+                                 for prior, directory in sample_sessions)
+                    sample_sessions.append((current, sandbox))
+                    sample = _idle_drift(current, delay)
+                    if sample is None or not isolated or reused:
+                        status = "degraded"
+                    elif status != "degraded":
+                        status = "ok"
+                    samples += (sample or (),)
+                batch.update(_run_suite(
+                    frozen, current, reset_state_fn, case_timeout_seconds, host,
+                    default_marker_paths=default_marker_paths, liveness_probe_path=liveness_probe_path,
+                    liveness_port=liveness_port, process_name=process_name, volatility_policy=policy,
+                    liveness_readiness=liveness_readiness, case_ids=ids,
+                ))
+        passes.append(batch)
+    if original is None and status == "ok":
+        policy = NvramVolatilityPolicy(tuple(sorted(set(samples[0]).intersection(samples[1]))))
 
     first, second = passes
     issues: list[str] = []
     valid: dict[str, ValidCaseBaseline] = {}
-    signals: set[str] = set()
     reproduced: list[str] = []
     for spec, a in first.items():
         b = second[spec]
@@ -953,45 +1147,58 @@ def _calibrate(
                 reproduced.append(key)
             continue
         failures: list[str] = []
+        if policy.changed_keys and original is None:
+            a, b = (_finalize_postcondition(run, policy) for run in runs)
+            runs = (a, b)
+        recurrent = tuple(sorted(_case_signals(a, b)))
         for run in runs:
-            live = run.liveness
             if not run.postcondition_ok:
                 failures.append(run.reason)
-            health = live
-            if live.serial_crash_signals:
-                health = apply_baseline_liveness(
-                    live, vuln_class=vuln_class, baseline_normal_signals=live.serial_crash_signals)
+            health = apply_baseline_liveness(
+                run.liveness, vuln_class=vuln_class, baseline_normal_signals=recurrent)
             if (not health.available or not health.probe_healthy() or health.process_alive is False
                     or not health.service_alive_after or health.serial_crash_signals):
                 failures.append("Service unhealthy")
-            else:
-                signals.update(live.serial_crash_signals)
         if a.normalized_digests != b.normalized_digests:
             failures.append("Unstable normalized response")
         if a.execution.expectations != b.execution.expectations:
             failures.append("Unstable expectations")
         if require_persistent_nvram_check:
-            _, reasons = nvram_deltas_match(a.delta, b.delta, ignored_keys=spec.ignored_nvram_keys)
+            _, reasons = nvram_deltas_match(
+                effective_nvram_delta(a.delta, policy), effective_nvram_delta(b.delta, policy),
+                ignored_keys=spec.ignored_nvram_keys, changed_only=True)
             failures.extend(reasons)
+        if a.execution.business_observation is None or b.execution.business_observation is None:
+            failures.append("Missing valid observation")
         issues.extend(f"{key}: {reason}" for reason in failures)
         valid[key] = ValidCaseBaseline(
             a.execution.business_observation, a.normalized_digest, a.nvram_before, a.nvram_after,
             a.postcondition_ok and b.postcondition_ok, not failures, a.execution.expectations, runs,
             normalized_digests=a.normalized_digests)
+    isolation: Literal["shared", "partition_isolated"]
     if original is not None:
         valid = {**original.valid_baselines, **valid}
         reproduced = list(original.reproduced_case_ids)
         # Keep the original signal policy for held-out trials. Dev signals
         # are derived from the per-case traces when a holdout exists.
-        signals = set(original.baseline_normal_serial_signals)
-    elif not any(c.role == "invalid_repro" and c.case_id in reproduced for c in first):
-        issues.append("No invalid_repro reproduced in both passes")
+        signals = original.baseline_normal_serial_signals
+        isolation = original.execution_isolation
+        extensions = original.dev_extension_case_ids + tuple(case_ids or ())
+    else:
+        signals = _recurrent_valid_signals(valid)
+        isolation = "partition_isolated" if isolated else "shared"
+        extensions = inventory.dev_extension.appended_dev_case_ids if inventory.dev_extension else ()
+        if not any(c.role == "invalid_repro" and c.case_id in inventory.dev_case_ids
+                   and c.case_id in reproduced for c in first):
+            issues.append("No invalid_repro reproduced in both passes on Dev")
+    directory = dest_dir or Path(frozen.suite_path).parent
+    path = directory.resolve() / "baseline_evidence.json"
     record = CalibratedBaselineRecord(
         frozen, baseline_sha256, not issues, tuple(dict.fromkeys(issues)), valid, tuple(reproduced),
-        tuple(sorted(signals)), vuln_class, require_persistent_nvram_check)
-    directory = dest_dir or Path(frozen.suite_path).parent
+        signals, vuln_class, require_persistent_nvram_check, execution_isolation=isolation,
+        dev_extension_case_ids=extensions, nvram_volatility_policy=policy, idle_nvram_drift_samples=samples,
+        idle_nvram_sample_status=status, effective_baseline_path=str(path))
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory / "baseline_evidence.json"
     with path.open("x", encoding="utf-8") as stream:
         json.dump(record.to_dict(), stream, indent=2)
     path.chmod(0o444)
@@ -1006,10 +1213,14 @@ def apply_baseline_liveness(
 ) -> ServiceLivenessObservation:
     """Discount recurring user-space signals only for otherwise live non-BOF services."""
     if (vuln_class == "buffer_overflow" or not liveness.available
-            or not liveness.probe_healthy() or liveness.process_alive is False):
+            or not liveness.probe_healthy() or liveness.process_alive is False
+            or (liveness.process_required is True and liveness.process_alive is not True)
+            or not liveness.serial_crash_signals):
         return liveness
-    ignored = set(baseline_normal_signals) - {"Kernel panic", "Unhandled kernel", "do_page_fault"}
+    ignored = set(baseline_normal_signals) - KERNEL_SIGNALS
     remaining = tuple(name for name in liveness.serial_crash_signals if name not in ignored)
+    if len(remaining) == len(liveness.serial_crash_signals):
+        return liveness
     return replace(liveness, serial_crash_signals=remaining, service_alive_after=not remaining)
 
 
@@ -1022,6 +1233,7 @@ def collect_candidate_trials(
     liveness_port: int | None = None, process_name: str | None = None,
     liveness_readiness: ReadinessSpec | None = None,
     case_ids: Sequence[str] | None = None,
+    on_partial: Callable[[ExpectedTestInventory, list[NormalTrialRecord], list[SafetyTrialRecord]], None] | None = None,
 ) -> tuple[ExpectedTestInventory, list[NormalTrialRecord], list[SafetyTrialRecord], dict[str, Any]]:
     """Run only selected cases while retaining the full expected inventory for final checks.
 
@@ -1029,55 +1241,81 @@ def collect_candidate_trials(
     """
     if not baseline.usable:
         raise ValueError("Cannot verify against an unusable baseline")
-    runs = _run_suite(
-        baseline.frozen_suite, session, reset_state_fn, case_timeout_seconds, host,
-        default_marker_paths=default_marker_paths, liveness_probe_path=liveness_probe_path,
-        liveness_port=liveness_port, process_name=process_name, case_ids=case_ids,
-    )
+    runs: dict[CaseSpec, _CaseRun] = {}
+    completed = False
+    try:
+        _run_suite(
+            baseline.frozen_suite, session, reset_state_fn, case_timeout_seconds, host,
+            default_marker_paths=default_marker_paths, liveness_probe_path=liveness_probe_path,
+            liveness_port=liveness_port, process_name=process_name, case_ids=case_ids,
+            volatility_policy=baseline.nvram_volatility_policy, runs_out=runs,
+        )
+        completed = True
+    finally:
+        if not completed and on_partial is not None and runs:
+            inv, normal, safety, _ = _trial_records(baseline, runs)
+            on_partial(inv, normal, safety)
     return _trial_records(baseline, runs)
 
 
-def _trial_records(baseline: CalibratedBaselineRecord, runs: Mapping[CaseSpec, _CaseRun]):
+def partition_signals(baseline: CalibratedBaselineRecord, case_ids: Collection[str]) -> tuple[str, ...]:
+    """Use only recurrent signals from the selected partition when traces exist."""
+    if not any(reference.runs for reference in baseline.valid_baselines.values()):
+        return baseline.baseline_normal_serial_signals
+    return _recurrent_valid_signals(baseline.valid_baselines, case_ids=case_ids)
+
+
+def _trial_records(
+    baseline: CalibratedBaselineRecord, runs: Mapping[CaseSpec, _CaseRun],
+) -> tuple[ExpectedTestInventory, list[NormalTrialRecord], list[SafetyTrialRecord], dict[str, Any]]:
     frozen = baseline.frozen_suite
     cases = _ordered_cases(frozen)
     persistent = baseline.require_persistent_nvram_check
     inventory = ExpectedTestInventory(
         tuple(c.case_id for c in cases if c.role not in VALID_ROLES),
-        tuple(c.case_id for c in cases if c.role in VALID_ROLES), frozen.provenance, persistent)
+        tuple(c.case_id for c in cases if c.role in VALID_ROLES), frozen.provenance, persistent,
+        evidence_mode="ep", nvram_volatility_policy=baseline.nvram_volatility_policy)
     normal: list[NormalTrialRecord] = []
     safety: list[SafetyTrialRecord] = []
     details: dict[str, Any] = {}
     dev = set(frozen.inventory.dev_case_ids)
-    # Keep the serialized aggregate for full calibration and legacy unsplit suites.
-    dev_signals = baseline.baseline_normal_serial_signals
-    if frozen.inventory.holdout_case_ids:
-        dev_signals = tuple(sorted({
-            signal for cid, reference in baseline.valid_baselines.items() if cid in dev
-            for trial in reference.runs for signal in trial.liveness.serial_crash_signals
-        }))
+    appended = set(baseline.dev_extension_case_ids)
+    original = dev - appended
+    holdout = tuple(frozen.inventory.holdout_case_ids)
+    signals_by_id: dict[str, tuple[str, ...]] = {}
+    signals_by_id.update(dict.fromkeys(original, partition_signals(baseline, original)))
+    signals_by_id.update(dict.fromkeys(appended, partition_signals(baseline, appended)))
+    signals_by_id.update(dict.fromkeys(holdout, partition_signals(baseline, original | set(holdout))))
     for spec, run in runs.items():
         key, execution = spec.case_id, run.execution
-        signals = dev_signals if key in dev else baseline.baseline_normal_serial_signals
+        signals = signals_by_id[key]
         if signals:
             run = replace(run, liveness=apply_baseline_liveness(
                 run.liveness, vuln_class=baseline.vuln_class, baseline_normal_signals=signals,
             ))
         details[key] = run.to_dict()
         obs = execution.business_observation if spec.role in VALID_ROLES else execution.final_observation
-        if execution.error or not obs:
-            continue
+        worker_failed = bool(execution.error)
+        if obs is None:
+            if service_alive(run.liveness) and not (run.marker and run.marker.any_present):
+                continue
+            http = HttpObservation("", "", 80, None, 0, "", {}, "worker_error", False, execution.timed_out, 0, "http")
+            worker_failed = True
+        else:
+            http = obs.to_http_observation()
         if spec.role in VALID_ROLES:
             base = baseline.valid_baselines[key]
             if not base.stable or base.observation is None:
                 raise ValueError(f"Uncalibrated case {key}")
             normal.append(NormalTrialRecord(
-                key, base.observation.to_http_observation(), obs.to_http_observation(), run.liveness,
+                key, base.observation.to_http_observation(), http, run.liveness, worker_failed=worker_failed,
                 nvram_before=run.nvram_before if persistent else None,
                 nvram_after=run.nvram_after if persistent else None,
                 baseline_nvram_before=base.nvram_before if persistent else None,
                 baseline_nvram_after=base.nvram_after if persistent else None,
                 baseline_postcondition_ok=base.postcondition_ok,
-                candidate_postcondition_ok=run.postcondition_ok and base._matches_expectations(execution),
+                candidate_postcondition_ok=(not worker_failed and run.postcondition_ok
+                                            and base._matches_expectations(execution)),
                 normalized_baseline_digest=base.normalized_digest,
                 normalized_candidate_digest=run.normalized_digest,
                 baseline_step_digests=base.normalized_digests,
@@ -1087,14 +1325,14 @@ def _trial_records(baseline: CalibratedBaselineRecord, runs: Mapping[CaseSpec, _
         else:
             denied = (spec.expected_policy_denied or baseline.vuln_class == "access_control"
                       or any(e.kind == "policy_denied" for e in execution.expectations))
-            policy = _denied(obs) if denied else None
-            if not run.postcondition_ok:
+            policy = _denied(obs) if denied and obs is not None else None
+            if worker_failed or not run.postcondition_ok:
                 policy = False
             safety.append(SafetyTrialRecord(
-                key, spec.site_vaddr, obs.to_http_observation(), run.marker, run.liveness,
+                key, spec.site_vaddr, http, run.marker, run.liveness,
                 run.nvram_before, run.nvram_after, spec.expect_rejected_cleanly,
                 expected_tier2_literal_accepted=spec.expected_tier2_literal_accepted,
-                expected_policy_denied=denied, policy_satisfied=policy))
+                expected_policy_denied=denied, policy_satisfied=policy, worker_failed=worker_failed))
     return inventory, normal, safety, details
 
 
@@ -1134,7 +1372,8 @@ def replay_causal_cases(
     """
     frozen = baseline.frozen_suite
     dev = set(frozen.inventory.dev_case_ids)
-    fault = next((k for k in baseline.reproduced_case_ids if k in dev), None)
+    repro = {c.case_id for c in frozen.inventory.cases if c.role == "invalid_repro"}
+    fault = next((k for k in baseline.reproduced_case_ids if k in dev and k in repro), None)
     if fault is None:
         raise ValueError("No reproduced Dev case for causal replay")
     control = dev_control_id(frozen)
@@ -1143,6 +1382,7 @@ def replay_causal_cases(
         default_marker_paths=default_marker_paths, liveness_probe_path=liveness_probe_path,
         liveness_port=liveness_port, process_name=process_name,
         case_ids=(control, fault) if control else (fault,),
+        volatility_policy=baseline.nvram_volatility_policy,
     )
     inventory, normal, safety, _ = _trial_records(baseline, runs)
     control_ok = None

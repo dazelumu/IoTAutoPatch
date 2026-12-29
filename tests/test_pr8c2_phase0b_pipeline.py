@@ -114,9 +114,9 @@ def test_candidate_filters_only_recurring_user_signals(tmp_path: Path) -> None:
             return replace(ALIVE, serial_crash_signals=signals, service_alive_after=False)
 
     baseline = calibrate_baseline(
-        _freeze(tmp_path), _Session(), baseline_sha256="a" * 64, vuln_class="access_control",
+        _freeze(tmp_path), Guest(), baseline_sha256="a" * 64, vuln_class="access_control",
     )
-    baseline = replace(baseline, baseline_normal_serial_signals=("SIGSEGV", "Kernel panic"))
+    assert baseline.baseline_normal_serial_signals == ("SIGSEGV",)
     _, normal, safety, _ = collect_candidate_trials(baseline, Guest())
     assert normal[0].liveness == ALIVE
     assert safety[0].liveness.serial_crash_signals == ("Kernel panic",)

@@ -245,13 +245,12 @@ def _sudo_install(destination: Path, source: Path, original: os.stat_result | No
     mode, uid, gid = 0o644, 0, 0
     if original:
         mode, uid, gid = stat.S_IMODE(original.st_mode), original.st_uid, original.st_gid
-    try:
+    with ExitStack() as cleanup:
+        cleanup.callback(_sudo, "rm", "-f", staged)
         _sudo("install", "-m", f"{mode:04o}", "-o", str(uid), "-g", str(gid),
               source.absolute(), staged)
         _sudo("mv", "-f", staged, destination)
-    except BaseException:
-        _sudo("rm", "-f", staged)
-        raise
+        cleanup.pop_all()
 
 
 def _replace_file(destination: Path, source: Path, *, use_sudo: bool = False) -> None:
@@ -567,11 +566,11 @@ class FirmAEAuthoritativeSession:
 
     def __enter__(self) -> FirmAEAuthoritativeSession:
         """Start the emulator and unwind even if setup fails midway."""
-        try:
-            return self.start()
-        except BaseException:
-            self.close()
-            raise
+        with ExitStack() as cleanup:
+            cleanup.callback(self.close)
+            session = self.start()
+            cleanup.pop_all()
+            return session
 
     def __exit__(self, exc_type, exc, traceback) -> None:
         """Stop the child before any optional directory removal."""
@@ -594,16 +593,15 @@ class FirmAEAuthoritativeSession:
         cmd = build_qemu_command(self.config, images.work, self.serial_log,
                                  image_format=images.format,
                                  has_wrapper_init=images.has_wrapper_init)
-        self._disk_use.enter_context(images.reserve_disk())
-        try:
+        with ExitStack() as cleanup:
+            self._disk_use.enter_context(images.reserve_disk())
+            cleanup.callback(self._disk_use.close)
             if images.work.is_symlink() or not images.work.is_file():
                 raise OSError("Missing or unsafe work image")
             self._process = subprocess.Popen(
                 ["unshare", "--user", "--map-current-user", "--net", "--", *cmd],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, close_fds=True)
-        except BaseException:
-            self._disk_use.close()
-            raise
+            cleanup.pop_all()
         return self
 
     def status(self) -> dict:

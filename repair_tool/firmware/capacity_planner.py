@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import sys
 import time
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
@@ -1243,7 +1244,7 @@ class CapacityPlannerMixin:
 
     def _restore_baseline_preserving_primary(
             self, audit_path: Path | None = None,
-            primary_error: Exception | None = None) -> dict:
+            primary_error: BaseException | None = None) -> dict:
         fw = self.cfg["firmware"]
         try:
             self._loop_attr("restore", restore)(self.control, self.baseline_bytes, fw["target"],
@@ -1783,11 +1784,9 @@ class CapacityPlannerMixin:
             deadline=self.deadline)
         save_json(directory / "patch-record.json", built["record"])
         audit_path = directory / "probe-audit.jsonl"
-        mutation_attempted = False
-        primary_error: Exception | None = None
+        outer_error = sys.exception()
         state = {}
         try:
-            mutation_attempted = True
             site = self._query_address(edit.get("site"))
             capacity_marker = (
                 self.control.session / "runtime"
@@ -1880,9 +1879,9 @@ class CapacityPlannerMixin:
             evidence_id = self.ledger_for_target().add(
                 "runtime_capacity_observation", observation)
             return {**observation, "id": evidence_id}
-        except Exception as exc:  # Re-raise the original error after recording it for rollback.
-            primary_error = exc
-            raise
         finally:
+            primary_error = sys.exception()
+            if primary_error is outer_error:
+                primary_error = None
             self._restore_baseline_preserving_primary(
                 audit_path, primary_error)

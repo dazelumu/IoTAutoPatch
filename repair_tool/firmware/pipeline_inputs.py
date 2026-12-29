@@ -12,11 +12,13 @@ from types import MappingProxyType
 from typing import Any, Literal
 
 from .local_preservation import ArtifactKind, detect_artifact_kind
-from .runtime_observations import HttpObservation, MarkerObservation, NvramSnapshot, ServiceLivenessObservation
+from .runtime_observations import (
+    HttpObservation, MarkerObservation, NvramSnapshot, ServiceLivenessObservation, usable_response,
+)
 from .runtimes.firmae_authoritative import FirmAECaseConfig, MountBackend
 from .runtimes.firmae_live import FirmAELiveSession
 from .v3_contracts import FrozenEndpointManifest
-from .verification_records import VerificationRecord, freeze_json
+from .verification_records import VerificationRecord, freeze_json, require_bool
 
 _TEMPLATE_VAR = re.compile(r"\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}")
 
@@ -63,6 +65,8 @@ class HttpProbeSpec(VerificationRecord):
     post_probe_settle_seconds: float = 0.0
 
     def __post_init__(self) -> None:
+        require_bool(self.expect_rejected_cleanly, "expect_rejected_cleanly")
+        require_bool(self.expected_tier2_literal_accepted, "expected_tier2_literal_accepted")
         object.__setattr__(self, "headers", freeze_str_map(self.headers))
         object.__setattr__(self, "expected_status_codes", tuple(self.expected_status_codes))
         object.__setattr__(self, "prerequisite_requests", freeze_json(self.prerequisite_requests))
@@ -128,16 +132,20 @@ class PipelineCaseSpec:
 
     require_execution_witness: bool = True
     enable_qa_witness_extension: bool = True
+    idle_nvram_sample_seconds: float | None = None
 
     def __post_init__(self) -> None:
-        for name in ("require_execution_witness", "enable_qa_witness_extension"):
-            if type(getattr(self, name)) is not bool:
-                raise TypeError(f"{name} must be a boolean")
-        if type(self.strict_sealed_holdout) is not bool:
-            raise TypeError("strict_sealed_holdout must be a boolean")
-        if type(self.enable_phase0r_rehost) is not bool:
-            raise TypeError("enable_phase0r_rehost must be a boolean")
-        if not math.isfinite(self.case_timeout_seconds) or self.case_timeout_seconds <= 0:
+        for name in ("require_execution_witness", "enable_qa_witness_extension", "strict_sealed_holdout",
+                     "enable_phase0r_rehost", "require_persistent_nvram_check", "enable_causal_redeploy",
+                     "require_baseline_usable", "enable_phase0b_qa", "qa_require_full_roles"):
+            require_bool(getattr(self, name), name)
+        delay = self.idle_nvram_sample_seconds
+        if delay is not None and (type(delay) not in (int, float) or not math.isfinite(delay) or delay < 0):
+            raise ValueError("idle_nvram_sample_seconds must be finite and nonnegative")
+        if type(self.phase0r_max_rounds) is not int or self.phase0r_max_rounds < 1:
+            raise ValueError("Invalid phase0r_max_rounds")
+        if (type(self.case_timeout_seconds) not in (int, float) or not math.isfinite(self.case_timeout_seconds)
+                or self.case_timeout_seconds <= 0):
             raise ValueError("Invalid case timeout")
         if not self.enable_phase0b_qa and (not self.safety_probes or not self.normal_probes):
             raise ValueError("Both safety_probes and normal_probes must be non-empty")
@@ -294,14 +302,16 @@ def combine_markers(
     """Combine filesystem and response markers for a legacy probe."""
     if fs_marker is None and not response_substrings:
         return None
-    if fs_marker is not None and not fs_marker.available:
+    if fs_marker is not None and not fs_marker.available and not response_substrings:
         return fs_marker
     merged: dict[str, dict[str, bool | int | None]] = (
         {k: dict(v) for k, v in fs_marker.markers.items()} if fs_marker is not None else {}
     )
     complete = True if fs_marker is None else fs_marker.complete
+    if response_substrings:
+        complete = complete and bool(http_obs and usable_response(http_obs))
     for needle in response_substrings:
-        present = needle in http_obs.body_text
+        present = bool(http_obs and needle in http_obs.body_text)
         merged[f"http_response:{needle}"] = {"present": present, "size": len(needle) if present else None}
     return MarkerObservation(
         available=True,
@@ -326,6 +336,9 @@ def fault_observed(
             or bool(liveness.serial_crash_signals)
             or not liveness.service_alive_after
         )
+    if vuln_class == "access_control":
+        return (http_obs.transport_ok and not http_obs.timed_out and http_obs.http_status is not None
+                and 200 <= http_obs.http_status < 300)
     if vuln_class == "command_injection" or marker is not None:
         return bool(marker and marker.available and marker.any_present)
     return not http_obs.transport_ok or (http_obs.http_status is not None and http_obs.http_status >= 500)

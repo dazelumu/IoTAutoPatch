@@ -51,7 +51,7 @@ def _submit_suite(server: RepairTools, source: str = _SUITE) -> None:
     reply = _rpc(server, "tools/call", name="submit_ep_suite",
                  arguments=dict(source=source, summary="Regression coverage"))
     digest = hashlib.sha256(source.encode()).hexdigest()
-    ids = dict(dev_case_ids=["normal", "observed"], holdout_case_ids=["edge", "adjacent", "other"])
+    ids = dict(dev_extension=None, dev_case_ids=["normal", "observed"], holdout_case_ids=["edge", "adjacent", "other"])
     assert reply["result"]["structuredContent"] == dict(submitted=True, valid=True,
                                                         suite_sha256=digest, **ids)
     suite = server.state / "ep_suite.py"

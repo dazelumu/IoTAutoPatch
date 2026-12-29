@@ -17,7 +17,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -28,7 +28,7 @@ from .ep_runner import (
     CalibratedBaselineRecord, apply_baseline_liveness as _apply_baseline_liveness,
     calibrate_appended_dev_cases, calibrate_baseline,
 )
-from .ep_suite import freeze_suite, verify_append_only_dev_extension
+from .ep_suite import freeze_suite
 from .execution_witness import ExecutionWitnessReport
 from .ghidra_index import ensure_ghidra_index
 from .local_preservation import ArtifactKind
@@ -49,8 +49,9 @@ from .pipeline_inputs import (
     SessionFactory as _SessionFactory,
     ResetState as _ResetState,
 )
-from .runtime_observations import HttpObservation, NvramSnapshot
+from .runtime_observations import HttpObservation, NvramSnapshot, usable_response as _usable
 from .runtimes.firmae_live import FirmAELiveSession
+from .v3_contracts import validate_sha256, validate_site_vaddr
 from .v3_verifier import BinaryVerdict
 
 _DEFAULT_DISALLOWED = (
@@ -102,11 +103,19 @@ class CliAgentConfig:
     qa_model: str | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "disallowed_tools", tuple(self.disallowed_tools))
-        object.__setattr__(self, "extra_cli_args", tuple(self.extra_cli_args))
+        for name in ("disallowed_tools", "extra_cli_args"):
+            values = getattr(self, name)
+            if (isinstance(values, (str, bytes)) or not isinstance(values, Sequence)
+                    or any(not isinstance(value, str) or not value.strip() for value in values)):
+                raise ValueError(f"{name} must be a sequence of nonempty strings")
+            object.__setattr__(self, name, tuple(values))
         object.__setattr__(self, "extra_env", _freeze_str_map(self.extra_env))
-        if (min(self.max_turns, self.max_rounds, self.qa_max_turns, self.qa_max_rounds) < 1
-                or self.cli_timeout_seconds <= 0):
+        if type(self.enable_smoke_test) is not bool:
+            raise TypeError("enable_smoke_test must be a boolean")
+        counts = (self.max_turns, self.max_rounds, self.qa_max_turns, self.qa_max_rounds)
+        timeouts = (self.cli_timeout_seconds, self.ghidra_timeout_seconds)
+        if (any(type(n) is not int or n < 1 for n in counts)
+                or any(type(t) not in (int, float) or not math.isfinite(t) or t <= 0 for t in timeouts)):
             raise ValueError("Invalid CLI budget parameters")
 
 
@@ -185,6 +194,8 @@ class RoundResult:
     verdict: BinaryVerdict
     feedback_for_next_round: str | None
     execution_witness: ExecutionWitnessReport | None = None
+    effective_suite_sha256: str | None = None
+    effective_baseline_path: Path | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a detached JSON summary of one round."""
@@ -194,6 +205,8 @@ class RoundResult:
             "verdict": self.verdict.to_dict(),
             "feedback_for_next_round": self.feedback_for_next_round,
             "execution_witness": self.execution_witness.to_dict() if self.execution_witness else None,
+            "effective_suite_sha256": self.effective_suite_sha256,
+            "effective_baseline_path": str(self.effective_baseline_path) if self.effective_baseline_path else None,
         }
 
 
@@ -333,7 +346,14 @@ def build_phase1_prompt(
         "",
         "## Required Workflow",
     ]
-    if kind in ("auto", "elf"):
+    if kind == "general_elf":
+        sections.extend([
+            "1. Review the target using inspect_elf_overview, search_strings, disassemble_window "
+            "and inspect_webroot.",
+            "2. Use apply_custom_elf_patch for a minimal edit preserving unrelated behavior.",
+            "3. After Check 3 passes, call submit_candidate with all edited addresses.",
+        ])
+    elif kind in ("auto", "elf"):
         sections.extend([
             "1. Inspect the target ELF (`inspect_elf_overview`, `list_call_sites`, `search_strings`, "
             "`disassemble_window`) and static web assets (`inspect_webroot`) to identify the root cause "
@@ -397,11 +417,15 @@ def format_non_leaky_feedback(verdict: BinaryVerdict, *, holdout_started: bool =
                     lines.append("  - Verify C sources, site bindings and normal completion of the repair.")
             continue
         if name == "check2":
-            lines.append(
-                "  - Functional regression detected on independent normal business requests "
-                "(e.g., rejected valid input, changed HTTP status, or altered response length). "
-                "Verify you did not over-restrict valid input lengths/characters or corrupt ABI state."
-            )
+            if check.fail_tag in ("FAIL_GENERATION", "FAIL_COVERAGE", "FAIL_LOCAL_EQUIV", "FAIL_EVIDENCE"):
+                for reason in check.reasons[:2]:
+                    lines.append(f"  - {_sanitize_diagnostic(reason)}")
+            else:
+                lines.append(
+                    "  - Functional regression detected on independent normal business requests "
+                    "(e.g., rejected valid input, changed HTTP status, or altered response length). "
+                    "Verify you did not over-restrict valid input lengths/characters or corrupt ABI state."
+                )
             continue
         for reason in check.reasons[:6]:
             lines.append(f"  - {_sanitize_diagnostic(reason)}")
@@ -422,11 +446,6 @@ def format_dev_non_leaky_feedback(
             return "Candidate verification failed before holdout. Check the submitted binary and its digest."
         return "Held-out regression checks failed. Review generality and boundary preservation."
     return format_non_leaky_feedback(dev_verdict or full_verdict, holdout_started=holdout_started)
-
-
-def _usable(obs: HttpObservation) -> bool:
-    return (obs.transport_ok and not obs.timed_out
-            and obs.http_status is not None and obs.http_status < 500)
 
 
 _CliRunner = Callable[[list[str], str, dict[str, str], float, Path], subprocess.CompletedProcess[str]]
@@ -539,21 +558,35 @@ def run_phase0_baseline(
 
 
 def _load_submission(mcp_state_dir: Path) -> SubmissionRecord | None:
-    sub_path = mcp_state_dir / "submission.json"
-    if not sub_path.is_file():
+    try:
+        raw = json.loads((mcp_state_dir / "submission.json").read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None
+        for key in ("candidate_id", "candidate_path", "patch_record_path", "summary"):
+            if not isinstance(raw[key], str) or not raw[key].strip():
+                return None
+        validate_sha256(raw["candidate_sha256"], "candidate_sha256")
+        sites = raw["covered_sites"]
+        if not isinstance(sites, list) or len(set(sites)) != len(sites):
+            return None
+        for site in sites:
+            validate_site_vaddr(site, bits=64, align=1)
+        source = raw.get("c_sources_path")
+        kind = raw.get("artifact_kind", "elf")
+        rationale = raw.get("rationale", "")
+        if ((source is not None and not isinstance(source, str)) or not isinstance(rationale, str)
+                or kind not in ("elf", "php", "shell", "lua", "config")):
+            return None
+        for value in (raw["candidate_id"], raw["candidate_path"], raw["candidate_sha256"],
+                      raw["patch_record_path"], source, kind, raw["summary"], rationale):
+            if value is not None:
+                value.encode("utf-8")
+        return SubmissionRecord(
+            raw["candidate_id"], Path(raw["candidate_path"]), raw["candidate_sha256"],
+            Path(raw["patch_record_path"]), Path(source) if source else None,
+            tuple(sites), raw["summary"], rationale, kind)
+    except (OSError, KeyError, TypeError, ValueError, RecursionError):
         return None
-    raw = json.loads(sub_path.read_text(encoding="utf-8"))
-    return SubmissionRecord(
-        candidate_id=str(raw["candidate_id"]),
-        candidate_path=Path(raw["candidate_path"]),
-        candidate_sha256=str(raw["candidate_sha256"]),
-        patch_record_path=Path(raw["patch_record_path"]),
-        c_sources_path=Path(raw["c_sources_path"]) if raw.get("c_sources_path") else None,
-        artifact_kind=str(raw.get("artifact_kind", "elf")),
-        covered_sites=tuple(int(site) for site in raw["covered_sites"]),
-        summary=str(raw["summary"]),
-        rationale=str(raw.get("rationale", "")),
-    )
 
 
 def _default_cli_runner(
@@ -573,12 +606,14 @@ def _default_cli_runner(
 def _run_agent(
     case_spec: PipelineCaseSpec, phase0: Phase0Artifacts, round_dir: Path, cli_cfg: CliAgentConfig,
     cli_runner: _CliRunner | None, *, mode: Literal["repair", "text_repair", "qa"],
-    artifact_kind: ArtifactKind, prompt: str,
+    artifact_kind: ArtifactKind, prompt: str, extension_parent_suite: Path | None = None,
 ) -> tuple[int, str, float]:
     round_dir = Path(round_dir).resolve()
     round_dir.mkdir(parents=True, exist_ok=True)
     mcp_state_dir = round_dir / "mcp_state"
     mcp_state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for filename in ("submission.json", "qa_submission.json"):
+        (mcp_state_dir / filename).unlink(missing_ok=True)
 
     mcp_args = [
         "-m",
@@ -591,6 +626,8 @@ def _run_agent(
         "--webroot-dir",
         str(phase0.webroot_dir),
     ]
+    if extension_parent_suite is not None:
+        mcp_args.extend(["--extension-parent-suite", str(extension_parent_suite)])
     if artifact_kind == "elf" and cli_cfg.ghidra_cache_dir is not None:
         index_dir = ensure_ghidra_index(
             phase0.target_binary, cli_cfg.ghidra_cache_dir, architecture=case_spec.firmae_config.arch,
@@ -676,7 +713,9 @@ def _parse_cli_output(stdout: str) -> tuple[dict[str, object], int | None, float
             float(cost) if type(cost) in (int, float) and math.isfinite(cost) else None)
 
 
-def _calibration_sessions(spec: PipelineCaseSpec, directory: Path, factory: _SessionFactory):
+def _calibration_sessions(
+    spec: PipelineCaseSpec, directory: Path, factory: _SessionFactory,
+) -> Callable[[], AbstractContextManager[FirmAELiveSession]]:
     # Session.__enter__ starts a default endpoint. Use the configured readiness
     # exactly once and close even when baseline startup fails.
     index = 0
@@ -720,25 +759,29 @@ def run_phase0b_witness_extension(
             f"(require_full_roles={case_spec.qa_require_full_roles}).",
             "Frozen ep_suite.py", source.read_text(encoding="utf-8"),
         ))
+        parent = qa_dir / "parent_frozen_suite.json"
+        save_json(parent, original.to_dict())
+        parent.chmod(0o444)
         _run_agent(case_spec, phase0, qa_dir, qa_cfg, cli_runner, mode="qa",
-                   artifact_kind=kind, prompt=prompt)
+                   artifact_kind=kind, prompt=prompt, extension_parent_suite=parent)
         manifest = qa_dir / "mcp_state" / "qa_submission.json"
         sub = json.loads(manifest.read_text(encoding="utf-8"))
         frozen_dir = qa_dir / "frozen"
         frozen = freeze_suite(Path(sub["suite_path"]), frozen_dir,
+                              extension_of=original, provenance=original.provenance,
                               require_full_roles=case_spec.qa_require_full_roles)
         if sub["suite_sha256"] != frozen.suite_sha256:
             raise ValueError("Submitted suite digest mismatch")
-        _, added = verify_append_only_dev_extension(
-            original, Path(frozen.suite_path).read_text(encoding="utf-8"),
-            require_full_roles=case_spec.qa_require_full_roles)
+        provenance = frozen.inventory.dev_extension
+        if provenance is None:
+            raise ValueError("Missing Dev extension provenance")
         extended = calibrate_appended_dev_cases(
-            calibrated_baseline, frozen, added, dest_dir=frozen_dir,
+            calibrated_baseline, frozen, provenance.appended_dev_case_ids, dest_dir=frozen_dir,
             session_factory=_calibration_sessions(case_spec, qa_dir, session_factory or _default_session_factory),
             **_trial_options(case_spec, reset_state_fn),
         )
         if not extended.usable:
-            return None, "Additional Dev cases failed calibration"
+            return None, "Additional Dev cases failed calibration: " + "; ".join(extended.issues)
         return extended, None
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, OverflowError) as exc:
         return None, str(exc)
@@ -795,6 +838,7 @@ def run_phase0b_qa_synthesis(
                 frozen, session_factory=_calibration_sessions(case_spec, round_dir, factory),
                 dest_dir=frozen_dir, baseline_sha256=phase0.baseline_sha256,
                 vuln_class=case_spec.vuln_class,
+                idle_nvram_sample_seconds=case_spec.idle_nvram_sample_seconds,
                 require_persistent_nvram_check=case_spec.require_persistent_nvram_check,
                 **_trial_options(case_spec, reset_state_fn),
             )
@@ -811,7 +855,8 @@ def run_phase0b_qa_synthesis(
         qa_num_turns=qa_num_turns, qa_total_cost_usd=qa_total_cost_usd,
         suite_path=Path(suite.suite_path) if suite else None,
         suite_sha256=suite.suite_sha256 if suite else None,
-        calibrated_baseline_path=frozen_dir / "baseline_evidence.json" if calibrated else None,
+        calibrated_baseline_path=(Path(calibrated.effective_baseline_path)
+                                  if calibrated and calibrated.effective_baseline_path else None),
         usable=calibrated is not None and calibrated.usable, issues=issues,
         dev_case_ids=suite.inventory.dev_case_ids if suite else (),
         holdout_case_ids=suite.inventory.holdout_case_ids if suite else (),
@@ -834,10 +879,15 @@ def run_phase1_repair_round(
     """Run one headless CLI repair round bound exclusively to iotpatch_mcp."""
     round_dir = round_dir.resolve()
     kind = _artifact_kind(case_spec, phase0)
-    skill_path = cli_cfg.skill_path or (_REPO_SKILL if kind == "elf" else None)
+    prompt_kind: str = kind
+    if kind == "elf":
+        with phase0.target_binary.open("rb") as binary:
+            if binary.read(5) == b"\x7fELF\x02":
+                prompt_kind = "general_elf"
+    skill_path = cli_cfg.skill_path or (_REPO_SKILL if prompt_kind == "elf" else None)
     skill_text = skill_path.read_text(encoding="utf-8") if skill_path and skill_path.is_file() else ""
     prompt = build_phase1_prompt(
-        case_spec, skill_text, round_index=round_index, prior_feedback=prior_feedback, artifact_kind=kind,
+        case_spec, skill_text, round_index=round_index, prior_feedback=prior_feedback, artifact_kind=prompt_kind,
     )
     exit_code, stdout_text, duration = _run_agent(
         case_spec, phase0, round_dir, cli_cfg, cli_runner, prompt=prompt,
@@ -959,7 +1009,9 @@ def run_end_to_end_pipeline(
 
     qa_extended_once = False
 
-    def extend(baseline: CalibratedBaselineRecord, sites: tuple[int, ...], directory: Path):
+    def extend(
+        baseline: CalibratedBaselineRecord, sites: tuple[int, ...], directory: Path,
+    ) -> tuple[CalibratedBaselineRecord | None, str | None]:
         nonlocal qa_extended_once
         # A rejected submission also consumes the one QA attempt.
         qa_extended_once = True
@@ -1013,6 +1065,9 @@ def run_end_to_end_pipeline(
                 verdict=verdict,
                 feedback_for_next_round=feedback,
                 execution_witness=outcome.witness_report,
+                effective_suite_sha256=calibrated.frozen_suite.suite_sha256 if calibrated else None,
+                effective_baseline_path=(Path(calibrated.effective_baseline_path)
+                                         if calibrated and calibrated.effective_baseline_path else None),
             )
         )
         if stop:

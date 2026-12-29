@@ -623,6 +623,24 @@ def test_nvram_retries_cold_console(monkeypatch, serial_clock, tmp_path, first):
     serial_clock.sleep.assert_called_once_with(0.5)
 
 
+@pytest.mark.parametrize("algorithm", ["sha256", "md5"])
+@pytest.mark.parametrize("section", ["NVRAM", "OVERRIDE"])
+def test_nvram_retries_torn_reads(monkeypatch, serial_clock, tmp_path, algorithm, section):
+    empty = hashlib.new(algorithm, b"").hexdigest()
+    nonempty = hashlib.new(algorithm, b"x").hexdigest()
+
+    def dump(size, digest):
+        frame = "__V3_NVRAM_BEGIN__\nSECTION:NVRAM\nSECTION:OVERRIDE\n__V3_NVRAM_END__"
+        header = f"SECTION:{section}"
+        return frame.replace(header, f"{header}\nKEY:sample:{size}:{algorithm}:{digest}")
+
+    frame = Mock(side_effect=[dump(0, nonempty), dump(1, empty), dump(0, empty)])
+    monkeypatch.setattr(telemetry, "_frame", frame)
+    snapshot = live.Serial1Telemetry(tmp_path / "serial1.sock").snapshot_nvram()
+    assert frame.call_count == 3 and snapshot.complete
+    assert (snapshot.keys or snapshot.override_keys)["sample"].digest == empty
+
+
 def test_nvram_retries_share_deadline(monkeypatch, serial_clock, tmp_path):
     """A stalled console gets three bounded attempts within one timeout."""
     deadlines = []
@@ -662,10 +680,11 @@ def test_marker_rejects_unsafe_paths(tmp_path, path):
         live.Serial1Telemetry(tmp_path / "serial1.sock").check_markers([path])
 
 
-@pytest.mark.parametrize("algorithm,width,wc", [("sha256", 64, False), ("md5", 32, True)])
-def test_nvram_batch_joins_by_path(algorithm, width, wc):
+@pytest.mark.parametrize("algorithm,wc", [("sha256", False), ("md5", True)])
+def test_nvram_batch_joins_by_path(algorithm, wc):
     names = ["total", ".hidden", "wl0:1_ssid"] + [f"key{i}" for i in range(80)]
-    hashes = [f"{i:0{width}x}  /firmadyne/libnvram/{key}" for i, key in enumerate(names)]
+    digests = [hashlib.new(algorithm, bytes(i)).hexdigest() for i in range(len(names))]
+    hashes = [f"{digest}  /firmadyne/libnvram/{key}" for digest, key in zip(digests, names)]
     sizes = [f"{i:7d} /firmadyne/libnvram/{key}" for i, key in enumerate(names)]
     if wc:
         hashes.append(f"ALG:{algorithm}")
@@ -684,7 +703,7 @@ def test_nvram_batch_joins_by_path(algorithm, width, wc):
     assert snapshot.complete and snapshot.is_volatile_tmpfs and set(snapshot.keys) == set(names)
     for i, key in enumerate(names):
         assert snapshot.keys[key].to_dict() == {
-            "size": i, "digest_alg": algorithm, "digest": f"{i:0{width}x}",
+            "size": i, "digest_alg": algorithm, "digest": digests[i],
         }
     assert snapshot.override_keys["total"].size == 17
 
@@ -767,7 +786,7 @@ esac
     assert snapshot.complete and snapshot.is_volatile_tmpfs
     assert set(snapshot.keys) == set(names)
     assert snapshot.keys[key].to_dict() == {"size": 5, "digest_alg": "md5", "digest": MD5}
-    assert (tmp_path / "applets").read_text().splitlines() == ["sha256sum", "md5sum", "stat"]
+    assert (tmp_path / "applets").read_text().splitlines() == ["stat", "sha256sum", "md5sum", "stat"]
     (tmp_path / "fail-read").touch()
     assert not serial.snapshot_nvram().available
     (tmp_path / "fail-read").unlink()
@@ -902,6 +921,13 @@ def test_http_ready_without_postfix_probes_immediately(guest, monkeypatch, stage
     monkeypatch.setattr(session.telemetry, "check_markers", Mock())
     assert session.wait_for_http_ready() is live.deliver_http_in_netns.return_value
     session.telemetry.check_markers.assert_not_called()
+
+
+def test_legacy_http_requires_status(boot_session):
+    http = live.deliver_http_in_netns
+    http.return_value = replace(http.return_value, http_status=None)
+    _, healthy = boot_session._probe_http(boot_session.ReadinessSpec(), 1)
+    assert not healthy
 
 
 def test_http_ready_waits_for_postfix_then_complete_response(boot_session, serial_clock):
@@ -1263,6 +1289,16 @@ def test_serial_short_lines_run_all_collectors(tmp_path, limited_shell, path_len
     assert markers.complete and markers.markers[path] == {"present": True, "size": 5}
     if preferred:
         assert (tmp_path / "shell.log").read_text().splitlines() == ["used"] * 4
+
+
+def test_nvram_size_change_aborts_frame(tmp_path, limited_shell, serial_clock):
+    (tmp_path / "libnvram/key").write_bytes(b"x")
+    applets = tmp_path / "busybox"
+    applets.write_text(applets.read_text().replace("sha256sum)", 'sha256sum) printf x >> "$2"'))
+    with serial_server([limited_shell] * 3) as (serial, requests):
+        snapshot = serial.snapshot_nvram()
+    assert not snapshot.available and len(requests) == 3
+    assert (tmp_path / "libnvram/key").read_bytes() == b"xxxx"
 
 
 def test_fixed_nvram_script_does_not_emit_values(tmp_path, limited_shell):

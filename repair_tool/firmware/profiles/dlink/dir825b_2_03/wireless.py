@@ -174,7 +174,7 @@ class WirelessControlBackend:
                             self.record("communication_error", peer=peer, error=str(exc))
                 with self.lock:
                     self.complete_due()
-        except Exception as exc:            # noqa: BLE001 - evidence, then stop
+        except (OSError, RuntimeError, ValueError, TypeError, LookupError) as exc:
             with self.lock:
                 self.record("backend_error", error=str(exc))
             self.stop_event.set()
