@@ -57,7 +57,13 @@ def _deferred_check(name: str, fail_tag: str, reason: str) -> CheckResult:
 
 
 def _load_c_sources(path: Path) -> dict[int, str]:
-    raw = json.loads(path.read_text(encoding="utf-8").strip() or "{}")
+    def unique_sites(pairs):
+        values = dict(pairs)
+        if len(values) != len(pairs):
+            raise ValueError("Duplicate C source site")
+        return values
+
+    raw = json.loads(path.read_text(encoding="utf-8").strip() or "{}", object_pairs_hook=unique_sites)
     if not isinstance(raw, dict) or any(type(v) is not str for v in raw.values()):
         raise ValueError("Expected C sources keyed by site")
     sources = {int(k, 0): v for k, v in raw.items()}
@@ -403,10 +409,22 @@ class _Verification:
     def _measure(self, sandbox: str) -> ExecutionWitnessReport:
         if not self.sources or not self.patch.get("implants"):
             return self._witness_failure("Missing C source for implanted sites")
+        direct = {row["site"] for row in self.patch["implants"]
+                  if row.get("original_call_kind") in ("direct_jal", "direct_bl")}
         for artifact in self.patch.get("artifacts", ()):
-            recorded = artifact.get("source_sha256")
-            source = self.sources.get(artifact["site"], "")
-            if recorded and hashlib.sha256(source.encode("utf-8")).hexdigest() != recorded:
+            site = artifact["site"]
+            if "input_source_sha256" in artifact:
+                recorded = artifact["input_source_sha256"]
+            elif artifact.get("mode") == "wrapper" and site not in direct:
+                # Legacy embedded wrappers hashed the expanded translation unit only.
+                if not artifact.get("source_sha256"):
+                    return self._witness_failure("Missing embedded wrapper source digest")
+                continue
+            else:
+                recorded = artifact.get("source_sha256")
+                if not recorded:
+                    continue
+            if hashlib.sha256(self.sources[site].encode("utf-8")).hexdigest() != recorded:
                 return self._witness_failure("Witness source differs from production source")
         try:
             twin = build_execution_witness_twin(

@@ -22,6 +22,7 @@ from itertools import pairwise
 from pathlib import Path
 
 from ..arch.compiler import CLANG, compile_c_object
+from ..arch.names import MIPS32BE, MIPS32LE
 from ..arch.registry import (ARCHITECTURE_BACKENDS, AnalysisView as ElfAnalysis,
                              architecture_backend, backend_for_target_bytes)
 from ..config import RepairError
@@ -359,8 +360,16 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
         for edit_index, edit in enumerate(edits, start=1):
             original_span = original_span_by_site[edit["site"]]
             mode = edit.get("mode", "leaf")
+            if (mode == "leaf" and architecture in (MIPS32BE, MIPS32LE)
+                    and (original_span.get("replayed_gap_hex")
+                         or (analysis.elf.header["e_type"] == "ET_DYN"
+                             and original_span.get("sequence") == "canonical_16_byte"))):
+                raise RepairError(
+                    "repair_invalid", "Leaf mode cannot drop replayed instructions at split "
+                    "or PIC redirect site; use wrapper mode")
             if code_hex_by_site is not None:
                 code = bytes.fromhex(code_hex_by_site[edit["site"]])
+                source_digest = hashlib.sha256(edit["source"].encode("utf-8")).hexdigest()
                 codes.append(code)
                 jump_tables.append([])
                 branch_tables.append([])
@@ -375,8 +384,8 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                     "replayed_delay_hex": "",
                     "preserved_delay_hex": original_span.get(
                         "preserved_delay_hex", ""),
-                    "source_sha256": hashlib.sha256(
-                        edit["source"].encode("utf-8")).hexdigest(),
+                    "source_sha256": source_digest,
+                    "input_source_sha256": source_digest,
                     "object_sha256": None,
                     "code_sha256": hashlib.sha256(code).hexdigest(),
                     "sha256": hashlib.sha256(code).hexdigest(),
@@ -475,7 +484,8 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                 # build keeps the historical top-level paths for compatibility.
                 workdir = (out_dir if len(edits) == 1 else
                            out_dir / f"edit-{edit_index:03d}")
-                source = edit["source"]
+                raw_source = edit["source"]
+                source = raw_source
                 if mode == "wrapper":
                     original_target = (
                         original_span.get("target")
@@ -533,6 +543,7 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                     "source": str((workdir / "repair.c").relative_to(out_dir)),
                     "object": str(object_path.relative_to(out_dir)),
                     "source_sha256": sha(workdir / "repair.c"),
+                    "input_source_sha256": hashlib.sha256(raw_source.encode("utf-8")).hexdigest(),
                     "object_sha256": sha(object_path),
                     "code_sha256": hashlib.sha256(code).hexdigest(),
                     "sha256": sha(object_path),

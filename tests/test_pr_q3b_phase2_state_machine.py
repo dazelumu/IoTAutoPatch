@@ -1,6 +1,7 @@
 """Exercise Phase 2 with real frozen suites, candidate builds and disposable fake guests."""
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -16,10 +17,12 @@ from repair_tool.firmware.ep_runner import (
 )
 from repair_tool.firmware.ep_suite import freeze_suite, verify_append_only_dev_extension
 from repair_tool.firmware.execution_witness import run_execution_witness_session
+from repair_tool.firmware.iotpatch_mcp import RepairTools
 from repair_tool.firmware.local_preservation import LocalPreservationVerdict
 from repair_tool.firmware.runtime_observations import MarkerObservation
 from repair_tool.firmware.v3_verifier import CheckResult, adjudicate_binary_verdict
 from repair_tool.storage import sha
+from test_pr1_arch_implant_p0 import CANONICAL, _elf
 from test_pr4_endpoint_coverage import A, B, freeze
 from test_pr6_cli_pipeline import OK_HTTP, baseline_case
 from test_pr8c2_phase0b_pipeline import _Agents, _BINARY, _Guest
@@ -130,6 +133,55 @@ def spec(baseline_case):
 
 def _trials(tmp_path, index=1):
     return _json(tmp_path / f"round_{index:02d}/phase2/phase2_trials.json")
+
+
+def test_embedded_wrapper_witness_binds_raw_c_source(tmp_path, baseline_case):
+    require_target("mips32le")
+    agents = _Harness("pass", "pass")
+    config = replace(baseline_case.firmae_config, arch="mips32le")
+    config.image_path.write_bytes(_elf("<", pic=True, length=4096))
+    spec = replace(baseline_case, firmae_config=config, require_execution_witness=True,
+                   enable_causal_redeploy=False)
+    phase0 = pipeline.run_phase0_baseline(spec, tmp_path / "initial", session_factory=agents.session_factory)
+    tools = RepairTools(tmp_path / "state", phase0.target_binary, phase0.webroot_dir, mode="repair")
+    source = "int repair_entry(int x) { return x < 0; }"
+    built = tools.compile_and_implant([dict(site=CANONICAL, mode="wrapper", source=source)])
+    assert built["built_ok"] and built["check3_passed"], built
+    folder = tools.state / "candidates" / built["candidate_id"]
+    patch, sources = folder / "patch_record.json", folder / "c_sources.json"
+    record = _json(patch)
+    artifact, = record["artifacts"]
+    assert _json(sources) == {str(CANONICAL): source}
+    assert artifact["input_source_sha256"] == hashlib.sha256(source.encode()).hexdigest()
+    assert artifact["source_sha256"] == sha(folder / "repair.c") != artifact["input_source_sha256"]
+    sub = pipeline.SubmissionRecord(built["candidate_id"], folder / "candidate",
+                                    built["candidate_sha256"], patch, sources, (CANONICAL,), "")
+
+    def run(name):
+        return phase2.run_phase2_state_machine(
+            spec, phase0, sub, tmp_path / name, session_factory=agents.session_factory)
+
+    outcome = run("phase2")
+    assert outcome.verdict.verdict == "PASS", outcome.verdict.reasons
+    assert outcome.witness_report.twin_sha256 == sha(tmp_path / "phase2/witness_twin/witness_twin")
+    sources.write_text(json.dumps({str(CANONICAL): source.replace("<", ">")}))
+    rejected = run("tampered")
+    assert rejected.verdict.fail_tag == "FAIL_EVIDENCE" and not rejected.holdout_started
+    assert "source differs" in str(rejected.witness_report.reasons)
+    assert not (tmp_path / "tampered/witness_twin").exists()
+
+    sources.write_text(json.dumps({str(CANONICAL): source}))
+    del artifact["input_source_sha256"]
+    patch.write_text(json.dumps(record))
+    assert run("legacy").witness_report.passed
+
+
+@pytest.mark.parametrize("second", ["4096", "0x1000"])
+def test_duplicate_source_sites_rejected(tmp_path, second):
+    path = tmp_path / "c_sources.json"
+    path.write_text(f'{{"4096": "a", "{second}": "b"}}')
+    with pytest.raises(ValueError, match="Duplicate C source site"):
+        phase2._load_c_sources(path)
 
 
 def test_production_witness_holdout_causal_order(tmp_path, spec):
@@ -464,6 +516,9 @@ def test_adjudication_digest_binding_and_report_type():
                   check2=CheckResult("check2", True, None, (), {}))
     good = judge({"dev": observation(SITE.hit_marker, SITE.allow_marker)})
     assert adjudicate_binary_verdict(**checks, execution_witness=good).verdict == "PASS"
+    for digest in (None, "", "d"*63, "d"*65, "g"*64):
+        verdict = adjudicate_binary_verdict(**checks, execution_witness=replace(good, twin_sha256=digest))
+        assert verdict.fail_tags == ("FAIL_EVIDENCE",) and "twin SHA-256" in str(verdict.reasons)
     for key in HASHES:
         wrong = replace(good, **{key: "a"*64})
         verdict = adjudicate_binary_verdict(**checks, execution_witness=wrong)

@@ -295,6 +295,10 @@ def _discover_obligations(value: ast.Dict) -> HandlerObligations:
 
 def discover_suite_source(source: str) -> SuiteInventory:
     """Parse literal declarations without importing or evaluating suite code."""
+    return _discover_suite(source)[0]
+
+
+def _discover_suite(source: str) -> tuple[SuiteInventory, dict[str, str]]:
     try:
         tree = ast.parse(source)
     except SyntaxError as exc:
@@ -302,9 +306,21 @@ def discover_suite_source(source: str) -> SuiteInventory:
     exceptions: dict[str, str] | None = None
     obligations = None
     for stmt in tree.body:
-        if not isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+        if not isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete)):
             continue
-        targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+        targets = stmt.targets if isinstance(stmt, (ast.Assign, ast.Delete)) else [stmt.target]
+        for target in targets:
+            for node in ast.walk(target):
+                if not isinstance(getattr(node, "ctx", None), (ast.Store, ast.Del)):
+                    continue
+                base = node
+                while isinstance(base, ast.Subscript):
+                    base = base.value
+                if (isinstance(base, ast.Name) and base.id in ("HANDLER_OBLIGATIONS", "INAPPLICABLE_ROLES")
+                        and (base is not target or isinstance(stmt, (ast.AugAssign, ast.Delete)))):
+                    raise ValueError(f"Cannot mutate {base.id} after declaration")
+        if isinstance(stmt, (ast.AugAssign, ast.Delete)):
+            continue
         if any(isinstance(t, ast.Name) and t.id == "HANDLER_OBLIGATIONS" for t in targets):
             if obligations is not None or len(targets) != 1 or not isinstance(stmt.value, ast.Dict):
                 raise ValueError("Expected one literal HANDLER_OBLIGATIONS dictionary")
@@ -318,6 +334,7 @@ def discover_suite_source(source: str) -> SuiteInventory:
 
     cases: list[CaseSpec] = []
     names: set[str] = set()
+    functions: dict[str, str] = {}
     for node in ast.walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
@@ -331,10 +348,12 @@ def discover_suite_source(source: str) -> SuiteInventory:
             if node.name in names:
                 raise ValueError(f"Duplicate case function {node.name}")
             names.add(node.name)
-            cases.append(_discover_case(node, dec))
+            spec = _discover_case(node, dec)
+            cases.append(spec)
+            functions[spec.case_id] = node.name
     if not cases:
         raise ValueError("No top-level cases")
-    return SuiteInventory(tuple(cases), exceptions or {}, *split_dev_holdout(cases), obligations)
+    return SuiteInventory(tuple(cases), exceptions or {}, *split_dev_holdout(cases), obligations), functions
 
 
 def discover_suite_file(path: Path) -> SuiteInventory:
@@ -402,6 +421,12 @@ def _extension_body(source: str) -> list[ast.stmt]:
     return body
 
 
+def _simple_annotation(node: ast.expr | None) -> bool:
+    while isinstance(node, ast.Attribute):
+        node = node.value
+    return node is None or isinstance(node, ast.Name)
+
+
 def verify_append_only_dev_extension(
     original: FrozenSuiteRecord, extended_source: str, *, require_full_roles: bool = True,
 ) -> tuple[SuiteInventory, tuple[str, ...]]:
@@ -411,7 +436,8 @@ def verify_append_only_dev_extension(
     if hashlib.sha256(data).hexdigest() != original.suite_sha256:
         raise ValueError("Frozen suite digest mismatch")
     source = data.decode("utf-8")
-    old, new = discover_suite_source(source), discover_suite_source(extended_source)
+    old, functions = _discover_suite(source)
+    new = discover_suite_source(extended_source)
     for inventory in (old, new):
         ok, issues = validate_inventory(inventory, require_full_roles=require_full_roles)
         if not ok:
@@ -436,7 +462,15 @@ def verify_append_only_dev_extension(
         raise ValueError("Existing suite code changed or unexpected top-level statements added")
     reserved = {node.id for stmt in before for node in ast.walk(stmt) if isinstance(node, ast.Name)}
     reserved.update(stmt.name for stmt in before if isinstance(stmt, (ast.FunctionDef, ast.ClassDef)))
+    held = {functions[case_id] for case_id in old.holdout_case_ids}
     for fn in after[len(before):]:
         if not isinstance(fn, ast.FunctionDef) or fn.name in reserved:
             raise ValueError("New case would shadow existing suite code")
+        args = fn.args
+        if (len(args.args) != 1 or args.posonlyargs or args.defaults or args.kwonlyargs
+                or args.vararg or args.kwarg or not _simple_annotation(args.args[0].annotation)
+                or not _simple_annotation(fn.returns)):
+            raise ValueError("Expected one positional Dev case parameter and simple annotations")
+        if any(isinstance(node, ast.Name) and node.id in held for node in ast.walk(fn)):
+            raise ValueError("Dev case references a holdout function")
     return new, tuple(c.case_id for c in added)

@@ -429,11 +429,15 @@ def adjudicate_binary_verdict(
         if type(execution_witness) is not ExecutionWitnessReport:
             raise TypeError("Expected execution witness report")
         report = execution_witness
-        if report.passed and (baseline_sha256, candidate_sha256) != (
-                report.baseline_sha256, report.candidate_sha256):
-            checks["execution_witness"] = CheckResult(
-                "execution_witness", False, "FAIL_EVIDENCE",
-                ("Execution witness used a different binary pair",), report.to_dict())
+        if report.passed:
+            failures = []
+            if (baseline_sha256, candidate_sha256) != (report.baseline_sha256, report.candidate_sha256):
+                failures.append(("FAIL_EVIDENCE", "Execution witness used a different binary pair"))
+            try:
+                validate_sha256(report.twin_sha256, "twin_sha256")
+            except ValueError:
+                failures.append(("FAIL_EVIDENCE", "Invalid execution witness twin SHA-256"))
+            checks["execution_witness"] = _result("execution_witness", failures, **report.to_dict())
         else:
             checks["execution_witness"] = CheckResult(
                 "execution_witness", report.passed, report.fail_tag, report.reasons, report.to_dict())

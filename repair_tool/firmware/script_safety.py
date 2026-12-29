@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import re
-import shlex
 import shutil
 import subprocess
 from collections import Counter
@@ -70,9 +69,17 @@ def _arguments(call: Node) -> list[Node]:
     return values
 
 
+_CONDITION_PARENTS = frozenset({
+    "if_statement", "else_if_clause", "while_statement", "do_statement", "conditional_expression",
+})
+_HEREDOC = re.compile(r"<<(-?)\s*(?:'([^']+)'|\"([^\"]+)\"|\\?([A-Za-z0-9_.-]+))")
+
+
 def _loose_search(call: Node) -> str:
+    child = call
     parent = call.parent
     while parent and parent.type == "parenthesized_expression":
+        child = parent
         parent = parent.parent
     if parent:
         op = parent.child_by_field_name("operator")
@@ -80,6 +87,8 @@ def _loose_search(call: Node) -> str:
             return "Loose array_search comparison"
         if parent.type == "unary_op_expression" and op and op.text == b"!":
             return "Direct !array_search negation"
+        if parent.type in _CONDITION_PARENTS and child == parent.child_by_field_name("condition"):
+            return "Boolean array_search condition"
     return ""
 
 
@@ -139,43 +148,153 @@ def analyze_php_safety(baseline_text: str, candidate_text: str) -> ScriptSafetyR
                               tuple((warnings - old_warnings).elements()))
 
 
+def _shell_tokens(line: str) -> Iterator[str]:
+    """Split one shell line preserving quotes and keeping adjacent quoted segments joined."""
+    buf: list[str] = []
+    in_single = in_double = escaped = False
+    for ch in line:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+        elif in_single:
+            buf.append(ch)
+            if ch == "'":
+                in_single = False
+        elif in_double:
+            buf.append(ch)
+            if ch == '"':
+                in_double = False
+            elif ch == "\\":
+                escaped = True
+        elif ch == "#":
+            if not buf:
+                break
+            buf.append(ch)
+        elif ch.isspace():
+            if buf:
+                yield "".join(buf)
+                buf.clear()
+        elif ch in ";&|()":
+            if buf:
+                yield "".join(buf)
+                buf.clear()
+            yield ch
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "\\":
+                escaped = True
+            buf.append(ch)
+    if buf:
+        yield "".join(buf)
+
+
 def _shell_commands(line: str) -> Iterator[list[str]]:
     # Keep quotes so a literal '$file' can be distinguished from an expansion.
-    lexer = shlex.shlex(line, posix=False, punctuation_chars=";&|()")
-    lexer.whitespace_split = True
-    command = []
-    try:
-        for word in lexer:
-            if word[0] in ";&|()":
-                if command:
-                    yield command
-                    command = []
-            elif not command and (word in {"if", "then", "elif", "else", "while", "until",
-                                           "do", "{", "!", "command", "builtin"} or
-                                  re.match(r"^[a-zA-Z_]\w*=", word)):
-                continue
-            else:
-                command.append(word)
-    except ValueError:
-        # A physical line may end inside a multiline quoted word.
-        pass
+    command: list[str] = []
+    for word in _shell_tokens(line):
+        if word[0] in ";&|()":
+            if command:
+                yield command
+                command = []
+        elif not command and (word in {"if", "then", "elif", "else", "while", "until",
+                                       "do", "{", "!", "command", "builtin"} or
+                              re.match(r"^[a-zA-Z_]\w*=", word)):
+            continue
+        else:
+            command.append(word)
     if command:
         yield command
 
 
 def _shell_lines(text: str) -> Counter[str]:
-    lines = (line.strip() for line in text.splitlines())
-    return Counter(line for line in lines if line and not line.startswith("#"))
+    counts: Counter[str] = Counter()
+    pending_heredocs: list[tuple[str, bool]] = []
+    for raw in text.splitlines():
+        if pending_heredocs:
+            delim, strip_tabs = pending_heredocs[0]
+            candidate = raw.lstrip("\t") if strip_tabs else raw
+            if candidate == delim:
+                pending_heredocs.pop(0)
+            continue
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        counts[stripped] += 1
+        for match in _HEREDOC.finditer(stripped):
+            strip_tabs = match.group(1) == "-"
+            delim = match.group(2) or match.group(3) or match.group(4)
+            if delim:
+                pending_heredocs.append((delim, strip_tabs))
+    return counts
+
+
+def _unquote_shell_word(word: str) -> str:
+    out: list[str] = []
+    in_single = in_double = escaped = False
+    for ch in word:
+        if escaped:
+            out.append(ch)
+            escaped = False
+        elif in_single:
+            if ch == "'":
+                in_single = False
+            else:
+                out.append(ch)
+        elif in_double:
+            if ch == '"':
+                in_double = False
+            elif ch == "\\":
+                escaped = True
+            else:
+                out.append(ch)
+        elif ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "\\":
+            escaped = True
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _has_unquoted_expansion(word: str) -> bool:
+    in_single = in_double = escaped = False
+    for ch in word:
+        if escaped:
+            escaped = False
+        elif in_single:
+            if ch == "'":
+                in_single = False
+        elif in_double:
+            if ch == '"':
+                in_double = False
+            elif ch == "\\":
+                escaped = True
+            elif ch in ("$", "`"):
+                return True
+        elif ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "\\":
+            escaped = True
+        elif ch in ("$", "`"):
+            return True
+    return False
 
 
 def _dynamic_commands(lines: Counter[str]) -> Iterator[str]:
     for line in lines.elements():
         for command in _shell_commands(line):
-            if command[0] == "eval":
+            head = _unquote_shell_word(command[0])
+            if head == "eval":
                 yield "Dynamic command evaluation with eval"
-            elif command[0] in (".", "source") and len(command) > 1:
-                path = command[1]
-                if not path.startswith("'") and re.search(r"(?<!\\)[$\x60]", path):
+            elif head in (".", "source") and len(command) > 1:
+                if _has_unquoted_expansion(command[1]):
                     yield "Dynamic dot/source inclusion"
 
 

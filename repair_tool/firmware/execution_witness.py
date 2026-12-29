@@ -190,6 +190,10 @@ def instrument_c_source_for_witness(
         raise ValueError("Execution witness requires wrapper or leaf C")
     data = source.encode()
     fn, decl, name = parse_repair_entry(data)
+    pointer = fn.child_by_field_name("declarator") != decl
+    void = fn.child_by_field_name("type").text == b"void" and not pointer
+    if mode == "wrapper" and (void or pointer):
+        raise ValueError("Wrapper repair_entry must return a non-void, non-pointer result")
     params = decl.child_by_field_name("parameters")
     args = []
     for param in params.named_children:
@@ -201,8 +205,12 @@ def instrument_c_source_for_witness(
         args.append(ident.text.decode())
     body = fn.child_by_field_name("body")
     start = fn.start_byte
-    prefix = data[start:name.start_byte]
+    prefix = local_type = data[start:name.start_byte]
     for child in reversed(fn.named_children):
+        if child.start_byte >= name.start_byte:
+            continue
+        if child.type in ("storage_class_specifier", "attribute_specifier"):
+            local_type = local_type[:child.start_byte-start] + local_type[child.end_byte-start:]
         if child.type == "storage_class_specifier":
             prefix = prefix[:child.start_byte-start] + prefix[child.end_byte-start:]
     result = prefix.decode().lstrip()
@@ -213,14 +221,14 @@ def instrument_c_source_for_witness(
     if mode == "wrapper":
         action = (f"int __v3_rc = {call};\n"
                   "    if (__v3_rc == 0) { __v3_touch_allow(); }\n    return __v3_rc;")
-    elif (fn.child_by_field_name("type").text == b"void"
-          and fn.child_by_field_name("declarator") == decl):
+    elif void:
         action = f"{call};\n    __v3_touch_allow();"
     else:
-        action = f"{result}__v3_rc = {call};\n    __v3_touch_allow();\n    return __v3_rc;"
+        action = (f"{local_type.decode().lstrip()}__v3_rc = {call};\n"
+                  "    __v3_touch_allow();\n    return __v3_rc;")
     return (_TRACE + _touch("hit", hit_marker) + _touch("allow", allow_marker)
             + "#undef __V3_INLINE\n" + data[:start].decode() + original
-            + f"\n{signature} {{\n    __v3_touch_hit();\n    {action}\n}}\n"
+            + f"\n{signature}\n{{\n    __v3_touch_hit();\n    {action}\n}}\n"
             + data[fn.end_byte:].decode())
 
 

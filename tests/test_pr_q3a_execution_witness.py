@@ -149,6 +149,10 @@ def instrument(source, mode):
     ("wrapper", "int repair_entry(unsigned long a, int b, int c, int d) {return d;}",
      "a, b, c, d"),
     ("wrapper", ALLOW, "a0, a1, a2, a3, a4, a5"),
+    ("wrapper", "inline int repair_entry(int x) // guard\n{return x;}", "x"),
+    ("leaf", "static inline __attribute__((warn_unused_result)) unsigned long "
+             "repair_entry(int x) // convert\n{return x;}", "x"),
+    ("wrapper", "__attribute__((warn_unused_result)) int repair_entry(void) {return 0;}", ""),
     ("leaf", "char *repair_entry(char *dst, const char *src) { *dst = *src; return dst; }",
      "dst, src"),
     ("leaf", LEAF, ""),
@@ -162,8 +166,14 @@ def test_instrument_signature_and_syntax(mode, source, forwarded):
     assert "/tmp/" not in traced and "#include" not in traced
     if not shutil.which(CLANG):
         pytest.skip("requires clang")
-    subprocess.run([CLANG, "-ffreestanding", "-fsyntax-only", "-x", "c", "-"],
+    subprocess.run([CLANG, "-ffreestanding", "-Werror=ignored-attributes", "-fsyntax-only", "-x", "c", "-"],
                    input=traced, text=True, check=True)
+
+
+@pytest.mark.parametrize("result", ["void", "void *", "int *", "const char **"])
+def test_wrapper_requires_scalar_return(result):
+    with pytest.raises(ValueError, match="non-void, non-pointer"):
+        instrument(f"{result} repair_entry(void) {{ }}", "wrapper")
 
 
 @pytest.mark.parametrize("source", ["int repair_entry_extra(void) {return 0;}",

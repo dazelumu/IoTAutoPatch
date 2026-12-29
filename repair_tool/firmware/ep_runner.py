@@ -185,10 +185,56 @@ _FAILURE = re.compile(r"\b(?:invalid|error|fail|failed|denied|rejected|unauthori
 _LOGOUT = re.compile(r"/logout(?:\.[a-z0-9]+)?(?:$|\?)", re.I)
 
 
+_INLINE_FLAGS = re.compile(r"^\(\?[aiLmsux]+\)")
+
+
+def _enclosing_group(pattern: str) -> str | None:
+    """Return the inner expression when one outer (...) or (?:...) wraps the full pattern."""
+    if len(pattern) < 2 or not pattern.startswith("(") or not pattern.endswith(")"):
+        return None
+    depth = 0
+    in_class = escaped = False
+    for index, char in enumerate(pattern):
+        if escaped:
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif in_class:
+            if char == "]":
+                in_class = False
+        elif char == "[":
+            in_class = True
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0 and index != len(pattern) - 1:
+                return None
+    if depth != 0:
+        return None
+    inner = pattern[1:-1]
+    return inner[2:] if inner.startswith("?:") else inner
+
+
+def _unwrap_regex(pattern: str) -> str:
+    """Normalize outer whitespace, inline flags, anchors and redundant outer groups."""
+    text = pattern.strip()
+    while True:
+        updated = _INLINE_FLAGS.sub("", text).strip()
+        if len(updated) > 2 and updated.startswith("^") and updated.endswith("$") and not updated.endswith(r"\$"):
+            updated = updated[1:-1].strip()
+        inner = _enclosing_group(updated)
+        if inner is not None:
+            updated = inner.strip()
+        if updated == text:
+            return text
+        text = updated
+
+
 def is_vacuous_regex(pattern: str) -> bool:
     """Detect universal matches and top-level alternatives accepting opposite outcomes."""
-    pattern = pattern.strip()
-    if pattern in (".*", ".+", "^.*$", "^.+$", r"[\s\S]*", r"[\s\S]+"):
+    pattern = _unwrap_regex(pattern)
+    if pattern in (".*", ".+", r"[\s\S]*", r"[\s\S]+"):
         return True
     if "|" not in pattern:
         return False

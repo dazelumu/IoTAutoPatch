@@ -13,9 +13,10 @@ from repair_tool.arch.mips32_encoding import (
     encode_addiu, encode_beq, encode_jal, encode_lui, encode_lw, encode_or, encode_sw,
 )
 from repair_tool.arch.registry import backend_for_target_bytes
+from repair_tool.errors import RepairError
 from repair_tool.firmware.implant import CLANG, build_candidate
 from repair_tool.firmware.local_preservation import verify_final_elf_preservation
-from test_pr1_arch_implant_p0 import BASE, SPLIT, _edit, _elf
+from test_pr1_arch_implant_p0 import BASE, CANONICAL, DIRECT, SPLIT, _edit, _elf
 
 JALR = SPLIT + 12
 LUI = 0x3C050045            # lui $a1,0x45
@@ -144,6 +145,43 @@ def _verify(path, built):
     return verify_final_elf_preservation(
         baseline_binary=path, candidate_binary=built["candidate"],
         patch_record=built["record"], expected_sites=[SPLIT])
+
+
+@pytest.mark.parametrize("site,pic", [(SPLIT, False), (SPLIT, True), (CANONICAL, True)])
+def test_leaf_cannot_discard_required_replay(tmp_path, order, site, pic):
+    path = _target(tmp_path, order, MOVE, pic=pic)
+    edit = _edit(path.read_bytes(), site, 20 if site == SPLIT else 16)
+    code = {site: struct.pack(order + "2I", 0x03E00008, 0).hex()}
+    with pytest.raises(RepairError, match="Leaf mode cannot drop replayed instructions") as exc:
+        build_candidate(path, [edit], tmp_path / "out", code_hex_by_site=code)
+    assert exc.value.status == "repair_invalid"
+
+    # Raw injection at an indirect site places the supplied bytes at entry.
+    # Recreate a legacy leaf record with replay metadata omitted.
+    built = build_candidate(path, [dict(edit, mode="wrapper")], tmp_path / "legacy",
+                            code_hex_by_site=code)
+    record = built["record"]
+    for key in ("edits", "implants", "artifacts"):
+        row, = record[key]
+        row["mode"] = "leaf"
+        row.pop("replayed_gap_hex", None)
+        row.pop("replayed_delay_hex", None)
+    verdict = verify_final_elf_preservation(
+        baseline_binary=path, candidate_binary=built["candidate"], patch_record=record)
+    assert verdict.fail_tag == "FAIL_LOCAL_EQUIV"
+    assert "Leaf mode cannot drop replayed instructions" in str(verdict.violations)
+
+
+@pytest.mark.parametrize("site,pic,mode", [
+    (CANONICAL, True, "wrapper"), (CANONICAL, False, "leaf"), (DIRECT, False, "leaf"),
+])
+def test_compiled_modes_preserve_call_site(tmp_path, order, mips_clang, site, pic, mode):
+    path = _target(tmp_path, order, pic=pic)
+    edit = _edit(path.read_bytes(), site, 16 if site == CANONICAL else 8, mode)
+    built = build_candidate(path, [edit], tmp_path / "out")
+    verdict = verify_final_elf_preservation(
+        baseline_binary=path, candidate_binary=built["candidate"], patch_record=built["record"])
+    assert verdict.passed, verdict.violations
 
 
 def test_inline_dependency_falls_back_and_preserves_elf(tmp_path, order):

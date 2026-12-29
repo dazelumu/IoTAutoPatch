@@ -163,7 +163,8 @@ def test_php_missing_parser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     "ereg('x', $x)", "EREGI('x', $x)", "in_array($x, $a)", "in_array($x,$a,1)",
     "array_search($x,$a)", "array_search($x,$a,$strict)", "array_search($x,$a,true) != false",
     "false == (array_search($x,$a,true))", "!array_search($x,$a,true)",
-    r"!(\array_search($x, $a, TRUE))",
+    r"!(\array_search($x, $a, TRUE))", "if (array_search($x, $a, true)) echo 1",
+    "$r = array_search($x, $a, true) ? 1 : 0",
 ])
 def test_php_delta(expression: str) -> None:
     """Keep legacy violations neutral and catch a single additional occurrence."""
@@ -214,14 +215,23 @@ def test_php_mcp_check3(tmp_path: Path) -> None:
     assert not result["check3_passed"] and "in_array" in result["check3_violations"][0]
 
 
-@pytest.mark.parametrize("line", ['eval "$cmd"', '. $file', '. "$file"', 'source $file',
+@pytest.mark.parametrize("line", ['eval "$cmd"', '"eval" "$cmd"', "'eval' \"$cmd\"",
+                                  '. $file', '. "$file"', ". '/dir/'$file", 'source $file',
                                   'true && eval "$cmd"', 'if true; then . "$file"; fi'])
 def test_shell_dynamic_commands(line: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """Reject newly introduced commands even on a host without ShellCheck."""
     monkeypatch.setattr(shutil, "which", lambda name: None)
     old = f"#!/bin/sh\n{line}\n"
-    assert analyze_shell_safety(old, old + '# eval x\necho "eval $x"\n. /etc/profile\n') == _EMPTY
+    safe = "# eval x\necho \"eval $x\"\n. /etc/profile\n. '/dir/$literal'\ncat <<'EOF'\neval ignored\nEOF\n"
+    assert analyze_shell_safety(old, old + safe) == _EMPTY
     assert len(analyze_shell_safety(old, old + line).violations) == 1
+
+
+def test_obligations_mutation_rejected() -> None:
+    """Reject top-level in-place mutations to HANDLER_OBLIGATIONS after declaration."""
+    for suffix in ('HANDLER_OBLIGATIONS |= {"parameters": {}}\n', 'HANDLER_OBLIGATIONS["parameters"] = {}\n'):
+        with pytest.raises(ValueError, match="Cannot mutate"):
+            discover_suite_source(_SUITE + suffix)
 
 
 def test_shellcheck_delta() -> None:

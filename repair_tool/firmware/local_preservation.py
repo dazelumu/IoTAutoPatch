@@ -17,7 +17,7 @@ from typing import Literal
 from elftools.common.exceptions import ELFError
 from elftools.elf.elffile import ELFFile
 
-from ..arch.names import ARM32LE
+from ..arch.names import ARM32LE, MIPS32BE, MIPS32LE
 from ..arch.platforms import architecture_for_elf_bytes
 from ..arch.registry import backend_for_target_bytes
 from ..arch.wrapper_abi import check_mips_replay
@@ -159,6 +159,11 @@ def _verify_site(backend, original, final, edit, implant, artifact, directory, r
     if mode not in ("leaf", "wrapper") or implant["mode"] != mode:
         raise ValueError("Invalid or inconsistent implant mode")
     span = backend.register_patch_site(original, site)
+    if (mode == "leaf" and backend.name in (MIPS32BE, MIPS32LE)
+            and (span.get("replayed_gap_hex")
+                 or (original.elf.header["e_type"] == "ET_DYN"
+                     and span.get("sequence") == "canonical_16_byte"))):
+        raise ValueError("Leaf mode cannot drop replayed instructions at split or PIC redirect site; use wrapper mode")
     if span["sequence"] == "split_t9_jalr":
         # Older records may omit replay evidence. Bind supplied fields to
         # the original ELF, including for edits without a wrapper ABI check.

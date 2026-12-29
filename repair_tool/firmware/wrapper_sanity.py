@@ -206,5 +206,6 @@ def analyze_wrapper_c_source(source: str, *, mode: str = "wrapper") -> tuple[str
         if fn.parent.has_error:
             return ()
         return _diagnostics(fn, decl, mode)
-    except (ValueError, TypeError, AttributeError, LookupError, OverflowError, RuntimeError):
+    except (ValueError, TypeError, AttributeError, LookupError, OverflowError,
+            OSError, SyntaxError, RecursionError, RuntimeError):
         return ()

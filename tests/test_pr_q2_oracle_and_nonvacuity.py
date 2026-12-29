@@ -90,7 +90,8 @@ def test_logout_fallback_and_business_auth_wall() -> None:
 
 @pytest.mark.parametrize("pattern", [
     "Update Success!|Invalid Data!", "OK|Error", "denied|pending|SAVED", "Bad|Welcome",
-    ".*", ".+", "^.*$", "^.+$", r"[\s\S]*", r"[\s\S]+", "  .*  ",
+    "(Success|Invalid)", "(?:OK|Error)", "(?i)(?:Success|Invalid)",
+    ".*", ".+", "^.*$", "^.+$", r"[\s\S]*", r"[\s\S]+", r"^[\s\S]+$", r"^[\s\S]*$", "  .*  ",
 ])
 def test_vacuous_expectation_rejected_before_matching(pattern: str) -> None:
     assert is_vacuous_regex(pattern)
@@ -103,7 +104,7 @@ def test_vacuous_expectation_rejected_before_matching(pattern: str) -> None:
     ("Update Success!|Rebooting", "Update Success!"), ("OK|Rebooting", "OK"),
     ("PING|bytes from", "bytes from"), ("<Result>OK</Result>", "<Result>OK</Result>"),
     ("200|302", "302"), ("^$", ""), (r"OK\|Error", "OK|Error"),
-    ("OK[|]Error", "OK|Error"), ("(?:OK|Error)", "OK"), ("OK|Badger", "OK"),
+    ("OK[|]Error", "OK|Error"), ("(?:OK|Rebooting)", "OK"), ("OK|Badger", "OK"),
 ])
 def test_specific_expectations_still_match(pattern: str, body: str) -> None:
     assert not is_vacuous_regex(pattern)

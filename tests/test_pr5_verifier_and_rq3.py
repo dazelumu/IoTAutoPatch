@@ -321,7 +321,7 @@ def test_mips_indirect_replay_and_exits(tmp_path, order, pic, site):
     data = _elf(order, pic=pic)
     path = tmp_path / "original"
     path.write_bytes(data)
-    built = build_candidate(path, [_edit(data, site, 16, "leaf")], tmp_path / "out",
+    built = build_candidate(path, [_edit(data, site, 16, "wrapper")], tmp_path / "out",
                             code_hex_by_site={site: bytes(160).hex()})
     record, final = built["record"], built["candidate"]
     backend = backend_for_target_bytes(data)
