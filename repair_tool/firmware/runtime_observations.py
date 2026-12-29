@@ -13,6 +13,8 @@ PersistenceScope = Literal["persistent_disk", "volatile_tmpfs", "unknown"]
 Transport = Literal["http", "https", "udp", "tcp"]
 """Transports supported by the lossless observation format."""
 
+MAX_TCP_EXCHANGE_STEPS = 16
+
 
 def _plain(value):
     if isinstance(value, _Record):
@@ -66,6 +68,42 @@ def _mapping(data: Mapping) -> Mapping:
             type(key) is not str or not key for key in data):
         raise TypeError("Expected a mapping with nonempty string keys")
     return data
+
+
+@dataclass(frozen=True, slots=True)
+class ReadinessSpec(_Record):
+    """Describe a service probe that can be passed through a JSON session config."""
+
+    protocol: Transport = "http"
+    port: int = 80
+    path: str = "/"
+    probe_bytes_b64: str = ""
+    expect_substrings: tuple[str, ...] = ()
+    timeout_seconds: float = 120.0
+
+    def __post_init__(self) -> None:
+        if self.protocol not in ("http", "https", "udp", "tcp"):
+            raise ValueError("Unsupported readiness protocol")
+        if type(self.port) is not int or not 1 <= self.port <= 65535:
+            raise ValueError("Invalid port")
+        self._strings("path", "probe_bytes_b64")
+        self.probe_bytes()
+        self._freeze_names("expect_substrings")
+        if (type(self.timeout_seconds) not in (float, int)
+                or not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0):
+            raise ValueError("Invalid readiness timeout")
+
+    def probe_bytes(self) -> bytes:
+        """Decode the exact payload for a TCP or UDP probe."""
+        return base64.b64decode(self.probe_bytes_b64, validate=True)
+
+    @classmethod
+    def from_bytes(cls, protocol: Transport = "http", port: int = 80, path: str = "/",
+                   probe_bytes: bytes = b"", expect_substrings: tuple[str, ...] = (),
+                   timeout_seconds: float = 120.0) -> Self:
+        """Encode a binary payload for storage."""
+        return cls(protocol, port, path, base64.b64encode(probe_bytes).decode("ascii"),
+                   expect_substrings, timeout_seconds)
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,6 +188,18 @@ class ProtocolObservation(_Record):
                                self.response_bytes_len, self.response_text, self.headers,
                                self.receive, self.transport_ok, self.timed_out,
                                self.duration_ms, self.transport)
+
+
+def readiness_probe_healthy(spec: ReadinessSpec, obs: ProtocolObservation) -> bool:
+    """Require a response over the configured transport."""
+    if obs.transport != spec.protocol or not obs.transport_ok:
+        return False
+    if spec.protocol in ("http", "https"):
+        if obs.receive != "complete" or (obs.status_code is not None and obs.status_code >= 500):
+            return False
+    elif not obs.response_bytes_len:
+        return False
+    return all(s in obs.response_text for s in spec.expect_substrings)
 
 
 @dataclass(frozen=True, slots=True)
@@ -317,14 +367,25 @@ class ServiceLivenessObservation(_Record):
     process_alive: bool | None
     serial_crash_signals: tuple[str, ...]
     service_alive_after: bool
+    probe_protocol: Transport = "http"
+    probe_ok: bool | None = None
 
     def __post_init__(self) -> None:
         self._flags("available", "http_alive", "service_alive_after")
+        if self.probe_protocol not in ("http", "https", "udp", "tcp"):
+            raise ValueError("Unsupported probe protocol")
+        if self.probe_ok is not None:
+            self._flags("probe_ok")
         if self.process_alive is not None:
             self._flags("process_alive")
         self._freeze_names("serial_crash_signals")
-        if not self.available and (self.service_alive_after or self.http_alive or self.process_alive):
+        if not self.available and (self.service_alive_after or self.http_alive
+                                   or self.process_alive or self.probe_ok is True):
             raise ValueError("Unavailable evidence cannot confirm liveness")
+
+    def probe_healthy(self) -> bool:
+        """Fall back to the HTTP result for records predating protocol probes."""
+        return self.probe_ok if self.probe_ok is not None else self.http_alive
 
 
 _BEGIN = "__V3_NVRAM_BEGIN__"

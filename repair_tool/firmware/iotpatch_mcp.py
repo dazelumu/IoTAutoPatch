@@ -254,10 +254,14 @@ def _source_guard(source):
 
 
 def _smoke(config, candidate, requests, slot):
+    from .runtime_observations import ReadinessSpec
+
     metadata = dict(config["firmae_config"])
     for key in ("image_path", "kernel_dir"):
         metadata[key] = Path(metadata[key])
     ready = {k: config[k] for k in ("ready_path", "ready_port", "ready_timeout") if k in config}
+    if "readiness_spec" in config:
+        ready["readiness"] = ReadinessSpec.from_dict(config["readiness_spec"])
     rows = []
     with closing(FirmAELiveSession(FirmAECaseConfig(**metadata), slot, cleanup=True)) as session:
         deployed = session.replace_target_and_reboot(config["target_rel"], candidate, **ready)
@@ -267,6 +271,7 @@ def _smoke(config, candidate, requests, slot):
             response = session.deliver_http(**request)
             alive = session.check_service_alive(probe_path=ready.get("ready_path", "/"),
                                                 port=ready.get("ready_port", 80),
+                                                readiness=ready.get("readiness"),
                                                 process_name=config.get("process_name"))
             rows.append(dict(http_status=response.http_status, body_bytes=response.body_bytes,
                              snippet=response.body_text.encode()[:512].decode(errors="ignore"),

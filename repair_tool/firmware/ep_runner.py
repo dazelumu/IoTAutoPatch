@@ -24,7 +24,7 @@ from urllib.parse import urlsplit
 
 from .ep_suite import VALID_ROLES, CaseSpec, FrozenSuiteRecord
 from .runtime_observations import (
-    HttpObservation, MarkerObservation, NvramSemanticDelta, NvramSnapshot,
+    MAX_TCP_EXCHANGE_STEPS, HttpObservation, MarkerObservation, NvramSemanticDelta, NvramSnapshot,
     ProtocolObservation, ServiceLivenessObservation, nvram_deltas_match, nvram_semantic_delta,
 )
 from .v3_contracts import validate_sha256
@@ -288,6 +288,15 @@ def _exchange(session: object, op: str, args: dict[str, Any], remaining: float) 
             or not math.isfinite(timeout) or timeout <= 0 or remaining <= 0):
         raise ValueError("Invalid request port or timeout")
     timeout = min(timeout, remaining)
+    if op == "tcp_exchange":
+        steps = args.get("steps")
+        if (not isinstance(steps, list) or not 1 <= len(steps) <= MAX_TCP_EXCHANGE_STEPS
+                or not all(isinstance(step, dict) for step in steps)):
+            raise ValueError("Invalid TCP exchange steps")
+        result = getattr(session, "deliver_tcp_exchange")(port, steps, timeout_seconds=timeout)
+        if not isinstance(result, ProtocolObservation) or result.transport != "tcp":
+            raise ValueError("Unexpected TCP exchange observation")
+        return result
     body = base64.b64decode(args["body_b64"], validate=True) if "body_b64" in args else args["body"]
     scheme, method, path = op, "", ""
     headers: dict[str, str] = {}
@@ -515,15 +524,44 @@ class _Runtime(Protocol):
         ...
 
 
+from contextvars import ContextVar
+from functools import wraps
+
+from .runtime_observations import ReadinessSpec
+
 _Session = TypeVar("_Session", bound=_Runtime)
+
+
+# Suite and causal replay callbacks share a legacy keyword interface. Scope the
+# additional probe to one invocation, including nested replays and early exits.
+_active_readiness: ContextVar[ReadinessSpec | None] = ContextVar("liveness_readiness", default=None)
+
+
+def with_liveness_readiness(run: Callable) -> Callable:
+    """Allow a legacy runner to supply readiness to the checks it invokes."""
+    @wraps(run)
+    def invoke(*args, liveness_readiness: ReadinessSpec | None = None, **kwargs):
+        if liveness_readiness is None:
+            return run(*args, **kwargs)
+        token = _active_readiness.set(liveness_readiness)
+        try:
+            return run(*args, **kwargs)
+        finally:
+            _active_readiness.reset(token)
+
+    return invoke
 
 
 def _check_alive(
     session: _Runtime, offset: int, *, probe_path: str | None, port: int | None,
-    process_name: str | None,
+    process_name: str | None, liveness_readiness: ReadinessSpec | None = None,
 ) -> ServiceLivenessObservation:
     check: Callable[..., ServiceLivenessObservation] = session.check_service_alive
-    options: dict[str, str | int] = {}
+    options: dict[str, str | int | ReadinessSpec] = {}
+    if liveness_readiness is None:
+        liveness_readiness = _active_readiness.get()
+    if liveness_readiness is not None:
+        options["readiness"] = liveness_readiness
     if probe_path is not None:
         options["probe_path"] = probe_path
     if port is not None:
@@ -543,6 +581,7 @@ def _run_case(
     case_timeout_seconds: float, host: str | None, *,
     default_marker_paths: Sequence[str] = (), liveness_probe_path: str | None = None,
     liveness_port: int | None = None, process_name: str | None = None,
+    liveness_readiness: ReadinessSpec | None = None,
 ) -> _CaseRun:
     snapshot = getattr(session, "snapshot_nvram", lambda: _UNAVAILABLE)
     offset = getattr(session, "serial_offset", lambda: 0)()
@@ -563,6 +602,7 @@ def _run_case(
     obs = execution.business_observation if valid else execution.final_observation
     marker_after = _markers(check_markers(paths) if check_markers else None, spec, obs)
     live = _check_alive(session, offset, probe_path=liveness_probe_path, port=liveness_port,
+                        liveness_readiness=liveness_readiness,
                         process_name=process_name)
     if execution.error or not obs:
         ok, reason = False, execution.error or "No exchange"
@@ -614,6 +654,8 @@ def _reproduced(run: _CaseRun, vuln_class: str) -> bool:
     if run.execution.error or not obs:
         return False
     if vuln_class == "buffer_overflow":
+        if obs.receive == "handshake_incomplete":
+            return False
         return (not obs.transport_ok or obs.timed_out
                 or obs.receive in {"eof", "eof_empty", "reset", "timeout", "upstream_error"}
                 or bool(live.serial_crash_signals) or (live.available and not live.service_alive_after))
@@ -633,11 +675,15 @@ def _reproduced(run: _CaseRun, vuln_class: str) -> bool:
     return _usable(obs) and obs.status_code is not None and 200 <= obs.status_code < 300
 
 
+_run_suite = with_liveness_readiness(_run_suite)
+
+
 def execute_single_case_reproduction(
     frozen: FrozenSuiteRecord, case_id: str, session: _Session, *,
     vuln_class: str, case_timeout_seconds: float = 30.0, host: str | None = None,
     default_marker_paths: Sequence[str] = (), liveness_probe_path: str | None = None,
     liveness_port: int | None = None, process_name: str | None = None,
+    liveness_readiness: ReadinessSpec | None = None,
 ) -> tuple[bool, ServiceLivenessObservation]:
     """Replay one frozen case with the same evidence collection as calibration."""
     spec = next((case for case in frozen.inventory.cases if case.case_id == case_id), None)
@@ -647,6 +693,7 @@ def execute_single_case_reproduction(
         frozen, spec, session, case_timeout_seconds, host,
         default_marker_paths=default_marker_paths, liveness_probe_path=liveness_probe_path,
         liveness_port=liveness_port, process_name=process_name,
+        liveness_readiness=liveness_readiness,
     )
     if run.execution.error or not run.execution.final_observation:
         raise RuntimeError(run.execution.error or "No exchange during causal replay")
@@ -674,6 +721,7 @@ def calibrate_baseline(
     host: str | None = None,
     default_marker_paths: Sequence[str] = (), liveness_probe_path: str | None = None,
     liveness_port: int | None = None, process_name: str | None = None,
+    liveness_readiness: ReadinessSpec | None = None,
 ) -> CalibratedBaselineRecord:
     """Run two complete passes, reusing a supplied session or opening one per pass."""
     validate_sha256(baseline_sha256, "baseline_sha256")
@@ -702,6 +750,7 @@ def calibrate_baseline(
                 frozen, current, reset_state_fn, case_timeout_seconds, host,
                 default_marker_paths=default_marker_paths, liveness_probe_path=liveness_probe_path,
                 liveness_port=liveness_port, process_name=process_name,
+                liveness_readiness=liveness_readiness,
             ))
 
     first, second = passes
@@ -737,7 +786,7 @@ def calibrate_baseline(
             if live.serial_crash_signals:
                 health = apply_baseline_liveness(
                     live, vuln_class=vuln_class, baseline_normal_signals=live.serial_crash_signals)
-            if (not health.available or not health.http_alive or health.process_alive is False
+            if (not health.available or not health.probe_healthy() or health.process_alive is False
                     or not health.service_alive_after or health.serial_crash_signals):
                 failures.append("Service unhealthy")
             else:
@@ -775,19 +824,21 @@ def apply_baseline_liveness(
 ) -> ServiceLivenessObservation:
     """Discount recurring user-space signals only for otherwise live non-BOF services."""
     if (vuln_class == "buffer_overflow" or not liveness.available
-            or not liveness.http_alive or liveness.process_alive is False):
+            or not liveness.probe_healthy() or liveness.process_alive is False):
         return liveness
     ignored = set(baseline_normal_signals) - {"Kernel panic", "Unhandled kernel", "do_page_fault"}
     remaining = tuple(name for name in liveness.serial_crash_signals if name not in ignored)
     return replace(liveness, serial_crash_signals=remaining, service_alive_after=not remaining)
 
 
+@with_liveness_readiness
 def collect_candidate_trials(
     baseline: CalibratedBaselineRecord, session: _Session, *,
     reset_state_fn: Callable[[_Session], object] | None = None, case_timeout_seconds: float = 30.0,
     host: str | None = None,
     default_marker_paths: Sequence[str] = (), liveness_probe_path: str | None = None,
     liveness_port: int | None = None, process_name: str | None = None,
+    liveness_readiness: ReadinessSpec | None = None,
     case_ids: Sequence[str] | None = None,
 ) -> tuple[ExpectedTestInventory, list[NormalTrialRecord], list[SafetyTrialRecord], dict[str, Any]]:
     """Run only selected cases while retaining the full expected inventory for final checks.

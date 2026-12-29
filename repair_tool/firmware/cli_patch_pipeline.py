@@ -157,9 +157,15 @@ class PipelineCaseSpec:
     safety_probes: tuple[HttpProbeSpec, ...]
     normal_probes: tuple[HttpProbeSpec, ...]
     normal_corpus_provenance: str
+
+    from .runtime_observations import ReadinessSpec, Transport
+
     ready_path: str = "/"
     ready_port: int = 80
     ready_timeout: float = 120.0
+    ready_protocol: Transport = field(default="http", kw_only=True)
+    ready_probe_bytes: bytes = field(default=b"", kw_only=True)
+    ready_expect_substrings: tuple[str, ...] = field(default=(), kw_only=True)
     process_name: str | None = None
     marker_paths: tuple[str, ...] = ()
     require_persistent_nvram_check: bool = True
@@ -168,6 +174,15 @@ class PipelineCaseSpec:
     mount_backend: MountBackend = "auto"
     post_ready_settle_seconds: float = 0.0
     require_baseline_usable: bool = True
+
+    def readiness_spec(self) -> ReadinessSpec:
+        """Build the shared boot and liveness probe for this case."""
+        return self.ReadinessSpec.from_bytes(
+            protocol=self.ready_protocol, port=self.ready_port, path=self.ready_path,
+            probe_bytes=self.ready_probe_bytes, expect_substrings=self.ready_expect_substrings,
+            timeout_seconds=self.ready_timeout,
+        )
+
     artifact_kind: Literal["auto", "elf", "php", "shell", "lua", "config"] = "auto"
     enable_phase0b_qa: bool = False
     qa_require_full_roles: bool = True
@@ -471,9 +486,9 @@ def build_phase0b_prompt(
     ]
     if case_spec.marker_paths:
         sections.append(f"Configured marker paths: {', '.join(case_spec.marker_paths)}")
-    if case_spec.ready_port != 80 or case_spec.ready_path != "/":
-        sections.append(f"Readiness probe uses ready_port={case_spec.ready_port} "
-                        f"and ready_path={case_spec.ready_path}.")
+    if case_spec.ready_protocol != "http" or case_spec.ready_port != 80 or case_spec.ready_path != "/":
+        sections.append(f"Readiness probe uses ready_protocol={case_spec.ready_protocol}, "
+                        f"ready_port={case_spec.ready_port} and ready_path={case_spec.ready_path}.")
     if prior_issues:
         sections.extend(["", "## Previous calibration issues", *prior_issues])
     return "\n".join(sections) + "\n"
@@ -719,7 +734,7 @@ def _settle_after_ready(case_spec: PipelineCaseSpec) -> None:
 def _start_baseline(session: FirmAELiveSession, case_spec: PipelineCaseSpec) -> None:
     session.start(
         wait_ready=True, ready_path=case_spec.ready_path, ready_port=case_spec.ready_port,
-        ready_timeout=case_spec.ready_timeout,
+        ready_timeout=case_spec.ready_timeout, readiness=case_spec.readiness_spec(),
     )
     _settle_after_ready(case_spec)
 
@@ -771,6 +786,7 @@ def run_phase0_baseline(
             fs_marker = session.check_markers(case_spec.marker_paths) if case_spec.marker_paths else None
             marker = _combine_markers(fs_marker, obs, probe.response_marker_substrings)
             liveness = session.check_service_alive(
+                readiness=case_spec.readiness_spec(),
                 probe_path=case_spec.ready_path,
                 port=case_spec.ready_port,
                 process_name=case_spec.process_name,
@@ -861,6 +877,7 @@ def _run_agent(
             "ready_path": case_spec.ready_path,
             "ready_port": case_spec.ready_port,
             "ready_timeout": case_spec.ready_timeout,
+            "readiness_spec": case_spec.readiness_spec().to_dict(),
             "process_name": case_spec.process_name,
             "firmae_config": {
                 "arch": case_spec.firmae_config.arch,
@@ -998,6 +1015,7 @@ def run_phase0b_qa_synthesis(
                 require_persistent_nvram_check=case_spec.require_persistent_nvram_check,
                 default_marker_paths=case_spec.marker_paths, liveness_probe_path=case_spec.ready_path,
                 liveness_port=case_spec.ready_port, process_name=case_spec.process_name,
+                liveness_readiness=case_spec.readiness_spec(),
             )
         except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
             issues = (str(exc),)
@@ -1086,6 +1104,7 @@ def _collect_legacy_trials(
     )
     def candidate_liveness(offset: int) -> ServiceLivenessObservation:
         liveness = session.check_service_alive(
+            readiness=case_spec.readiness_spec(),
             probe_path=case_spec.ready_path,
             port=case_spec.ready_port,
             process_name=case_spec.process_name,
@@ -1157,6 +1176,7 @@ def _replay_legacy_fault(
     fs = session.check_markers(case_spec.marker_paths) if case_spec.marker_paths else None
     marker = _combine_markers(fs, obs, probe.response_marker_substrings)
     live = session.check_service_alive(
+        readiness=case_spec.readiness_spec(),
         probe_path=case_spec.ready_path, port=case_spec.ready_port,
         process_name=case_spec.process_name, serial_offset=offset,
     )
@@ -1173,6 +1193,7 @@ def _trial_options(spec: PipelineCaseSpec, reset_state_fn: _ResetState | None) -
         reset_state_fn=reset_state_fn, case_timeout_seconds=spec.case_timeout_seconds,
         default_marker_paths=spec.marker_paths, liveness_probe_path=spec.ready_path,
         liveness_port=spec.ready_port, process_name=spec.process_name,
+        liveness_readiness=spec.readiness_spec(),
     )
 
 
@@ -1186,15 +1207,18 @@ def verify_causal_redeploy(
     def replay(candidate: bool) -> tuple[bool, bool | None]:
         _settle_after_ready(case_spec)
         if calibrated_baseline is not None:
-            return replay_causal_cases(calibrated_baseline, session, candidate=candidate,
-                                       **_trial_options(case_spec, reset_state_fn))
+            from .ep_runner import with_liveness_readiness
+
+            return with_liveness_readiness(replay_causal_cases)(
+                calibrated_baseline, session, candidate=candidate,
+                **_trial_options(case_spec, reset_state_fn))
         reproduced, live = _replay_legacy_fault(session, case_spec, phase0, candidate=candidate)
         if candidate:
             return not reproduced and live.available and live.service_alive_after, None
         return reproduced, None
 
     boot = dict(ready_path=case_spec.ready_path, ready_port=case_spec.ready_port,
-                ready_timeout=case_spec.ready_timeout)
+                ready_timeout=case_spec.ready_timeout, readiness=case_spec.readiness_spec())
     rb = session.rollback_and_reboot(case_spec.target_rel, **boot)
     rb_sha_ok = bool(rb.get("live_verified") and rb.get("sha256") == phase0.baseline_sha256)
     reproduced, rb_normal = replay(False)
@@ -1300,6 +1324,7 @@ def run_phase2_independent_verify(
                 ready_path=case_spec.ready_path,
                 ready_port=case_spec.ready_port,
                 ready_timeout=case_spec.ready_timeout,
+                readiness=case_spec.readiness_spec(),
             )
             _settle_after_ready(case_spec)
             if not deployed.get("live_verified") or deployed.get("sha256") != local.candidate_sha256:

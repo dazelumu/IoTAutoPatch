@@ -16,7 +16,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from pathlib import Path
 from textwrap import indent
-from typing import Literal
+from typing import Any, Literal
 
 from ...arch.names import ARM32LE
 from ...errors import RepairError
@@ -32,8 +32,8 @@ from .firmae_authoritative import (
 )
 from .firmae_telemetry import Serial1Telemetry
 from .firmae_transport import (
-    deliver_http_in_netns, deliver_protocol_in_netns, deliver_tcp_in_netns,
-    deliver_udp_in_netns, netns_prefix,
+    deliver_http_in_netns, deliver_protocol_in_netns, deliver_tcp_exchange_in_netns,
+    deliver_tcp_in_netns, deliver_udp_in_netns, netns_prefix,
 )
 
 
@@ -445,8 +445,10 @@ class FirmAELiveSession:
             raise OSError("Missing or unsafe work image")
         return self.images
 
+    from ..runtime_observations import ReadinessSpec
+
     def start(self, wait_ready: bool = True, ready_path: str = "/", ready_port: int = 80,
-              ready_timeout: float = 120.0) -> FirmAELiveSession:
+              ready_timeout: float = 120.0, readiness: ReadinessSpec | None = None) -> FirmAELiveSession:
         """Boot a new private network and stop it on launch or readiness failure."""
         if self._process is not None or self.network is not None:
             raise RuntimeError("Stop the previous guest first")
@@ -474,7 +476,10 @@ class FirmAELiveSession:
                 [*netns_prefix(self.network.ns), *cmd, "-pidfile", str(self._pidfile)],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, close_fds=True)
             if wait_ready:
-                self.wait_for_http_ready(ready_path, ready_port, ready_timeout)
+                if readiness is None:
+                    self.wait_for_http_ready(ready_path, ready_port, ready_timeout)
+                else:
+                    self.wait_for_ready(readiness)
             return self
         except BaseException:
             self.stop()
@@ -489,6 +494,43 @@ class FirmAELiveSession:
     def wait_for_http_ready(self, path: str = "/", port: int = 80, timeout_seconds: float = 120.0,
                             poll_interval: float = 2.0) -> HttpObservation:
         """Wait for a complete non-5xx response, stopping early if QEMU exits."""
+        if timeout_seconds <= 0:
+            raise TimeoutError("Guest HTTP readiness timed out")
+        spec = self.ReadinessSpec(path=path, port=port, timeout_seconds=timeout_seconds)
+        probe = self._wait_ready(spec, poll_interval)
+        assert isinstance(probe, HttpObservation)
+        return probe
+
+    def wait_for_ready(self, readiness: ReadinessSpec | None = None, *, path: str = "/",
+                       port: int = 80, timeout_seconds: float = 120.0,
+                       poll_interval: float = 2.0) -> ProtocolObservation:
+        """Wait for the configured service to answer after guest initialization."""
+        spec = readiness or self.ReadinessSpec(path=path, port=port, timeout_seconds=timeout_seconds)
+        probe = self._wait_ready(spec, poll_interval)
+        if isinstance(probe, HttpObservation):
+            return ProtocolObservation.from_http_observation(probe)
+        return probe
+
+    def _probe_service(
+        self, spec: ReadinessSpec, timeout: float,
+    ) -> tuple[HttpObservation | ProtocolObservation, bool]:
+        from ..runtime_observations import readiness_probe_healthy
+
+        if spec.protocol in ("http", "https"):
+            http = self.deliver_http("GET", spec.path, port=spec.port, timeout_seconds=timeout,
+                                     scheme=spec.protocol)
+            healthy = (http.transport_ok and http.receive == "complete"
+                       and (http.http_status is None or http.http_status < 500)
+                       and all(s in http.body_text for s in spec.expect_substrings))
+            return http, healthy
+        probe = self.deliver_protocol(scheme=spec.protocol, port=spec.port,
+                                      body=spec.probe_bytes(), timeout_seconds=timeout)
+        return probe, readiness_probe_healthy(spec, probe)
+
+    def _wait_ready(
+        self, spec: ReadinessSpec, poll_interval: float,
+    ) -> HttpObservation | ProtocolObservation:
+        timeout_seconds = spec.timeout_seconds
         start = time.monotonic()
         deadline = start + timeout_seconds
         if getattr(self.images, "has_postfix_done", False):
@@ -501,11 +543,11 @@ class FirmAELiveSession:
                     break
                 time.sleep(max(0, min(poll_interval, postfix_deadline - time.monotonic())))
         while (remaining := deadline - time.monotonic()) > 0:
-            probe = self.deliver_http("GET", path, port=port, timeout_seconds=min(remaining, 5.0))
-            if probe.transport_ok and probe.receive == "complete":
+            probe, healthy = self._probe_service(spec, min(remaining, 5.0))
+            if healthy:
                 return probe
             time.sleep(max(0, min(poll_interval, deadline - time.monotonic())))
-        raise TimeoutError("Guest HTTP readiness timed out")
+        raise TimeoutError(f"Guest {spec.protocol.upper()} readiness timed out")
 
     def deliver_http(self, method: str, path: str, *, port: int = 80,
                      headers: Mapping[str, str] | None = None, body: bytes | str | None = None,
@@ -522,6 +564,12 @@ class FirmAELiveSession:
     def deliver_tcp(self, port: int, payload: bytes, *, timeout_seconds: float = 5.0) -> HttpObservation:
         """Exchange one raw TCP message with this session's guest."""
         return deliver_tcp_in_netns(*self._peer(), port, payload, timeout_seconds=timeout_seconds)
+
+    def deliver_tcp_exchange(
+        self, port: int, steps: Sequence[Mapping[str, Any]], *, timeout_seconds: float = 10.0,
+    ) -> ProtocolObservation:
+        """Run a bounded sequence on one connection to this session's guest."""
+        return deliver_tcp_exchange_in_netns(*self._peer(), port, steps, timeout_seconds=timeout_seconds)
 
     def deliver_protocol(
         self, *, scheme: Literal["http", "https", "udp", "tcp"], port: int,
@@ -556,15 +604,17 @@ class FirmAELiveSession:
 
     def check_service_alive(self, *, probe_path: str = "/", port: int = 80,
                             process_name: str | None = None, serial_offset: int = 0,
-                            timeout_seconds: float = 10.0) -> ServiceLivenessObservation:
-        """Require a healthy HTTP response and any explicitly requested process evidence."""
+                            timeout_seconds: float = 10.0,
+                            readiness: ReadinessSpec | None = None) -> ServiceLivenessObservation:
+        """Combine the service probe with requested process evidence and serial signals."""
+        spec = readiness or self.ReadinessSpec(path=probe_path, port=port)
         proc = (self.telemetry.check_process_alive(process_name, timeout_seconds)
                 if process_name is not None else None)
-        probe = self.deliver_http("GET", probe_path, port=port, timeout_seconds=timeout_seconds)
-        http = probe.transport_ok and probe.receive == "complete"
+        _, healthy = self._probe_service(spec, timeout_seconds)
+        http = spec.protocol in ("http", "https") and healthy
         signals = tuple(row["signal_name"] for row in self.serial_crash_signals(serial_offset))
-        alive = http and (process_name is None or proc is True) and not signals
-        return ServiceLivenessObservation(True, http, proc, signals, alive)
+        alive = healthy and (process_name is None or proc is True) and not signals
+        return ServiceLivenessObservation(True, http, proc, signals, alive, spec.protocol, healthy)
 
     def verify_live_target_digest(self, target_rel: str, expected_sha256: str,
                                   expected_md5: str | None = None) -> bool:
@@ -589,7 +639,7 @@ class FirmAELiveSession:
         return measured
 
     def _reboot_verified(self, target_rel: str, expected: str, path: str,
-                         port: int, timeout: float) -> dict:
+                         port: int, timeout: float, readiness: ReadinessSpec | None = None) -> dict:
         images = self._images()
         with images.mount_work_image(read_only=True) as root:
             if images.guest_digest(root, target_rel) != expected:
@@ -597,7 +647,8 @@ class FirmAELiveSession:
             md5 = images.guest_digest(root, target_rel, "md5")
         self.start(wait_ready=False)
         try:
-            ready = self.wait_for_http_ready(path, port, timeout)
+            ready = (self.wait_for_http_ready(path, port, timeout) if readiness is None
+                     else self.wait_for_ready(readiness))
             if not _digest_matches(self._wait_for_live_digest(target_rel), expected, md5):
                 raise OSError("Live guest digest unavailable or mismatched")
             return {"ok": True, "target": target_rel, "sha256": expected,
@@ -608,20 +659,24 @@ class FirmAELiveSession:
 
     def replace_target_and_reboot(self, target_rel: str, candidate_binary: Path, *,
                                   ready_path: str = "/", ready_port: int = 80,
-                                  ready_timeout: float = 120.0) -> dict:
+                                  ready_timeout: float = 120.0,
+                                  readiness: ReadinessSpec | None = None) -> dict:
         """Publish a staged replacement, reboot and require a matching live digest."""
         _guest_target(target_rel)
         self.stop()
         expected = self._images().replace_target_in_image(target_rel, candidate_binary)
-        return self._reboot_verified(target_rel, expected, ready_path, ready_port, ready_timeout)
+        return self._reboot_verified(target_rel, expected, ready_path, ready_port, ready_timeout,
+                                     readiness=readiness)
 
     def rollback_and_reboot(self, target_rel: str, *, ready_path: str = "/", ready_port: int = 80,
-                            ready_timeout: float = 120.0) -> dict:
+                            ready_timeout: float = 120.0,
+                            readiness: ReadinessSpec | None = None) -> dict:
         """Reset from the sealed disk and verify the restored target after reboot."""
         _guest_target(target_rel)
         self.stop()
         expected = self._images().rollback(target_rel)
-        return self._reboot_verified(target_rel, expected, ready_path, ready_port, ready_timeout)
+        return self._reboot_verified(target_rel, expected, ready_path, ready_port, ready_timeout,
+                                     readiness=readiness)
 
     def extract_target_and_webroot(self, target_rel: str, out_dir: Path, *,
                                    max_web_files: int = 400, max_file_bytes: int = 262144) -> dict:

@@ -175,6 +175,9 @@ class TargetClient:
             data["body_b64"] = base64.b64encode(body).decode("ascii")
         else:
             data["body"] = body
+        return self._request(operation, data)
+
+    def _request(self, operation: str, data: dict[str, object]) -> ClientResponse:
         reply = self._rpc(operation, data)
         return ClientResponse(raw_bytes=base64.b64decode(reply.pop("raw_b64")), **reply)
 
@@ -205,6 +208,12 @@ class TargetClient:
     def tcp(self, port: int, payload: bytes, *, timeout: float = 5.0) -> ClientResponse:
         """Exchange one binary TCP message."""
         return self._send("tcp", port, payload, timeout)
+
+    def tcp_exchange(
+        self, port: int, steps: Sequence[Mapping[str, Any]], *, timeout: float = 10.0,
+    ) -> ClientResponse:
+        """Run all steps on one TCP connection and return the consumed response bytes."""
+        return self._request("tcp_exchange", {"port": port, "steps": list(steps), "timeout": timeout})
 
     def expect_body_contains(self, text: str) -> None:
         """Require a literal in the final response."""

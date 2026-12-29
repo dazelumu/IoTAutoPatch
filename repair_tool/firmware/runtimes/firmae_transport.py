@@ -1,4 +1,4 @@
-"""Single-request HTTP, UDP and TCP exchanges in private Linux network namespaces."""
+"""Bounded HTTP, UDP and TCP exchanges in private Linux network namespaces."""
 from __future__ import annotations
 
 import base64
@@ -10,10 +10,15 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Mapping
-from typing import Literal
+from collections.abc import Mapping, Sequence
+from typing import Any, Literal
 
-from ..runtime_observations import HttpObservation, ProtocolObservation, Transport
+from ..runtime_observations import (
+    MAX_TCP_EXCHANGE_STEPS, HttpObservation, ProtocolObservation, Transport,
+)
+
+MAX_TCP_EXCHANGE_TOTAL_BYTES = 262144
+_MAX_STEP_BYTES = 65536
 
 _WORKER = """
 import base64, http.client, json, socket, sys
@@ -57,6 +62,76 @@ except TimeoutError:
 except (OSError, http.client.HTTPException, ValueError):
     result = dict(receive="connect_error")
 print(json.dumps(result))
+"""
+
+_TCP_EXCHANGE_WORKER = """
+import base64, json, socket, sys, time
+q = json.load(sys.stdin)
+deadline = q["deadline"]
+
+def remaining(end):
+    seconds = end - time.monotonic()
+    if seconds <= 0:
+        raise TimeoutError
+    return seconds
+
+def read_step(sock, step, data, start):
+    # data[:start] is the transcript, data[start:] is unconsumed read-ahead.
+    limit = min(start + step["max_bytes"], q["cap"])
+    end = deadline
+    delim = None
+    search = start
+    if step["op"] == "recv_until":
+        delim = base64.b64decode(step["delim_b64"])
+        if "timeout_seconds" in step:
+            end = min(end, time.monotonic() + step["timeout_seconds"])
+    while True:
+        if delim is not None:
+            pos = data.find(delim, search, limit)
+            if pos >= 0:
+                return pos + len(delim), None
+            # A delimiter can straddle two reads.
+            search = max(start, len(data) - len(delim) + 1)
+        if len(data) >= limit:
+            return limit, "delimiter_not_found" if delim is not None else None
+        draining = delim is None and len(data) > start
+        try:
+            wait = remaining(end)
+            sock.settimeout(min(wait, step["idle_seconds"]) if draining else wait)
+            chunk = sock.recv(limit - len(data))
+        except TimeoutError:
+            return len(data), None if draining else "timeout"
+        except OSError:
+            return len(data), "reset"
+        if not chunk:
+            if len(data) == start:
+                return start, "eof_empty"
+            return len(data), "delimiter_not_found" if delim is not None else None
+        data.extend(chunk)
+
+data = bytearray()
+consumed = completed = 0
+cause = "connect_error"
+try:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(remaining(deadline))
+        sock.connect((q["host"], q["port"]))
+        cause = None
+        for step in q["steps"]:
+            if step["op"] == "send":
+                sock.settimeout(remaining(deadline))
+                sock.sendall(base64.b64decode(step["data_b64"]))
+            else:
+                consumed, cause = read_step(sock, step, data, consumed)
+                if cause:
+                    break
+            completed += 1
+except TimeoutError:
+    cause = cause or "timeout"
+except OSError:
+    cause = cause or "reset"
+print(json.dumps(dict(completed=completed, cause=cause,
+                      body_b64=base64.b64encode(data[:consumed]).decode("ascii"))))
 """
 
 
@@ -133,3 +208,98 @@ def deliver_tcp_in_netns(ns: str, host: str, port: int, payload: bytes, *,
     """Send a raw TCP request and read one response of up to 65535 bytes."""
     return deliver_protocol_in_netns(ns, host, scheme="tcp", port=port, body=payload,
                                      timeout_seconds=timeout_seconds).to_http_observation()
+
+
+def _positive_seconds(value: Any) -> float:
+    if type(value) not in (float, int) or not 0 < value <= sys.float_info.max:
+        raise ValueError("Expected a positive finite timeout")
+    return float(value)
+
+
+def _step_bytes(step: Mapping[str, Any], key: str) -> bytes:
+    encoded = key + "_b64"
+    if (key in step) == (encoded in step):
+        raise ValueError(f"Specify exactly one of {key} and {encoded}")
+    value = step[key] if key in step else step[encoded]
+    if not isinstance(value, str):
+        raise ValueError(f"Expected a string for {key} or {encoded}")
+    return value.encode("utf-8") if key in step else base64.b64decode(value, validate=True)
+
+
+def _normalize_tcp_step(step: Mapping[str, Any]) -> dict[str, Any]:
+    if not isinstance(step, dict):
+        raise ValueError("Expected a TCP step dictionary")
+    op = step.get("op")
+    if op == "send":
+        if step.keys() - {"op", "data", "data_b64"}:
+            raise ValueError("Unexpected send option")
+        payload = _step_bytes(step, "data")
+        if len(payload) > _MAX_STEP_BYTES:
+            raise ValueError("TCP send exceeds byte limit")
+        return dict(op=op, data_b64=base64.b64encode(payload).decode("ascii"))
+
+    maximum = step.get("max_bytes", 4096 if op == "recv_some" else _MAX_STEP_BYTES)
+    if type(maximum) is not int or not 1 <= maximum <= _MAX_STEP_BYTES:
+        raise ValueError("Invalid TCP max_bytes")
+    if op == "recv_some":
+        if step.keys() - {"op", "max_bytes", "idle_seconds"}:
+            raise ValueError("Unexpected recv_some option")
+        idle = _positive_seconds(step.get("idle_seconds", 0.5))
+        if not 0.01 <= idle <= 5.0:
+            raise ValueError("Invalid TCP idle_seconds")
+        return dict(op=op, max_bytes=maximum, idle_seconds=idle)
+    if op == "recv_until":
+        if step.keys() - {"op", "max_bytes", "delim", "delim_b64", "timeout_seconds"}:
+            raise ValueError("Unexpected recv_until option")
+        delim = _step_bytes(step, "delim")
+        if not delim:
+            raise ValueError("Empty TCP delimiter")
+        result = dict(op=op, max_bytes=maximum, delim_b64=base64.b64encode(delim).decode("ascii"))
+        if "timeout_seconds" in step:
+            result["timeout_seconds"] = _positive_seconds(step["timeout_seconds"])
+        return result
+    raise ValueError("Unknown TCP step operation")
+
+
+def deliver_tcp_exchange_in_netns(
+    ns: str, host: str, port: int, steps: Sequence[Mapping[str, Any]], *,
+    timeout_seconds: float = 10.0,
+) -> ProtocolObservation:
+    """Execute a declarative exchange on a single socket under one monotonic deadline."""
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("Invalid TCP port")
+    timeout = _positive_seconds(timeout_seconds)
+    if not isinstance(steps, Sequence) or not 1 <= len(steps) <= MAX_TCP_EXCHANGE_STEPS:
+        raise ValueError("Invalid TCP exchange step count")
+    normalized = [_normalize_tcp_step(step) for step in steps]
+    last_send_index = max((i for i, step in enumerate(normalized) if step["op"] == "send"),
+                          default=-1)
+    request = dict(host=str(ipaddress.IPv4Address(host)), port=port, steps=normalized,
+                   cap=MAX_TCP_EXCHANGE_TOTAL_BYTES)
+    command = [*netns_prefix(ns), sys.executable, "-I", "-c", _TCP_EXCHANGE_WORKER]
+    start = time.monotonic()
+    request["deadline"] = start + timeout
+    try:
+        worker = subprocess.run(command, input=json.dumps(request), text=True, check=True,
+                                capture_output=True, timeout=timeout + 1)
+        result = json.loads(worker.stdout)
+    except subprocess.TimeoutExpired:
+        result = {"cause": "timeout"}
+    except (OSError, subprocess.CalledProcessError, json.JSONDecodeError):
+        result = {"cause": "connect_error"}
+
+    completed = result.get("completed", 0)
+    receive = result["cause"] or "complete"
+    # A failed step has index 'completed'. Connection failure precedes step zero.
+    failed_index = -1 if receive == "connect_error" else completed
+    incomplete = failed_index < last_send_index
+    if incomplete and receive != "connect_error":
+        receive = "handshake_incomplete"
+    headers = {"X-Steps-Completed": str(completed), "X-Steps-Total": str(len(normalized)),
+               "X-Handshake-Status": "incomplete" if incomplete else "complete"}
+    encoded = result.get("body_b64", "")
+    data = base64.b64decode(encoded, validate=True)
+    return ProtocolObservation(
+        "tcp", "TCP_EXCHANGE", "", port, None, encoded, len(data), data.decode("utf-8", "replace"),
+        headers, receive, receive == "complete", receive == "timeout", (time.monotonic() - start) * 1000,
+    )
