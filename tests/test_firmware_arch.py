@@ -821,7 +821,10 @@ def test_split_indirect_call_is_redirectable_with_tail_replay(tmp_path_factory):
         pytest.skip("clang not available for synthetic ELF")
     work = tmp_path_factory.mktemp("mips-split")
     source = work / "split.s"
-    source.write_text(SPLIT_SYNTHETIC_ASM)
+    # The preserved delay slot runs before the replayed move writes $s0.
+    # Read $a0 directly to avoid a RAW hazard during 12-byte tail replay.
+    source.write_text(SPLIT_SYNTHETIC_ASM.replace(
+        "move   $a1, $s0", "move   $a1, $a0", 1))
     binary = work / "split"
     result = subprocess.run(
         ["clang", "--target=mips-linux-gnu", "-march=mips32", "-mabi=32",
@@ -843,7 +846,7 @@ def test_split_indirect_call_is_redirectable_with_tail_replay(tmp_path_factory):
         assert len(bytes.fromhex(call["replayed_gap_hex"])) == 8
         assert call["replayed_delay_hex"] == ""
         assert bytes.fromhex(call["preserved_delay_hex"]) == bytes.fromhex(
-            "02002825")
+            "00802825")
         function_calls = analysis.function_calls(call["vaddr"])
         evidence = next(item for item in function_calls
                         if item["vaddr"] == call["vaddr"])

@@ -14,6 +14,7 @@ from elftools.elf.relocation import RelocationSection
 
 from .mips32_cfg import BRANCH_OPCODES, find_reached_jalr_sites, is_linear_call
 from .mips32_dataflow import ElfDataflowMixin
+from .mips32_effects import split_replay_delay_hazard
 from .mips32_encoding import (
     ARGUMENT_REGISTERS,
     CALLER_SAVED_REGISTERS,
@@ -714,6 +715,9 @@ class ElfAnalysis(ElfDataflowMixin):
                 load, lw, vaddr, matching["callee"], matching["got_vaddr"],
                 matching["got_value"], matching["shared_got_load"])
             if not checked["redirectable"]:
+                blocker = checked.get("redirect_blocker", {})
+                if "hazard" in blocker:
+                    raise ValueError(f"shared jalr replay blocked by {blocker['hazard']}")
                 raise ValueError("shared jalr has an unsafe delay slot or blocked redirect window")
             if checked != matching:
                 raise ValueError("shared call has inconsistent JALR geometry or evidence")
@@ -764,79 +768,19 @@ class ElfAnalysis(ElfDataflowMixin):
                     or jalr_vaddr % 4 or self.read_word(jalr_vaddr) != encode_jalr(REG_T9)
                     or matching.get("gap_instruction_count") != (jalr_vaddr - vaddr - 4) // 4):
                 raise ValueError("split call has inconsistent JALR geometry")
-            delay_word = self.read_word(jalr_vaddr + 4)
-            if matching["gap_instruction_count"] in {0, 1}:
-                # Zero gaps are lw/jalr.  One non-NOP gap is argument setup
-                # before jalr; it stays in place and only jalr is redirected.
-                blocker = self._check_one_word_redirect_blocker(
-                    jalr_vaddr, vaddr)
-                if blocker is not None:
-                    raise ValueError(
-                        "one-word call delay slot is a direct branch target")
-                if delay_word is None or not is_safe_split_delay_word(
-                        delay_word):
-                    raise ValueError(
-                        "split call delay slot is not safely preservable")
-                record = dict(matching)
-                record.update({
-                    "redirectable": True,
-                    "redirect_vaddr": jalr_vaddr,
-                    "redirect_span": 4,
-                    "replayed_gap_hex": "",
-                    "replayed_delay_hex": "",
-                    "preserved_delay_hex": word_to_bytes(
-                        delay_word, self.byte_order).hex(),
-                })
-                return record
-            if delay_word is None or not is_safe_split_delay_word(delay_word):
-                raise ValueError(
-                    "split call delay slot is not safely replayable by the "
-                    "wrapper trampoline")
-            blocker = self._split_redirect_blocker(jalr_vaddr)
-            tail_words = [self.read_word(jalr_vaddr - 8),
-                          self.read_word(jalr_vaddr - 4)]
-            tail_safe = all(
-                word is not None and is_safe_split_tail_word(word)
-                for word in tail_words)
-            if blocker is None and matching["gap_instruction_count"] >= 2 and tail_safe:
-                record = dict(matching)
-                record.update({
-                    "redirectable": True,
-                    "redirect_vaddr": jalr_vaddr - 8,
-                    "redirect_span": SPLIT_REDIRECT_SPAN,
-                    "replayed_gap_hex": b"".join(
-                        word_to_bytes(word, self.byte_order)
-                        for word in tail_words).hex(),
-                    "replayed_delay_hex": (word_to_bytes(delay_word, self.byte_order).hex()
-                                           if matching.get("position_independent") else ""),
-                    "preserved_delay_hex": word_to_bytes(
-                        delay_word, self.byte_order).hex(),
-                })
-                return record
-            one_word_blocker = self._check_one_word_redirect_blocker(
-                jalr_vaddr, vaddr)
-            if one_word_blocker is None:
-                record = dict(matching)
-                record.update({
-                    "redirectable": True,
-                    "redirect_vaddr": jalr_vaddr,
-                    "redirect_span": 4,
-                    "replayed_gap_hex": "",
-                    "replayed_delay_hex": "",
-                    "preserved_delay_hex": word_to_bytes(
-                        delay_word, self.byte_order).hex(),
-                })
-                return record
-            if blocker is not None:
-                raise ValueError(
-                    "split call redirect window contains a direct branch "
-                    "target; this sequence is evidence only")
+            # Recompute the window from the ELF, even if the cached discovery
+            # record claims an earlier redirect or a different replay order.
+            plan = self._split_redirect_plan(vaddr, jalr_vaddr, self.read_word(jalr_vaddr + 4))
+            if plan["redirectable"]:
+                return {**matching, **plan}
+            blocker = plan.get("redirect_blocker")
+            if blocker is None:
+                raise ValueError("split call delay slot is not safely preservable")
+            if "hazard" in blocker:
+                raise ValueError(f"split call replay blocked by {blocker['hazard']}")
             if matching["gap_instruction_count"] < 2:
-                raise ValueError(
-                    "split call has fewer than two replayable gap words")
-            raise ValueError(
-                "split call tail contains an unsafe control-flow or "
-                "call-register write")
+                raise ValueError("one-word call delay slot is a direct branch target")
+            raise ValueError("split call redirect window contains a direct branch target")
         if gap != NOP:
             raise ValueError("patch site has no nop between lw and jalr")
         if jalr != encode_jalr(REG_T9):
@@ -874,13 +818,48 @@ class ElfAnalysis(ElfDataflowMixin):
                     delay, self.byte_order).hex(),
                 }
 
+    def _split_redirect_plan(self, load: int, jalr: int, delay: int | None,
+                             *, shared: bool = False) -> dict:
+        """Choose a replay window or keep all argument setup in place."""
+        header = getattr(getattr(self, "elf", None), "header", None) or {}
+        pic = header.get("e_type") == "ET_DYN"
+        plan = {"position_independent": pic, "redirectable": False}
+        if delay is None or not is_safe_split_delay_word(delay):
+            return plan
+        delay_hex = word_to_bytes(delay, self.byte_order).hex()
+        one_word = self._check_one_word_redirect_blocker(jalr, load)
+        # Branch-reached calls prefer the narrowest possible edit. Linear
+        # calls retain the full redirect whenever replay preserves order.
+        if jalr - 8 > load and (not shared or one_word is not None):
+            tail = [self.read_word(jalr - 8), self.read_word(jalr - 4)]
+            if all(word is not None and is_safe_split_tail_word(word) for word in tail):
+                # Early PIC BAL executes a NOP, then the wrapper adjusts $ra
+                # and replays tail + delay. Absolute JALR runs the delay first.
+                hazard = None if pic else split_replay_delay_hazard(tail, delay)
+                window = self._split_redirect_blocker(jalr)
+                if hazard is None and window is None:
+                    return {**plan, "redirectable": True, "redirect_vaddr": jalr - 8,
+                            "redirect_span": SPLIT_REDIRECT_SPAN,
+                            "replayed_gap_hex": struct.pack(self.byte_order + "2I", *tail).hex(),
+                            "replayed_delay_hex": delay_hex if pic else "",
+                            "preserved_delay_hex": delay_hex}
+                if one_word is not None:
+                    blocker = window or {"kind": "split_replay_delay_hazard"}
+                    if hazard is not None:
+                        blocker = {**blocker, "hazard": hazard, "one_word_blocker": one_word}
+                    return {**plan, "redirect_blocker": blocker}
+        if one_word is not None:
+            return {**plan, "redirect_blocker": one_word}
+        return {**plan, "redirectable": True, "redirect_vaddr": jalr, "redirect_span": 4,
+                "replayed_gap_hex": "", "replayed_delay_hex": "",
+                "preserved_delay_hex": delay_hex}
+
     def _shared_got_call(self, load: int, lw: int, jalr: int, callee: str,
                          got_vaddr: int, got_value: int | None, shared: bool) -> dict:
         """Describe one branch-reached call without redirecting its GOT load."""
-        pic = self.elf.header["e_type"] == "ET_DYN"
         delay = self.read_word(jalr + 4)
         delay_hex = word_to_bytes(delay, self.byte_order).hex() if delay is not None else None
-        site = {
+        return {
             "vaddr": jalr, "got_load_vaddr": load, "shared_got_load": shared,
             "got_load_hex": word_to_bytes(lw, self.byte_order).hex(),
             "gap_hex": self.bytes_at(load + 4, jalr - load - 4).hex(),
@@ -889,25 +868,8 @@ class ElfAnalysis(ElfDataflowMixin):
             "delay_slot_hex": delay_hex, "sequence": "split_t9_jalr",
             "call_shape": "shared_got_jalr", "jalr_vaddr": jalr,
             "gap_instruction_count": (jalr - load - 4) // 4,
-            "position_independent": pic, "redirectable": False,
+            **self._split_redirect_plan(load, jalr, delay, shared=True),
         }
-        if delay is None or not is_safe_split_delay_word(delay):
-            return site
-        blocker = self._check_one_word_redirect_blocker(jalr, load)
-        if blocker is None:
-            return {**site, "redirectable": True, "redirect_vaddr": jalr,
-                    "redirect_span": 4, "replayed_gap_hex": "",
-                    "replayed_delay_hex": "", "preserved_delay_hex": delay_hex}
-        if jalr - 8 > load:
-            tail = [self.read_word(jalr - 8), self.read_word(jalr - 4)]
-            if (all(word is not None and is_safe_split_tail_word(word) for word in tail)
-                    and self._split_redirect_blocker(jalr) is None):
-                return {**site, "redirectable": True, "redirect_vaddr": jalr - 8,
-                        "redirect_span": SPLIT_REDIRECT_SPAN,
-                        "replayed_gap_hex": self.bytes_at(jalr - 8, 8).hex(),
-                        "replayed_delay_hex": delay_hex if pic else "",
-                        "preserved_delay_hex": delay_hex}
-        return {**site, "redirect_blocker": blocker}
 
     def _scan_indirect_calls(self) -> list[dict]:
         """Index canonical and conservative split PLT call sequences."""
@@ -1015,50 +977,6 @@ class ElfAnalysis(ElfDataflowMixin):
                     }
                     continue
                 delay = self.read_word(jalr_vaddr + 4)
-                delay_safe = delay is not None and is_safe_split_delay_word(delay)
-                if gap_words in {0, 1}:
-                    # A non-NOP one-word gap is argument setup before the
-                    # call, not a replayable tail.  Preserve it in place and
-                    # replace only jalr with a direct JAL to the wrapper.
-                    tail_words = []
-                    redirectable = delay_safe
-                    redirect_blocker = (
-                        self._check_one_word_redirect_blocker(jalr_vaddr, vaddr)
-                        if redirectable else None)
-                    redirect_vaddr = jalr_vaddr
-                    redirect_span = 4
-                else:
-                    tail_words = [self.read_word(jalr_vaddr - 8),
-                                  self.read_word(jalr_vaddr - 4)]
-                    tail_safe = bool(tail_words) and all(
-                        word is not None and is_safe_split_tail_word(word)
-                        for word in tail_words)
-                    split_blocker = (
-                        self._split_redirect_blocker(jalr_vaddr)
-                        if tail_safe else None)
-                    if delay_safe and tail_safe and split_blocker is None:
-                        redirectable = True
-                        redirect_blocker = None
-                        redirect_vaddr = jalr_vaddr - 8
-                        redirect_span = SPLIT_REDIRECT_SPAN
-                    else:
-                        one_word_blocker = (
-                            self._check_one_word_redirect_blocker(
-                                jalr_vaddr, vaddr)
-                            if delay_safe else None)
-                        if delay_safe and one_word_blocker is None:
-                            tail_words = []
-                            redirectable = True
-                            redirect_blocker = None
-                            redirect_vaddr = jalr_vaddr
-                            redirect_span = 4
-                        else:
-                            redirectable = False
-                            redirect_blocker = split_blocker or one_word_blocker
-                            redirect_vaddr = jalr_vaddr - 8
-                            redirect_span = SPLIT_REDIRECT_SPAN
-                redirectable = redirectable and delay_safe
-                redirectable = redirectable and redirect_blocker is None
                 sites[jalr_vaddr] = {
                     "vaddr": vaddr, "callee": callee,
                     "got_vaddr": got_vaddr,
@@ -1069,23 +987,9 @@ class ElfAnalysis(ElfDataflowMixin):
                         delay, self.byte_order).hex()
                                        if delay is not None else None),
                     "sequence": "split_t9_jalr",
-                    "redirectable": redirectable,
-                    **({"redirect_vaddr": redirect_vaddr,
-                        "redirect_span": redirect_span,
-                        "replayed_gap_hex": b"".join(
-                            word_to_bytes(word, self.byte_order)
-                            for word in tail_words).hex(),
-                        "replayed_delay_hex": "",
-                        "preserved_delay_hex": word_to_bytes(
-                            delay, self.byte_order).hex()}
-                       if redirectable else {}),
-                    **({"redirect_blocker": redirect_blocker}
-                       if redirect_blocker is not None else {}),
                     "gap_instruction_count": gap_words,
                     "jalr_vaddr": jalr_vaddr,
-                    "position_independent": (
-                        getattr(getattr(self, "elf", None), "header", None)
-                        or {}).get("e_type") == "ET_DYN",
+                    **self._split_redirect_plan(vaddr, jalr_vaddr, delay),
                 }
         return sorted(sites.values(), key=lambda item: item["vaddr"])
 

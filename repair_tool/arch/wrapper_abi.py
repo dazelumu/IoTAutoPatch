@@ -4,6 +4,7 @@ from __future__ import annotations
 import struct
 
 from .arm32_encoding import ARM_BX_LR, decode_branch_target
+from .mips32_effects import split_replay_delay_hazard
 
 
 def check_arm_wrapper(tail: bytes, entry: int, repair: int, site: dict) -> None:
@@ -55,11 +56,34 @@ def _clears(word, reg):
     return word in ((reg << 11) | 0x25, (reg << 11) | 0x21, 0x24000000 | (reg << 16))
 
 
+def check_mips_replay(site: dict, order: str) -> bytes:
+    """Verify the split replay order independently of redirect selection."""
+    gap = bytes.fromhex(site.get("replayed_gap_hex", ""))
+    delay = bytes.fromhex(site.get("replayed_delay_hex", ""))
+    if not gap:
+        return delay
+    preserved = bytes.fromhex(site.get("preserved_delay_hex", ""))
+    if len(gap) % 4 or len(preserved) != 4:
+        raise ValueError("MIPS incomplete split replay or preserved delay")
+    if not delay:
+        words = struct.unpack(f"{order}{len(gap) // 4}I", gap)
+        inline, = struct.unpack(order + "I", preserved)
+        hazard = split_replay_delay_hazard(words, inline)
+        if hazard is not None:
+            raise ValueError(f"MIPS split replay delay hazard: {hazard}")
+    # Only an early BAL skips the original delay. A claimed replay must
+    # neither hide an inline dependency nor duplicate the original slot.
+    expected = preserved if site.get("position_independent") else b""
+    if delay != expected or site.get("delay_slot_hex", preserved.hex()) != preserved.hex():
+        raise ValueError("MIPS split replay disagrees with the original delay slot")
+    return gap + delay
+
+
 def check_mips_wrapper(tail: bytes, entry: int, repair: int, site: dict, order: str) -> None:
     """Verify the direct JAL and GOT wrapper paths, including link and delay slots."""
     direct = site["sequence"] == "direct_jal"
     pic = site.get("position_independent", False)
-    replay = bytes.fromhex(site.get("replayed_gap_hex", "") + site.get("replayed_delay_hex", ""))
+    replay = check_mips_replay(site, order)
     if pic and site["redirect_span"] > 4:
         # BAL links to PC+8, skipping the original JALR pair.
         replay = struct.pack(order + "I", 0x27ff0008) + replay

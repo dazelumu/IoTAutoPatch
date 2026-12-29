@@ -20,6 +20,7 @@ from elftools.elf.elffile import ELFFile
 from ..arch.names import ARM32LE
 from ..arch.platforms import architecture_for_elf_bytes
 from ..arch.registry import backend_for_target_bytes
+from ..arch.wrapper_abi import check_mips_replay
 from ..errors import RepairError
 from .custom_elf_patch import audit_custom_elf
 from .elf_structural_audit import audit_elf_pair
@@ -157,6 +158,16 @@ def _verify_site(backend, original, final, edit, implant, artifact, directory, r
     if mode not in ("leaf", "wrapper") or implant["mode"] != mode:
         raise ValueError("Invalid or inconsistent implant mode")
     span = backend.register_patch_site(original, site)
+    if span["sequence"] == "split_t9_jalr":
+        # Older records may omit replay evidence. Bind supplied fields to
+        # the original ELF, including for edits without a wrapper ABI check.
+        fields = ("replayed_gap_hex", "replayed_delay_hex", "preserved_delay_hex")
+        declared = {key: edit[key] for key in fields if key in edit}
+        mismatch = any(value != span[key] for key, value in declared.items())
+        if mismatch or mode == "leaf":
+            check_mips_replay({**span, **declared}, backend.byte_order)
+        if mismatch:
+            raise ValueError("MIPS split replay evidence disagrees with ELF")
     redirect, width = span["redirect_vaddr"], span["redirect_span"]
     base, entry, size = implant["vaddr"], implant["entry_vaddr"], implant["size"]
     if (edit["redirect_vaddr"] != redirect or edit["redirect_span"] != width

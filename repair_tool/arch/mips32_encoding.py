@@ -14,9 +14,10 @@ Encoding reference:
 Call sequence at a site: [lw $t9,off($gp)][nop][jalr $t9][delay slot].
 The delay slot executes before the jump and must be preserved by a redirect.
 Split call sequences keep argument setup between the GOT load and jalr.  For
-safely replayable tails, the final two gap words plus jalr are redirected;
-the wrapper replays only those overwritten gap words.  The original delay slot
-remains inline and executes exactly once before wrapper entry.
+safely replayable tails, the final two gap words plus jalr are redirected.
+Absolute JALR executes the inline delay before the wrapper replays the tail.
+An early PIC BAL executes a NOP and the wrapper replays the tail then delay.
+A one-word redirect leaves both the setup and the delay in place.
 """
 from __future__ import annotations
 
@@ -1507,9 +1508,9 @@ def is_safe_split_delay_word(word: int) -> bool:
     """Allow a relocated delay slot only when wrapper state remains valid.
 
     Unlike the two replayed gap words, the delay slot may intentionally set an
-    argument register (for example, ``move $a1, $s0``).  It is replayed before
-    the wrapper prologue so the C decision function sees the original o32
-    arguments.  Control flow and writes to $gp/$sp/$ra/$t9 remain unsupported.
+    argument register (for example, ``move $a1, $s0``).  It executes inline
+    or during PIC replay before the wrapper prologue. The split planner
+    separately checks dependencies when the tail moves past an inline slot.
     """
     if word == NOP:
         return True
