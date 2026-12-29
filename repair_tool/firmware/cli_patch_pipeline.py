@@ -338,11 +338,15 @@ def build_phase1_prompt(
             "1. Inspect the target ELF (`inspect_elf_overview`, `list_call_sites`, `search_strings`, "
             "`disassemble_window`) and static web assets (`inspect_webroot`) to identify the root cause "
             "and ALL related call sites in this endpoint.",
-            "2. Write general freestanding C (`wrapper` or `leaf`) or optionally call "
-            "`emit_reference_primitive` as a helper, then build via `compile_and_implant`.",
-            "3. Confirm Check 3 passes (`check3_passed: true`), fix any compiler or ABI violations, "
-            "optionally run `sandbox_smoke_test` if available, and finish by calling `submit_candidate` "
-            "with your passing `candidate_id` and every implanted site address.",
+            "2. Choose the cleanest, most minimal repair strategy for this handler: either write "
+            "freestanding C (`wrapper` or `leaf`, optionally using `emit_reference_primitive`) and "
+            "build via `compile_and_implant` at call sites, OR use `apply_custom_elf_patch` for "
+            "upstream choke-point validation gates, direct call/format/branch/constant edits, or "
+            "custom RX helpers.",
+            "3. Confirm Check 3 passes (`check3_passed: true`), inspect any advisory `warnings`, "
+            "fix any compiler or ABI violations, optionally run `sandbox_smoke_test` if available, "
+            "and finish by calling `submit_candidate` with your passing `candidate_id` and every "
+            "patched site address.",
         ])
     else:
         sections.extend([
