@@ -10,6 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+from ..arch.general_elf_arch import compile_general_helper, detect_general_elf_arch
 from ..arch.registry import backend_for_target_bytes
 from .elf_structural_audit import audit_elf_pair
 from .source_preservation import source_violations
@@ -23,7 +24,9 @@ _BRANCHES = {
     "aarch64_bl": (183, 64, 0x94000000, 0, 26),
     "aarch64_b": (183, 64, 0x14000000, 0, 26),
 }
-BRANCH_NAMES = tuple(_BRANCHES)
+_THUMB = {"thumb_bl": 0xD000, "thumb_b": 0x9000, "thumb_blx": 0xC000}
+_X86 = {"x86_64_call": 0xE8, "x86_64_jmp": 0xE9}
+BRANCH_NAMES = (*_BRANCHES, *_THUMB, *_X86)
 _RX = 5
 _LOAD = 1
 
@@ -92,7 +95,34 @@ def _decode(value, name, limit=256):
     return bytes.fromhex(value)
 
 
+def _thumb_branch(kind, site, target):
+    exchange = kind == "thumb_blx"
+    if site & 1 or target & (3 if exchange else 1):
+        raise ValueError(f"Misaligned {kind} branch site or helper")
+    pc = site + 4
+    delta = target - (pc & ~3 if exchange else pc)
+    if not -(1 << 24) <= delta < 1 << 24:
+        raise ValueError(f"{kind} branch out of range")
+    # S:I1:I2:imm10:imm11:0. BLX uses imm10L:00 for the low 12 bits.
+    sign = (delta >> 24) & 1
+    j1 = 1 ^ sign ^ ((delta >> 23) & 1)
+    j2 = 1 ^ sign ^ ((delta >> 22) & 1)
+    first = 0xF000 | (sign << 10) | ((delta >> 12) & 0x3ff)
+    second = _THUMB[kind] | (j1 << 13) | (j2 << 11) | ((delta >> 1) & 0x7ff)
+    return struct.pack("<HH", first, second)
+
+
 def _branch(image, kind, site, target):
+    if kind in _THUMB or kind in _X86:
+        expected = (40, 32, "<") if kind in _THUMB else (62, 64, "<")
+        if (image.machine, image.bits, image.endian) != expected:
+            raise ValueError(f"{kind} does not match ELF architecture")
+        if kind in _THUMB:
+            return _thumb_branch(kind, site, target)
+        delta = target - (site + 5)
+        if not -(1 << 31) <= delta < 1 << 31:
+            raise ValueError(f"{kind} branch out of range")
+        return struct.pack("<Bi", _X86[kind], delta)
     machine, bits, opcode, bias, width = _BRANCHES[kind]
     if (image.machine, image.bits) != (machine, bits):
         raise ValueError(f"{kind} does not match ELF architecture")
@@ -149,8 +179,11 @@ def _check_edits(image, edits, has_helper):
         row = dict(site=site, file_offset=off, length=size, expected_hex=original.hex(), reason=reason)
         if "branch_to_helper" in edit:
             kind = edit["branch_to_helper"]
-            if kind not in BRANCH_NAMES or size != 4 or not has_helper:
-                raise ValueError("Expected a supported branch_to_helper, 4 bytes and a helper payload")
+            if kind not in BRANCH_NAMES or not has_helper:
+                raise ValueError("Expected a supported branch_to_helper and a helper payload")
+            required = 5 if kind in _X86 else 4
+            if size != required:
+                raise ValueError(f"{kind} requires {required} bytes of expected_hex")
             if not any(p.kind == _LOAD and p.flags & 1 and p.vaddr <= site
                        and site + size <= p.vaddr + p.filesz for p in image.entries):
                 raise ValueError("Branch site must be executable")
@@ -311,38 +344,53 @@ def audit_custom_elf(before, after, edits, record, appended_region=None):
 def build_custom_elf_candidate(
     baseline_path: Path, out_dir: Path, *, byte_edits: Sequence[Mapping[str, Any]],
     helper_c_source: str | None = None, helper_code_hex: str | None = None,
-    deadline: float | None = None,
+    helper_thumb: bool = False, deadline: float | None = None,
 ) -> dict:
     """Build a measured candidate from bounded, baseline-checked ELF edits."""
     if any(x is not None and not isinstance(x, str) for x in (helper_c_source, helper_code_hex)):
         raise ValueError("Expected helper strings")
     if helper_c_source and helper_code_hex:
         raise ValueError("Helper C and hex are mutually exclusive")
+    if type(helper_thumb) is not bool:
+        raise ValueError("Expected boolean helper_thumb")
     before = baseline_path.read_bytes()
     image = _Layout(before)
     edits = _check_edits(image, byte_edits, bool(helper_c_source or helper_code_hex))
+    branches = {row["branch_to_helper"] for row in edits if "branch_to_helper" in row}
+    thumb = helper_thumb or bool(branches & {"thumb_bl", "thumb_b"})
+    if thumb and ((image.machine, image.bits, image.endian) != (40, 32, "<")
+                  or branches - {"thumb_bl", "thumb_b"}):
+        raise ValueError("Thumb helper requires compatible ARM32 Thumb branches")
     out_dir.mkdir(parents=True, exist_ok=True)
     candidate = out_dir / "candidate"
     if candidate.resolve() == baseline_path.resolve():
         raise ValueError("Candidate must be separate from the baseline")
+    backend = None
+    code = bytearray()
     if helper_c_source:
-        problems = source_violations(helper_c_source)
-        if problems:
-            raise ValueError(", ".join(problems))
-        backend = backend_for_target_bytes(before)
         with TemporaryDirectory(dir=out_dir) as work:
-            obj = backend.compile_repair(helper_c_source, Path(work), deadline=deadline)
-            validated = backend.validate_repair_object(obj, mode="leaf")
-        helper_code_hex = validated["code_hex"]
+            if image.bits == 64 or thumb:
+                arch = detect_general_elf_arch(before)["name"]
+                code.extend(compile_general_helper(
+                    arch, helper_c_source, Path(work), thumb=thumb, deadline=deadline))
+            else:
+                problems = source_violations(helper_c_source)
+                if problems:
+                    raise ValueError(", ".join(problems))
+                backend = backend_for_target_bytes(before)
+                obj = backend.compile_repair(helper_c_source, Path(work), deadline=deadline)
+                validated = backend.validate_repair_object(obj, mode="leaf")
+                code.extend(_decode(validated["code_hex"], "helper_code_hex", 65536))
+    elif helper_code_hex:
+        code.extend(_decode(helper_code_hex, "helper_code_hex", 65536))
     data = bytearray(before)
     # The endpoint coverage reader still consumes edits and implants by site.
     record = dict(patch_strategy="general_elf", target_sha256=hashlib.sha256(before).hexdigest(),
                   edits=edits, implants=[dict(site=e["site"]) for e in edits],
                   declared_edits=edits, verified_helpers=[], appended_pt_load=None, placements=[])
-    if helper_code_hex or helper_c_source:
-        code = bytearray(_decode(helper_code_hex, "helper_code_hex", 65536))
+    if code:
         plan = _plan(image, len(code))
-        if helper_c_source:
+        if backend is not None:
             backend.relocate_implant(code, plan.addr, external_targets=validated.get("external_targets", {}),
                                      branches=validated.get("branches", []), jumps=validated["jumps"])
         plan.write(image, data, code)

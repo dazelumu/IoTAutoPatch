@@ -15,6 +15,9 @@ from itertools import islice
 from pathlib import Path
 from typing import Literal
 
+from ..arch.general_elf_arch import (
+    disassemble_general_elf_window, inspect_general_elf_overview, search_general_elf_strings,
+)
 from ..arch.registry import backend_for_target_bytes
 from ..errors import RepairError
 from ..paths import resolve_under
@@ -92,6 +95,14 @@ _ELF_READ = {
                         _obj("action", action=_string(enum=["list", "read", "search"]),
                              path=_string(1024, 0), query=_string(256, 0), max_bytes=_int(65536))),
 }
+_GENERAL_READ = {name: _ELF_READ[name] for name in
+                 ("inspect_elf_overview", "search_strings", "disassemble_window", "inspect_webroot")}
+_GENERAL_READ["disassemble_window"] = (
+    _ELF_READ["disassemble_window"][0],
+    _obj("start_vaddr", start_vaddr=_ELF_ADDRESS, byte_length=_int(4096)))
+_ARM_READ = _ELF_READ | {"disassemble_window": (
+    _ELF_READ["disassemble_window"][0],
+    _obj("start_vaddr", start_vaddr=_ADDRESS, byte_length=_int(4096), thumb={"type": "boolean"}))}
 _TEXT_READ = {
     "inspect_webroot": _ELF_READ["inspect_webroot"],
     "read_target_text": ("Read numbered target lines, starting at line 1 by default.",
@@ -117,6 +128,7 @@ _ELF_REPAIR = {
         "Apply baseline-checked ELF byte edits with an optional shared RX helper and run Check 3.",
         _obj("byte_edits", byte_edits=_array(_BYTE_EDIT, 32),
              helper_c_source=_string(32768, 0, default=""),
+             helper_thumb={"type": "boolean", "default": False},
              helper_code_hex=_string(131072, 0, default="", pattern=r"(?:[0-9a-fA-F]{2})*"))),
 }
 _TEXT_REPAIR = {
@@ -342,10 +354,12 @@ class RepairTools:
         """Return all tools available for this mode and target."""
         readers = _ELF_READ if self.artifact_kind == "elf" else _TEXT_READ
         if self.artifact_kind == "elf" and self.backend is None:
-            readers = {"inspect_webroot": readers["inspect_webroot"]}
+            readers = _GENERAL_READ
             if self.mode == "repair":
                 return readers | {name: _ELF_REPAIR[name] for name in
                                   ("apply_custom_elf_patch", "sandbox_smoke_test", "submit_candidate")}
+        elif self.backend is not None and self.backend.name == "arm32le":
+            readers = _ARM_READ
         if self.mode == "qa":
             return readers | _QA
         return readers | (_ELF_REPAIR if self.mode == "repair" else _TEXT_REPAIR)
@@ -384,6 +398,8 @@ class RepairTools:
 
     def inspect_elf_overview(self):
         """Report ELF metadata without disclosing any host path."""
+        if self.backend is None:
+            return inspect_general_elf_overview(self.target)
         with self.backend.analyze_elf(self.target) as view:
             names = sorted({symbol.name[:256] for section in view.elf.iter_sections()
                             if section["sh_type"] == "SHT_DYNSYM"
@@ -438,6 +454,8 @@ class RepairTools:
 
     def search_strings(self, query, min_len=4, limit=50):
         """Search loaded ASCII runs with a bounded preview per result."""
+        if self.backend is None:
+            return search_general_elf_strings(self.target, query, min_len, limit)
         needle = query.encode("ascii").lower()
         rows = []
         with self.backend.analyze_elf(self.target) as view:
@@ -457,8 +475,11 @@ class RepairTools:
                         return {"matches": rows}
         return {"matches": rows}
 
-    def disassemble_window(self, start_vaddr, byte_length=1024):
+    def disassemble_window(self, start_vaddr, byte_length=1024, thumb=False):
         """Decode a file-backed executable window, stopping at its segment boundary."""
+        if self.backend is None or thumb:
+            return disassemble_general_elf_window(
+                self.target, _elf_addr(start_vaddr), byte_length, thumb=thumb)
         start = _addr(start_vaddr)
         with self.backend.analyze_elf(self.target) as view:
             for seg in view.executable_segments():
@@ -592,7 +613,8 @@ class RepairTools:
                     candidate_sha256=check.candidate_sha256, artifact_kind=self.artifact_kind,
                     size_delta_bytes=candidate.stat().st_size - self.target.stat().st_size)
 
-    def apply_custom_elf_patch(self, byte_edits, helper_c_source="", helper_code_hex=""):
+    def apply_custom_elf_patch(self, byte_edits, helper_c_source="", helper_code_hex="",
+                               helper_thumb=False):
         """Build a general ELF repair and publish its measured Check 3 evidence."""
         def build(folder, sources):
             if helper_c_source:
@@ -601,7 +623,7 @@ class RepairTools:
             edits = [dict(e, vaddr=_elf_addr(e["vaddr"])) for e in byte_edits]
             return build_custom_elf_candidate(
                 self.target, folder, byte_edits=edits, helper_c_source=helper_c_source,
-                helper_code_hex=helper_code_hex, deadline=time.monotonic() + 120)
+                helper_code_hex=helper_code_hex, helper_thumb=helper_thumb, deadline=time.monotonic() + 120)
 
         result = self._build_elf(build)
         result.setdefault("helper_vaddr", None)
