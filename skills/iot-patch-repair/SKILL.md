@@ -25,13 +25,30 @@ Use only the provided MCP tools. Keep verification independent.
    Follow alternate branches, repeated fields, error paths
    and later uses of the return value. Record the argument roles and the
    evidence for each bound. Distinguish subobjects from enclosing allocations.
-5. Repair all related instances together in one build. Leave unrelated
-   calls unchanged. If the evidence is insufficient, report what is missing.
+5. Trace the complete intra-handler dataflow of every untrusted input reaching
+   this endpoint, not only the single reported terminal sink. When the same
+   untrusted input flows through upstream unbounded copies or formatters (such
+   as `sprintf`, `strcpy`, `strcat`, or `sscanf`) before reaching a later sink
+   (such as `system` or `popen`), either validate the parsed input once at its
+   earliest upstream choke point (using `apply_custom_elf_patch` with a clean
+   validation helper and branch to the handler's error path) OR guard every
+   co-located unsafe sink along that input's path together in one build. Leave
+   unrelated handlers unchanged. If the evidence is insufficient, report what
+   is missing.
 
-## Choose the implant contract
+## Choose the repair strategy
 
-Write general freestanding C. `emit_reference_primitive` is optional.
-Check its assumptions against the call site before using its output.
+You have two equal first-class ELF build tools—pick whichever is cleanest,
+most thorough, and least invasive for this handler:
+- **`compile_and_implant`**: fast freestanding C `wrapper` or `leaf` at
+  redirectable call sites (`emit_reference_primitive` is optional; always check
+  its assumptions against the call site). Automatically ABI-checked and verified
+  by the controller's Execution Witness Twin.
+- **`apply_custom_elf_patch`**: verified `byte_edits` plus an optional shared
+  RX helper (`helper_c_source` or `helper_code_hex` with `branch_to_helper`) for
+  earliest upstream input-validation choke points, direct `sprintf`→`snprintf`
+  or format/constant/branch edits, or Thumb/ELF64 handlers. Automatically placed
+  in safe RX space and audited by Check 3 v2.
 
 For a shared handler or sink, inspect and guard every user-controlled sibling
 parameter on every branch reaching the sink. For variadic calls, always validate
