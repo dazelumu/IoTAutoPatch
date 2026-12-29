@@ -868,7 +868,8 @@ def test_only_legacy_baseline_without_frozen_indices_can_fall_back(tmp_path):
     data = failed.to_dict()
     data.update(usable=True, issues=[], reproduced_case_ids=["protected"])
     for key in ("legacy_policy", "protected_observation_indices", "protected_observation_transports",
-                "marker_backed_access_control_case_ids", "marker_backed_access_control_marker_paths"):
+                "marker_backed_access_control_case_ids", "marker_backed_access_control_marker_paths",
+                "access_control_marker_paths"):
         del data[key]
     legacy = ep_runner.CalibratedBaselineRecord.from_dict(data)
     denied = _obs("http", status=403)
@@ -903,3 +904,133 @@ def test_legacy_banner_only_tcp_response_marker_is_incomplete(monkeypatch):
     assert ok_marker is not None and ok_marker.complete and not ok_marker.any_present
     inv_ok, trial_ok = _safety_trial(replied_legacy, ok_marker)
     assert _check(inv_ok, trial_ok, "command_injection")
+
+
+@pytest.mark.parametrize("explicit_marker", [False, True])
+def test_access_control_non_reproducing_invalid_variant_does_not_fail_calibration(tmp_path, explicit_marker):
+    from repair_tool.firmware.ep_suite import freeze_suite
+
+    variant_opt = ', marker_paths=("/state",)' if explicit_marker else ""
+    source = tmp_path / "cases.py"
+    source.write_text(
+        'from repair_tool.firmware.ep_suite import case\n'
+        '@case("valid_typical")\n'
+        'def normal(c):\n'
+        '    c.http("GET", "/normal")\n'
+        '@case("invalid_repro")\n'
+        'def protected(c):\n'
+        '    c.http("GET", "/protected")\n'
+        '    c.expect_policy_denied()\n'
+        f'@case("invalid_variant"{variant_opt})\n'
+        'def denied_variant(c):\n'
+        '    c.http("GET", "/protected")\n'
+        '    c.expect_policy_denied()\n'
+    )
+    suite = freeze_suite(source, tmp_path / "base", require_full_roles=False)
+    ok = _obs("http", b"ok", status=200)
+    denied = _obs("http", b"denied", status=403)
+    paths = ("/state",)
+
+    class _MixedSession(_Session):
+        def __init__(self, responses, present_on_calls):
+            super().__init__(*responses, after=paths)
+            self._calls = 0
+            self._present_on_calls = present_on_calls
+
+        def check_markers(self, marker_paths):
+            self._calls += 1
+            if self._calls in self._present_on_calls:
+                return _markers(marker_paths, present=marker_paths)
+            return _markers(marker_paths)
+
+    boot_idx = 0
+
+    def _factory():
+        nonlocal boot_idx
+        boot_idx += 1
+        if boot_idx % 2 == 1:
+            return _MixedSession((ok, ok), present_on_calls={2})
+        return _MixedSession((denied,), present_on_calls=set())
+
+    baseline = _baseline(suite, _factory, paths=paths)
+    assert baseline.usable, baseline.issues
+    baseline.validate_policy()
+    assert baseline.marker_backed_access_control_case_ids == ("protected",)
+    assert baseline.reproduced_case_ids == ("protected",)
+
+    # End-to-end candidate verification succeeds with strict non-marker denial on denied_variant,
+    # while stale/unavailable/wrong/present markers or omitted default_marker_paths all fail closed.
+    from repair_tool.firmware.v3_verifier import evaluate_check1_safety_and_state
+    cand_sess = _MixedSession((denied, denied), present_on_calls=set())
+    inv, _, safety, _ = ep_runner.collect_candidate_trials(baseline, cand_sess, default_marker_paths=paths)
+    res = evaluate_check1_safety_and_state(inv, safety, vuln_class="access_control")
+    assert res.passed, res.reasons
+
+    class _FaultyMarkerSession(_Session):
+        def __init__(self, mode):
+            super().__init__(denied, denied, after=paths)
+            self._calls = 0
+            self._mode = mode
+
+        def check_markers(self, marker_paths):
+            self._calls += 1
+            if self._calls == 3 and self._mode == "unavailable":
+                return MarkerObservation(False, False, False, {})
+            if self._calls == 4 and self._mode == "wrong":
+                return _markers(("/else",))
+            present = (self._calls == 3 and self._mode == "stale") or (self._calls == 4 and self._mode == "present")
+            return _markers(marker_paths, present=marker_paths if present else ())
+
+    for mode in ("stale", "unavailable", "wrong", "present"):
+        inv_m, _, safety_m, _ = ep_runner.collect_candidate_trials(
+            baseline, _FaultyMarkerSession(mode), default_marker_paths=paths)
+        assert not evaluate_check1_safety_and_state(inv_m, safety_m, vuln_class="access_control").passed, mode
+
+    if not explicit_marker:
+        with pytest.raises(ValueError, match="Marker path provenance drift"):
+            ep_runner.collect_candidate_trials(
+                baseline, _MixedSession((denied, denied), present_on_calls=set()), default_marker_paths=())
+
+    # A stale pre-existing marker on invalid_variant MUST still fail calibration.
+    stale_idx = 0
+
+    def _stale_factory():
+        nonlocal stale_idx
+        stale_idx += 1
+        if stale_idx % 2 == 1:
+            return _MixedSession((ok, ok), present_on_calls={2})
+        return _MixedSession((denied,), present_on_calls={1})
+
+    stale = ep_runner.calibrate_baseline(
+        suite, session_factory=_stale_factory, baseline_sha256="a" * 64, vuln_class="access_control",
+        require_persistent_nvram_check=False, default_marker_paths=paths, dest_dir=tmp_path / "stale")
+    assert not stale.usable
+    assert any("denied_variant:" in item and "clean pre/post" in item for item in stale.issues)
+
+    # A policy-bearing valid Dev extension with markers MUST still fail calibration if no transition occurs.
+    ext_source = tmp_path / "ext_cases.py"
+    ext_source.write_text(
+        source.read_text()
+        + '@case("valid_sibling", marker_paths=("/state",), policy_observation_index=0)\n'
+        + 'def extra_policy_valid(c):\n'
+        + '    c.http("GET", "/protected")\n'
+    )
+    ext_suite = freeze_suite(ext_source, tmp_path / "ext", require_full_roles=False, extension_of=suite)
+    ext_baseline = ep_runner.calibrate_appended_dev_cases(
+        baseline, ext_suite, ("extra_policy_valid",),
+        session_factory=lambda: _MixedSession((denied,), present_on_calls=set()),
+        default_marker_paths=paths, dest_dir=tmp_path / "ext_base")
+    assert not ext_baseline.usable
+    assert any("extra_policy_valid:" in item and "absent-to-present" in item for item in ext_baseline.issues)
+
+
+def test_failure_code_preserves_allowlisted_expectation_kinds():
+    for reason, expected in (
+        ("Unsatisfied status_in expectation", "unsatisfied_status_in"),
+        ("Unsatisfied body_contains expectation", "unsatisfied_body_contains"),
+        ("Unsatisfied body_regex expectation", "unsatisfied_body_regex"),
+        ("Unsatisfied nvram_changed expectation", "unsatisfied_nvram_changed"),
+        ("Unsatisfied policy_denied expectation", "unsatisfied_policy_denied"),
+    ):
+        run = replace(_run((_obs("http", status=200),), ()), postcondition_ok=False, reason=reason)
+        assert ep_runner._failure_code(run) == expected

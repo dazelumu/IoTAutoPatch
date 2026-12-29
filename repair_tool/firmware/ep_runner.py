@@ -705,21 +705,25 @@ class CalibratedBaselineRecord(VerificationRecord):
     protected_observation_transports: Mapping[str, tuple[str, ...]] | None = None
     marker_backed_access_control_case_ids: tuple[str, ...] = ()
     marker_backed_access_control_marker_paths: Mapping[str, tuple[str, ...]] | None = None
+    access_control_marker_paths: Mapping[str, tuple[str, ...]] | None = None
     legacy_policy: bool = False
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> Self:
         """Keep shared execution and exact state comparison for older baselines."""
+        backed_paths = data.get("marker_backed_access_control_marker_paths", {})
         return super(CalibratedBaselineRecord, cls).from_dict({
             "execution_isolation": "shared", "dev_extension_case_ids": (),
             "nvram_volatility_policy": NvramVolatilityPolicy(), "idle_nvram_drift_samples": (),
             "idle_nvram_sample_status": "not_requested", "effective_baseline_path": None,
             "legacy_policy": not any(key in data for key in (
                 "protected_observation_indices", "protected_observation_transports",
-                "marker_backed_access_control_case_ids", "marker_backed_access_control_marker_paths")),
+                "marker_backed_access_control_case_ids", "marker_backed_access_control_marker_paths",
+                "access_control_marker_paths")),
             "protected_observation_indices": {}, "protected_observation_transports": {},
             "marker_backed_access_control_case_ids": (),
-            "marker_backed_access_control_marker_paths": {}, **data,
+            "marker_backed_access_control_marker_paths": {},
+            "access_control_marker_paths": backed_paths, **data,
         })
 
     def __post_init__(self) -> None:
@@ -804,13 +808,27 @@ class CalibratedBaselineRecord(VerificationRecord):
                 raise ValueError("Invalid marker-backed filesystem path provenance")
             normalized_paths[key] = tuple(paths)
         object.__setattr__(self, "marker_backed_access_control_marker_paths", MappingProxyType(normalized_paths))
+        ac_paths = normalized_paths if self.access_control_marker_paths is None else self.access_control_marker_paths
+        if not isinstance(ac_paths, Mapping) or not set(ac_paths).issubset(normalized_indices):
+            raise ValueError("Access-control marker path provenance lacks protected observation metadata")
+        normalized_ac_paths: dict[str, tuple[str, ...]] = {}
+        for key, paths in ac_paths.items():
+            if (type(key) is not str or not key or not isinstance(paths, (list, tuple)) or not paths
+                    or any(type(path) is not str or not path or path.startswith("response:") for path in paths)
+                    or len(set(paths)) != len(paths)):
+                raise ValueError("Invalid access-control filesystem path provenance")
+            normalized_ac_paths[key] = tuple(paths)
+        if any(normalized_ac_paths.get(key) != paths for key, paths in normalized_paths.items()):
+            raise ValueError("Access-control marker path provenance disagrees with marker-backed paths")
+        object.__setattr__(self, "access_control_marker_paths", MappingProxyType(normalized_ac_paths))
 
     def validate_policy(self) -> None:
         """Bind policy metadata to inventory roles and both retained valid-case traces."""
         indices = self.protected_observation_indices
         paths = self.marker_backed_access_control_marker_paths
+        all_paths = self.access_control_marker_paths
         if self.vuln_class != "access_control":
-            if indices or paths:
+            if indices or paths or all_paths:
                 raise ValueError("Unexpected access-control metadata")
             return
         for spec in self.frozen_suite.inventory.cases:
@@ -837,10 +855,11 @@ class CalibratedBaselineRecord(VerificationRecord):
                             != self.protected_observation_transports[key]):
                         raise ValueError("Protected metadata disagrees with valid-case traces")
                     if (paths.get(key, ()) != run.filesystem_marker_paths
+                            or all_paths.get(key, ()) != paths.get(key, ())
                             or (key in paths and not filesystem_marker_evidence(
                                 run.marker_before, run.marker, paths[key], transition=True))):
                         raise ValueError("Marker provenance disagrees with valid-case traces")
-            if key not in indices or not set(spec.marker_paths).issubset(paths.get(key, ())):
+            if key not in indices or not set(spec.marker_paths).issubset(all_paths.get(key, ())):
                 raise ValueError("Missing frozen access-control provenance")
 
     def preserves_policy(self, original: CalibratedBaselineRecord) -> bool:
@@ -851,7 +870,7 @@ class CalibratedBaselineRecord(VerificationRecord):
                 == original.marker_backed_access_control_case_ids
                 and all({k: v for k, v in getattr(self, name).items() if k in keys} == getattr(original, name)
                         for name in ("protected_observation_indices", "protected_observation_transports",
-                                     "marker_backed_access_control_marker_paths")))
+                                     "marker_backed_access_control_marker_paths", "access_control_marker_paths")))
 
     def validate_extension(self) -> None:
         """Require exact agreement with the frozen inventory's Dev extension."""
@@ -1175,6 +1194,11 @@ def _failure_code(run: _CaseRun) -> str:
         "Missing or unusable final observation": "unusable_final_response",
         "Unusable business observation": "unusable_business_response",
         "Response matched generic auth-wall or error fallback without business postcondition": "auth-wall",
+        "Unsatisfied status_in expectation": "unsatisfied_status_in",
+        "Unsatisfied body_contains expectation": "unsatisfied_body_contains",
+        "Unsatisfied body_regex expectation": "unsatisfied_body_regex",
+        "Unsatisfied nvram_changed expectation": "unsatisfied_nvram_changed",
+        "Unsatisfied policy_denied expectation": "unsatisfied_policy_denied",
     }.get(run.reason, "postcondition_failed")
 
 
@@ -1476,6 +1500,7 @@ def _calibrate(
     protected_transports: dict[str, tuple[str, ...]] = {}
     marker_backed_ids: set[str] = set()
     marker_path_provenance: dict[str, tuple[str, ...]] = {}
+    ac_marker_paths: dict[str, tuple[str, ...]] = {}
     if vuln_class == "access_control":
         for spec, a in first.items():
             b = second.get(spec)
@@ -1502,17 +1527,33 @@ def _calibrate(
                 issues.append(f"{spec.case_id}: {a.policy_selection_reason or 'missing protected exchange'}")
                 continue
             if a.filesystem_marker_paths:
-                marker_ok = (a.filesystem_marker_paths == b.filesystem_marker_paths
-                             and bool(a.filesystem_marker_paths)
-                             and all(filesystem_marker_evidence(
-                                 run.marker_before, run.marker, run.filesystem_marker_paths, transition=True) for run in (a, b)))
+                same_paths = a.filesystem_marker_paths == b.filesystem_marker_paths and bool(a.filesystem_marker_paths)
+                channels_clean = same_paths and all(
+                    run.marker_before is not None and run.marker is not None
+                    and not run.marker_before.any_present
+                    and all(m.available and m.complete and set(run.filesystem_marker_paths).issubset(m.markers)
+                            for m in (run.marker_before, run.marker))
+                    for run in (a, b)
+                )
+                marker_ok = channels_clean and all(
+                    filesystem_marker_evidence(
+                        run.marker_before, run.marker, run.filesystem_marker_paths, transition=True)
+                    for run in (a, b)
+                )
                 if marker_ok:
                     marker_backed_ids.add(spec.case_id)
                     marker_path_provenance[spec.case_id] = a.filesystem_marker_paths
-                else:
+                    ac_marker_paths[spec.case_id] = a.filesystem_marker_paths
+                elif not channels_clean:
+                    issues.append(
+                        f"{spec.case_id}: marker-backed access control requires complete clean pre/post "
+                        "filesystem marker snapshots in both passes")
+                elif spec.role != "invalid_variant":
                     issues.append(
                         f"{spec.case_id}: marker-backed access control requires complete absent-to-present "
                         "filesystem evidence in both passes")
+                else:
+                    ac_marker_paths[spec.case_id] = a.filesystem_marker_paths
     for spec, a in first.items():
         key = spec.case_id
         b = second.get(spec)
@@ -1591,6 +1632,9 @@ def _calibrate(
         marker_path_provenance = {
             **dict(original.marker_backed_access_control_marker_paths), **marker_path_provenance,
         }
+        ac_marker_paths = {
+            **dict(original.access_control_marker_paths), **ac_marker_paths,
+        }
     else:
         signals = _recurrent_valid_signals(valid)
         isolation = "partition_isolated" if isolated else "shared"
@@ -1609,6 +1653,7 @@ def _calibrate(
         protected_observation_transports=protected_transports,
         marker_backed_access_control_case_ids=tuple(sorted(marker_backed_ids)),
         marker_backed_access_control_marker_paths=marker_path_provenance,
+        access_control_marker_paths=ac_marker_paths,
         legacy_policy=original.legacy_policy if original else False)
     directory.mkdir(parents=True, exist_ok=True)
     with path.open("x", encoding="utf-8") as stream:
@@ -1711,6 +1756,7 @@ def _trial_records(
     baseline_protected_transports = getattr(baseline, "protected_observation_transports", {})
     marker_backed_ids = getattr(baseline, "marker_backed_access_control_case_ids", ())
     marker_path_provenance = getattr(baseline, "marker_backed_access_control_marker_paths", {})
+    ac_marker_paths = getattr(baseline, "access_control_marker_paths", marker_path_provenance)
     signals_by_id = _partition_signal_map(baseline)
     for spec, run in runs.items():
         key, execution = spec.case_id, run.execution
@@ -1736,7 +1782,7 @@ def _trial_records(
             if (not execution.error and (run.protected_observation_indices != frozen_indices
                     or observed_transports != frozen_transports)):
                 raise ValueError(f"Protected observation index or transport drift for {key}")
-        if frozen_indices is not None and run.filesystem_marker_paths != marker_path_provenance.get(key, ()):
+        if frozen_indices is not None and run.filesystem_marker_paths != ac_marker_paths.get(key, ()):
             raise ValueError(f"Marker path provenance drift for {key}")
         obs = execution.business_observation if spec.role in VALID_ROLES else execution.final_observation
         worker_failed = bool(execution.error)

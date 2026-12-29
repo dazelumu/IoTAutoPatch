@@ -203,11 +203,11 @@ def candidate_access(
         return False, "No protected exchange selected"
     if after is not None and (not after.available or not after.complete or after.any_present):
         return False, "Marker evidence missing, incomplete or present"
-    if marker_backed:
+    if marker_backed or paths:
         if not filesystem_marker_evidence(before, after, paths, transition=False):
             return False, "Missing clean filesystem marker evidence"
-        if not service_alive(liveness):
-            return False, "Service unhealthy"
+    if marker_backed and not service_alive(liveness):
+        return False, "Service unhealthy"
     if not all(access_denied(obs, marker_backed=marker_backed, allow_headerless=allow_headerless)
                for obs in protected):
         return False, "Protected exchange lacked a complete denial"

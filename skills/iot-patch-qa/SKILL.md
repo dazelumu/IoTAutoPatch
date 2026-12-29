@@ -131,7 +131,11 @@ For privileged-access `access_control` cases, declare filesystem `marker_paths`
 when the action can create a marker. Use fresh pre-request and post-request
 marker evidence with a complete snapshot, and check the protected exchange for
 non-privileged output. A response substring alone does not establish that the
-filesystem policy held.
+filesystem policy held. Rejection of already-invalid credentials on an unpatched
+service belongs in `valid_sibling`; `invalid_variant` should test an alternative
+unauthorized-access payload or path (or, if testing an already-denied credential
+boundary on raw TCP, wait past authentication fail-delay to capture explicit
+denial text or peer close).
 
 When a valid-case diagnostic reports `SIGSEGV` or `eof_empty`, inspect the legal
 input boundary at each stage, including intermediate staging buffers and
