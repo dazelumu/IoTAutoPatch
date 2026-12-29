@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import struct
 import subprocess
+from contextlib import ExitStack
 from pathlib import Path
 
 from elftools.elf.elffile import ELFFile
@@ -174,19 +175,16 @@ class Arm32ElfAnalysis(Arm32DataflowMixin):
     def __init__(self, path: Path):
         self.path = Path(path)
         self.data = self.path.read_bytes()
-        self._stream = self.path.open("rb")
-        try:
+        with ExitStack() as cleanup:
+            self._stream = cleanup.enter_context(self.path.open("rb"))
             self.elf = ELFFile(self._stream)
-        except Exception:
-            self._stream.close()
-            raise
-        if (self.elf.elfclass != 32 or not self.elf.little_endian
-                or self.elf.header["e_machine"] != "EM_ARM"):
-            self._stream.close()
-            raise RepairError(
-                "unsupported_architecture",
-                f"Expected little-endian ELF32 ARM target: {self.path}",
-            )
+            if (self.elf.elfclass != 32 or not self.elf.little_endian
+                    or self.elf.header["e_machine"] != "EM_ARM"):
+                raise RepairError(
+                    "unsupported_architecture",
+                    f"Expected little-endian ELF32 ARM target: {self.path}",
+                )
+            cleanup.pop_all()
         self.sections = {sec.name: sec.header for sec in self.elf.iter_sections()}
         self.symbols: dict[str, int] = {}
         self.symbol_records: list[dict] = []

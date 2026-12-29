@@ -194,7 +194,7 @@ def test_text_repair(tmp_path: Path, suffix: str, kind: str, original: str, brok
     digest = hashlib.sha256(expected).hexdigest()
     assert result == dict(candidate_id="cand-002", built_ok=True, check3_passed=True,
                           check3_fail_tag=None, check3_violations=[], candidate_sha256=digest,
-                          size_delta_bytes=4, artifact_kind=kind)
+                          size_delta_bytes=4, artifact_kind=kind, warnings=[])
     folder = server.state / "candidates" / "cand-002"
     candidate = folder / "candidate"
     assert candidate.read_bytes() == expected and target.read_bytes() == original.encode()

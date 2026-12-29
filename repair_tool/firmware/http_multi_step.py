@@ -482,7 +482,7 @@ def _capture_inputs(body: bytes, names: Iterable[str]) -> dict[str, str]:
     try:
         parser.feed(body.decode("utf-8", "replace"))
         parser.close()
-    except Exception:
+    except (AssertionError, ValueError, OverflowError, RecursionError):
         return {}
     return {name: value for name, value in parser.values.items()
             if len(value.encode("utf-8")) <= MAX_FORM_VALUE_BYTES}

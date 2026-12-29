@@ -11,15 +11,17 @@ from dataclasses import dataclass
 from http.cookies import SimpleCookie
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal, TypedDict, TypeVar, Unpack
+from typing import Any, Literal, Self, TypedDict, TypeVar, Unpack
 
+from .handler_obligations import (
+    INVALID_ROLES, VALID_ROLES, HandlerObligations, parse_handler_obligations,
+    validate_handler_obligations,
+)
 from .runtime_observations import Transport
 from .v3_contracts import is_site_vaddr, validate_sha256
 from .verification_records import VerificationRecord
 
 TestRole = Literal["valid_typical", "valid_boundary", "valid_sibling", "invalid_repro", "invalid_variant"]
-VALID_ROLES = frozenset({"valid_typical", "valid_boundary", "valid_sibling"})
-INVALID_ROLES = frozenset({"invalid_repro", "invalid_variant"})
 ALL_ROLES = VALID_ROLES | INVALID_ROLES
 _REQUIRED = ("valid_typical", "invalid_repro")
 
@@ -90,6 +92,14 @@ class SuiteInventory(VerificationRecord):
     inapplicable_roles: Mapping[str, str]
     dev_case_ids: tuple[str, ...]
     holdout_case_ids: tuple[str, ...]
+    handler_obligations: HandlerObligations | None = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> Self:
+        """Accept inventories frozen before handler declarations were supported."""
+        if isinstance(data, Mapping) and "handler_obligations" not in data:
+            data = {"handler_obligations": None, **data}
+        return super(SuiteInventory, cls).from_dict(data)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "cases", tuple(
@@ -97,6 +107,7 @@ class SuiteInventory(VerificationRecord):
         object.__setattr__(self, "inapplicable_roles", MappingProxyType(dict(self.inapplicable_roles)))
         self._strings("dev_case_ids")
         self._strings("holdout_case_ids")
+        self._nested("handler_obligations", HandlerObligations, optional=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -268,6 +279,20 @@ def _discover_case(fn: ast.FunctionDef, decorator: ast.Call) -> CaseSpec:
         raise ValueError(f"Invalid @case on {fn.name}: {exc}") from exc
 
 
+def _discover_obligations(value: ast.Dict) -> HandlerObligations:
+    # literal_eval would silently keep the last occurrence of each repeated key.
+    for node in ast.walk(value):
+        if isinstance(node, ast.Dict):
+            names = set()
+            for key in node.keys:
+                if not isinstance(key, ast.Constant) or not isinstance(key.value, str):
+                    raise ValueError("Expected literal string keys in HANDLER_OBLIGATIONS")
+                if key.value in names:
+                    raise ValueError(f"Duplicate HANDLER_OBLIGATIONS key {key.value!r}")
+                names.add(key.value)
+    return parse_handler_obligations(ast.literal_eval(value))
+
+
 def discover_suite_source(source: str) -> SuiteInventory:
     """Parse literal declarations without importing or evaluating suite code."""
     try:
@@ -275,10 +300,15 @@ def discover_suite_source(source: str) -> SuiteInventory:
     except SyntaxError as exc:
         raise ValueError(f"Invalid suite syntax: {exc}") from exc
     exceptions: dict[str, str] | None = None
+    obligations = None
     for stmt in tree.body:
         if not isinstance(stmt, (ast.Assign, ast.AnnAssign)):
             continue
         targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+        if any(isinstance(t, ast.Name) and t.id == "HANDLER_OBLIGATIONS" for t in targets):
+            if obligations is not None or len(targets) != 1 or not isinstance(stmt.value, ast.Dict):
+                raise ValueError("Expected one literal HANDLER_OBLIGATIONS dictionary")
+            obligations = _discover_obligations(stmt.value)
         if any(isinstance(t, ast.Name) and t.id == "INAPPLICABLE_ROLES" for t in targets):
             if exceptions is not None or not isinstance(stmt.value, ast.Dict):
                 raise ValueError("Expected one literal INAPPLICABLE_ROLES dictionary")
@@ -304,7 +334,7 @@ def discover_suite_source(source: str) -> SuiteInventory:
             cases.append(_discover_case(node, dec))
     if not cases:
         raise ValueError("No top-level cases")
-    return SuiteInventory(tuple(cases), exceptions or {}, *split_dev_holdout(cases))
+    return SuiteInventory(tuple(cases), exceptions or {}, *split_dev_holdout(cases), obligations)
 
 
 def discover_suite_file(path: Path) -> SuiteInventory:
@@ -312,10 +342,16 @@ def discover_suite_file(path: Path) -> SuiteInventory:
     return discover_suite_source(path.read_text(encoding="utf-8"))
 
 
-def validate_inventory(inventory: SuiteInventory, *,
-                       require_full_roles: bool = True) -> tuple[bool, tuple[str, ...]]:
+def validate_inventory(
+    inventory: SuiteInventory, *, require_full_roles: bool = True, require_handler_obligations: bool = False,
+) -> tuple[bool, tuple[str, ...]]:
     """Check mandatory coverage, documented exceptions and the feedback partition."""
     issues: list[str] = []
+    if inventory.handler_obligations is not None:
+        _, coverage_issues = validate_handler_obligations(inventory.handler_obligations, inventory.cases)
+        issues.extend(coverage_issues)
+    elif require_handler_obligations:
+        issues.append("Missing HANDLER_OBLIGATIONS declaration")
     roles = {c.role for c in inventory.cases}
     for role, reason in inventory.inapplicable_roles.items():
         if role not in ALL_ROLES or role in _REQUIRED or role in roles:

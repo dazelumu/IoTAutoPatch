@@ -34,6 +34,7 @@ from .managed_primitives import MANAGED_PRIMITIVE_IDS, emit_managed_primitive, m
 from .runtimes.firmae_live import FirmAECaseConfig, FirmAELiveSession
 from .source_preservation import source_violations
 from .text_patcher import apply_text_edits
+from .wrapper_sanity import analyze_wrapper_c_source
 
 _MAX_FRAME = 1 << 20
 _MODES = ("repair", "qa", "text_repair")
@@ -530,6 +531,8 @@ class RepairTools:
             staged.replace(path)
         details = dict(suite_sha256=sha(path), dev_case_ids=list(inventory.dev_case_ids),
                        holdout_case_ids=list(inventory.holdout_case_ids))
+        if inventory.handler_obligations is not None:
+            details["handler_obligations"] = inventory.handler_obligations.to_dict()
         save_json(manifest, dict(suite_path=str(path), summary=summary, **details,
                                  inapplicable_roles=dict(inventory.inapplicable_roles),
                                  roles_by_case={c.case_id: c.role for c in inventory.cases}))
@@ -610,6 +613,7 @@ class RepairTools:
         save_json(folder / "check3.json", check.to_dict())
         return dict(candidate_id=folder.name, built_ok=True, check3_passed=check.passed,
                     check3_fail_tag=check.fail_tag, check3_violations=list(check.violations),
+                    warnings=list(check.per_site[0].get("safety_warnings", ())),
                     candidate_sha256=check.candidate_sha256, artifact_kind=self.artifact_kind,
                     size_delta_bytes=candidate.stat().st_size - self.target.stat().st_size)
 
@@ -645,7 +649,13 @@ class RepairTools:
                     sources[address] = edit["source"]
             return build_candidate(self.target, resolved, folder, deadline=time.monotonic()+120)
 
-        return self._build_elf(build)
+        result = self._build_elf(build)
+        result["warnings"] = [
+            f"{_addr(edit['site']):#x}: {warning}"
+            for edit in edits
+            for warning in analyze_wrapper_c_source(edit["source"], mode=edit.get("mode", "wrapper"))
+        ]
+        return result
 
     def _build_elf(self, build):
         folder = self._allocate()
@@ -793,7 +803,8 @@ def serve(server, reader, writer):
         else:
             try:
                 response = _rpc(server, request)
-            except Exception:
+            except (ArithmeticError, AttributeError, LookupError, OSError, RepairError, RuntimeError,
+                    TypeError, ValueError, subprocess.SubprocessError):
                 response = _error(None, -32603, "Internal error")
         if response is None:
             continue

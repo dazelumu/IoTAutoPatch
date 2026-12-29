@@ -24,6 +24,7 @@ from ..arch.wrapper_abi import check_mips_replay
 from ..errors import RepairError
 from .custom_elf_patch import audit_custom_elf
 from .elf_structural_audit import audit_elf_pair
+from .script_safety import analyze_php_safety, analyze_shell_safety, check_php_ast_syntax
 from .source_preservation import source_violations
 from .v3_contracts import FrozenEndpointManifest, is_site_vaddr, validate_sha256
 from .verification_records import VerificationRecord, freeze_json, require_bool, require_text
@@ -425,20 +426,18 @@ def _check_syntax(kind: _TextKind, path: Path, data: bytes, suffix: str) -> bool
     program, flag = {"shell": ("sh", "-n"), "php": ("php", "-l"), "lua": ("luac", "-p")}[kind]
     executable = shutil.which(program)
     if executable:
-        result = subprocess.run([executable, flag, str(path.absolute())], timeout=10,
+        options = ["-d", "short_open_tag=1"] if kind == "php" else []
+        result = subprocess.run([executable, *options, flag, str(path.absolute())], timeout=10,
                                 stdin=subprocess.DEVNULL, capture_output=True, check=False)
         if result.returncode:
             raise ValueError(f"{program} syntax check failed")
     elif kind == "php":
-        if not re.search(rb"<\?(?:php\b|=|\s)", data, re.IGNORECASE):
-            raise ValueError("Missing PHP opening tag")
-        depth = 0
-        for brace in re.finditer(rb"[{}]", data):
-            depth += 1 if brace.group() == b"{" else -1
-            if depth < 0:
-                break
-        if depth:
-            raise ValueError("Unmatched PHP braces")
+        try:
+            ok, reason = check_php_ast_syntax(data)
+        except ImportError:
+            return False
+        if not ok:
+            raise ValueError(reason)
     elif kind == "lua":
         return False
     else:
@@ -455,6 +454,7 @@ def verify_text_preservation(
     kind = artifact_kind
     changed_lines = 0
     syntax_checked = False
+    safety_warnings: list[str] = []
     violations: list[str] = []
     try:
         before = baseline_file.read_bytes()
@@ -493,12 +493,19 @@ def verify_text_preservation(
             require_bool(ok, "syntax result")
             if not ok:
                 raise ValueError(reason or "Syntax check failed")
+        if kind in ("php", "shell"):
+            analyze = analyze_php_safety if kind == "php" else analyze_shell_safety
+            safety = analyze(before.decode(errors="surrogateescape"), after.decode(errors="surrogateescape"))
+            violations.extend(safety.violations)
+            safety_warnings.extend(safety.warnings)
         if candidate_file.read_bytes() != after or baseline_file.read_bytes() != before:
             raise ValueError("Text artifact changed during verification")
     except (*_INPUT_ERRORS, subprocess.SubprocessError) as exc:
         violations.append(f"Text verification failed: {exc}")
     row = {"artifact_kind": kind, "changed_lines": changed_lines,
            "syntax_checked": syntax_checked, "passed": not violations}
+    if kind in ("php", "shell"):
+        row["safety_warnings"] = safety_warnings
     return LocalPreservationVerdict(not violations, "FAIL_LOCAL_EQUIV" if violations else None,
                                     baseline_sha, candidate_sha, (row,), tuple(violations))
 

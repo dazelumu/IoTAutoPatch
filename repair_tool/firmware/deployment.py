@@ -73,7 +73,7 @@ def verify_replacement(
         except RepairError as exc:
             try:
                 last_exits = getattr(control, "target_exits", lambda: [])()
-            except Exception:
+            except (OSError, RepairError, RuntimeError, ValueError):
                 last_exits = []
             last_exit = last_exits[-1] if last_exits else None
             raise replacement_failure(

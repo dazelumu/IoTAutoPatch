@@ -157,6 +157,7 @@ def test_text_dispatch(tmp_path: Path, suffix: str, kind: ArtifactKind, text: st
     assert result.passed and result.baseline_sha256 == hashlib.sha256(original.read_bytes()).hexdigest()
     assert result.candidate_sha256 == hashlib.sha256(patched.read_bytes()).hexdigest()
     assert result.per_site == ({"artifact_kind": kind, "changed_lines": 2,
+                                **({"safety_warnings": ()} if kind in ("php", "shell") else {}),
                                 "syntax_checked": kind != "lua" or bool(shutil.which("luac")),
                                 "passed": True},)
 
@@ -185,7 +186,8 @@ def test_optional_syntax_tools(tmp_path: Path, suffix: str, program: str, flag: 
         run.return_value.returncode = 1
         result = verify_text_preservation(baseline_file=original, candidate_file=patched)
         assert result.fail_tag == "FAIL_LOCAL_EQUIV"
-        assert run.call_args.args[0] == [program, flag, str(patched)]
+        options = ["-d", "short_open_tag=1"] if suffix == "php" else []
+        assert run.call_args.args[0] == [program, *options, flag, str(patched)]
     with patch.object(shutil, "which", return_value=None):
         result = verify_text_preservation(baseline_file=original, candidate_file=patched)
         assert result.passed and result.per_site[0]["syntax_checked"] == (suffix == "php")

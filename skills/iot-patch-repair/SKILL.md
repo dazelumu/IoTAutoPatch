@@ -92,6 +92,9 @@ input. Reject ambiguous contexts without modifying the original operand.
 
 ## Build and submit
 
+- Review `warnings` from `compile_and_implant` or `propose_text_patch` before
+  submitting, even when Check 3 passes.
+
 Test parser loops with valid inputs. An identifier loop that accepts `.` can
 consume a required `.sh` suffix and cause the wrapper to reject every valid name.
 In shell scripts, validate extracted values before passing them to commands and

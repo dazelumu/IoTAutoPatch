@@ -41,6 +41,26 @@ Explain each omission in a literal module-level dictionary, for example
 `INAPPLICABLE_ROLES = {"valid_boundary": "The policy has categories with no numeric limit."}`.
 Always retain a development case for both `valid_typical` and `invalid_repro`.
 
+## Declare handler coverage
+
+Map every documented user-controlled parameter, including siblings, to case IDs
+with `valid_*` and `invalid_*` roles. When negative coverage cannot apply, replace
+`invalid_cases` with a nonblank `invalid_inapplicable_reason`. List a valid case
+for each calling context that reaches a shared sink. Use a module-level literal.
+
+```python
+HANDLER_OBLIGATIONS = {
+    "parameters": {
+        "name": {"valid_cases": ["save"], "invalid_cases": ["bad_name"]},
+        "label": {"valid_cases": ["rename"], "invalid_cases": ["bad_label"]},
+    },
+    "calling_contexts": {
+        "create": {"valid_cases": ["save"]},
+        "update": {"valid_cases": ["rename"]},
+    },
+}
+```
+
 ## Authoring API
 
 Pass all decorator options after `role` by keyword. Use bytes for UDP and TCP payloads.

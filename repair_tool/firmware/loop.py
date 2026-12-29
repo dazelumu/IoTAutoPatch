@@ -745,7 +745,8 @@ class FirmwareWorkflow(
             if not callable(build_plan):
                 return None
             plan = build_plan()
-        except Exception:  # An optional case-provided callback can raise its own exception types.
+        except (ArithmeticError, AssertionError, AttributeError, ImportError, LookupError, NameError,
+                OSError, RepairError, RuntimeError, SyntaxError, TypeError, ValueError):
             return None
         if not isinstance(plan, dict):
             return None

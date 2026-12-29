@@ -9,6 +9,7 @@ import subprocess
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
 
 from . import __version__
@@ -809,7 +810,9 @@ class Workflow:
         baseline = round_dir / "append-baseline" / "project"
         fresh_project(self.baseline, baseline)
         logs = round_dir / "append-baseline" / "logs"
-        try:
+        with ExitStack() as rollback:
+            # Failed proposals are auditable, but must not become fixed holdouts/tests.
+            rollback.callback(Path(new[0]["directory"]).parent.rename, round_dir / "rejected-tests")
             build = self.build(baseline, logs)
             append_artifacts = build.get("artifacts") if isinstance(build, dict) else None
             if append_artifacts is None:
@@ -819,10 +822,7 @@ class Workflow:
                 results = [self.generated_test(t, baseline, logs, True,
                                                build_artifacts=append_artifacts)
                            for t in new]
-        except Exception:
-            # Failed proposals are auditable, but must not become fixed holdouts/tests.
-            Path(new[0]["directory"]).parent.rename(round_dir / "rejected-tests")
-            raise
+            rollback.pop_all()
         self.tests.extend(new)
         save_json(self.root / "generated-tests" / "index.json", self.tests)
         save_json(logs / "test-results.json", results)

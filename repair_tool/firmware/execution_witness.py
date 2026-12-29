@@ -10,14 +10,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Literal, get_args
 
-import tree_sitter_c
-from tree_sitter import Language, Parser
-
 from ..storage import sha
 from .implant import build_candidate
 from .runtime_observations import MarkerObservation, ReadinessSpec
 from .v3_contracts import validate_site_vaddr
 from .verification_records import VerificationRecord, as_record, require_bool, require_text
+from .wrapper_sanity import declarator_identifier, parse_repair_entry
 
 _Mode = Literal["wrapper", "leaf", "custom_elf", "text"]
 _Status = Literal["witnessed", "hit_never_allowed", "unexercised", "inconsistent",
@@ -184,30 +182,6 @@ __V3_INLINE void __v3_touch_{name}(void) {{
 """
 
 
-def _identifier(node):
-    while node is not None and node.type != "identifier":
-        node = (node.named_children[0] if node.type == "parenthesized_declarator"
-                else node.child_by_field_name("declarator"))
-    return node
-
-
-def _entry(data: bytes):
-    root = Parser(Language(tree_sitter_c.language())).parse(data).root_node
-    entries = []
-    for fn in root.named_children:
-        if fn.type != "function_definition" or fn.has_error:
-            continue
-        decl = fn.child_by_field_name("declarator")
-        while decl.type == "pointer_declarator":
-            decl = decl.child_by_field_name("declarator")
-        name = decl.child_by_field_name("declarator")
-        if decl.type == "function_declarator" and name and name.text == b"repair_entry":
-            entries.append((fn, decl, name))
-    if len(entries) != 1:
-        raise ValueError("Expected one repair_entry definition")
-    return entries[0]
-
-
 def instrument_c_source_for_witness(
     source: str, *, mode: Literal["wrapper", "leaf"], hit_marker: str, allow_marker: str,
 ) -> str:
@@ -215,13 +189,13 @@ def instrument_c_source_for_witness(
     if mode not in ("wrapper", "leaf"):
         raise ValueError("Execution witness requires wrapper or leaf C")
     data = source.encode()
-    fn, decl, name = _entry(data)
+    fn, decl, name = parse_repair_entry(data)
     params = decl.child_by_field_name("parameters")
     args = []
     for param in params.named_children:
         if param.type == "comment" or param.text == b"void":
             continue
-        ident = _identifier(param.child_by_field_name("declarator"))
+        ident = declarator_identifier(param.child_by_field_name("declarator"))
         if ident is None:
             raise ValueError("Expected named, non-variadic repair_entry parameters")
         args.append(ident.text.decode())
