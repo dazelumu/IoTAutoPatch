@@ -786,7 +786,8 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                 raise RepairError("repair_invalid",
                                   "Wrapper trampoline is empty")
             lw_word_off, original_lw_offset = backend.patch_original_callee_load(
-                data, wrapper_off, trampoline_size, original_span["bytes_hex"])
+                data, wrapper_off, trampoline_size,
+                original_span.get("got_load_hex", edit["expected_hex"]))
             implant = implants_by_site.get(edit["site"])
             if implant is not None:
                 implant.update({

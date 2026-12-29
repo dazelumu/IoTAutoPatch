@@ -141,8 +141,9 @@ def _verify_object(backend, directory, artifact, span, mode, code, base, entry):
     if mode == "wrapper" and not separate:
         if result["trampoline_offset"] != entry - base:
             raise ValueError("Object trampoline entry mismatch")
-        backend.patch_original_callee_load(relocated, entry - base, len(code) - (entry - base),
-                                           span["bytes_hex"])
+        backend.patch_original_callee_load(
+            relocated, entry - base, len(code) - (entry - base),
+            span.get("got_load_hex", span["bytes_hex"]))
     if relocated != (body if separate else code):
         raise ValueError("Placed bytes differ from relocated repair object")
     if backend.name == ARM32LE:

@@ -12,6 +12,7 @@ from elftools.elf.elffile import ELFFile
 from elftools.elf.enums import ENUM_D_TAG
 from elftools.elf.relocation import RelocationSection
 
+from .mips32_cfg import BRANCH_OPCODES, find_reached_jalr_sites, is_linear_call
 from .mips32_dataflow import ElfDataflowMixin
 from .mips32_encoding import (
     ARGUMENT_REGISTERS,
@@ -205,7 +206,9 @@ class Mips32Backend:
     def validate_wrapper_abi(self, tail: bytes, entry: int, repair: int, site: dict) -> None:
         """Verify both exits of a placed wrapper against the original call site."""
         from .wrapper_abi import check_mips_wrapper
-        check_mips_wrapper(tail, entry, repair, site, self.byte_order)
+        original = site.get("got_load_hex", site["bytes_hex"])
+        check_mips_wrapper(tail, entry, repair, {**site, "bytes_hex": original},
+                           self.byte_order)
 
     def validate_trampoline_code(self, code: bytes, implant_vaddr: int) -> None:
         """Prove injected machine code satisfies the trampoline contract."""
@@ -252,6 +255,11 @@ class Mips32Backend:
 
     def encode_redirect(self, site: dict, implant_address: int) -> bytes:
         """Encode a redirect from a registered call-site record."""
+        if site.get("call_shape") == "shared_got_jalr":
+            # The split encoder validates the entire load-through-delay range.
+            # Keep edit evidence local to the jalr and reconstruct that range here.
+            site = {**site, "vaddr": site["got_load_vaddr"],
+                    "bytes_hex": site["got_load_hex"] + site["gap_hex"] + site["bytes_hex"]}
         return encode_call_redirect(site, implant_address, byte_order=self.byte_order)
 
     def find_implant_region(self, analysis: ElfAnalysis, size: int) -> dict:
@@ -676,8 +684,8 @@ class ElfAnalysis(ElfDataflowMixin):
 
         This is a neutral index, not a vulnerability candidate scan: callers
         choose the text and receive matching resolved callees in address order.
-        Canonical 16-byte sites are redirectable; split load/call sequences are
-        evidence only and are explicitly marked non-redirectable.
+        Branch-reached calls use the jalr address so each arm can be selected
+        independently. Check redirectable before submitting an edit.
         """
         if self._all_indirect_calls_cache is None:
             self._all_indirect_calls_cache = self._scan_indirect_calls()
@@ -691,6 +699,32 @@ class ElfAnalysis(ElfDataflowMixin):
         word = self.read_word(vaddr)
         if word is not None and word >> 26 == OPCODE_JAL:
             return self.direct_call_at(vaddr)
+        is_load = word is not None and lw_gp_target(word) is not None
+        calls = self.indirect_calls("") if is_load or word == encode_jalr(REG_T9) else []
+        matching = next((item for item in calls if item["vaddr"] == vaddr), None)
+        if matching and matching.get("redirect_blocker", {}).get("kind") == "ambiguous_got_callee":
+            raise ValueError("different GOT callees reach the same jalr")
+        if matching and matching.get("call_shape") == "shared_got_jalr":
+            load = matching["got_load_vaddr"]
+            lw = self.read_word(load)
+            if (word != encode_jalr(REG_T9) or load >= vaddr or load % 4
+                    or lw is None or lw_gp_target(lw) is None):
+                raise ValueError("shared call has inconsistent GOT load or jalr")
+            checked = self._shared_got_call(
+                load, lw, vaddr, matching["callee"], matching["got_vaddr"],
+                matching["got_value"], matching["shared_got_load"])
+            if not checked["redirectable"]:
+                raise ValueError("shared jalr has an unsafe delay slot or blocked redirect window")
+            if checked != matching:
+                raise ValueError("shared call has inconsistent JALR geometry or evidence")
+            return checked
+        if is_load:
+            arms = [item["jalr_vaddr"] for item in calls if item.get("got_load_vaddr") == vaddr]
+            if arms:
+                addresses = ", ".join(f"{arm:#x}" for arm in arms)
+                raise ValueError(
+                    f"GOT load {vaddr:#x} is not a patch site. "
+                    f"Submit each jalr_vaddr individually: {addresses}")
         home = [segment for segment in self.executable_segments()
                 if segment["vaddr"] <= vaddr
                 and vaddr + CALL_SEQUENCE_SPAN <=
@@ -706,9 +740,6 @@ class ElfAnalysis(ElfDataflowMixin):
                 "patch site must be the initial lw $t9,off($gp) instruction "
                 "of the 16-byte sequence (use the function_calls entry vaddr; "
                 "do not submit the jalr or delay slot)")
-        matching = next((
-            item for item in self.indirect_calls("")
-            if item["vaddr"] == vaddr), None)
         if (matching is not None
                 and matching.get("call_shape") == "lw_gp_move_t9_jalr"
                 and matching.get("redirectable") is True):
@@ -843,6 +874,40 @@ class ElfAnalysis(ElfDataflowMixin):
                     delay, self.byte_order).hex(),
                 }
 
+    def _shared_got_call(self, load: int, lw: int, jalr: int, callee: str,
+                         got_vaddr: int, got_value: int | None, shared: bool) -> dict:
+        """Describe one branch-reached call without redirecting its GOT load."""
+        pic = self.elf.header["e_type"] == "ET_DYN"
+        delay = self.read_word(jalr + 4)
+        delay_hex = word_to_bytes(delay, self.byte_order).hex() if delay is not None else None
+        site = {
+            "vaddr": jalr, "got_load_vaddr": load, "shared_got_load": shared,
+            "got_load_hex": word_to_bytes(lw, self.byte_order).hex(),
+            "gap_hex": self.bytes_at(load + 4, jalr - load - 4).hex(),
+            "callee": callee, "got_vaddr": got_vaddr, "got_value": got_value,
+            "bytes_hex": self.bytes_at(jalr, 8 if delay is not None else 4).hex(),
+            "delay_slot_hex": delay_hex, "sequence": "split_t9_jalr",
+            "call_shape": "shared_got_jalr", "jalr_vaddr": jalr,
+            "gap_instruction_count": (jalr - load - 4) // 4,
+            "position_independent": pic, "redirectable": False,
+        }
+        if delay is None or not is_safe_split_delay_word(delay):
+            return site
+        blocker = self._check_one_word_redirect_blocker(jalr, load)
+        if blocker is None:
+            return {**site, "redirectable": True, "redirect_vaddr": jalr,
+                    "redirect_span": 4, "replayed_gap_hex": "",
+                    "replayed_delay_hex": "", "preserved_delay_hex": delay_hex}
+        if jalr - 8 > load:
+            tail = [self.read_word(jalr - 8), self.read_word(jalr - 4)]
+            if (all(word is not None and is_safe_split_tail_word(word) for word in tail)
+                    and self._split_redirect_blocker(jalr) is None):
+                return {**site, "redirectable": True, "redirect_vaddr": jalr - 8,
+                        "redirect_span": SPLIT_REDIRECT_SPAN,
+                        "replayed_gap_hex": self.bytes_at(jalr - 8, 8).hex(),
+                        "replayed_delay_hex": delay_hex if pic else "",
+                        "preserved_delay_hex": delay_hex}
+        return {**site, "redirect_blocker": blocker}
 
     def _scan_indirect_calls(self) -> list[dict]:
         """Index canonical and conservative split PLT call sequences."""
@@ -852,7 +917,7 @@ class ElfAnalysis(ElfDataflowMixin):
             return []
         reloc_map = self._relocation_got_map()
         value_map = self._dynsym_by_value()
-        sites: list[dict] = []
+        sites: dict[int, dict] = {}
         for segment in self.executable_segments():
             start = segment["vaddr"]
             end = segment["vaddr"] + segment["filesz"]
@@ -870,34 +935,25 @@ class ElfAnalysis(ElfDataflowMixin):
                 if callee is None:
                     continue
                 got_value = self.read_word(got_vaddr)
-                jalr_vaddr = None
-                # GCC PIC code often loads the PLT slot into a scratch
-                # register and only moves it into $t9 right before the
-                # call (``lw $v0,off($gp); nop; move $t9,$v0; jalr $t9``).
-                # The load-then-move shape is a valid redirectable call: the
-                # wrapper calls ``got_value`` itself, so neither word is
-                # replayed.  Only the move from the exact loaded register
-                # is accepted; any other $t9 write still ends the scan.
-                move_t9_from_load = False
-                for cursor in range(
-                        vaddr + 4,
-                        min(end, vaddr + 4 * (MAX_SPLIT_CALL_DISTANCE + 1)),
-                        4):
-                    word = self.read_word(cursor)
-                    if word == NOP:
-                        continue
-                    if is_jalr_t9(word):
-                        jalr_vaddr = cursor
-                        break
-                    if (writes_register(word, lw_target)
-                            or writes_register(word, REG_GP)):
-                        break
-                    if is_move_t9_from(word, lw_target):
-                        move_t9_from_load = True
-                        continue
-                    if writes_t9(word):
-                        break
-                if jalr_vaddr is None:
+                reached = find_reached_jalr_sites(self.read_word, vaddr, lw_target, start, end)
+                if not reached:
+                    continue
+                # A wrapper cannot choose between different callees at a join.
+                # Keep one deterministic record but prohibit redirecting it.
+                for arm, _ in reached:
+                    if arm in sites and sites[arm]["callee"] != callee:
+                        sites[arm].update(redirectable=False,
+                                          redirect_blocker={"kind": "ambiguous_got_callee"})
+                jalr_vaddr, move_t9_from_load = reached[0]
+                if len(reached) > 1 or not is_linear_call(
+                        self.read_word, vaddr, lw_target, jalr_vaddr):
+                    for arm, _ in reached:
+                        if arm not in sites:
+                            sites[arm] = self._shared_got_call(
+                                vaddr, lw, arm, callee, got_vaddr, got_value, len(reached) > 1)
+                    continue
+                # Preserve the first reaching load and the legacy linear schema.
+                if jalr_vaddr in sites:
                     continue
                 gap_words = (jalr_vaddr - vaddr - 4) // 4
                 if gap_words == 1:
@@ -907,7 +963,7 @@ class ElfAnalysis(ElfDataflowMixin):
                     if is_lw_t9_from_gp(lw2) and gap == NOP \
                             and is_jalr_t9(jalr):
                         blocker = self._split_redirect_blocker(vaddr + 8)
-                        sites.append({
+                        sites[jalr_vaddr] = {
                             "vaddr": vaddr, "callee": callee,
                             "got_vaddr": got_vaddr,
                             "got_value": got_value,
@@ -918,7 +974,7 @@ class ElfAnalysis(ElfDataflowMixin):
                             "redirectable": blocker is None,
                             **({"redirect_blocker": blocker}
                                if blocker is not None else {}),
-                        })
+                        }
                         continue
                 if move_t9_from_load:
                     delay = self.read_word(jalr_vaddr + 4)
@@ -931,7 +987,7 @@ class ElfAnalysis(ElfDataflowMixin):
                         self._check_one_word_redirect_blocker(jalr_vaddr, vaddr)
                         if redirectable else None)
                     redirectable = redirectable and redirect_blocker is None
-                    sites.append({
+                    sites[jalr_vaddr] = {
                         "vaddr": vaddr, "callee": callee,
                         "got_vaddr": got_vaddr,
                         "got_value": got_value,
@@ -956,7 +1012,7 @@ class ElfAnalysis(ElfDataflowMixin):
                            if redirect_blocker is not None else {}),
                         "gap_instruction_count": gap_words,
                         "jalr_vaddr": jalr_vaddr,
-                    })
+                    }
                     continue
                 delay = self.read_word(jalr_vaddr + 4)
                 delay_safe = delay is not None and is_safe_split_delay_word(delay)
@@ -1003,7 +1059,7 @@ class ElfAnalysis(ElfDataflowMixin):
                             redirect_span = SPLIT_REDIRECT_SPAN
                 redirectable = redirectable and delay_safe
                 redirectable = redirectable and redirect_blocker is None
-                sites.append({
+                sites[jalr_vaddr] = {
                     "vaddr": vaddr, "callee": callee,
                     "got_vaddr": got_vaddr,
                     "got_value": got_value,
@@ -1030,8 +1086,8 @@ class ElfAnalysis(ElfDataflowMixin):
                     "position_independent": (
                         getattr(getattr(self, "elf", None), "header", None)
                         or {}).get("e_type") == "ET_DYN",
-                })
-        return sorted(sites, key=lambda item: item["vaddr"])
+                }
+        return sorted(sites.values(), key=lambda item: item["vaddr"])
 
     def _split_redirect_blocker(self, jalr_vaddr: int) -> dict | None:
         """Reject redirected windows that still receive a direct branch."""
@@ -1099,7 +1155,7 @@ class ElfAnalysis(ElfDataflowMixin):
                 if opcode in {0x02, 0x03}:
                     target = (((vaddr + 4) & 0xF0000000)
                               | ((word & 0x03FFFFFF) << 2))
-                elif opcode in {0x01, 0x04, 0x05, 0x06, 0x07}:
+                elif opcode == 1 or opcode in BRANCH_OPCODES:
                     offset = sign_extend16(word & 0xFFFF) << 2
                     target = (vaddr + 4 + offset) & 0xFFFFFFFF
                 if target is not None:
@@ -1682,7 +1738,7 @@ class ElfAnalysis(ElfDataflowMixin):
     @staticmethod
     def _branch_target(vaddr: int, word: int) -> int | None:
         opcode = word >> 26
-        if opcode in {0x01, 0x04, 0x05, 0x06, 0x07}:
+        if opcode == 1 or opcode in BRANCH_OPCODES:
             offset = sign_extend16(word & 0xFFFF) << 2
             return (vaddr + 4 + offset) & 0xFFFFFFFF
         if opcode in {0x02, 0x03}:
