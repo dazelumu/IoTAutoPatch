@@ -33,6 +33,12 @@ Use only the provided MCP tools. Keep verification independent.
 Write general freestanding C. `emit_reference_primitive` is optional.
 Check its assumptions against the call site before using its output.
 
+For a shared handler or sink, inspect and guard every user-controlled sibling
+parameter on every branch reaching the sink. For variadic calls, always validate
+the format or discriminator (`a0` for format-first calls such as `lxmldbc_system`,
+`a1` for standard `sprintf`) before reading `a4` or `a5`. Shorter calls can leave
+those stack slots uninitialized.
+
 - A `wrapper` runs before the original call. Use this entry point.
 
 ```c
@@ -85,6 +91,12 @@ within verified writable capacity. Prevent overlap from destroying unread
 input. Reject ambiguous contexts without modifying the original operand.
 
 ## Build and submit
+
+Test parser loops with valid inputs. An identifier loop that accepts `.` can
+consume a required `.sh` suffix and cause the wrapper to reject every valid name.
+In shell scripts, validate extracted values before passing them to commands and
+double-quote expansions as `"$VAR"`. In PHP, prefer `is_string()`, anchored
+`preg_match` and strict comparisons (`===`, `array_search(..., true)`).
 
 Pass all edits to `compile_and_implant` with site, mode and source. The
 controller fills in the checked original bytes when omitted. Inspect compiler

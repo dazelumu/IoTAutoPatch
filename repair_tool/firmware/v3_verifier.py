@@ -104,6 +104,8 @@ class NormalTrialRecord(VerificationRecord):
     normalized_baseline_digest: str | None = None
     normalized_candidate_digest: str | None = None
     ignored_nvram_keys: tuple[str, ...] = ()
+    baseline_step_digests: tuple[str, ...] = ()
+    candidate_step_digests: tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> Self:
@@ -112,7 +114,8 @@ class NormalTrialRecord(VerificationRecord):
             "baseline_nvram_before": None, "baseline_nvram_after": None,
             "baseline_postcondition_ok": None, "candidate_postcondition_ok": None,
             "normalized_baseline_digest": None, "normalized_candidate_digest": None,
-            "ignored_nvram_keys": (), **data,
+            "ignored_nvram_keys": (), "baseline_step_digests": (), "candidate_step_digests": (),
+            **data,
         })
 
     def __post_init__(self) -> None:
@@ -131,6 +134,8 @@ class NormalTrialRecord(VerificationRecord):
             if getattr(self, name) is not None:
                 require_text(getattr(self, name), name)
         self._strings("ignored_nvram_keys")
+        self._strings("baseline_step_digests")
+        self._strings("candidate_step_digests")
         codes = self.expected_status_codes
         if not isinstance(codes, (tuple, list)) or any(
                 type(code) is not int or not 100 <= code <= 599 for code in codes):
@@ -366,6 +371,8 @@ def evaluate_check2_functional_equivalence(
                 and trial.normalized_candidate_digest is not None
                 and trial.normalized_baseline_digest != trial.normalized_candidate_digest):
             failures.append(("FAIL_FUNCTIONAL", f"{case}: normalized response digest mismatch"))
+        if trial.baseline_step_digests and trial.candidate_step_digests != trial.baseline_step_digests:
+            failures.append(("FAIL_FUNCTIONAL", f"{case}: multi-step response digest mismatch"))
         raw = base.protocol in ("udp", "tcp")
         if not _usable(base):
             detail = f"{base.protocol} {base.receive}" if raw else f"HTTP {base.http_status}"

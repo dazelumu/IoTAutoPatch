@@ -180,11 +180,61 @@ sys.exit(0 if (m and m[0]) or explicit_empty else 1)
         return False
 
 
-def _primary_index(count: int, expectations: Sequence[Expectation]) -> int:
+_SUCCESS = re.compile(r"\b(?:success|succeeded|ok|saved|updated|applied|accepted|complete|welcome)\b", re.I)
+_FAILURE = re.compile(r"\b(?:invalid|error|fail|failed|denied|rejected|unauthorized|forbidden|bad)\b", re.I)
+_LOGOUT = re.compile(r"/logout(?:\.[a-z0-9]+)?(?:$|\?)", re.I)
+
+
+def is_vacuous_regex(pattern: str) -> bool:
+    """Detect universal matches and top-level alternatives accepting opposite outcomes."""
+    pattern = pattern.strip()
+    if pattern in (".*", ".+", "^.*$", "^.+$", r"[\s\S]*", r"[\s\S]+"):
+        return True
+    if "|" not in pattern:
+        return False
+
+    # Scan delimiters without compiling or executing the suite's pattern here.
+    start = depth = 0
+    in_class = escaped = False
+    success = failure = False
+    for index, char in enumerate(pattern + "|"):
+        if escaped:
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif in_class:
+            if char == "]":
+                in_class = False
+        elif char == "[":
+            in_class = True
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        elif char == "|" and depth == 0:
+            branch = pattern[start:index]
+            positive = bool(_SUCCESS.search(branch))
+            negative = bool(_FAILURE.search(branch))
+            if (success and negative) or (failure and positive):
+                return True
+            success |= positive
+            failure |= negative
+            start = index + 1
+    return False
+
+
+def _primary_index(
+    count: int, expectations: Sequence[Expectation], observations: Sequence[ProtocolObservation] | None = None,
+) -> int:
+    last_asserted = None
     for item in reversed(expectations):
         if item.kind in ("body_contains", "body_regex", "status_in"):
-            return item._index(count)
-    return count - 1
+            index = item._index(count)
+            if not observations or not _LOGOUT.search(observations[index].target):
+                return index
+            if last_asserted is None:
+                last_asserted = index
+    return last_asserted if last_asserted is not None else count - 1
 
 
 def _check_expectations(
@@ -220,9 +270,12 @@ def evaluate_non_vacuity(
     expectations: Sequence[Expectation],
 ) -> tuple[bool, str]:
     """Verify assertions at their exchanges and check the business response for auth walls."""
+    if any(item.kind == "body_regex" and isinstance(item.value, str) and is_vacuous_regex(item.value)
+           for item in expectations):
+        return False, "Vacuous regex expectation"
     if not observations or not _usable(observations[-1]):
         return False, "Missing or unusable final observation"
-    primary = _primary_index(len(observations), expectations)
+    primary = _primary_index(len(observations), expectations, observations)
     obs = observations[primary]
     if not _usable(obs):
         return False, "Unusable business observation"
@@ -285,10 +338,11 @@ class CaseExecution(VerificationRecord):
 
     @property
     def business_observation(self) -> ProtocolObservation | None:
-        """Select the last asserted response, falling back to the final exchange."""
+        """Prefer the last asserted business response over logout cleanup."""
         if not self.observations:
             return None
-        return self.observations[_primary_index(len(self.observations), self.expectations)]
+        index = _primary_index(len(self.observations), self.expectations, self.observations)
+        return self.observations[index]
 
 
 def _exchange(session: object, op: str, args: dict[str, Any], remaining: float) -> ProtocolObservation:
@@ -446,7 +500,8 @@ class _CaseRun(VerificationRecord):
         """Pair the selected response with its digest while retaining the whole trace."""
         if not self.normalized_digests:
             return None
-        index = _primary_index(len(self.normalized_digests), self.execution.expectations)
+        index = _primary_index(len(self.normalized_digests), self.execution.expectations,
+                               self.execution.observations)
         return self.normalized_digests[index]
 
 
@@ -462,11 +517,20 @@ class ValidCaseBaseline(VerificationRecord):
     stable: bool
     expectations: tuple[Expectation, ...]
     runs: tuple[_CaseRun, _CaseRun]
+    normalized_digests: tuple[str, ...] = ()
 
-    @property
-    def normalized_digests(self) -> tuple[str, ...]:
-        """Return all step digests from the reference pass."""
-        return self.runs[0].normalized_digests
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> Self:
+        """Accept baselines saved before per-step digests were serialized here."""
+        record = super(ValidCaseBaseline, cls).from_dict({"normalized_digests": (), **data})
+        # Older baselines could pair logout with a replay that now selects the action.
+        if ("normalized_digests" not in data and record.runs and record.observation is not None
+                and _LOGOUT.search(record.observation.target)):
+            reference = record.runs[0]
+            business = reference.execution.business_observation
+            if business is not None and business != record.observation:
+                return replace(record, observation=business, normalized_digest=reference.normalized_digest)
+        return record
 
     def _matches_expectations(self, execution: CaseExecution) -> bool:
         """Compare legacy final-response assertions with explicit indices."""
@@ -479,6 +543,7 @@ class ValidCaseBaseline(VerificationRecord):
         )
 
     def __post_init__(self) -> None:
+        self._strings("normalized_digests")
         self._nested("observation", ProtocolObservation, optional=True)
         self._nested("nvram_before", NvramSnapshot)
         self._nested("nvram_after", NvramSnapshot)
@@ -809,7 +874,8 @@ def calibrate_baseline(
         issues.extend(f"{key}: {reason}" for reason in failures)
         valid[key] = ValidCaseBaseline(
             a.execution.business_observation, a.normalized_digest, a.nvram_before, a.nvram_after,
-            a.postcondition_ok and b.postcondition_ok, not failures, a.execution.expectations, runs)
+            a.postcondition_ok and b.postcondition_ok, not failures, a.execution.expectations, runs,
+            normalized_digests=a.normalized_digests)
     if not any(c.role == "invalid_repro" and c.case_id in reproduced for c in first):
         issues.append("No invalid_repro reproduced in both passes")
     record = CalibratedBaselineRecord(
@@ -906,6 +972,8 @@ def _trial_records(baseline: CalibratedBaselineRecord, runs: Mapping[CaseSpec, _
                 candidate_postcondition_ok=run.postcondition_ok and base._matches_expectations(execution),
                 normalized_baseline_digest=base.normalized_digest,
                 normalized_candidate_digest=run.normalized_digest,
+                baseline_step_digests=base.normalized_digests,
+                candidate_step_digests=run.normalized_digests,
                 expected_status_codes=spec.expected_status_codes, length_tolerance=spec.length_tolerance,
                 ignored_nvram_keys=spec.ignored_nvram_keys))
         else:

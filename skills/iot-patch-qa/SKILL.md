@@ -16,6 +16,13 @@ Firmware runs on an isolated offline test network, so use local device endpoints
 loopback addresses, or local configuration queries for `valid_*` cases to avoid
 DNS timeouts on external hostnames.
 
+Cover every documented input field and branch of the target handler. Authenticate
+and exercise state-changing actions that reach the target sink. A read-only query
+that returns early cannot cover a write or command execution path.
+For shared sinks or helpers, include a normal case for every legal calling branch
+and argument layout. Include negative cases for every user-controlled sibling
+parameter that reaches the sink.
+
 - `valid_typical` exercises a representative normal business workflow. Use
   Equivalence Partitioning to select one input from a group with the same expected behavior.
 - `valid_boundary` exercises a legal extreme. Prefer documented product or protocol rules,
@@ -70,10 +77,13 @@ def read_settings(client: TargetClient) -> None:
 
 Authenticate when required. Reuse the client for cookies and pass form tokens forward.
 Pair `client.expect_status_in(codes)` with `client.expect_body_contains(text)` or
-`client.expect_body_regex(pattern)` to check the final result. A login page can also
+`client.expect_body_regex(pattern)` to check the business result. A login page can also
 return a success status. Use `client.expect_nvram_changed(key=None)` for a persisted
 change and `client.expect_policy_denied()` for an expected denial.
 Never rely on `assert True` or a function return value.
+Assert the actual protocol reply or read back the changed value. An unrelated
+index page proves nothing about the action. Never accept both success and error
+with a regex such as `Success|Invalid`. Never assert on a trailing `/logout` request.
 
 `expect_body_regex` requires a non-empty match except for anchored patterns like `^$`,
 so when a CGI write returns an empty body, prefer an HTTP 200 check followed by a
