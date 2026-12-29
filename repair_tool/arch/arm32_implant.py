@@ -46,7 +46,8 @@ _WRAPPER_TEMPLATE_WORDS = (
 def validate_repair_object(object_path: Path, *, mode: str = "leaf",
                            original_target: int | None = None,
                            separate_trampoline: bool = False,
-                           max_code_bytes: int = MAX_CODE_BYTES) -> dict:
+                           max_code_bytes: int = MAX_CODE_BYTES,
+                           allow_witness_trace: bool = False) -> dict:
     """Validate an ARM32 LE freestanding ``.o`` for leaf or wrapper implant."""
     from elftools.elf.elffile import ELFFile
     from elftools.elf.relocation import RelocationSection
@@ -83,11 +84,21 @@ def validate_repair_object(object_path: Path, *, mode: str = "leaf",
 
         defined_functions: list[str] = []
         undefined: list[str] = []
+        text_index = elf.get_section_index(".text")
+        mapping = {}
         repair_entry_symbol = None
         trampoline_symbol = None
         for section in elf.iter_sections():
             if section.header["sh_type"] == "SHT_SYMTAB":
                 for symbol in section.iter_symbols():
+                    # ARM literal pools can contain words that resemble SVC.
+                    kind = symbol.name.partition(".")[0]
+                    if symbol["st_shndx"] == text_index and kind in {"$a", "$d", "$t"}:
+                        offset = symbol["st_value"]
+                        if (offset % 4 or kind == "$t" or offset in mapping
+                                or (offset == 0 and kind == "$d")):
+                            raise RepairError("repair_invalid", "Invalid ARM mapping symbol")
+                        mapping[offset] = kind
                     if symbol["st_info"]["type"] != "STT_FUNC":
                         if symbol["st_shndx"] == "SHN_UNDEF" and symbol.name:
                             # Allow undefined placeholder ONLY if wrapper mode
@@ -131,7 +142,6 @@ def validate_repair_object(object_path: Path, *, mode: str = "leaf",
         if text is None or not text.data():
             raise RepairError("repair_invalid", "Object has no .text")
         code = text.data()
-        text_index = elf.get_section_index(".text")
         entry_value = int(repair_entry_symbol["st_value"])
         entry_size = int(repair_entry_symbol["st_size"])
         if entry_value & 1:
@@ -214,11 +224,21 @@ def validate_repair_object(object_path: Path, *, mode: str = "leaf",
                     "only permit intra-text B/BL relocations",
                 )
 
+        if allow_witness_trace is True and max_code_bytes == MAX_CODE_BYTES:
+            max_code_bytes = 8192
         if len(code) > max_code_bytes:
             raise RepairError(
                 "repair_invalid", f"Repair code exceeds {max_code_bytes} bytes")
         if len(code) % 4:
             raise RepairError("repair_invalid", "Repair code not word-aligned")
+        if allow_witness_trace is not True:
+            is_code = True
+            for offset in range(0, len(code), 4):
+                if offset in mapping:
+                    is_code = mapping[offset] == "$a"
+                if is_code and (code[offset + 3] & 0x0F) == 0x0F:
+                    raise RepairError("repair_invalid",
+                                      "ARM repair contains forbidden SVC instruction")
 
     return {
         "code_hex": code.hex(),

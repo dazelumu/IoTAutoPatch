@@ -157,7 +157,8 @@ class Mips32Backend:
     def validate_repair_object(self, object_path: Path, *, mode: str = "leaf",
                                original_target: int | None = None,
                                separate_trampoline: bool = False,
-                               max_code_bytes: int | None = None) -> dict:
+                               max_code_bytes: int | None = None,
+                               allow_witness_trace: bool = False) -> dict:
         """Validate a compiled repair object against this backend's relocation rules."""
         from . import mips32_implant
         return mips32_implant.validate_repair_object(
@@ -165,6 +166,7 @@ class Mips32Backend:
             little_endian=self.endianness == "little", mode=mode,
             original_target=original_target,
             separate_trampoline=separate_trampoline,
+            allow_witness_trace=allow_witness_trace,
             max_code_bytes=(mips32_implant.MAX_CODE_BYTES
                             if max_code_bytes is None else max_code_bytes))
 
@@ -214,6 +216,8 @@ class Mips32Backend:
     def validate_trampoline_code(self, code: bytes, implant_vaddr: int) -> None:
         """Prove injected machine code satisfies the trampoline contract."""
         validate_trampoline_code(code, implant_vaddr, byte_order=self.byte_order)
+        from .mips32_implant import reject_syscalls
+        reject_syscalls(code, self.byte_order)
 
     def capability_report(self) -> dict:
         """Return the ELF and build characteristics of this backend."""

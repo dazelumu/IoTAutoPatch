@@ -19,11 +19,19 @@ from .mips32_encoding import (OPCODE_J, OPCODE_JAL, REG_GP, REG_T9,
 MAX_CODE_BYTES = 4096
 
 
+def reject_syscalls(code: bytes, byte_order: str) -> None:
+    """Reject SPECIAL/SYSCALL with any embedded code in production text."""
+    for word, in struct.iter_unpack(byte_order + "I", code):
+        if word & 0xFC00003F == 0x0000000C:
+            raise RepairError("repair_invalid", "Forbidden MIPS syscall instruction")
+
+
 def validate_repair_object(object_path: Path, *, byte_order: str,
                            little_endian: bool, mode: str = "leaf",
                            original_target: int | None = None,
                            separate_trampoline: bool = False,
-                           max_code_bytes: int = MAX_CODE_BYTES) -> dict:
+                           max_code_bytes: int = MAX_CODE_BYTES,
+                           allow_witness_trace: bool = False) -> dict:
     """Validate a model object (leaf) or controller wrapper object.
 
     Leaf mode keeps the historical contract: exactly `repair_entry`, no
@@ -193,11 +201,15 @@ def validate_repair_object(object_path: Path, *, byte_order: str,
                                   f"'{symbol.name}' in {target.name}); "
                                   "leaf code must be position-independent")
         code = text.data()
+        if allow_witness_trace is True and max_code_bytes == MAX_CODE_BYTES:
+            max_code_bytes = 8192
         if len(code) > max_code_bytes:
             raise RepairError("repair_invalid",
                               f"Repair code exceeds {max_code_bytes} bytes")
         if len(code) % 4:
             raise RepairError("repair_invalid", "Repair code not word-aligned")
+        if allow_witness_trace is not True:
+            reject_syscalls(code, byte_order)
         if original_target is not None and embedded_wrapper:
             # Clang may emit the absolute JAL as a literal word with no
             # R_MIPS_26 relocation. Recover every controller-generated

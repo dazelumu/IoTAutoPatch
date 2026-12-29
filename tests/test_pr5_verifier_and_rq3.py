@@ -193,12 +193,30 @@ def test_arm_quote_literal_pool(tmp_path):
 @pytest.mark.parametrize("instruction", ["svc", "bkpt"])
 def test_arm_forbidden_instruction_after_literal_pool(tmp_path, mode, instruction):
     """Resume checking at the next $a even when object and implant agree."""
+    from repair_tool.errors import RepairError
+
     source = rf'''int repair_entry(void) {{
         __asm__ volatile("b 1f\n.word 0\n1: {instruction} #0");
         return 0;
     }}'''
-    _, args = build(tmp_path, (A,), source=source, mode=mode, compile_c=True)
-    result = verify_final_elf_preservation(**args)
+    target = tmp_path / "original"
+    target.write_bytes(call_elf())
+    manifest = freeze(target, A, B)
+    edit = dict(site=A, expected_hex=manifest.evidence_by_site[A].expected_hex,
+                mode=mode, source=source)
+    if instruction == "svc":
+        with pytest.raises(RepairError, match="forbidden SVC") as exc:
+            build_candidate(target, [edit], tmp_path / "out")
+        assert exc.value.status == "repair_invalid"
+        built = build_candidate(target, [edit], tmp_path / "trace", allow_witness_trace=True)
+    else:
+        built = build_candidate(target, [edit], tmp_path / "out")
+
+    result = verify_final_elf_preservation(
+        baseline_binary=target, candidate_binary=built["candidate"],
+        patch_record=built["record"], c_sources_by_site={A: source},
+    )
+    assert not result.passed
     assert result.fail_tag == "FAIL_LOCAL_EQUIV"
     assert f"forbidden {instruction.upper()}" in str(result.violations)
 

@@ -60,12 +60,14 @@ class Arm32LittleEndianBackend:
     def validate_repair_object(self, object_path: Path, *, mode: str = "leaf",
                                original_target: int | None = None,
                                separate_trampoline: bool = False,
-                               max_code_bytes: int | None = None) -> dict:
+                               max_code_bytes: int | None = None,
+                               allow_witness_trace: bool = False) -> dict:
         """Validate a compiled ARM32 repair object against relocation rules."""
         from . import arm32_implant
         return arm32_implant.validate_repair_object(
             object_path, mode=mode, original_target=original_target,
             separate_trampoline=separate_trampoline,
+            allow_witness_trace=allow_witness_trace,
             max_code_bytes=(arm32_implant.MAX_CODE_BYTES
                             if max_code_bytes is None else max_code_bytes),
         )

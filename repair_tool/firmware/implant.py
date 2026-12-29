@@ -65,7 +65,8 @@ def compile_repair_object(source: str, workdir: Path,
 
 def validate_repair_object(object_path: Path, *, mode: str = "leaf",
                            original_target: int | None = None,
-                           architecture: str = "mips32be") -> dict:
+                           architecture: str = "mips32be",
+                           allow_witness_trace: bool = False) -> dict:
     """Validate a model object (leaf) or controller wrapper object.
 
     Leaf mode keeps the historical contract: exactly `repair_entry`, no
@@ -76,7 +77,8 @@ def validate_repair_object(object_path: Path, *, mode: str = "leaf",
     """
     return architecture_backend(architecture).validate_repair_object(
         object_path, mode=mode, original_target=original_target,
-        max_code_bytes=MAX_CODE_BYTES)
+        max_code_bytes=8192 if allow_witness_trace is True else MAX_CODE_BYTES,
+        allow_witness_trace=allow_witness_trace)
 
 
 def _backend_for_byte_order(byte_order: str):
@@ -326,7 +328,8 @@ def _validated_spans(analysis: ElfAnalysis, edits: list[dict]) -> dict[int, dict
 
 def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                     code_hex_by_site: dict[int, str] | None = None,
-                    deadline: float | None = None) -> dict:
+                    deadline: float | None = None,
+                    allow_witness_trace: bool = False) -> dict:
     """Produce the patched candidate binary from validated edits.
 
     Multi-edit correctness: each edit's compiled code goes into its OWN
@@ -337,6 +340,10 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
     compiled code without invoking clang."""
     if not edits:
         raise RepairError("repair_invalid", "No edits to implant")
+    if allow_witness_trace is True and (code_hex_by_site is not None or
+                                       any("effect" in edit for edit in edits)):
+        raise RepairError("repair_invalid", "Execution witnesses require C edits")
+    max_code_bytes = 8192 if allow_witness_trace is True else MAX_CODE_BYTES
     out_dir.mkdir(parents=True, exist_ok=True)
     target_bytes = Path(target).read_bytes()
     backend = backend_for_target_bytes(target_bytes)
@@ -492,22 +499,23 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                 else:
                     direct_jal_wrapper = False
                     original_target = None
+                # Prefer PIC for standalone traces. Embedded trampolines must
+                # retain the target's relocation model for their internal call.
                 if direct_jal_wrapper:
                     object_path = compile_repair_object(
-                        source, workdir, deadline=deadline,
-                        architecture=architecture)
+                        source, workdir, deadline=deadline, architecture=architecture,
+                        position_independent=allow_witness_trace is True)
                     verdict = validate_repair_object(
-                        object_path, mode="leaf", architecture=architecture)
+                        object_path, mode="leaf", architecture=architecture,
+                        allow_witness_trace=allow_witness_trace)
                 else:
-                    object_path = compile_repair_object(source, workdir,
-                                                       deadline=deadline,
-                                                       architecture=architecture,
-                                                       position_independent=(
-                                                           analysis.elf.header[
-                                                               "e_type"] == "ET_DYN"))
+                    object_path = compile_repair_object(
+                        source, workdir, deadline=deadline, architecture=architecture,
+                        position_independent=(analysis.elf.header["e_type"] == "ET_DYN"
+                                              or (mode == "leaf" and allow_witness_trace is True)))
                     verdict = validate_repair_object(
-                        object_path, mode=mode,
-                        architecture=architecture,
+                        object_path, mode=mode, architecture=architecture,
+                        allow_witness_trace=allow_witness_trace,
                         original_target=original_target if mode == "wrapper"
                         else None)
                 codes.append(bytes.fromhex(verdict["code_hex"]))
@@ -529,7 +537,7 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                     "code_sha256": hashlib.sha256(code).hexdigest(),
                     "sha256": sha(object_path),
                 })
-            if len(code) > MAX_CODE_BYTES or len(code) % 4:
+            if len(code) > max_code_bytes or len(code) % 4:
                 raise RepairError("repair_invalid", "Implant code invalid size")
             if not code:
                 raise RepairError("repair_invalid", "Implant code is empty")
