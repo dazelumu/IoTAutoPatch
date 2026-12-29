@@ -43,6 +43,9 @@ int repair_entry(unsigned long a0, unsigned long a1, unsigned long a2,
 Return 0 to allow the original call, optionally after a safe in-place update.
 Return 1 to reject. Check that the caller handles the skipped operation safely.
 Validate the entire input before changing any state on a rejection path.
+For handlers that write NVRAM or configuration, reject invalid or out-of-bounds
+input cleanly before the write executes. Never truncate and commit a modified
+value to persistent storage.
 
 - A `leaf` replaces the call. Match its ABI, including return type and value.
   For a pointer-returning copy this can be

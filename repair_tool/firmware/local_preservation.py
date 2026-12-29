@@ -20,6 +20,7 @@ from elftools.elf.elffile import ELFFile
 from ..arch.names import ARM32LE
 from ..arch.registry import backend_for_target_bytes
 from ..errors import RepairError
+from .elf_structural_audit import audit_elf_pair
 from .source_preservation import source_violations
 from .v3_contracts import FrozenEndpointManifest, is_site_vaddr, validate_sha256
 from .verification_records import VerificationRecord, freeze_json, require_bool, require_text
@@ -148,7 +149,7 @@ def _verify_object(backend, directory, artifact, span, mode, code, base, entry):
         _verify_arm_body(backend, object_bytes, body, base)
 
 
-def _verify_site(backend, original, final, edit, implant, artifact, directory, windows):
+def _verify_site(backend, original, final, edit, implant, artifact, directory, redirects, helpers):
     site, mode = edit["site"], edit["mode"]
     if mode not in ("leaf", "wrapper") or implant["mode"] != mode:
         raise ValueError("Invalid or inconsistent implant mode")
@@ -173,7 +174,8 @@ def _verify_site(backend, original, final, edit, implant, artifact, directory, w
             and base - block["vaddr"] == offset - block["offset"]
             for block in original.executable_padding_regions(alignment=8)):
         raise ValueError("Implant overlaps original program data")
-    windows.extend(((start, start + width), (offset, offset + size)))
+    redirects.append((start, width))
+    helpers.append((offset, offset + size))
     actual = final.bytes_at(redirect, width)
     if (actual != backend.encode_redirect(span, entry)
             or actual.hex() != edit.get("redirect_hex", actual.hex())):
@@ -188,59 +190,42 @@ def _verify_site(backend, original, final, edit, implant, artifact, directory, w
     _verify_object(backend, directory, artifact, span, mode, code, base, entry)
 
 
-def _headers(view):
-    header = view.elf.header
-    start = header["e_phoff"]
-    end = start + header["e_phnum"] * header["e_phentsize"]
-    if (header["e_type"] not in ("ET_EXEC", "ET_DYN") or header["e_ehsize"] != 52
-            or header["e_phentsize"] != 32 or start < 52 or not start < end <= len(view.data)):
-        raise ValueError("Invalid executable ELF header or program table")
-    for segment in view.load_segments():
-        if (segment["filesz"] > segment["memsz"]
-                or segment["offset"] + segment["filesz"] > len(view.data)
-                or segment["vaddr"] + segment["memsz"] > 1 << 32):
-            raise ValueError("Invalid LOAD extent")
-    return start, end
+def _check_digests(record, baseline_sha, candidate_sha, violations):
+    if not isinstance(record, Mapping):
+        raise ValueError("Missing patch record")
+    for field, value in (("target_sha256", baseline_sha), ("baseline_sha256", baseline_sha),
+                         ("candidate_sha256", candidate_sha)):
+        if field in record and record[field] != value:
+            violations.append(f"{field} mismatch")
 
 
-def _locality(original, final, windows, record):
-    before, after = memoryview(original.data), memoryview(final.data)
-    if len(after) < len(before):
-        raise ValueError("Truncated candidate")
-    old_table, new_table = _headers(original), _headers(final)
-    if before[:28] != after[:28] or before[32:44] != after[32:44] or before[46:52] != after[46:52]:
-        raise ValueError("Unexpected ELF identity, entry or section metadata change")
-    if new_table != old_table and new_table[0] < len(before):
-        raise ValueError("Program table moved into original data")
-    for segment in original.load_segments():
-        if not any(all(s[k] == segment[k] for k in ("offset", "vaddr", "flags"))
-                   and s["filesz"] >= segment["filesz"] and s["memsz"] >= segment["memsz"]
-                   for s in final.load_segments()):
-            raise ValueError("Original LOAD mapping or permissions changed")
-    expected_end = max([len(before), *(end for _, end in windows)])
-    if "appended_pt_load" in record:
-        extra = record["appended_pt_load"]
-        start, size = extra["file_offset"], extra["filesz"]
-        if (start < len(before) or _executable_offset(final, extra["vaddr"], size) != start
-                or start + size != ((expected_end + 7) & ~7)):
-            raise ValueError("Invalid appended segment")
-        expected_end = start + size
-    if len(after) != expected_end:
-        raise ValueError("Unrecorded candidate file extent")
+def verify_general_elf_candidate(
+    baseline_binary: Path, candidate_binary: Path, *, declared_edits: Sequence,
+    appended_region: Mapping | None = None, patch_record: Mapping | None = None,
+) -> LocalPreservationVerdict:
+    """Audit structural preservation independently of call-site and ABI contracts.
 
-    # A relocated table is appended. Only zero alignment gaps may separate
-    # the original EOF, the new table and the verified code ranges.
-    ranges = [(0, 52), old_table, *windows]
-    if new_table != old_table:
-        ranges.append(new_table)
-    cursor = 0
-    for start, end in sorted(ranges) + [(len(after), len(after))]:
-        if start < cursor:
-            raise ValueError("Overlapping patch or header windows")
-        if (before[cursor:start] != after[cursor:min(start, len(before))]
-                or any(after[max(cursor, len(before)):start])):
-            raise ValueError(f"Unexpected bytes outside patch windows in [{cursor:#x}, {start:#x})")
-        cursor = end
+    Declare edits as (file offset, size) pairs or mappings with size and offset
+    or vaddr. Optional helper_regions use the same schema in the candidate.
+    An appended RX segment requires phdr_index, offset, vaddr, filesz and memsz
+    in appended_region or the patch record's appended_pt_load.
+    """
+    baseline_sha = candidate_sha = ""
+    rows, violations = [], []
+    try:
+        before = Path(baseline_binary).read_bytes()
+        baseline_sha = hashlib.sha256(before).hexdigest()
+        after = Path(candidate_binary).read_bytes()
+        candidate_sha = hashlib.sha256(after).hexdigest()
+        record = {} if patch_record is None else patch_record
+        _check_digests(record, baseline_sha, candidate_sha, violations)
+        edits = audit_elf_pair(before, after, declared_edits=declared_edits,
+                               record=record, appended_region=appended_region)
+        rows = [dict(offset=start, size=end - start) for start, end in edits]
+    except _INPUT_ERRORS as exc:
+        violations.append(f"ELF verification failed: {exc}")
+    return LocalPreservationVerdict(not violations, "FAIL_LOCAL_EQUIV" if violations else None,
+                                    baseline_sha, candidate_sha, tuple(rows), tuple(violations))
 
 
 def _verify_pair(original, final, backend, record, directory, sources, expected_sites,
@@ -260,14 +245,14 @@ def _verify_pair(original, final, backend, record, directory, sources, expected_
     artifacts = _index(record["artifacts"], "artifacts") if record.get("artifacts") else {}
     if not artifacts.keys() <= edits.keys():
         raise ValueError("Object artifact references an unedited site")
-    windows = []
+    redirects, helpers = [], []
     for site, edit in edits.items():
         problems = []
         try:
             if sources is not None:
                 problems.extend(source_violations(sources[site]))
             _verify_site(backend, original, final, edit, implants[site], artifacts.get(site),
-                         directory, windows)
+                         directory, redirects, helpers)
         except _INPUT_ERRORS as exc:
             problems.append(f"Invalid patch evidence or code: {exc}")
         row = {"site": site, "passed": not problems, "violations": problems}
@@ -281,7 +266,8 @@ def _verify_pair(original, final, backend, record, directory, sources, expected_
             row["primitive_id"] = primitive_ids[site]
         rows.append(row)
         violations.extend(f"{site:#x}: {message}" for message in problems)
-    _locality(original, final, windows, record)
+    audit_elf_pair(original.data, final.data, declared_edits=redirects, record=record,
+                   verified_helpers=helpers)
 
 
 def verify_final_elf_preservation(
@@ -303,11 +289,7 @@ def verify_final_elf_preservation(
         other = backend_for_target_bytes(after)
         if backend.name != other.name:
             raise ValueError("ELF architecture mismatch")
-        if not isinstance(patch_record, Mapping):
-            raise ValueError("Missing patch record")
-        for field, value in (("target_sha256", baseline_sha), ("candidate_sha256", candidate_sha)):
-            if field in patch_record and patch_record[field] != value:
-                violations.append(f"{field} mismatch")
+        _check_digests(patch_record, baseline_sha, candidate_sha, violations)
         if manifest is not None:
             if (type(manifest) is not FrozenEndpointManifest or manifest.binary_sha256 != baseline_sha
                     or manifest.architecture != backend.name):

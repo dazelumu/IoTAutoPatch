@@ -104,14 +104,14 @@ def _wrapper_source(source: str, replayed_gap_hex: str = "",
         redirect_vaddr=redirect_vaddr, return_vaddr=return_vaddr)
 
 
-def _unused_pt_null_index(analysis: ElfAnalysis) -> int | None:
+def _unused_pt_null_index(analysis: ElfAnalysis, kinds: list[str | int]) -> int | None:
     """Return a wholly unused PT_NULL slot usable for an appended LOAD."""
     phoff = int(analysis.elf.header["e_phoff"])
     phentsize = int(analysis.elf.header["e_phentsize"])
     if not phoff or phentsize < 32:
         return None
-    for index, segment in enumerate(analysis.elf.iter_segments()):
-        if segment.header["p_type"] != "PT_NULL":
+    for index, kind in enumerate(kinds):
+        if kind not in ("PT_NULL", PT_NULL):
             continue
         start = phoff + index * phentsize + 4
         field_order = analysis.byte_order + "6I"
@@ -119,21 +119,29 @@ def _unused_pt_null_index(analysis: ElfAnalysis) -> int | None:
         align = struct.unpack(
             analysis.byte_order + "I",
             analysis.data[start + 24:start + 28])[0]
-        if any(fields) or not (0 < align <= APPEND_SEGMENT_ALIGNMENT):
+        if any(fields) or align > APPEND_SEGMENT_ALIGNMENT:
             continue
         return index
     return None
 
 
+def _is_dynamic(analysis: ElfAnalysis, kinds: list[str | int]) -> bool:
+    """Fixed-address executables can also depend on the runtime loader."""
+    return analysis.elf.header["e_type"] == "ET_DYN" or any(
+        kind in ("PT_DYNAMIC", "PT_INTERP", 2, 3) for kind in kinds
+    )
+
+
 def _plan_dynamic_tail_placement(analysis: ElfAnalysis,
                                  placements: list[dict]) -> bool:
-    """Place a DSO implant in the first RX LOAD's low virtual-address gap.
+    """Place a dynamically linked implant in the first RX LOAD's low virtual-address gap.
 
     The appended bytes keep the first LOAD's offset/vaddr identity.  This is
     close enough to the original call sites for PC-relative branches and
     avoids an absolute J/JAL to a statically chosen DSO address.
     """
-    if analysis.elf.header["e_type"] != "ET_DYN":
+    kinds = [s.header["p_type"] for s in analysis.elf.iter_segments()]
+    if not _is_dynamic(analysis, kinds):
         return False
     pending = [place for place in placements
                if place.get("placement_strategy") == "appended_pt_load"]
@@ -167,77 +175,57 @@ def _plan_appended_placement(analysis: ElfAnalysis,
                              placements: list[dict]) -> tuple[int, int, int, int]:
     """Plan one RX LOAD after all mappings and metadata.
 
-    A wholly-zero PT_NULL slot is converted in place.  A dynamic MIPS ELF
-    without PT_PHDR instead reuses PT_REGINFO for the appended LOAD: uClibc
-    reads the original header table from the first LOAD before mapping later
-    LOADs, so moving e_phoff into an unmapped appended page faults.  Static
-    ET_EXEC images keep the older table-relocation fallback.
+    Keep the original table mapped for the dynamic loader. Only static
+    executables without a reusable slot may relocate the table.
     """
-    index = _unused_pt_null_index(analysis)
-    phentsize = int(analysis.elf.header["e_phentsize"])
-    phnum = int(analysis.elf.header["e_phnum"])
-    is_dynamic = analysis.elf.header["e_type"] == "ET_DYN"
+    loads = analysis.load_segments()
+    if not loads:
+        return -1, 0, 0, 0
+    mapped_end = max(segment["vaddr"] + segment["memsz"] for segment in loads)
+    kinds = [s.header["p_type"] for s in analysis.elf.iter_segments()]
+    index = _unused_pt_null_index(analysis, kinds)
+    replaced = "PT_NULL"
     if index is None:
-        has_phdr = any(segment.header["p_type"] == "PT_PHDR"
-                       for segment in analysis.elf.iter_segments())
-        if is_dynamic:
-            if has_phdr:
-                return -1, 0, 0, 0
-            index = next((
-                segment_index for segment_index, segment
-                in enumerate(analysis.elf.iter_segments())
-                if segment.header["p_type"] == 0x70000000  # PT_REGINFO
-            ), -1)
-            if index < 0:
-                return -1, 0, 0, 0
-            file_offset = (len(analysis.data) + 7) & ~7
-            phdr_size = 0
-        else:
-            # Static ELF images are not loaded by the uClibc DSO loader and
-            # may lack both PT_NULL and PT_REGINFO.  Preserve the historical
-            # appended-header-table capability for those targets.
-            index = phnum
-            loads = analysis.load_segments()
-            if not loads:
-                return -1, 0, 0, 0
-            first_load = min(loads, key=lambda item: item["offset"])
-            mapped_end = max(
-                (segment["vaddr"] + segment["memsz"] for segment in loads),
-                default=0,
-            )
-            minimum_offset = max(
-                len(analysis.data),
-                first_load["offset"] + (mapped_end - first_load["vaddr"]) + 1,
-            )
-            file_offset = (minimum_offset + APPEND_SEGMENT_ALIGNMENT - 1) \
-                & ~(APPEND_SEGMENT_ALIGNMENT - 1)
-            vaddr = first_load["vaddr"] + (file_offset - first_load["offset"])
-            if vaddr <= mapped_end or file_offset % APPEND_SEGMENT_ALIGNMENT != \
-                    vaddr % APPEND_SEGMENT_ALIGNMENT or vaddr > 0xFFFFFFFF:
-                return -1, 0, 0, vaddr
-            mapped_end = vaddr - 1
-            phdr_size = (index + 1) * phentsize
+        dynamic = _is_dynamic(analysis, kinds)
+        # Processor-specific type 0x70000000 is never disposable on ARM.
+        if (dynamic and analysis.elf.header["e_machine"] == "EM_MIPS"
+                and "PT_PHDR" not in kinds and 6 not in kinds):
+            index = next((i for i, kind in enumerate(kinds)
+                          if kind in (0x70000000, "PT_MIPS_REGINFO", "PT_REGINFO")), None)
+            replaced = "PT_REGINFO"
+        if index is None:
+            index = next((i for i, kind in enumerate(kinds)
+                          if kind in ("PT_NOTE", 4)), None)
+            replaced = "PT_NOTE"
+        if index is None and dynamic:
+            return -1, 0, 0, 0
+
+    if index is None:
+        index = int(analysis.elf.header["e_phnum"])
+        replaced = None
+        first_load = min(loads, key=lambda item: item["offset"])
+        minimum_offset = max(
+            len(analysis.data),
+            first_load["offset"] + (mapped_end - first_load["vaddr"]) + 1,
+        )
+        file_offset = (minimum_offset + APPEND_SEGMENT_ALIGNMENT - 1) \
+            & ~(APPEND_SEGMENT_ALIGNMENT - 1)
+        vaddr = first_load["vaddr"] + (file_offset - first_load["offset"])
+        if vaddr <= mapped_end or file_offset % APPEND_SEGMENT_ALIGNMENT != \
+                vaddr % APPEND_SEGMENT_ALIGNMENT or vaddr > 0xFFFFFFFF:
+            return -1, 0, 0, vaddr
+        phdr_size = (index + 1) * int(analysis.elf.header["e_phentsize"])
     else:
         file_offset = (len(analysis.data) + 7) & ~7
         phdr_size = 0
 
-    mapped_end = max(
-        (segment["vaddr"] + segment["memsz"]
-         for segment in analysis.load_segments()),
-        default=0,
-    )
     phase = file_offset % APPEND_SEGMENT_ALIGNMENT
     # The appended RX segment must not share a 64 KiB page with any existing
     # mapping: the loader maps each LOAD page-aligned and would otherwise
     # apply RX over a RW data page (or vice versa) and crash on the first
     # data access.  Start from the page after the last mapped page.
-    mapped_page_end = (max(mapped_end - 1, 0)
-                       // APPEND_SEGMENT_ALIGNMENT + 1) * APPEND_SEGMENT_ALIGNMENT
-    vaddr = ((max(mapped_end - phase, 0)
-              + APPEND_SEGMENT_ALIGNMENT - 1)
-             // APPEND_SEGMENT_ALIGNMENT) * APPEND_SEGMENT_ALIGNMENT + phase
-    if vaddr < mapped_page_end + phase:
-        vaddr = mapped_page_end + phase
+    mapped_page_end = (mapped_end + APPEND_SEGMENT_ALIGNMENT - 1) & ~(APPEND_SEGMENT_ALIGNMENT - 1)
+    vaddr = mapped_page_end + phase
     if vaddr <= mapped_end:
         vaddr += APPEND_SEGMENT_ALIGNMENT
     if vaddr > 0xFFFFFFFF:
@@ -254,6 +242,7 @@ def _plan_appended_placement(analysis: ElfAnalysis,
         placement["file_off"] = cursor_offset
         placement["vaddr"] = cursor_vaddr
         placement["segment_index"] = -1
+        placement["replaced_phdr_type"] = replaced
         cursor_offset += placement["size"]
         cursor_offset = (cursor_offset + 7) & ~7
         cursor_vaddr += placement["size"]
@@ -636,12 +625,10 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                 cursor = {"block": None, "end": 0, "limit": 0,
                           "next_index": cursor["next_index"]}
         appended_index = -1
-        dynamic_tail = False
-        needs_append = any(place.get("placement_strategy") == "appended_pt_load"
-                           for place in placements)
-        if needs_append:
-            dynamic_tail = _plan_dynamic_tail_placement(analysis, placements)
-        if needs_append and not dynamic_tail:
+        first_append = next((place for place in placements
+                             if place.get("placement_strategy") == "appended_pt_load"), None)
+        dynamic_tail = first_append is not None and _plan_dynamic_tail_placement(analysis, placements)
+        if first_append is not None and not dynamic_tail:
             appended_index, append_offset, append_size, append_vaddr = \
                 _plan_appended_placement(analysis, placements)
             if appended_index < 0 or append_size <= 0:
@@ -863,9 +850,8 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                 "phdr_index": appended_index,
                 "file_offset": append_offset,
                 "vaddr": append_vaddr,
-                "implant_vaddr": next(
-                    place["vaddr"] for place in placements
-                    if place.get("placement_strategy") == "appended_pt_load"),
+                "implant_vaddr": first_append["vaddr"],
+                "replaced_phdr_type": first_append["replaced_phdr_type"],
                 "descriptor_reused": appended_index < int(
                     analysis.elf.header["e_phnum"]),
                 "phdr_table_relocated": appended_index >= int(

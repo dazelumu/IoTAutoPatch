@@ -149,9 +149,22 @@ class CausalRedeployRecord(VerificationRecord):
     rollback_fault_reproduced: bool
     redeploy_candidate_sha_matched: bool
     redeploy_checks_passed: bool
+    rollback_normal_passed: bool | None = None
+    redeploy_normal_passed: bool | None = None
+    redeploy_fault_blocked: bool | None = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> Self:
+        """Read older records that only captured the aggregate redeployment result."""
+        return super(CausalRedeployRecord, cls).from_dict({
+            "rollback_normal_passed": None, "redeploy_normal_passed": None,
+            "redeploy_fault_blocked": None, **data,
+        })
 
     def __post_init__(self):
         for field in fields(self):
+            if field.default is None and getattr(self, field.name) is None:
+                continue
             require_bool(getattr(self, field.name), field.name)
 
 
@@ -418,7 +431,7 @@ def adjudicate_binary_verdict(
         if type(causal_redeploy) is not CausalRedeployRecord:
             raise TypeError("Expected causal redeployment record")
         flags = causal_redeploy.to_dict()
-        failures = [("FAIL_INFRA", f"Causal check failed: {k}") for k, v in flags.items() if not v]
+        failures = [("FAIL_INFRA", f"Causal check failed: {k}") for k, v in flags.items() if v is False]
         checks["causal_redeploy"] = _result("causal_redeploy", failures, **flags)
     tags = _failure_tags(checks)
     reasons = tuple(f"{name}: {reason}" for name, check in checks.items() for reason in check.reasons)

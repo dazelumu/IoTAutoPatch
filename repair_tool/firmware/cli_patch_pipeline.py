@@ -32,8 +32,8 @@ from .ep_runner import (
     apply_baseline_liveness as _apply_baseline_liveness,
     calibrate_baseline,
     collect_candidate_trials,
-    execute_single_case_reproduction,
     filter_trials_by_ids,
+    replay_causal_cases,
 )
 from .ep_suite import freeze_suite
 from .ghidra_index import ensure_ghidra_index
@@ -172,8 +172,11 @@ class PipelineCaseSpec:
     enable_phase0b_qa: bool = False
     qa_require_full_roles: bool = True
     case_timeout_seconds: float = 30.0
+    strict_sealed_holdout: bool = True
 
     def __post_init__(self) -> None:
+        if type(self.strict_sealed_holdout) is not bool:
+            raise TypeError("strict_sealed_holdout must be a boolean")
         if not math.isfinite(self.case_timeout_seconds) or self.case_timeout_seconds <= 0:
             raise ValueError("Invalid case timeout")
         if not self.enable_phase0b_qa and (not self.safety_probes or not self.normal_probes):
@@ -1142,17 +1145,9 @@ def _collect_legacy_trials(
     return inventory
 
 
-def _replay_fault(
-    session: FirmAELiveSession, case_spec: PipelineCaseSpec, phase0: Phase0Artifacts,
-    calibrated: CalibratedBaselineRecord | None, *, candidate: bool,
+def _replay_legacy_fault(
+    session: FirmAELiveSession, case_spec: PipelineCaseSpec, phase0: Phase0Artifacts, *, candidate: bool,
 ) -> tuple[bool, ServiceLivenessObservation]:
-    if calibrated is not None:
-        return execute_single_case_reproduction(
-            calibrated.frozen_suite, calibrated.reproduced_case_ids[0], session,
-            vuln_class=case_spec.vuln_class, case_timeout_seconds=case_spec.case_timeout_seconds,
-            default_marker_paths=case_spec.marker_paths, liveness_probe_path=case_spec.ready_path,
-            liveness_port=case_spec.ready_port, process_name=case_spec.process_name,
-        )
     probe = next(
         (p for p in case_spec.safety_probes if p.case_id in phase0.reproduced_safety_case_ids),
         case_spec.safety_probes[0],
@@ -1171,6 +1166,48 @@ def _replay_fault(
             baseline_normal_signals=phase0.baseline_normal_serial_signals,
         )
     return _fault_observed(case_spec.vuln_class, obs, marker, live), live
+
+
+def _trial_options(spec: PipelineCaseSpec, reset_state_fn: _ResetState | None) -> dict:
+    return dict(
+        reset_state_fn=reset_state_fn, case_timeout_seconds=spec.case_timeout_seconds,
+        default_marker_paths=spec.marker_paths, liveness_probe_path=spec.ready_path,
+        liveness_port=spec.ready_port, process_name=spec.process_name,
+    )
+
+
+def verify_causal_redeploy(
+    session: FirmAELiveSession, case_spec: PipelineCaseSpec, phase0: Phase0Artifacts,
+    candidate_path: Path, candidate_sha256: str, *,
+    calibrated_baseline: CalibratedBaselineRecord | None = None,
+    reset_state_fn: _ResetState | None = None,
+) -> CausalRedeployRecord:
+    """Verify the second A and B deployments against the original measured pair."""
+    def replay(candidate: bool) -> tuple[bool, bool | None]:
+        _settle_after_ready(case_spec)
+        if calibrated_baseline is not None:
+            return replay_causal_cases(calibrated_baseline, session, candidate=candidate,
+                                       **_trial_options(case_spec, reset_state_fn))
+        reproduced, live = _replay_legacy_fault(session, case_spec, phase0, candidate=candidate)
+        if candidate:
+            return not reproduced and live.available and live.service_alive_after, None
+        return reproduced, None
+
+    boot = dict(ready_path=case_spec.ready_path, ready_port=case_spec.ready_port,
+                ready_timeout=case_spec.ready_timeout)
+    rb = session.rollback_and_reboot(case_spec.target_rel, **boot)
+    rb_sha_ok = bool(rb.get("live_verified") and rb.get("sha256") == phase0.baseline_sha256)
+    reproduced, rb_normal = replay(False)
+
+    rd = session.replace_target_and_reboot(case_spec.target_rel, candidate_path, **boot)
+    rd_sha_ok = bool(rd.get("live_verified") and rd.get("sha256") == candidate_sha256)
+    blocked, rd_normal = replay(True)
+    return CausalRedeployRecord(
+        rollback_baseline_sha_matched=rb_sha_ok, rollback_fault_reproduced=reproduced,
+        redeploy_candidate_sha_matched=rd_sha_ok, redeploy_checks_passed=blocked and rd_normal is not False,
+        rollback_normal_passed=rb_normal, redeploy_normal_passed=rd_normal,
+        redeploy_fault_blocked=blocked if calibrated_baseline is not None else None,
+    )
 
 
 def run_phase2_independent_verify(
@@ -1273,15 +1310,15 @@ def run_phase2_independent_verify(
                     session, case_spec, phase0, normal_trials, safety_trials,
                 )
             else:
+                split = calibrated_baseline.frozen_suite.inventory
+                strict = case_spec.strict_sealed_holdout
+                options = _trial_options(case_spec, reset_state_fn)
                 inventory, normal_trials, safety_trials, _ = collect_candidate_trials(
-                    calibrated_baseline, session, reset_state_fn=reset_state_fn,
-                    case_timeout_seconds=case_spec.case_timeout_seconds,
-                    default_marker_paths=case_spec.marker_paths, liveness_probe_path=case_spec.ready_path,
-                    liveness_port=case_spec.ready_port, process_name=case_spec.process_name,
+                    calibrated_baseline, session, case_ids=split.dev_case_ids if strict else None,
+                    **options,
                 )
                 dev_inventory, dev_safety, dev_normal = filter_trials_by_ids(
-                    inventory, safety_trials, normal_trials,
-                    calibrated_baseline.frozen_suite.inventory.dev_case_ids,
+                    inventory, safety_trials, normal_trials, split.dev_case_ids,
                 )
                 dev_verdict = adjudicate_binary_verdict(
                     baseline_sha256=phase0.baseline_sha256, candidate_sha256=local.candidate_sha256,
@@ -1292,42 +1329,32 @@ def run_phase2_independent_verify(
                     check2=evaluate_check2_functional_equivalence(dev_inventory, dev_normal),
                 )
 
+                if strict:
+                    if dev_verdict.verdict != "PASS":
+                        return save_result(dev_verdict)
+                    # The live image is already bound to Check 3. Freeze this
+                    # submission before allowing any held-out request to run.
+                    if (submission.candidate_sha256 != local.candidate_sha256
+                            or sha(submission.candidate_path) != local.candidate_sha256):
+                        raise OSError("Candidate changed before sealed verification")
+                    if split.holdout_case_ids:
+                        if reset_state_fn:
+                            reset_state_fn(session)
+                        _, held_normal, held_safety, _ = collect_candidate_trials(
+                            calibrated_baseline, session, case_ids=split.holdout_case_ids, **options,
+                        )
+                        normal_trials.extend(held_normal)
+                        safety_trials.extend(held_safety)
+
             check1 = evaluate_check1_safety_and_state(
                 inventory, safety_trials, vuln_class=case_spec.vuln_class
             )
             check2 = evaluate_check2_functional_equivalence(inventory, normal_trials)
 
             if case_spec.enable_causal_redeploy and check1.passed and check2.passed:
-                rb = session.rollback_and_reboot(
-                    case_spec.target_rel,
-                    ready_path=case_spec.ready_path,
-                    ready_port=case_spec.ready_port,
-                    ready_timeout=case_spec.ready_timeout,
-                )
-                _settle_after_ready(case_spec)
-                rb_sha_ok = bool(rb.get("live_verified") and rb.get("sha256") == phase0.baseline_sha256)
-                rb_repro, _ = _replay_fault(
-                    session, case_spec, phase0, calibrated_baseline, candidate=False,
-                )
-
-                rd = session.replace_target_and_reboot(
-                    case_spec.target_rel,
-                    submission.candidate_path,
-                    ready_path=case_spec.ready_path,
-                    ready_port=case_spec.ready_port,
-                    ready_timeout=case_spec.ready_timeout,
-                )
-                _settle_after_ready(case_spec)
-                rd_sha_ok = bool(rd.get("live_verified") and rd.get("sha256") == local.candidate_sha256)
-                rd_repro, rd_live = _replay_fault(
-                    session, case_spec, phase0, calibrated_baseline, candidate=True,
-                )
-                rd_ok = not rd_repro and rd_live.service_alive_after
-                causal = CausalRedeployRecord(
-                    rollback_baseline_sha_matched=rb_sha_ok,
-                    rollback_fault_reproduced=rb_repro,
-                    redeploy_candidate_sha_matched=rd_sha_ok,
-                    redeploy_checks_passed=rd_ok,
+                causal = verify_causal_redeploy(
+                    session, case_spec, phase0, submission.candidate_path, local.candidate_sha256,
+                    calibrated_baseline=calibrated_baseline, reset_state_fn=reset_state_fn,
                 )
 
             verdict = adjudicate_binary_verdict(
@@ -1439,13 +1466,17 @@ def run_end_to_end_pipeline(
                 and verdict.verdict != "PASS"
                 and verdict.fail_tags == ("FAIL_INFRA",)
             )
-            if not infra_only:
+            dev_verdict = None
+            if calibrated is not None and verdict.verdict != "PASS":
+                dev_path = round_dir / attempt / "dev_verdict.json"
+                dev_verdict = BinaryVerdict.from_dict(json.loads(dev_path.read_text(encoding="utf-8")))
+            # Once Dev passed, even infrastructure failures are terminal.
+            # Retrying Phase 2 would consume the sealed partition twice.
+            sealed = (case_spec.strict_sealed_holdout and dev_verdict is not None
+                      and dev_verdict.verdict == "PASS")
+            if sealed or not infra_only:
                 break
-        stop = verdict.verdict == "PASS" or infra_only
-        dev_verdict = None
-        if not stop and calibrated is not None:
-            dev_path = round_dir / attempt / "dev_verdict.json"
-            dev_verdict = BinaryVerdict.from_dict(json.loads(dev_path.read_text(encoding="utf-8")))
+        stop = verdict.verdict == "PASS" or infra_only or sealed
         feedback = None if stop else format_dev_non_leaky_feedback(verdict, dev_verdict)
         rounds.append(
             RoundResult(

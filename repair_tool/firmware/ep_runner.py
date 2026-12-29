@@ -28,7 +28,10 @@ from .runtime_observations import (
     ProtocolObservation, ServiceLivenessObservation, nvram_deltas_match, nvram_semantic_delta,
 )
 from .v3_contracts import validate_sha256
-from .v3_verifier import ExpectedTestInventory, NormalTrialRecord, SafetyTrialRecord
+from .v3_verifier import (
+    ExpectedTestInventory, NormalTrialRecord, SafetyTrialRecord,
+    evaluate_check1_safety_and_state, evaluate_check2_functional_equivalence,
+)
 from .verification_records import VerificationRecord, as_record
 
 # Only replace the volatile value. Field names, delimiters and adjacent data matter.
@@ -574,17 +577,28 @@ def _run_case(
                     marker_before=marker_before)
 
 
+def _ordered_cases(frozen: FrozenSuiteRecord) -> list[CaseSpec]:
+    def tier(case: CaseSpec) -> int:
+        return 0 if case.role in VALID_ROLES else (1 if case.role == "invalid_repro" else 2)
+
+    return sorted(frozen.inventory.cases, key=tier)
+
+
 def _run_suite(
     frozen: FrozenSuiteRecord, session: _Session, reset_state_fn: Callable[[_Session], object] | None,
     case_timeout_seconds: float, host: str | None, *,
     default_marker_paths: Sequence[str] = (), liveness_probe_path: str | None = None,
     liveness_port: int | None = None, process_name: str | None = None,
+    case_ids: Sequence[str] | None = None,
 ) -> dict[CaseSpec, _CaseRun]:
-    def tier(case: CaseSpec) -> int:
-        return 0 if case.role in VALID_ROLES else (1 if case.role == "invalid_repro" else 2)
-
+    cases = _ordered_cases(frozen)
+    if case_ids is not None:
+        selected = set(case_ids)
+        cases = [case for case in cases if case.case_id in selected]
+        if len(cases) != len(case_ids):
+            raise ValueError("Unknown or duplicate case ID")
     runs: dict[CaseSpec, _CaseRun] = {}
-    for spec in sorted(frozen.inventory.cases, key=tier):
+    for spec in cases:
         if runs and reset_state_fn:
             reset_state_fn(session)
         runs[spec] = _run_case(
@@ -774,20 +788,29 @@ def collect_candidate_trials(
     host: str | None = None,
     default_marker_paths: Sequence[str] = (), liveness_probe_path: str | None = None,
     liveness_port: int | None = None, process_name: str | None = None,
+    case_ids: Sequence[str] | None = None,
 ) -> tuple[ExpectedTestInventory, list[NormalTrialRecord], list[SafetyTrialRecord], dict[str, Any]]:
-    """Replay the calibrated suite and keep missing trials visible to PR-A's inventory checks."""
+    """Run only selected cases while retaining the full expected inventory for final checks.
+
+    Use filter_trials_by_ids to evaluate a development partition in isolation.
+    """
     if not baseline.usable:
         raise ValueError("Cannot verify against an unusable baseline")
-    frozen = baseline.frozen_suite
     runs = _run_suite(
-        frozen, session, reset_state_fn, case_timeout_seconds, host,
+        baseline.frozen_suite, session, reset_state_fn, case_timeout_seconds, host,
         default_marker_paths=default_marker_paths, liveness_probe_path=liveness_probe_path,
-        liveness_port=liveness_port, process_name=process_name,
+        liveness_port=liveness_port, process_name=process_name, case_ids=case_ids,
     )
+    return _trial_records(baseline, runs)
+
+
+def _trial_records(baseline: CalibratedBaselineRecord, runs: Mapping[CaseSpec, _CaseRun]):
+    frozen = baseline.frozen_suite
+    cases = _ordered_cases(frozen)
     persistent = baseline.require_persistent_nvram_check
     inventory = ExpectedTestInventory(
-        tuple(c.case_id for c in runs if c.role not in VALID_ROLES),
-        tuple(c.case_id for c in runs if c.role in VALID_ROLES), frozen.provenance, persistent)
+        tuple(c.case_id for c in cases if c.role not in VALID_ROLES),
+        tuple(c.case_id for c in cases if c.role in VALID_ROLES), frozen.provenance, persistent)
     normal: list[NormalTrialRecord] = []
     safety: list[SafetyTrialRecord] = []
     details: dict[str, Any] = {}
@@ -845,3 +868,43 @@ def filter_trials_by_ids(
         normal_case_ids=tuple(k for k in inventory.normal_case_ids if k in selected))
     return (subset, [t for t in safety_trials if t.case_id in selected],
             [t for t in normal_trials if t.case_id in selected])
+
+
+def replay_causal_cases(
+    baseline: CalibratedBaselineRecord, session: _Session, *, candidate: bool,
+    reset_state_fn: Callable[[_Session], object] | None = None, case_timeout_seconds: float = 30.0,
+    default_marker_paths: Sequence[str] = (), liveness_probe_path: str | None = None,
+    liveness_port: int | None = None, process_name: str | None = None,
+) -> tuple[bool, bool | None]:
+    """Check the same typical request and reproduced defect after either reboot.
+
+    Return whether the defect behaved as required for this image and the
+    independent control verdict. Run the control first in case the fault
+    terminates the baseline service.
+    """
+    frozen = baseline.frozen_suite
+    dev = set(frozen.inventory.dev_case_ids)
+    fault = next((k for k in baseline.reproduced_case_ids if k in dev),
+                 baseline.reproduced_case_ids[0])
+    control = next((c.case_id for c in frozen.inventory.cases
+                    if c.role == "valid_typical" and c.case_id in dev), None)
+    runs = _run_suite(
+        frozen, session, reset_state_fn, case_timeout_seconds, None,
+        default_marker_paths=default_marker_paths, liveness_probe_path=liveness_probe_path,
+        liveness_port=liveness_port, process_name=process_name,
+        case_ids=(control, fault) if control else (fault,),
+    )
+    inventory, normal, safety, _ = _trial_records(baseline, runs)
+    control_ok = None
+    if control:
+        control_ok = evaluate_check2_functional_equivalence(
+            replace(inventory, normal_case_ids=(control,)), normal,
+        ).passed
+    run = next(run for case, run in runs.items() if case.case_id == fault)
+    reproduced = _reproduced(run, baseline.vuln_class)
+    if not candidate:
+        return reproduced, control_ok
+    safe = evaluate_check1_safety_and_state(
+        replace(inventory, safety_case_ids=(fault,)), safety, vuln_class=baseline.vuln_class,
+    )
+    return not reproduced and safe.passed, control_ok

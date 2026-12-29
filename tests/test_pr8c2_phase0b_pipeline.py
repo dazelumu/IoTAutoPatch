@@ -303,13 +303,15 @@ def _assert_causal_pass(result, guest, path):
     for name in ("check1", "check2", "check3", "causal_redeploy"):
         assert checks[name].passed
     assert (guest.rollbacks, guest.redeploys) == (1, 2)
-    assert guest.requests[-2:] == [
-        (result.phase0.baseline_sha256, path), (result.final_candidate_sha256, path),
-    ]
+    paths = ["/normal", path] if result.phase0b else [path]
+    expected = [(digest, request) for digest in (result.phase0.baseline_sha256, result.final_candidate_sha256)
+                for request in paths]
+    assert guest.requests[-len(expected):] == expected
 
 
 def test_binary_qa_retry_holdout_isolation_and_exact_replay(tmp_path, qa_case):
-    spec = replace(qa_case, frozen_manifest=freeze(qa_case.firmae_config.image_path, A, B))
+    spec = replace(qa_case, strict_sealed_holdout=False,
+                   frozen_manifest=freeze(qa_case.firmae_config.image_path, A, B))
     agents = _Agents(_VACUOUS, _BINARY)
     out = tmp_path / "run"
     result = _run(spec, out, agents, max_rounds=2, qa_max_rounds=2)

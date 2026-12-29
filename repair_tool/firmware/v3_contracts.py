@@ -30,9 +30,16 @@ def _text(value, field: str, *, empty=False) -> None:
              and (empty or bool(value.strip())), field)
 
 
-def is_site_vaddr(value: object) -> bool:
-    """Check a native aligned 32-bit call address without scalar coercion."""
-    return type(value) is int and 0 < value <= 0xffffffff and value % 4 == 0
+def is_site_vaddr(value: object, bits: int = 32, align: int = 4) -> bool:
+    """Check a positive instruction address without scalar coercion."""
+    return (type(bits) is int and bits in (32, 64)
+            and type(align) is int and align > 0 and align & (align - 1) == 0
+            and type(value) is int and 0 < value < 1 << bits and value % align == 0)
+
+
+def validate_site_vaddr(value: object, bits: int = 32, align: int = 4) -> None:
+    """Require a site address within the selected word size and instruction alignment."""
+    _require(is_site_vaddr(value, bits, align), "site_vaddr")
 
 
 def validate_sha256(value: object, field: str) -> None:
