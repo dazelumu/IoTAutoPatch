@@ -422,13 +422,17 @@ class RepairTools:
         if self.artifact_kind == "elf" and self.backend is None:
             readers = _GENERAL_READ
             if self.mode == "repair":
-                return readers | {name: _ELF_REPAIR[name] for name in
-                                  ("apply_custom_elf_patch", "sandbox_smoke_test", "submit_candidate")}
+                extra = ("apply_custom_elf_patch", "submit_candidate") + (
+                    ("sandbox_smoke_test",) if self.smoke is not None else ())
+                return readers | {name: _ELF_REPAIR[name] for name in extra}
         elif self.backend is not None and self.backend.name == "arm32le":
             readers = _ARM_READ
         if self.mode == "qa":
             return readers | _QA
-        return readers | (_ELF_REPAIR if self.mode == "repair" else _TEXT_REPAIR)
+        tools = readers | (_ELF_REPAIR if self.mode == "repair" else _TEXT_REPAIR)
+        if self.smoke is None:
+            tools.pop("sandbox_smoke_test", None)
+        return tools
 
     def call(self, name: str, arguments: dict[str, object]) -> dict[str, object] | str:
         """Validate a listed invocation before dispatching to its implementation."""

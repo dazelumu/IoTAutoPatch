@@ -259,7 +259,7 @@ def test_elf64_mcp_modes_and_submission(tmp_path, machine):
         listed = _rpc(server, dict(jsonrpc="2.0", id=1, method="tools/list"))["result"]["tools"]
         schemas = {item["name"]: item["inputSchema"] for item in listed}
         extra = {"submit_ep_suite"} if mode == "qa" else {
-            "apply_custom_elf_patch", "sandbox_smoke_test", "submit_candidate"}
+            "apply_custom_elf_patch", "submit_candidate"}
         assert set(schemas) == readers | extra
         info = _call(server, "inspect_elf_overview")
         assert info["architecture"] == ARCH[machine]

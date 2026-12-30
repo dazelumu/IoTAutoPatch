@@ -33,7 +33,10 @@ check and submit well before exhausting context or turns.
    parameters (such as CGI/env/kv-table setters) into all downstream consumers
    on the same request path (e.g., query-reconstruction, redirect, auth-check,
    or error-page `sprintf`/`strcpy`/`strcat` formatters) as well as upstream
-   unbounded copies before later sinks (`system`/`popen`). Never skip a known
+   unbounded copies before later sinks (`system`/`popen`) and any bulk
+   parameter-processing or configuration-saving helper called by the handler
+   (both for unbounded stack copies and to reject oversized/invalid input
+   before any persistent NVRAM/config write). Never skip a known
    unbounded downstream `sprintf`, `strcpy` or `strcat` on the same parameter
    because typical inputs are small. Either reject or bound the parsed input
    at the earliest common validation point before storage (using
@@ -138,7 +141,7 @@ For sites outside `compile_and_implant` (e.g. direct format-string, rodata or
 branch edits or function-entry detours), you may use `apply_custom_elf_patch`
 with verified `byte_edits` and optionally `helper_c_source` or `helper_code_hex` with `branch_to_helper`.
 Check 3 still strictly audits every modified byte and the ELF structure.
-If available, use `sandbox_smoke_test` for ordinary valid requests of your own.
+If `sandbox_smoke_test` is present in your tool list, you may use it for ordinary valid requests; otherwise submit directly once Check 3 passes.
 Call `submit_candidate(candidate_id, summary, rationale="")` with the passing
 candidate ID and a concise summary. The controller records the verified sites.
 Use the optional rationale to explain relevant bounds or ABI decisions.

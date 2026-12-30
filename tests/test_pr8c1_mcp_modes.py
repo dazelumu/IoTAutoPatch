@@ -80,7 +80,7 @@ def test_default_and_mode_mismatches(tmp_path: Path) -> None:
     server = RepairTools(state, target, web)
     assert _tools(server) == _ELF_READ | {
         "emit_reference_primitive", "compile_and_implant", "apply_custom_elf_patch",
-        "sandbox_smoke_test", "submit_candidate",
+        "submit_candidate",
     }
     with pytest.raises(ValueError, match="Use mode='repair' for ELF targets"):
         RepairTools(state, target, web, mode="text_repair")
@@ -175,7 +175,7 @@ def test_text_repair(tmp_path: Path, suffix: str, kind: str, original: str, brok
     target.write_bytes(original.encode())
     server = RepairTools(tmp_path / "state", target, web, mode="text_repair")
     assert server.backend is None
-    assert _tools(server) == _TEXT_READ | {"propose_text_patch", "sandbox_smoke_test", "submit_candidate"}
+    assert _tools(server) == _TEXT_READ | {"propose_text_patch", "submit_candidate"}
     assert server.call("read_target_text", {})["artifact_kind"] == kind
     for edits in ([], [dict(old="old", new="new")] * 9):
         with pytest.raises(ValueError, match="item count"):

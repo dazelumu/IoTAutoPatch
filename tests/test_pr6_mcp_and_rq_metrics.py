@@ -25,7 +25,7 @@ from test_pr4_endpoint_coverage import A, B, BASE, call_elf
 TOOLS = {
     "inspect_elf_overview", "list_call_sites", "search_strings", "disassemble_window",
     "inspect_webroot", "emit_reference_primitive", "compile_and_implant", "apply_custom_elf_patch",
-    "sandbox_smoke_test", "submit_candidate",
+    "submit_candidate",
     "list_functions", "find_xrefs", "decompile_function",
 }
 
@@ -319,16 +319,18 @@ def test_webroot_boundaries(server):
 
 
 def test_references_and_unconfigured_smoke(server):
-    """Expose optional source examples and report an absent smoke runner locally."""
+    """Expose optional source examples and hide sandbox_smoke_test when unconfigured."""
     ids = _call(server, "emit_reference_primitive", primitive_id="list", params={})
     assert "bof_strcpy_guard" in ids["primitive_ids"]
     item = _call(server, "emit_reference_primitive", primitive_id="bof_strcpy_guard",
                  params={"n_obj": 64})
     assert item["mode"] == "wrapper" and "repair_entry" in item["source"]
     assert item["params"]["n_obj"] == 64
-    assert _call(server, "sandbox_smoke_test", candidate_id="cand-001",
-                 requests=[{"method": "GET", "path": "/"}]) == {
+    assert "sandbox_smoke_test" not in server.active_tools()
+    assert server.sandbox_smoke_test("cand-001", [{"method": "GET", "path": "/"}]) == {
         "available": False, "reason": "smoke_runner_not_configured"}
+    with_smoke = RepairTools(server.state, server.target, server.web, smoke_config={"enabled": True})
+    assert "sandbox_smoke_test" in with_smoke.active_tools()
 
 
 def test_reference_schemas_round_trip_and_errors(server):
@@ -359,8 +361,7 @@ def test_reference_schemas_round_trip_and_errors(server):
 
 def test_mcp_trace_is_compact_and_omits_caller_data(server):
     secret = "private-value"
-    _call(server, "sandbox_smoke_test", candidate_id="cand-001",
-          requests=[dict(method="POST", path="/", headers={"Authorization": secret}, body=secret)])
+    _call(server, "search_strings", query=secret)
     _call(server, "compile_and_implant", edits=[dict(site=A, mode="bad", source=secret + "x" * 32000)],
           error="Invalid mode")
     _call(server, "list_call_sites", vaddr_min=B, vaddr_max=A, error="Invalid address range")
@@ -370,7 +371,7 @@ def test_mcp_trace_is_compact_and_omits_caller_data(server):
     assert secret not in trace and len(trace) < 1024
     rows = [json.loads(line) for line in trace.splitlines()]
     assert [(row["tool"], row["ok"]) for row in rows] == [
-        ("sandbox_smoke_test", True), ("compile_and_implant", False),
+        ("search_strings", True), ("compile_and_implant", False),
         ("list_call_sites", False), ("unknown", False)]
     assert rows[1]["args"] == ["edits"]
     assert all(row["ts"] > 0 and row["elapsed_ms"] >= 0 for row in rows)
