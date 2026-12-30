@@ -19,12 +19,13 @@ Firmware runs on an isolated offline test network, so use local device endpoints
 loopback addresses, or local configuration queries for `valid_*` cases to avoid
 DNS timeouts on external hostnames.
 
-Cover every documented input field and branch of the target handler. Authenticate
-and exercise state-changing actions that reach the target sink. A read-only query
-that returns early cannot cover a write or command execution path.
-For shared sinks or helpers, include a normal case for every legal calling branch
-and argument layout. Include negative cases for every user-controlled sibling
-parameter that reaches the sink.
+Cover the documented input fields and key branches of the reported endpoint.
+Authenticate and exercise state-changing actions that reach the target sink. A
+read-only query that returns early cannot cover a write or command execution path.
+For shared sinks or helpers in a large multi-route binary, cover the reported
+calling path plus 1–2 representative legal sibling branches—do not exhaust your
+context disassembling every unrelated handler in the binary. Include negative
+cases for user-controlled sibling parameters that reach the same sink.
 
 - `valid_typical` exercises a representative normal business workflow. Use
   Equivalence Partitioning to select one input from a group with the same expected behavior.
