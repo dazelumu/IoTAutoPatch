@@ -11,6 +11,7 @@ import struct
 import subprocess
 import tempfile
 import time
+import warnings
 from pathlib import Path
 
 from elftools.common.exceptions import ELFError
@@ -250,12 +251,15 @@ def _flat_text(data, arch, thumb):
 
 
 def compile_general_helper(arch: str, source: str, workdir: Path, *, thumb: bool = False,
-                           deadline: float | None = None) -> bytes:
+                           deadline: float | None = None,
+                           safety_warnings: list[str] | None = None) -> bytes:
     """Compile one self-contained entry point into validated, relocation-free machine code."""
     try:
-        problems = source_violations(source)
-        if problems:
-            raise ValueError(", ".join(problems))
+        for finding in source_violations(source):
+            if safety_warnings is None:
+                warnings.warn(finding, stacklevel=2)
+            else:
+                safety_warnings.append(finding)
         if arch == "arm32le_thumb":
             arch, thumb = "arm32le", True
         if thumb and arch != "arm32le":

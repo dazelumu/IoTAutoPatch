@@ -38,34 +38,21 @@ parameter that reaches the sink.
   catch collateral regressions.
 - `invalid_repro` repeats the previously observed defect from the case specification.
 - `invalid_variant` checks an additional negative boundary or a different invalid category.
-  For `buffer_overflow`, also inspect downstream consumers of stored parameters (such as
-  redirect/query/response `sprintf` formatters) and include an oversized payload exceeding
-  their stack buffer capacity when the same endpoint/parameter reaches larger downstream sinks.
+  For `buffer_overflow`, check that validation before a map, environment, key-value
+  table or NVRAM write protects every later use of the stored value. Include the
+  caller, dispatcher and response builder in the review. For each `sprintf`,
+  `strcpy` or `strcat`, account for destination capacity, existing content,
+  formatting and the terminator. A check on an early scratch buffer alone
+  cannot establish downstream safety. Verify clean rejection at the input
+  boundary and confirm that no rejected value was stored.
 
 Cover all five roles. Only omit a technique when it genuinely does not apply.
 Explain each omission in a literal module-level dictionary, for example
 `INAPPLICABLE_ROLES = {"valid_boundary": "The policy has categories with no numeric limit."}`.
-Always retain a development case for both `valid_typical` and `invalid_repro`.
+Reserve at least one case for Holdout. Always retain a development case for both `valid_typical` and `invalid_repro`.
 
-## Declare handler coverage
-
-Map every documented user-controlled parameter, including siblings, to case IDs
-with `valid_*` and `invalid_*` roles. When negative coverage cannot apply, replace
-`invalid_cases` with a nonblank `invalid_inapplicable_reason`. List a valid case
-for each calling context that reaches a shared sink. Use a module-level literal.
-
-```python
-HANDLER_OBLIGATIONS = {
-    "parameters": {
-        "name": {"valid_cases": ["save"], "invalid_cases": ["bad_name"]},
-        "label": {"valid_cases": ["rename"], "invalid_cases": ["bad_label"]},
-    },
-    "calling_contexts": {
-        "create": {"valid_cases": ["save"]},
-        "update": {"valid_cases": ["rename"]},
-    },
-}
-```
+Handler coverage metadata is optional. If you include a literal
+`HANDLER_OBLIGATIONS` dictionary, reference only case IDs declared in this suite.
 
 ## Authoring API
 
@@ -114,6 +101,9 @@ def read_settings(client: TargetClient) -> None:
 ```
 
 Authenticate when required. Reuse the client for cookies and pass form tokens forward.
+Every `valid_*` case needs a positive business assertion on a non-logout exchange.
+Use `expect_body_contains`, a non-vacuous `expect_body_regex`, or `expect_nvram_changed`
+with the affected key. A status alone or a match on an empty body cannot establish success.
 Pair `client.expect_status_in(codes)` with `client.expect_body_contains(text)` or
 `client.expect_body_regex(pattern)` to check the business result. A login page can also
 return a success status. Use `client.expect_nvram_changed(key=None)` for a persisted
@@ -135,15 +125,21 @@ service health, clean rejection, or a missing marker (404).
 Never assert HTTP 200 or marker text on an exploit-created file because the controller
 checks `marker_paths` automatically.
 
+For `access_control` negative cases, assert the protocol's actual denial text or
+behavior on the protected exchange, or use a calibrated filesystem marker.
+On raw transports, `expect_policy_denied()` alone cannot prove denial.
 For privileged-access `access_control` cases, declare filesystem `marker_paths`
 when the action can create a marker. Use fresh pre-request and post-request
 marker evidence with a complete snapshot, and check the protected exchange for
 non-privileged output. A response substring alone does not establish that the
 filesystem policy held. Rejection of already-invalid credentials on an unpatched
-service belongs in `valid_sibling`; `invalid_variant` should test an alternative
-unauthorized-access payload or path (or, if testing an already-denied credential
-boundary on raw TCP, wait past authentication fail-delay to capture explicit
-denial text or peer close).
+service belongs in `valid_sibling`. An `invalid_variant` that does not reproduce
+the reported defect must demonstrate denial on both baseline passes. On raw TCP,
+wait through any authentication delay and end the exchange at explicit denial
+or an observed orderly peer close paired with an explicit assertion. Sending extra probe lines after failed
+authentication can leave a silent, open connection with no final denial.
+If denial cannot be established, use a case that reproduces the reported defect
+on both baseline passes.
 
 When a valid-case diagnostic reports `SIGSEGV` or `eof_empty`, inspect the legal
 input boundary at each stage, including intermediate staging buffers and
@@ -156,8 +152,7 @@ never a state-mutating write endpoint, because the verifier checks that persiste
 NVRAM remains unchanged when the service rejects invalid input.
 
 For volatile timings, RTTs or counters, keep queries consistent and check stable
-structural text with `expect_body_contains`. Allow for small response length changes
-with `length_tolerance` (default 0.15).
+structural text with `expect_body_contains`. The reviewer sees response length and digest changes.
 
 Submit the complete file with `submit_ep_suite(source, summary)`. Summarize the coverage
 and boundary evidence. Correct any reported issues and resubmit until accepted.

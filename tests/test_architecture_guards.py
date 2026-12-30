@@ -46,9 +46,9 @@ def test_no_new_god_files() -> None:
         if rel in KNOWN_LARGE_FILES:
             continue
         lines = len(path.read_text(encoding="utf-8").splitlines())
-        if lines > 2000:
+        if lines >= 2000:
             oversized.append((rel, lines))
-    assert oversized == [], f"New oversized modules (>2000 lines): {oversized}"
+    assert oversized == [], f"New oversized modules (>=2000 lines): {oversized}"
 
 
 def test_no_device_vendor_or_cve_literals() -> None:
@@ -69,3 +69,22 @@ def test_no_device_vendor_or_cve_literals() -> None:
             if pattern.search(literal):
                 matches.append((path.relative_to(PKG), node.lineno))
     assert not matches, f"Device, vendor or CVE identifiers in production literals: {matches}"
+
+
+def test_v3_import_boundary() -> None:
+    """Neither V3 entry point may reach legacy orchestration, even transitively."""
+    graph = runtime_import_graph(PKG)
+    forbidden = {"loop", "coverage", "coverage_gates", "repair_stage", "localize_stage",
+                 "equivalence", "equivalence_cases", "plan", "rehost", "reproduce",
+                 "verify", "model", "config", "profiles", "text_patcher"}
+    for entry in ("cli_patch_pipeline", "iotpatch_mcp"):
+        pending = [f"repair_tool.firmware.{entry}"]
+        seen = set()
+        while pending:
+            module = pending.pop()
+            if module in seen:
+                continue
+            seen.add(module)
+            pending.extend(graph[module])
+        leaked = sorted(name for name in seen if forbidden.intersection(name.split(".")))
+        assert not leaked, f"{entry} reaches legacy modules: {leaked}"

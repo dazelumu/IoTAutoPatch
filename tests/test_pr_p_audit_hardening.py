@@ -78,7 +78,8 @@ def test_tcp_denial_uses_consumed_bytes_at_last_send(monkeypatch, reply, denied)
     assert obs.raw_bytes() == prefix + reply
     assert obs.headers["X-Post-Send-Offset"] == str(len(prefix))
     assert obs.headers["X-Handshake-Status"] == "complete"
-    assert ep_runner._denied(ProtocolObservation.from_dict(obs.to_dict())) is denied
+    assert ep_runner._denied(ProtocolObservation.from_dict(obs.to_dict()), assertions=(
+        ep_runner.Expectation("body_contains", "Login incorrect", 0),)) is denied
 
 
 def test_receive_only_exchange_has_zero_offset(monkeypatch):
@@ -96,9 +97,11 @@ def test_receive_only_exchange_has_zero_offset(monkeypatch):
     b"Invalid credentials", b"Authentication failure", b"Rejected",
 ])
 def test_raw_denial_patterns(protocol, phrase):
-    assert ep_runner._denied(_obs(phrase, scheme=protocol))
+    assertion = (ep_runner.Expectation("body_contains", phrase.decode(), 0),)
+    assert not ep_runner._denied(_obs(phrase, scheme=protocol))
+    assert ep_runner._denied(_obs(phrase, scheme=protocol), assertions=assertion)
     assert not ep_runner._denied(_obs(phrase + b"ok", scheme=protocol,
-                                      **{"X-Post-Send-Offset": str(len(phrase))}))
+                                      **{"X-Post-Send-Offset": str(len(phrase))}), assertions=assertion)
 
 
 @pytest.mark.parametrize("completed,cause,expected", [

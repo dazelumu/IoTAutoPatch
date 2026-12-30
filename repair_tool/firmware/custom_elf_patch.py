@@ -369,16 +369,16 @@ def build_custom_elf_candidate(
         raise ValueError("Candidate must be separate from the baseline")
     backend = None
     code = bytearray()
+    safety_warnings = []
     if helper_c_source:
         with TemporaryDirectory(dir=out_dir) as work:
             if image.bits == 64 or thumb:
                 arch = detect_general_elf_arch(before)["name"]
                 code.extend(compile_general_helper(
-                    arch, helper_c_source, Path(work), thumb=thumb, deadline=deadline))
+                    arch, helper_c_source, Path(work), thumb=thumb, deadline=deadline,
+                    safety_warnings=safety_warnings))
             else:
-                problems = source_violations(helper_c_source)
-                if problems:
-                    raise ValueError(", ".join(problems))
+                safety_warnings.extend(source_violations(helper_c_source))
                 backend = backend_for_target_bytes(before)
                 obj = backend.compile_repair(
                     helper_c_source, Path(work), deadline=deadline, target_e_flags=image.e_flags)
@@ -416,4 +416,4 @@ def build_custom_elf_candidate(
         staged.write_bytes(data)
         staged.chmod(0o755)
         staged.replace(candidate)
-    return {"candidate": candidate, "record": record}
+    return {"candidate": candidate, "record": record, "safety_warnings": safety_warnings}

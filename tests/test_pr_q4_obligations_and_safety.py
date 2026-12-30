@@ -156,7 +156,8 @@ def test_php_missing_parser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(shutil, "which", lambda name: None)
     monkeypatch.setitem(sys.modules, "tree_sitter_php", None)
     result = verify_text_preservation(baseline_file=original, candidate_file=candidate)
-    assert result.passed and not result.per_site[0]["syntax_checked"]
+    assert not result.passed and not result.per_site[0]["syntax_checked"]
+    assert "unavailable" in result.violations[0]
 
 
 @pytest.mark.parametrize("expression", [
@@ -205,14 +206,14 @@ def test_request_arguments(function: str, superglobal: str) -> None:
 
 
 def test_php_mcp_check3(tmp_path: Path) -> None:
-    """Surface warnings in MCP and saved evidence while failing unsafe edits."""
+    """Surface warnings in MCP and saved evidence for semantic findings."""
     server = _tools(tmp_path, "text_repair")
     result = server.propose_text_patch([dict(old="echo 1", new="preg_match('/x/', $_POST['x'])")])
     assert result["check3_passed"] and "is_string" in result["warnings"][0]
     saved = server.state / "candidates" / result["candidate_id"] / "check3.json"
     assert json.loads(saved.read_text())["per_site"][0]["safety_warnings"] == result["warnings"]
     result = server.propose_text_patch([dict(old="echo 1", new="in_array($x, $a)")])
-    assert not result["check3_passed"] and "in_array" in result["check3_violations"][0]
+    assert result["check3_passed"] and "in_array" in result["safety_warnings"][0]
 
 
 @pytest.mark.parametrize("line", ['eval "$cmd"', '"eval" "$cmd"', "'eval' \"$cmd\"",
@@ -271,7 +272,7 @@ def test_shell_check3(tmp_path: Path) -> None:
     original.write_text("echo ok\n")
     candidate.write_text('eval "$cmd"\n')
     result = verify_text_preservation(baseline_file=original, candidate_file=candidate)
-    assert not result.passed and any("eval" in issue for issue in result.violations)
+    assert result.passed and any("eval" in issue for issue in result.safety_warnings)
 
 
 def test_stack_reads() -> None:
@@ -336,3 +337,4 @@ def test_mcp_wrapper_advisory(tmp_path: Path) -> None:
     assert not result["check3_violations"] and result["warnings"][0].startswith(hex(A))
     saved = server.state / "candidates" / result["candidate_id"] / "check3.json"
     assert json.loads(saved.read_text())["passed"] is True
+    assert json.loads(saved.read_text())["safety_warnings"] == result["warnings"]

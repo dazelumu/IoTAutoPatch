@@ -28,21 +28,21 @@ from .ep_suite import (
     FrozenSuiteRecord, discover_suite_source, validate_inventory, validate_suite_code,
     verify_append_only_dev_extension,
 )
+from .ep_suite_preflight import MAX_SUITE_BYTES
 from .ghidra_index import GhidraIndex
 from .implant import build_candidate
 from .local_preservation import (
     detect_artifact_kind, verify_artifact_preservation, verify_final_elf_preservation,
 )
 from .managed_primitives import MANAGED_PRIMITIVE_IDS, emit_managed_primitive, managed_primitive_schema
+from .review_artifacts import format_patch_diff_markdown, read_dev_summary_markdown
 from .runtimes.firmae_live import FirmAECaseConfig, FirmAELiveSession
 from .source_preservation import source_violations
-from .text_patcher import apply_text_edits
+from .text_edits import apply_text_edits
 from .wrapper_sanity import analyze_wrapper_c_source
 
 _MAX_FRAME = 1 << 20
-# Even six-byte JSON escapes leave space for the summary and RPC envelope.
-_MAX_SUITE_BYTES = 128 << 10
-_MODES = ("repair", "qa", "text_repair")
+_MODES = ("repair", "qa", "text_repair", "reviewer")
 
 
 def _obj(required="", **properties):
@@ -116,8 +116,7 @@ _TEXT_READ = {
 }
 _QA = {
     "submit_ep_suite": ("Validate and save a Python regression suite without running it.",
-                        _obj("source summary", source=_string(_MAX_SUITE_BYTES, 0), summary=_string(4096),
-                             require_full_roles={"type": "boolean", "default": True})),
+                        _obj("source summary", source=_string(MAX_SUITE_BYTES, 0), summary=_string(4096))),
 }
 _ELF_REPAIR = {
     "emit_reference_primitive": ("Use primitive_id 'list' with empty params for schemas and examples.",
@@ -126,9 +125,8 @@ _ELF_REPAIR = {
                             _obj("edits", edits=_array(_EDIT, 32))),
     "sandbox_smoke_test": ("Send normal HTTP self-checks to an isolated candidate guest if enabled.",
                            _obj("candidate_id requests", candidate_id=_ID, requests=_array(_REQUEST, 8))),
-    "submit_candidate": ("Submit a verified candidate with its complete list of edited addresses.",
-                         _obj("candidate_id covered_sites summary", candidate_id=_ID,
-                              covered_sites=_array(_ELF_ADDRESS, 32), summary=_string(4096),
+    "submit_candidate": ("Submit a verified candidate. The controller records its sites.",
+                         _obj("candidate_id summary", candidate_id=_ID, summary=_string(4096),
                               rationale=_string(8192, 0))),
     "apply_custom_elf_patch": (
         "Apply baseline-checked ELF byte edits with an optional shared RX helper and run Check 3.",
@@ -141,10 +139,36 @@ _TEXT_REPAIR = {
     "propose_text_patch": ("Apply unique text replacements to the original and run Check 3.",
                            _obj("edits", edits=_array(_TEXT_EDIT, 8))),
     "sandbox_smoke_test": _ELF_REPAIR["sandbox_smoke_test"],
-    "submit_candidate": ("Submit a verified text candidate with an empty covered_sites list.",
-                         _obj("candidate_id covered_sites summary", candidate_id=_ID,
-                              covered_sites=_array(_ADDRESS, 0, 0), summary=_string(4096),
-                              rationale=_string(8192, 0))),
+    "submit_candidate": _ELF_REPAIR["submit_candidate"],
+}
+
+
+_ARTIFACT = _string(enum=["baseline", "candidate"], default="baseline")
+_REVIEW = {
+    "inspect_webroot": _ELF_READ["inspect_webroot"],
+    "read_artifact_bytes": ("Read up to 4096 bytes by file offset from a pinned artifact.",
+                            _obj(offset=_int(128 << 20, 0), byte_length=_int(4096), artifact=_ARTIFACT)),
+    "read_dev_summary": ("Read dev_summary.md with Dev outcomes, raw NVRAM diffs, warnings and Witness results.", _obj()),
+    "submit_review": ("Submit one decision. Explain REVISE or INCONCLUSIVE in feedback.",
+                      _obj("decision candidate_sha256",
+                           decision=_string(enum=["ACCEPT", "REVISE", "INCONCLUSIVE"]),
+                           candidate_sha256=_string(64, 64, pattern="[0-9a-f]{64}"),
+                           feedback=_string(8192, 0, default=""))),
+}
+_REVIEW_TEXT = _REVIEW | {
+    "read_target_text": _TEXT_READ["read_target_text"],
+    "read_candidate_text": ("Read numbered candidate lines.", _TEXT_READ["read_target_text"][1]),
+    "read_patch_diff": ("Compare the pinned files as a unified diff.", _obj()),
+}
+_REVIEW_ELF = _REVIEW | {
+    "read_patch_diff": ("Compare modified ranges and paired executable windows. Page with next_offset.",
+                        _obj(offset=_int(128 << 20, 0))),
+    "inspect_elf_overview": (_ELF_READ["inspect_elf_overview"][0], _obj(artifact=_ARTIFACT)),
+    "search_strings": (_ELF_READ["search_strings"][0],
+                       _obj("query", **_ELF_READ["search_strings"][1]["properties"], artifact=_ARTIFACT)),
+    "disassemble_window": (_ELF_READ["disassemble_window"][0],
+                           _obj("start_vaddr", start_vaddr=_ELF_ADDRESS, byte_length=_int(4096),
+                                thumb={"type": "boolean"}, artifact=_ARTIFACT)),
 }
 
 
@@ -167,7 +191,7 @@ def _validate(value, schema, key="arguments"):
         for name, item in value.items():
             subschema = schema.get("properties", {}).get(name, schema.get("additionalProperties", True))
             if not subschema:
-                raise ValueError(f"Unexpected field in {key}")
+                raise ValueError(f"Unexpected field in {key}: {name[:64]}")
             if subschema is not True:
                 _validate(item, subschema, name)
     if kind == "array":
@@ -316,17 +340,22 @@ def _smoke(config, candidate, requests, slot):
 
 
 class RepairTools:
-    """Bind a repair or independent QA session to a pinned target and static assets."""
+    """Bind a repair, QA or read-only reviewer session to controller-selected artifacts."""
 
     def __init__(self, state_dir: str | Path, target_binary: str | Path, webroot_dir: str | Path,
                  smoke_config: dict | None = None, ghidra_index_dir: Path | None = None,
-                 mode: Literal["repair", "qa", "text_repair"] = "repair",
-                 extension_parent_suite: FrozenSuiteRecord | None = None) -> None:
+                 mode: Literal["repair", "qa", "text_repair", "reviewer"] = "repair",
+                 extension_parent_suite: FrozenSuiteRecord | None = None, *,
+                 require_full_roles: bool = True, candidate_binary: str | Path | None = None,
+                 dev_summary_path: str | Path | None = None) -> None:
         if mode not in _MODES:
             raise ValueError("Unknown server mode")
         if extension_parent_suite is not None and (
                 mode != "qa" or not isinstance(extension_parent_suite, FrozenSuiteRecord)):
             raise ValueError("Extension parent requires a frozen suite in QA mode")
+        if type(require_full_roles) is not bool:
+            raise ValueError("Expected boolean require_full_roles")
+        self.require_full_roles = require_full_roles
         self.extension_parent_suite = extension_parent_suite
         self.mode = mode
         self.state = Path(state_dir).resolve()
@@ -343,6 +372,25 @@ class RepairTools:
             raise ValueError("Use mode='repair' for ELF targets")
         self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.digest = sha(self.target)
+        self.candidate = None
+        self.dev_summary = None
+        if mode == "reviewer":
+            if candidate_binary is None:
+                raise ValueError("Reviewer requires a pinned candidate")
+            candidate = Path(candidate_binary).resolve(strict=True)
+            if (not candidate.is_file() or candidate.stat().st_size > 128 << 20
+                    or candidate.samefile(self.target)
+                    or (detect_artifact_kind(candidate) == "elf") != (self.artifact_kind == "elf")):
+                raise ValueError("Invalid review candidate")
+            self.candidate = candidate
+            self.candidate_digest = sha(candidate)
+            if dev_summary_path is not None:
+                summary = Path(dev_summary_path).resolve(strict=True)
+                if summary.is_relative_to(self.web):
+                    raise ValueError("Separate review evidence from web assets")
+                self.dev_summary = read_dev_summary_markdown(summary, self.digest, self.candidate_digest)
+        elif candidate_binary is not None or dev_summary_path is not None:
+            raise ValueError("Review inputs require reviewer mode")
         self.backend = None
         if self.artifact_kind == "elf":
             with self.target.open("rb") as stream:
@@ -352,7 +400,7 @@ class RepairTools:
                 audit_elf_pair(data, data, declared_edits=[], record={})
             else:
                 self.backend = backend_for_target_bytes(header)
-        self.smoke = smoke_config
+        self.smoke = smoke_config if mode in ("repair", "text_repair") else None
         self.ghidra = None
         self._ghidra_reason = "ghidra_index_not_configured"
         if self.backend is not None and ghidra_index_dir is not None:
@@ -363,6 +411,13 @@ class RepairTools:
 
     def active_tools(self) -> dict[str, tuple[str, dict]]:
         """Return all tools available for this mode and target."""
+        if self.mode == "reviewer":
+            if self.artifact_kind != "elf":
+                return _REVIEW_TEXT
+            if self.backend is None:
+                return _REVIEW_ELF
+            return _REVIEW_ELF | {name: _ELF_READ[name] for name in
+                                  ("list_functions", "find_xrefs", "decompile_function", "list_call_sites")}
         readers = _ELF_READ if self.artifact_kind == "elf" else _TEXT_READ
         if self.artifact_kind == "elf" and self.backend is None:
             readers = _GENERAL_READ
@@ -375,7 +430,7 @@ class RepairTools:
             return readers | _QA
         return readers | (_ELF_REPAIR if self.mode == "repair" else _TEXT_REPAIR)
 
-    def call(self, name: str, arguments: dict[str, object]) -> dict[str, object]:
+    def call(self, name: str, arguments: dict[str, object]) -> dict[str, object] | str:
         """Validate a listed invocation before dispatching to its implementation."""
         started = time.monotonic()
         ok = False
@@ -387,11 +442,14 @@ class RepairTools:
             _validate(arguments, tools[tool][1])
             if sha(self.target) != self.digest:
                 raise ValueError("Target changed since initialization")
+            if self.mode == "reviewer":
+                self._check_candidate()
             result = getattr(self, tool)(**arguments)
             ok = True
             return result
         finally:
-            self._trace(tool, arguments, ok, started)
+            if self.mode != "reviewer":
+                self._trace(tool, arguments, ok, started)
 
     def _trace(self, tool: str | None, arguments: object, ok: bool, started: float) -> None:
         # Only record declared parameter names. Even a short value can contain a secret.
@@ -407,17 +465,74 @@ class RepairTools:
             # A trace write failure must not change a tool result or mask its error.
             pass
 
-    def inspect_elf_overview(self):
+    def _check_candidate(self):
+        if self.candidate is None or sha(self.candidate) != self.candidate_digest:
+            raise ValueError("Review candidate unavailable or changed")
+
+    def _artifact(self, artifact):
+        if artifact == "baseline":
+            return self.target, self.digest
+        if artifact == "candidate" and self.candidate is not None:
+            return self.candidate, self.candidate_digest
+        raise ValueError("Unknown artifact")
+
+    def read_artifact_bytes(self, artifact="baseline", offset=0, byte_length=256):
+        """Read a bounded hexadecimal preview at a file offset."""
+        path, digest = self._artifact(artifact)
+        if not 0 <= offset < path.stat().st_size or not 1 <= byte_length <= 4096:
+            raise ValueError("Invalid byte window")
+        with path.open("rb") as stream:
+            stream.seek(offset)
+            data = stream.read(byte_length)
+        return dict(artifact=artifact, offset=offset, byte_length=len(data), hex=data.hex(), sha256=digest)
+
+    def read_patch_diff(self, offset=0) -> str:
+        """Compare pinned files without accepting external diff input or paths."""
+        candidate, digest = self._artifact("candidate")
+        before, after = self.target.read_bytes(), candidate.read_bytes()
+        return format_patch_diff_markdown(
+            before, after, self.digest, digest, offset=offset,
+            overview=self.inspect_elf_overview if self.artifact_kind == "elf" else None,
+            disassemble=self.disassemble_window)
+
+    def read_dev_summary(self) -> str:
+        """Return the controller's pinned Markdown evidence verbatim."""
+        return self.dev_summary or "Dev verification summary unavailable."
+
+    def submit_review(self, decision: str, candidate_sha256: str, feedback: str = "") -> dict:
+        """Publish a single read-only decision bound to both measured files."""
+        _validate(dict(decision=decision, candidate_sha256=candidate_sha256, feedback=feedback),
+                  _REVIEW["submit_review"][1])
+        if decision != "ACCEPT" and not feedback.strip():
+            raise ValueError("Feedback is required for this decision")
+        self._check_candidate()
+        if candidate_sha256 != self.candidate_digest or sha(self.target) != self.digest:
+            raise ValueError("Review artifact digest mismatch")
+        record = dict(decision=decision, candidate_sha256=self.candidate_digest,
+                      baseline_sha256=self.digest, feedback=feedback)
+        path = resolve_under(self.state, "review_submission.json")
+        try:
+            with tempfile.TemporaryDirectory(dir=self.state) as staging:
+                staged = Path(staging) / path.name
+                staged.write_text(json.dumps(record, indent=2), encoding="utf-8")
+                staged.chmod(0o444)
+                os.link(staged, path)
+        except FileExistsError:
+            raise ValueError("Review already submitted") from None
+        return dict(submitted=True, decision=decision, candidate_sha256=candidate_sha256)
+
+    def inspect_elf_overview(self, artifact="baseline"):
         """Report ELF metadata without disclosing any host path."""
+        target, digest = self._artifact(artifact)
         if self.backend is None:
-            return inspect_general_elf_overview(self.target)
-        with self.backend.analyze_elf(self.target) as view:
+            return inspect_general_elf_overview(target)
+        with self.backend.analyze_elf(target) as view:
             names = sorted({symbol.name[:256] for section in view.elf.iter_sections()
                             if section["sh_type"] == "SHT_DYNSYM"
                             for symbol in section.iter_symbols()
                             if symbol.name and symbol["st_shndx"] == "SHN_UNDEF"})
             return dict(architecture=self.backend.name, endianness=self.backend.endianness,
-                        elf_type=view.elf.header["e_type"], file_size=len(view.data), sha256=self.digest,
+                        elf_type=view.elf.header["e_type"], file_size=len(view.data), sha256=digest,
                         executable_segments=view.executable_segments()[:128],
                         padding_regions=view.executable_padding_regions()[:128],
                         dynamic_imports=names[:256], dynamic_import_count=len(names))
@@ -463,13 +578,14 @@ class RepairTools:
                     break
         return {"sites": rows}
 
-    def search_strings(self, query, min_len=4, limit=50):
+    def search_strings(self, query, min_len=4, limit=50, artifact="baseline"):
         """Search loaded ASCII runs with a bounded preview per result."""
+        target, _ = self._artifact(artifact)
         if self.backend is None:
-            return search_general_elf_strings(self.target, query, min_len, limit)
+            return search_general_elf_strings(target, query, min_len, limit)
         needle = query.encode("ascii").lower()
         rows = []
-        with self.backend.analyze_elf(self.target) as view:
+        with self.backend.analyze_elf(target) as view:
             for segment in view.load_segments():
                 base = segment["offset"]
                 for match in re.compile(rb"[ -~]+").finditer(view.data, base, base+segment["filesz"]):
@@ -486,30 +602,39 @@ class RepairTools:
                         return {"matches": rows}
         return {"matches": rows}
 
-    def disassemble_window(self, start_vaddr, byte_length=1024, thumb=False):
+    def disassemble_window(self, start_vaddr, byte_length=1024, thumb=False, artifact="baseline"):
         """Decode a file-backed executable window, stopping at its segment boundary."""
+        target, _ = self._artifact(artifact)
         if self.backend is None or thumb:
             return disassemble_general_elf_window(
-                self.target, _elf_addr(start_vaddr), byte_length, thumb=thumb)
-        start = _addr(start_vaddr)
-        with self.backend.analyze_elf(self.target) as view:
+                target, _elf_addr(start_vaddr), byte_length, thumb=thumb)
+        start = _elf_addr(start_vaddr)
+        with self.backend.analyze_elf(target) as view:
             for seg in view.executable_segments():
                 end = seg["vaddr"] + seg["filesz"]
                 if seg["vaddr"] <= start < end:
                     data = view.bytes_at(start, min(byte_length, end-start))
                     annotations = _call_annotations(view, start, start + len(data))
-                    tool, text = _disassemble(self.target, self.backend, start, data, annotations)
+                    tool, text = _disassemble(target, self.backend, start, data, annotations)
                     return dict(start_vaddr=start, byte_length=len(data), tool=tool, disassembly=text)
         raise ValueError("Expected a file-backed executable address")
 
     def read_target_text(self, start_line: int = 1, max_lines: int = 400) -> dict[str, object]:
         """Read a one-based window while counting lines in the original file."""
+        return self._read_text("baseline", start_line, max_lines)
+
+    def read_candidate_text(self, start_line: int = 1, max_lines: int = 400) -> dict[str, object]:
+        """Read a numbered window of the pinned candidate."""
+        return self._read_text("candidate", start_line, max_lines)
+
+    def _read_text(self, artifact, start_line, max_lines):
+        target, digest = self._artifact(artifact)
         if start_line < 1 or not 1 <= max_lines <= 800:
             raise ValueError("Out of range: start_line or max_lines")
         rows: list[str] = []
         total = 0
         remaining = _MAX_FRAME
-        with self.target.open(encoding="utf-8", errors="replace") as stream:
+        with target.open(encoding="utf-8", errors="replace") as stream:
             for total, line in enumerate(stream, 1):
                 if start_line <= total < start_line + max_lines:
                     remaining -= len(line)
@@ -519,24 +644,24 @@ class RepairTools:
         if start_line > total:
             raise ValueError("Out of range: start_line")
         return dict(artifact_kind=self.artifact_kind, total_lines=total, start_line=start_line,
-                    end_line=start_line + len(rows) - 1, content="\n".join(rows), sha256=self.digest)
+                    end_line=start_line + len(rows) - 1, content="\n".join(rows), sha256=digest)
 
-    def submit_ep_suite(self, source: str, summary: str,
-                        require_full_roles: bool = True) -> dict[str, object]:
+    def submit_ep_suite(self, source: str, summary: str) -> dict[str, object]:
         """Validate literal case declarations and publish the exact submitted UTF-8 bytes."""
+        if self.mode != "qa":
+            raise ValueError("QA submission requires QA mode")
+        code_ok, issues = validate_suite_code(source)
+        if not code_ok:
+            return dict(submitted=False, valid=False, issues=list(issues))
         try:
             data = source.encode("utf-8")
-            if len(data) > _MAX_SUITE_BYTES:
-                raise ValueError(f"Suite source exceeds {_MAX_SUITE_BYTES} UTF-8 bytes")
             if self.extension_parent_suite is None:
                 inventory = discover_suite_source(source)
             else:
                 inventory, _ = verify_append_only_dev_extension(
-                    self.extension_parent_suite, source, require_full_roles=require_full_roles)
-            valid, issues = validate_inventory(inventory, require_full_roles=require_full_roles)
-            code_ok, code_issues = validate_suite_code(source)
-            valid = valid and code_ok
-            issues = (*issues, *code_issues)
+                    self.extension_parent_suite, source, require_full_roles=self.require_full_roles)
+            valid, issues = validate_inventory(inventory, require_full_roles=self.require_full_roles,
+                                               require_handler_obligations=False)
         except (ValueError, TypeError, OverflowError, RecursionError, OSError) as exc:
             return dict(submitted=False, valid=False, issues=[str(exc)])
         if not valid:
@@ -611,6 +736,8 @@ class RepairTools:
                     mode=item.mode, source=item.source)
 
     def _allocate(self) -> Path:
+        if self.mode not in ("repair", "text_repair"):
+            raise ValueError("Candidate builds require repair mode")
         parent = resolve_under(self.state, "candidates")
         parent.mkdir(mode=0o700, exist_ok=True)
         for index in range(1, 10001):
@@ -625,7 +752,7 @@ class RepairTools:
     def propose_text_patch(self, edits: list[dict[str, str]]) -> dict[str, object]:
         """Apply bounded edits to the original bytes and record the preservation verdict."""
         original = self.target.read_bytes().decode("utf-8", errors="surrogateescape")
-        updated = apply_text_edits(original, edits)
+        updated, edit_warnings = apply_text_edits(original, edits, enforce_line_limit=False)
         folder = self._allocate()
         candidate = folder / "candidate"
         candidate.write_bytes(updated.encode("utf-8", errors="surrogateescape"))
@@ -634,10 +761,10 @@ class RepairTools:
         record = dict(artifact_kind=self.artifact_kind, edits=edits, target_sha256=self.digest,
                       candidate_sha256=check.candidate_sha256)
         save_json(folder / "patch_record.json", record)
-        save_json(folder / "check3.json", check.to_dict())
+        warnings = self._save_check(folder, check, edit_warnings)
         return dict(candidate_id=folder.name, built_ok=True, check3_passed=check.passed,
                     check3_fail_tag=check.fail_tag, check3_violations=list(check.violations),
-                    warnings=list(check.per_site[0].get("safety_warnings", ())),
+                    warnings=warnings, safety_warnings=warnings,
                     candidate_sha256=check.candidate_sha256, artifact_kind=self.artifact_kind,
                     size_delta_bytes=candidate.stat().st_size - self.target.stat().st_size)
 
@@ -673,15 +800,24 @@ class RepairTools:
                     sources[address] = edit["source"]
             return build_candidate(self.target, resolved, folder, deadline=time.monotonic()+120)
 
-        result = self._build_elf(build)
-        result["warnings"] = [
+        # Check 3 recomputes these on a successful build. Evaluate here only
+        # when compilation failed before it could run.
+        failure_warnings = (
             f"{_addr(edit['site']):#x}: {warning}"
             for edit in edits
             for warning in analyze_wrapper_c_source(edit["source"], mode=edit.get("mode", "wrapper"))
-        ]
-        return result
+        )
+        return self._build_elf(build, failure_warnings)
 
-    def _build_elf(self, build):
+    @staticmethod
+    def _save_check(folder, check, extra):
+        evidence = check.to_dict()
+        warnings = list(dict.fromkeys([*check.safety_warnings, *extra]))
+        evidence["safety_warnings"] = warnings
+        save_json(folder / "check3.json", evidence)
+        return warnings
+
+    def _build_elf(self, build, failure_warnings=()):
         folder = self._allocate()
         sources = {}
         result = dict(candidate_id=folder.name, built_ok=False, check3_passed=False,
@@ -691,17 +827,20 @@ class RepairTools:
             built = build(folder, sources)
             save_json(folder / "c_sources.json", sources)
         except (RepairError, ValueError, OSError) as exc:
-            violations = [v for src in sources.values() for v in source_violations(src)]
-            result.update(diagnostics=str(exc), check3_violations=violations,
-                          check3_fail_tag="FAIL_LOCAL_EQUIV" if violations else "FAIL_GENERATION")
+            findings = [f"{site:#x}: {msg}" for site, src in sources.items()
+                        for msg in source_violations(src)]
+            warnings = list(dict.fromkeys([*findings, *failure_warnings]))
+            result.update(diagnostics=str(exc), check3_fail_tag="FAIL_GENERATION",
+                          warnings=warnings, safety_warnings=warnings)
             save_json(folder / "check3.json", result)
             return result
         record, candidate = built["record"], built["candidate"]
         save_json(folder / "patch_record.json", record)
         check = verify_final_elf_preservation(baseline_binary=self.target, candidate_binary=candidate,
                                               patch_record=record, c_sources_by_site=sources)
-        save_json(folder / "check3.json", check.to_dict())
-        result.update(built_ok=True, check3_passed=check.passed, check3_fail_tag=check.fail_tag,
+        helper = [f"0x0: {msg}" for msg in built.get("safety_warnings", ())]
+        warnings = self._save_check(folder, check, helper)
+        result.update(built_ok=True, warnings=warnings, safety_warnings=warnings, check3_passed=check.passed, check3_fail_tag=check.fail_tag,
                       check3_violations=list(check.violations), candidate_sha256=check.candidate_sha256,
                       size_delta_bytes=candidate.stat().st_size-self.target.stat().st_size,
                       implanted_sites=[row["site"] for row in record["implants"]])
@@ -732,18 +871,23 @@ class RepairTools:
         path, _ = self._checked(candidate_id)
         return _smoke(self.smoke, path, requests, resolve_under(self.state, "smoke"))
 
-    def submit_candidate(self, candidate_id: str, covered_sites: list[int | str], summary: str,
-                         rationale: str = "") -> dict[str, object]:
+    def submit_candidate(self, candidate_id: str, summary: str, rationale: str = "") -> dict[str, object]:
         """Publish a checked candidate with exact ELF sites or an empty text site list."""
+        if self.mode not in ("repair", "text_repair"):
+            raise ValueError("Candidate submission requires repair mode")
         candidate, check = self._checked(candidate_id)
-        sites = list(map(_elf_addr, covered_sites))
+        if not summary.strip():
+            raise ValueError("Supply a nonempty summary")
         elf = self.artifact_kind == "elf"
-        actual = [row["site"] for row in check["per_site"]] if elf else []
-        if not summary.strip() or sorted(actual) != sorted(sites):
-            raise ValueError("Supply a summary and exactly the implanted sites")
+        sites = [row["site"] for row in check["per_site"]] if elf else []
+        record_path = resolve_under(candidate.parent, "patch_record.json")
+        record = json.loads(record_path.read_bytes())
+        if (record["target_sha256"] != self.digest or record["candidate_sha256"] != check["candidate_sha256"]
+                or (elf and sites != [edit["site"] for edit in record["edits"]])):
+            raise ValueError("Patch record disagrees with Check 3")
         submission = dict(candidate_id=candidate_id, candidate_path=str(candidate),
                           candidate_sha256=check["candidate_sha256"], covered_sites=sites,
-                          patch_record_path=str(resolve_under(candidate.parent, "patch_record.json")),
+                          patch_record_path=str(record_path),
                           c_sources_path=str(resolve_under(candidate.parent, "c_sources.json")) if elf else "",
                           summary=summary, rationale=rationale)
         if not elf:
@@ -784,8 +928,10 @@ def _rpc(server: RepairTools, request: object) -> dict[str, object] | None:
             return _error(identity, -32602, "Unknown tool or invalid parameters")
         try:
             data = server.call(params["name"], params.get("arguments", {}))
-            result = dict(content=[{"type": "text", "text": json.dumps(data)}],
-                          structuredContent=data, isError=False)
+            text = data if isinstance(data, str) else json.dumps(data)
+            result = dict(content=[{"type": "text", "text": text}], isError=False)
+            if not isinstance(data, str):
+                result["structuredContent"] = data
         except (ValueError, TypeError, OSError, RepairError, RuntimeError, KeyError) as exc:
             result = dict(isError=True, content=[{"type": "text", "text": str(exc)[:4096]}])
     else:
@@ -832,7 +978,7 @@ def serve(server, reader, writer):
                 response = _error(None, -32603, "Internal error")
         if response is None:
             continue
-        encoded = json.dumps(response, allow_nan=False).encode()
+        encoded = json.dumps(response, allow_nan=False, ensure_ascii=False).encode()
         writer.write((f"Content-Length: {len(encoded)}\r\n\r\n".encode()+encoded)
                      if framed else encoded+b"\n")
         writer.flush()
@@ -847,6 +993,9 @@ def main() -> None:
     parser.add_argument("--ghidra-index-dir", type=Path)
     parser.add_argument("--mode", choices=_MODES, default="repair")
     parser.add_argument("--extension-parent-suite", type=Path)
+    parser.add_argument("--candidate-binary", "--candidate", type=Path)
+    parser.add_argument("--dev-summary-path", "--dev-summary", type=Path)
+    parser.add_argument("--require-full-roles", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
     parent = None
     if args.extension_parent_suite is not None:
@@ -855,7 +1004,8 @@ def main() -> None:
         parent = FrozenSuiteRecord.from_dict(json.loads(args.extension_parent_suite.read_bytes()))
     server = RepairTools(args.state_dir, args.target_binary, args.webroot_dir, args.smoke_endpoint_config,
                          ghidra_index_dir=args.ghidra_index_dir, mode=args.mode,
-                         extension_parent_suite=parent)
+                         extension_parent_suite=parent, require_full_roles=args.require_full_roles,
+                         candidate_binary=args.candidate_binary, dev_summary_path=args.dev_summary_path)
     serve(server, sys.stdin.buffer, sys.stdout.buffer)
 
 

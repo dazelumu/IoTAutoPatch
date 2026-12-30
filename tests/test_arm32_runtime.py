@@ -57,6 +57,7 @@ def test_doctor_supports_arm32le_with_auto_profile(tmp_path: Path, monkeypatch) 
     from repair_tool.firmware.case import firmware_doctor
 
     patch_doctor_environment(monkeypatch)
+    monkeypatch.setattr("sys.platform", "linux")
     elf_bytes = _arm32_eabi5_elf32()
     cfg = doctor_case(tmp_path, elf_bytes)
     auto_profile = {

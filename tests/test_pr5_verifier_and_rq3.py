@@ -94,8 +94,8 @@ def tail_offset(record):
 
 
 @pytest.mark.parametrize(("defect", "expected"), [
-    ("zero_padding", "FAIL_LOCAL_EQUIV"),
-    ("clamp", "FAIL_LOCAL_EQUIV"),
+    ("zero_padding", None),
+    ("clamp", None),
     ("reject_normal", "FAIL_FUNCTIONAL"),
     ("keys", "FAIL_STATE_CORRUPTION"),
     ("override_keys", "FAIL_STATE_CORRUPTION"),
@@ -139,7 +139,7 @@ def test_rq3_discrimination(tmp_path, defect, expected):
     if defect == "abi":
         assert "push/pop" in str(result.reasons)
     if defect in ("zero_padding", "clamp"):
-        assert ("zero-padding" if defect == "zero_padding" else "clamp") in str(result.reasons)
+        assert ("zero-padding" if defect == "zero_padding" else "clamp") in str(local.safety_warnings)
 
 
 ARM_CLANG = bool(shutil.which("clang") and "arm " in subprocess.run(
@@ -272,7 +272,8 @@ def test_output_padding_with_scratch_array(body):
 ])
 def test_source_patterns_on_custom_code(tmp_path, source):
     _, args = build(tmp_path, (A,), source=source, mode="leaf")
-    assert verify_final_elf_preservation(**args).fail_tag == "FAIL_LOCAL_EQUIV"
+    check = verify_final_elf_preservation(**args)
+    assert check.passed and check.safety_warnings and not check.violations
 
 
 def test_clean_terminator_and_unclamped_result(tmp_path):

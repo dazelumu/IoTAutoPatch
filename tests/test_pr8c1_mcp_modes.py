@@ -146,20 +146,20 @@ def test_text_windows_and_role_exceptions(tmp_path: Path) -> None:
 
 
 def test_cli_qa_options(tmp_path: Path) -> None:
-    """Pass the mode through stdio and require a real boolean to relax coverage."""
+    """Only the controller may relax role coverage through the CLI."""
     target, web, state = tmp_path / "target.lua", tmp_path / "web", tmp_path / "state"
     web.mkdir()
     target.write_bytes(b"return 1\n")
     source = _SUITE.split('@case("invalid_variant")')[0]
     requests = [dict(jsonrpc="2.0", id=i, method="tools/call", params=dict(
-        name="submit_ep_suite", arguments=dict(source=source, summary="Partial", require_full_roles=flag)))
-        for i, flag in enumerate((0, False))]
-    proc = subprocess.run([sys.executable, "-m", iotpatch_mcp.__name__, "--mode", "qa",
+        name="submit_ep_suite", arguments=dict(source=source, summary="Partial", **extra)))
+        for i, extra in enumerate((dict(require_full_roles=False), {}))]
+    proc = subprocess.run([sys.executable, "-m", iotpatch_mcp.__name__, "--mode", "qa", "--no-require-full-roles",
                            "--state-dir", state, "--target-binary", target, "--webroot-dir", web],
                           input="".join(json.dumps(r) + "\n" for r in requests),
                           capture_output=True, text=True, check=True, timeout=15)
     rejected, accepted = [json.loads(line)["result"] for line in proc.stdout.splitlines()]
-    assert rejected["isError"] and "boolean" in rejected["content"][0]["text"]
+    assert rejected["isError"] and "Unexpected field" in rejected["content"][0]["text"]
     assert accepted["structuredContent"]["submitted"] is True
 
 
@@ -185,7 +185,7 @@ def test_text_repair(tmp_path: Path, suffix: str, kind: str, original: str, brok
             server.call("propose_text_patch", dict(edits=[dict(old=old, new=new)]))
     failed = server.call("propose_text_patch", dict(edits=[dict(old='"old"', new=broken)]))
     assert failed["check3_passed"] is False and failed["check3_violations"]
-    submit = dict(candidate_id=failed["candidate_id"], covered_sites=[], summary="Update label")
+    submit = dict(candidate_id=failed["candidate_id"], summary="Update label")
     with pytest.raises(ValueError, match="Check 3"):
         server.call("submit_candidate", submit)
     edits = [dict(old="old", new="updated", reason="Use current label")]
@@ -194,7 +194,7 @@ def test_text_repair(tmp_path: Path, suffix: str, kind: str, original: str, brok
     digest = hashlib.sha256(expected).hexdigest()
     assert result == dict(candidate_id="cand-002", built_ok=True, check3_passed=True,
                           check3_fail_tag=None, check3_violations=[], candidate_sha256=digest,
-                          size_delta_bytes=4, artifact_kind=kind, warnings=[])
+                          size_delta_bytes=4, artifact_kind=kind, warnings=[], safety_warnings=[])
     folder = server.state / "candidates" / "cand-002"
     candidate = folder / "candidate"
     assert candidate.read_bytes() == expected and target.read_bytes() == original.encode()
@@ -209,8 +209,191 @@ def test_text_repair(tmp_path: Path, suffix: str, kind: str, original: str, brok
     assert not submission.exists()
     assert server.call("submit_candidate", submit)["submitted"] is True
     assert json.loads(submission.read_bytes()) == dict(
-        **submit, artifact_kind=kind, candidate_path=str(candidate), candidate_sha256=digest,
+        **submit, covered_sites=[], artifact_kind=kind, candidate_path=str(candidate), candidate_sha256=digest,
         patch_record_path=str(record), c_sources_path="", rationale="")
     candidate.write_bytes(b"changed")
     with pytest.raises(ValueError, match="identity changed"):
         server.call("submit_candidate", submit)
+
+
+def test_text_limit_is_advisory_only_for_v3(tmp_path):
+    from repair_tool.firmware.text_edits import apply_text_edits
+    from repair_tool.firmware.text_patcher import apply_text_edits as legacy_edit
+
+    original = "".join(f"x{i}=old\n" for i in range(110))
+    updated = original.replace("old", "new")
+    edits = [dict(old=original, new=updated)]
+    assert legacy_edit("abc", [dict(old="b", new="!")]) == "a!c"
+    with pytest.raises(RepairError, match="limit 200"):
+        legacy_edit(original, edits)
+    result, warnings = apply_text_edits(original, edits, enforce_line_limit=False)
+    assert result == updated and "220" in warnings[0]
+    target, web = tmp_path / "target.conf", tmp_path / "web"
+    web.mkdir()
+    target.write_text(original)
+    server = RepairTools(tmp_path / "state", target, web, mode="text_repair")
+    result = server.call("propose_text_patch", dict(edits=edits))
+    assert result["check3_passed"] and not result["check3_violations"]
+    assert len(result["safety_warnings"]) == 2
+    evidence = server.state / "candidates" / result["candidate_id"] / "check3.json"
+    assert json.loads(evidence.read_bytes())["safety_warnings"] == result["safety_warnings"]
+
+
+def _reviewer(root, before=b"x=1\n", after=b"x=2\n", summary=None):
+    target, candidate, web = root / "target", root / "candidate", root / "assets"
+    web.mkdir()
+    target.write_bytes(before)
+    candidate.write_bytes(after)
+    path = None
+    if summary is not None:
+        path = root / "dev_summary.md"
+        path.write_text(f"# Dev Verification Summary\n\n- Baseline SHA-256: {hashlib.sha256(before).hexdigest()}\n"
+                        f"- Candidate SHA-256: {hashlib.sha256(after).hexdigest()}\n\n{summary}\n", encoding="utf-8")
+    return RepairTools(root / "mcp_state", target, web, mode="reviewer",
+                       candidate_binary=candidate, dev_summary_path=path)
+
+
+_REVIEW_COMMON = {"read_artifact_bytes", "read_patch_diff", "inspect_webroot",
+                  "read_dev_summary", "submit_review"}
+
+
+def test_review_text_isolation(tmp_path):
+    secret = "sealed-case-999"
+    server = _reviewer(tmp_path, summary="## Dev Verdict\n\n- Verdict: PASS")
+    summary = (tmp_path / "dev_summary.md").read_text()
+    assert _tools(server) == _REVIEW_COMMON | {"read_target_text", "read_candidate_text"}
+    assert server.call("read_target_text", {})["content"] == "1: x=1"
+    assert server.call("read_candidate_text", {})["content"] == "1: x=2"
+    assert server.call("read_candidate_text", {})["sha256"] == server.candidate_digest
+    diff = server.call("read_patch_diff", {})
+    assert "```diff\n--- baseline\n+++ candidate" in diff and "-x=1\n+x=2\n```" in diff
+    assert f"- Candidate SHA-256: {server.candidate_digest}" in diff
+    assert _rpc(server, "tools/call", name="read_patch_diff", arguments={})["result"] == {
+        "content": [{"type": "text", "text": diff}], "isError": False}
+    assert server.call("read_artifact_bytes", dict(offset=2, byte_length=1))["hex"] == "31"
+    assert server.call("read_artifact_bytes", dict(artifact="candidate"))["hex"] == b"x=2\n".hex()
+    for bad in (dict(path="../dev_summary.md"), dict(artifact="qa"), dict(byte_length=4097),
+                dict(offset=-1), dict(offset=5)):
+        with pytest.raises(ValueError):
+            server.call("read_artifact_bytes", bad)
+    (tmp_path / "dev_summary.md").write_text(secret)
+    result = _rpc(server, "tools/call", name="read_dev_summary", arguments={})
+    assert secret not in json.dumps(result)
+    assert result["result"] == {"content": [{"type": "text", "text": summary}], "isError": False}
+    for name in ("submit_candidate", "submit_ep_suite", "compile_and_implant", "propose_text_patch",
+                 "apply_custom_elf_patch", "sandbox_smoke_test", "shell", "_allocate", "read_file"):
+        assert _rpc(server, "tools/call", name=name, arguments={})["error"]["code"] == -32602
+        with pytest.raises(ValueError, match="Unknown tool"):
+            server.call(name, {})
+    (server.web / "escape").symlink_to(tmp_path / "dev_summary.md")
+    for path in ("../dev_summary.md", "escape", str(server.candidate)):
+        with pytest.raises(RepairError):
+            server.call("inspect_webroot", dict(action="read", path=path))
+    assert not list(server.state.iterdir())
+
+
+@pytest.mark.parametrize("decision", ["ACCEPT", "REVISE", "INCONCLUSIVE"])
+def test_immutable_review_submission(tmp_path, decision):
+    server = _reviewer(tmp_path)
+    schema = server.active_tools()["submit_review"][1]
+    assert set(schema["properties"]) == {"decision", "candidate_sha256", "feedback"}
+    path = server.state / "review_submission.json"
+    args = dict(decision=decision, candidate_sha256=server.candidate_digest)
+    if decision != "ACCEPT":
+        for feedback in ("", "   "):
+            with pytest.raises(ValueError, match="Feedback"):
+                server.call("submit_review", dict(args, feedback=feedback))
+        args["feedback"] = "Need additional evidence."
+    for override in (dict(decision="accept"), dict(candidate_sha256=server.digest),
+                     dict(candidate_sha256="A"*64), dict(candidate_sha256="b"*63),
+                     dict(feedback=False), dict(baseline_sha256=server.digest)):
+        with pytest.raises(ValueError):
+            server.call("submit_review", {**args, **override})
+        assert not path.exists()
+    assert server.call("submit_review", args)["submitted"]
+    saved = json.loads(path.read_bytes())
+    assert saved == {"feedback": "", **args, "baseline_sha256": server.digest}
+    assert not path.stat().st_mode & 0o222
+    with pytest.raises(ValueError, match="already submitted"):
+        server.call("submit_review", dict(args, feedback="Changed"))
+    assert json.loads(path.read_bytes()) == saved
+
+
+@pytest.mark.parametrize("side", ["target", "candidate"])
+def test_review_refuses_stale_artifact(tmp_path, side):
+    server = _reviewer(tmp_path)
+    assert "unavailable" in server.call("read_dev_summary", {})
+    getattr(server, side).write_bytes(b"changed")
+    with pytest.raises(ValueError, match="changed"):
+        server.call("submit_review", dict(decision="ACCEPT", candidate_sha256=server.candidate_digest))
+    assert not (server.state / "review_submission.json").exists()
+
+
+def test_review_elf_windows(tmp_path):
+    from test_pr4_endpoint_coverage import A
+
+    before = call_elf()
+    after = bytearray(before)
+    after[0x200] ^= 1
+    after[0x290:0x297] = b"patched"
+    server = _reviewer(tmp_path, before, after)
+    assert _tools(server) == _REVIEW_COMMON | {
+        "inspect_elf_overview", "search_strings", "disassemble_window",
+        "list_functions", "find_xrefs", "decompile_function", "list_call_sites"}
+    assert not server.call("decompile_function", dict(vaddr=A))["available"]
+    assert isinstance(server.call("list_call_sites", {})["sites"], list)
+    assert server.call("inspect_elf_overview", {})["sha256"] == server.digest
+    assert server.call("inspect_elf_overview", dict(artifact="candidate"))["sha256"] == server.candidate_digest
+    assert not server.call("search_strings", dict(query="patched"))["matches"]
+    assert server.call("search_strings", dict(query="patched", artifact="candidate"))["matches"]
+    for side in ("baseline", "candidate"):
+        window = server.call("disassemble_window", dict(start_vaddr=A, byte_length=4, artifact=side))
+        assert window["disassembly"] and window["byte_length"] == 4
+    with pytest.raises(ValueError):
+        server.call("inspect_elf_overview", dict(artifact="other"))
+    result = server.call("read_patch_diff", {})
+    assert "## ELF byte edits" in result
+    assert re.findall(r"### Offset (0x[0-9a-f]+)", result) == ["0x200", "0x290"]
+    for label, data in (("Baseline", before), ("Candidate", after)):
+        assert f"**{label}** `{data[0x200:0x201].hex()}`\n```asm\n" in result
+    assert result.count("```asm\n") >= 2
+
+
+def test_review_cli_pins_controller_inputs(tmp_path):
+    server = _reviewer(tmp_path, summary="## Dev Verdict\n\n- Dev trials: 5")
+    args = [sys.executable, "-m", iotpatch_mcp.__name__, "--mode", "reviewer",
+            "--state-dir", server.state, "--target-binary", server.target, "--webroot-dir", server.web,
+            "--candidate-binary", server.candidate, "--dev-summary-path", tmp_path / "dev_summary.md"]
+    requests = [dict(jsonrpc="2.0", id=i, method="tools/call", params=dict(name=name, arguments={}))
+                for i, name in enumerate(["read_dev_summary", "read_candidate_text", "submit_candidate"])]
+    proc = subprocess.run(args, input="".join(json.dumps(r) + "\n" for r in requests),
+                          text=True, capture_output=True, check=True, timeout=15)
+    dev, candidate, denied = map(json.loads, proc.stdout.splitlines())
+    assert dev["result"] == {"content": [{"type": "text", "text": server.read_dev_summary()}], "isError": False}
+    assert json.loads(candidate["result"]["content"][0]["text"]) == candidate["result"]["structuredContent"]
+    assert candidate["result"]["structuredContent"]["sha256"] == server.candidate_digest
+    assert denied["error"]["code"] == -32602 and "private" not in proc.stdout
+    with pytest.raises(ValueError, match="pinned candidate"):
+        RepairTools(server.state, server.target, server.web, mode="reviewer")
+
+
+@pytest.mark.parametrize("bad", ["baseline", "candidate", "unbound", "duplicate", "oversize", "invalid_utf8"])
+def test_review_summary_rejects_invalid_evidence(tmp_path, bad):
+    server = _reviewer(tmp_path, summary="## Dev Verdict")
+    path = tmp_path / "dev_summary.md"
+    data = path.read_bytes()
+    if bad == "oversize":
+        data += "试".encode() * 44000
+    elif bad == "unbound":
+        data = b'{"dev_total": 5}'
+    elif bad == "duplicate":
+        data += b"- Candidate SHA-256: " + b"0" * 64 + b"\n"
+    elif bad == "invalid_utf8":
+        data += b"\xff"
+    else:
+        digest = server.digest if bad == "baseline" else server.candidate_digest
+        data = data.replace(digest.encode(), b"0" * 64)
+    path.write_bytes(data)
+    with pytest.raises(ValueError):
+        RepairTools(server.state, server.target, server.web, mode="reviewer",
+                    candidate_binary=server.candidate, dev_summary_path=path)

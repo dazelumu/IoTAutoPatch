@@ -100,7 +100,9 @@ def _confusion(rows: Sequence[Mapping[str, object]], *,
         if not isinstance(equivalent, bool):
             raise ValueError("Expected a boolean for equivalent")
         tag = row.get("observed_fail_tag")
-        inconclusive_count += tag in ("FAIL_EVIDENCE", "FAIL_INFRA")
+        if not observed and tag in ("FAIL_EVIDENCE", "FAIL_INFRA"):
+            inconclusive_count += 1
+            continue
         if equivalent:
             equivalent_mutants += 1
             continue

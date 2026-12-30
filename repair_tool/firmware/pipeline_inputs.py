@@ -13,7 +13,7 @@ from typing import Any, Literal
 
 from .local_preservation import ArtifactKind, detect_artifact_kind
 from .runtime_observations import (
-    HttpObservation, MarkerObservation, NvramSnapshot, ServiceLivenessObservation, usable_response,
+    HttpObservation, MarkerObservation, NvramSnapshot, ServiceLivenessObservation, http_exchange_completed, usable_response,
 )
 from .runtimes.firmae_authoritative import FirmAECaseConfig, MountBackend
 from .runtimes.firmae_live import FirmAELiveSession
@@ -133,9 +133,12 @@ class PipelineCaseSpec:
     require_execution_witness: bool = True
     enable_qa_witness_extension: bool = True
     idle_nvram_sample_seconds: float | None = None
+    enable_independent_reviewer: bool = True
+    require_nonempty_holdout: bool = True
 
     def __post_init__(self) -> None:
-        for name in ("require_execution_witness", "enable_qa_witness_extension", "strict_sealed_holdout",
+        for name in ("enable_independent_reviewer", "require_execution_witness", "enable_qa_witness_extension",
+                     "strict_sealed_holdout", "require_nonempty_holdout",
                      "enable_phase0r_rehost", "require_persistent_nvram_check", "enable_causal_redeploy",
                      "require_baseline_usable", "enable_phase0b_qa", "qa_require_full_roles"):
             require_bool(getattr(self, name), name)
@@ -307,9 +310,11 @@ def combine_markers(
     merged: dict[str, dict[str, bool | int | None]] = (
         {k: dict(v) for k, v in fs_marker.markers.items()} if fs_marker is not None else {}
     )
-    complete = True if fs_marker is None else fs_marker.complete
+    complete = fs_marker is None or (fs_marker.available and fs_marker.complete)
     if response_substrings:
-        complete = complete and bool(http_obs and usable_response(http_obs))
+        complete = complete and bool(http_obs and (
+            usable_response(http_obs) if http_obs.protocol.lower() in ("tcp", "udp")
+            else http_exchange_completed(http_obs)))
     for needle in response_substrings:
         present = bool(http_obs and needle in http_obs.body_text)
         merged[f"http_response:{needle}"] = {"present": present, "size": len(needle) if present else None}

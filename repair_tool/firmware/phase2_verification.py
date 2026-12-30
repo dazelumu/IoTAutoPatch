@@ -39,6 +39,7 @@ from .pipeline_inputs import (
     SessionFactory as _SessionFactory,
     ResetState as _ResetState,
 )
+from .review_artifacts import build_dev_summary_markdown
 from .runtime_observations import ServiceLivenessObservation
 from .runtimes.firmae_live import FirmAELiveSession
 from .v3_verifier import (
@@ -47,6 +48,7 @@ from .v3_verifier import (
     CheckResult,
     ExpectedTestInventory,
     NormalTrialRecord,
+    ReviewVerdict,
     SafetyTrialRecord,
     adjudicate_binary_verdict,
     evaluate_check1_safety_and_state,
@@ -218,6 +220,8 @@ def verify_causal_redeploy(
 
 WitnessRunner = Callable[..., ExecutionWitnessReport]
 """A replacement for the disposable twin session runner."""
+ReviewFn = Callable[[Path, str, Path, Path], ReviewVerdict | None]
+"""Review the candidate against a controller-projected Dev summary in a fresh directory."""
 _QAExtension = Callable[
     [CalibratedBaselineRecord, tuple[int, ...], Path], tuple[CalibratedBaselineRecord | None, str | None]
 ]
@@ -233,6 +237,7 @@ class Phase2Outcome:
     holdout_started: bool
     qa_extended: bool = False
     extended_calibrated_baseline: CalibratedBaselineRecord | None = None
+    review_verdict: ReviewVerdict | None = None
 
 
 def extract_patched_sites(patch_record: Mapping[str, Any]) -> tuple[int, ...]:
@@ -283,11 +288,16 @@ class _Verification:
 
     def __init__(self, spec: PipelineCaseSpec, phase0: Phase0Artifacts, submission: SubmissionRecord | None,
                  directory: Path, factory: _SessionFactory, baseline: CalibratedBaselineRecord | None,
-                 reset: _ResetState | None, runner: WitnessRunner, extend: _QAExtension | None) -> None:
+                 reset: _ResetState | None, runner: WitnessRunner, extend: _QAExtension | None,
+                 review_fn: ReviewFn | None = None) -> None:
         self.spec, self.phase0, self.submission = spec, phase0, submission
         self.directory, self.factory = directory, factory
         self.baseline, self.reset = baseline, reset
         self.runner, self.extend = runner, extend
+        self.review_fn = review_fn
+        self.review: ReviewVerdict | None = None
+        self.review_status = "not_run" if spec.enable_independent_reviewer else "disabled"
+        self.dev_details: dict[str, Any] = {}
         self.normal: list[NormalTrialRecord] = []
         self.safety: list[SafetyTrialRecord] = []
         self.causal: CausalRedeployRecord | None = None
@@ -317,6 +327,8 @@ class _Verification:
             "qa_extension": self.qa_extension_info,
             "execution_witness": witness,
             "execution_witness_status": self.witness_status,
+            "review_status": self.review_status,
+            "review_verdict": self.review.to_dict() if self.review else None,
         })
 
     def _judge(self, check1: CheckResult, check2: CheckResult, *, final: bool = False) -> BinaryVerdict:
@@ -325,6 +337,7 @@ class _Verification:
             structural_ok=self.submission is not None, check1=check1, check2=check2,
             check3=self.local, coverage_verdict=self.coverage, causal_redeploy=self.causal,
             execution_witness=self.report if final else None,
+            review=self.review,
         )
 
     def _deferred(self, tag: str, reason: str) -> BinaryVerdict:
@@ -358,6 +371,8 @@ class _Verification:
                 or baseline.vuln_class != self.spec.vuln_class
                 or baseline.require_persistent_nvram_check != self.spec.require_persistent_nvram_check):
             raise ValueError("Mismatched calibrated baseline")
+        if self.spec.require_nonempty_holdout and not baseline.frozen_suite.inventory.holdout_case_ids:
+            raise ValueError("A non-empty holdout is required")
         validate_calibration(baseline, require_full_roles=self.spec.qa_require_full_roles)
 
     def _check3_and_coverage(self) -> BinaryVerdict | None:
@@ -443,8 +458,10 @@ class _Verification:
         params = inspect.signature(collect_candidate_trials).parameters
         if "on_partial" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
             options["on_partial"] = keep_partial
-        self.inventory, normal, safety, _ = collect_candidate_trials(
+        self.inventory, normal, safety, details = collect_candidate_trials(
             self.baseline, session, case_ids=ids, **options)
+        if not self.holdout_started and self.spec.enable_independent_reviewer:
+            self.dev_details.update((key, details[key]) for key in ids if key in details)
         self.normal.extend(normal)
         self.safety.extend(safety)
 
@@ -685,11 +702,64 @@ class _Verification:
             return self.baseline.frozen_suite.inventory.holdout_case_ids
         return ()
 
-    def _sealed_holdout(self, session: FirmAELiveSession | None) -> BinaryVerdict:
+    def _pair_matches(self) -> bool:
         sub = self.submission
-        if (sub is None or sub.candidate_sha256 != self.local.candidate_sha256
-                or sha(sub.candidate_path) != self.local.candidate_sha256):
-            return self._deferred("FAIL_EVIDENCE", "Candidate changed before sealed verification")
+        try:
+            return (sub is not None and sub.candidate_path.is_file() and self.phase0.target_binary.is_file()
+                    and sub.candidate_sha256 == self.local.candidate_sha256 == sha(sub.candidate_path)
+                    and self.phase0.baseline_sha256 == self.local.baseline_sha256 == sha(self.phase0.target_binary))
+        except OSError:
+            return False
+
+    def _review_failure(self, status: str, reason: str) -> BinaryVerdict:
+        assert self.dev is not None
+        self.review_status = status
+        tag = "FAIL_INFRA" if status == "infra_error" else "FAIL_EVIDENCE"
+        passed = self._judge(self.dev.checks["check1"], self.dev.checks["check2"], final=True)
+        checks = {**passed.checks, "review": _deferred_check("review", tag, reason)}
+        return BinaryVerdict.from_checks(passed.baseline_sha256, passed.candidate_sha256, checks)
+
+    def _independent_review(self) -> BinaryVerdict | None:
+        assert self.dev is not None and self.submission is not None
+        summary = self.directory / "dev_summary.md"
+        dev_ids = set(self.baseline.frozen_suite.inventory.dev_case_ids) if self.baseline else None
+        trials = [t for t in (*self.normal, *self.safety) if dev_ids is None or t.case_id in dev_ids]
+        summary.write_text(build_dev_summary_markdown(
+            self.dev, trials, self.dev_details, self.local.safety_warnings,
+            self.witness_status, self.report, self._held), encoding="utf-8", newline="\n")
+        summary.chmod(0o444)
+        if self.review_fn is None:
+            return self._review_failure("missing", "Independent review callback required")
+        directory = self.directory / "review"
+        directory.mkdir(exist_ok=True)
+        try:
+            review = self.review_fn(self.submission.candidate_path, self.local.candidate_sha256,
+                                    summary, directory)
+            if type(review) is not ReviewVerdict:
+                raise ValueError("Missing review")
+            # Revalidate even records supplied by an external callback.
+            review = ReviewVerdict.from_dict(review.to_dict())
+        except (TypeError, ValueError, LookupError, AttributeError, RecursionError):
+            return self._review_failure("invalid", "Missing or malformed independent review")
+        except _RUNTIME_ERRORS:
+            return self._review_failure("infra_error", "Independent reviewer execution failed")
+        if (review.baseline_sha256 != self.phase0.baseline_sha256
+                or review.candidate_sha256 != self.local.candidate_sha256 or not self._pair_matches()):
+            return self._review_failure("mismatch", "Independent review used a different artifact pair")
+        self.review = review
+        self.review_status = review.decision
+        save_json(self.directory / "review_verdict.json", review.to_dict())
+        if review.decision != "ACCEPT":
+            return self._judge(self.dev.checks["check1"], self.dev.checks["check2"], final=True)
+        return None
+
+    def _sealed_holdout(self, session: FirmAELiveSession | None) -> BinaryVerdict:
+        if not self._pair_matches():
+            return self._deferred("FAIL_EVIDENCE", "Baseline or candidate artifact changed during verification")
+        if self.spec.enable_independent_reviewer:
+            failure = self._independent_review()
+            if failure:
+                return failure
         held = self._held
         if held:
             self.holdout_started = True
@@ -765,11 +835,13 @@ class _Verification:
             verdict = self._deferred("FAIL_INFRA", f"Phase 2 runtime failure: {exc}")
         finally:
             self._save_trials()
+        if verdict.verdict == "PASS" and not self._pair_matches():
+            verdict = self._deferred("FAIL_EVIDENCE", "Baseline or candidate artifact changed during verification")
         save_json(self.directory / "verdict.json", verdict.to_dict())
         if self.baseline:
             save_json(self.directory / "dev_verdict.json", (self.dev or verdict).to_dict())
         return Phase2Outcome(verdict, self.dev, self.report, self.holdout_started, self.qa_extended,
-                             self.baseline if self.qa_extended else None)
+                             self.baseline if self.qa_extended else None, self.review)
 
 
 def run_phase2_state_machine(
@@ -777,15 +849,15 @@ def run_phase2_state_machine(
     verify_dir: Path, *, session_factory: _SessionFactory | None = None,
     calibrated_baseline: CalibratedBaselineRecord | None = None, reset_state_fn: _ResetState | None = None,
     witness_runner: WitnessRunner | None = None, qa_extension_fn: _QAExtension | None = None,
-    allow_qa_extension: bool = True,
+    allow_qa_extension: bool = True, review_fn: ReviewFn | None = None,
 ) -> Phase2Outcome:
-    """Gate sealed production verification on static checks, Dev and applicable witness evidence."""
+    """Gate sealed verification on static checks, Dev, applicable witness evidence and review."""
     directory = Path(verify_dir).resolve()
     directory.mkdir(parents=True, exist_ok=True)
     return _Verification(
         case_spec, phase0, submission, directory, session_factory or _default_session_factory,
         calibrated_baseline, reset_state_fn, witness_runner or run_execution_witness_session,
-        qa_extension_fn if allow_qa_extension else None,
+        qa_extension_fn if allow_qa_extension else None, review_fn,
     ).run()
 
 
@@ -794,12 +866,12 @@ def run_phase2_independent_verify(
     verify_dir: Path, *, session_factory: _SessionFactory | None = None,
     calibrated_baseline: CalibratedBaselineRecord | None = None, reset_state_fn: _ResetState | None = None,
     witness_runner: WitnessRunner | None = None, qa_extension_fn: _QAExtension | None = None,
-    allow_qa_extension: bool = True,
+    allow_qa_extension: bool = True, review_fn: ReviewFn | None = None,
 ) -> BinaryVerdict:
     """Preserve the verdict-only Phase 2 interface for existing callers."""
     return run_phase2_state_machine(
         case_spec, phase0, submission, verify_dir, session_factory=session_factory,
         calibrated_baseline=calibrated_baseline, reset_state_fn=reset_state_fn,
         witness_runner=witness_runner, qa_extension_fn=qa_extension_fn,
-        allow_qa_extension=allow_qa_extension,
+        allow_qa_extension=allow_qa_extension, review_fn=review_fn,
     ).verdict

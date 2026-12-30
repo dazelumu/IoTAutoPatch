@@ -35,6 +35,7 @@ _EXTRA = '''
 def more(client):
     client.http("GET", "/limit-91")
     client.expect_status_in([200])
+    client.expect_body_contains("ok")
 '''
 _EXTENDED = _SUITE + _EXTRA
 _DEV = ["/normal", "/related"]

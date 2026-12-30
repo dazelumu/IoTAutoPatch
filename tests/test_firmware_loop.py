@@ -6119,7 +6119,9 @@ def test_patch_site_hit_probe_uses_valid_controller_wrapper(tmp_path):
     assert "return 0" in source
     object_path = compile_repair_object(
         _wrapper_source(source), tmp_path / "hit-wrapper")
-    verdict = validate_repair_object(object_path, mode="wrapper")
+    with pytest.raises(RepairError, match="Forbidden MIPS syscall"):
+        validate_repair_object(object_path, mode="wrapper")
+    verdict = validate_repair_object(object_path, mode="wrapper", allow_witness_trace=True)
     assert verdict["size"] > 0
     assert verdict["entry_offset"] == 0
     assert verdict["trampoline_offset"] >= verdict["entry_offset"]

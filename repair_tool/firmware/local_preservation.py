@@ -9,7 +9,6 @@ import struct
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from difflib import SequenceMatcher
 from io import BytesIO
 from pathlib import Path
 from typing import Literal
@@ -26,8 +25,10 @@ from .custom_elf_patch import audit_custom_elf
 from .elf_structural_audit import audit_elf_pair
 from .script_safety import analyze_php_safety, analyze_shell_safety, check_php_ast_syntax
 from .source_preservation import source_violations
+from .text_edits import changed_line_count, replay_text_edits
 from .v3_contracts import FrozenEndpointManifest, is_site_vaddr, validate_sha256
 from .verification_records import VerificationRecord, freeze_json, require_bool, require_text
+from .wrapper_sanity import analyze_wrapper_c_source
 
 _INPUT_ERRORS = (OSError, ValueError, TypeError, LookupError, OverflowError, struct.error,
                  ELFError, RepairError)
@@ -47,10 +48,17 @@ class LocalPreservationVerdict(VerificationRecord):
     candidate_sha256: str
     per_site: tuple[dict, ...]
     violations: tuple[str, ...]
+    safety_warnings: tuple[str, ...] = ()
+
+    @classmethod
+    def from_dict(cls, data: Mapping):
+        """Read Check 3 records written before warnings were aggregated."""
+        return super(LocalPreservationVerdict, cls).from_dict({"safety_warnings": (), **data})
 
     def __post_init__(self):
         require_bool(self.passed, "passed")
         self._strings("violations")
+        self._strings("safety_warnings")
         if (self.passed == bool(self.violations)
                 or self.fail_tag != (None if self.passed else "FAIL_LOCAL_EQUIV")):
             raise ValueError("Inconsistent local verification result")
@@ -67,6 +75,15 @@ class LocalPreservationVerdict(VerificationRecord):
                 if self.passed and not row["passed"]:
                     raise ValueError("Failed site in successful verification")
         object.__setattr__(self, "per_site", freeze_json(self.per_site))
+        warnings = list(self.safety_warnings)
+        for row in self.per_site:
+            findings = row.get("safety_warnings", ())
+            if not isinstance(findings, tuple):
+                raise TypeError("Expected per-site warnings")
+            for finding in findings:
+                require_text(finding, "safety warning")
+            warnings.extend(findings)
+        object.__setattr__(self, "safety_warnings", tuple(dict.fromkeys(warnings)))
 
 
 def _index(records, name):
@@ -292,12 +309,10 @@ def verify_general_elf_candidate(
             for site, source in c_sources_by_site.items():
                 if type(site) is not int or (site != 0 and site not in sites):
                     raise ValueError("C source references an unedited site")
-                problems = source_violations(source)
-                violations.extend(f"{site:#x}: {msg}" for msg in problems)
-                if problems:
-                    for row in rows:
-                        if site == 0 or row.get("site") == site:
-                            row.update(passed=False, violations=list(problems))
+                warnings = [f"{site:#x}: {msg}" for msg in source_violations(source)]
+                for row in rows:
+                    if warnings and (site == 0 or row.get("site") == site):
+                        row.setdefault("safety_warnings", []).extend(warnings)
     except _INPUT_ERRORS as exc:
         violations.append(f"ELF verification failed: {exc}")
     return LocalPreservationVerdict(not violations, "FAIL_LOCAL_EQUIV" if violations else None,
@@ -323,15 +338,19 @@ def _verify_pair(original, final, backend, record, directory, sources, expected_
         raise ValueError("Object artifact references an unedited site")
     redirects, helpers = [], []
     for site, edit in edits.items():
-        problems = []
+        problems, warnings = [], []
         try:
             if sources is not None:
-                problems.extend(source_violations(sources[site]))
+                warnings = [f"{site:#x}: {msg}" for msg in source_violations(sources[site])]
+                warnings.extend(f"{site:#x}: {msg}" for msg in analyze_wrapper_c_source(
+                    sources[site], mode=edit.get("mode", "wrapper")))
             _verify_site(backend, original, final, edit, implants[site], artifacts.get(site),
                          directory, redirects, helpers)
         except _INPUT_ERRORS as exc:
             problems.append(f"Invalid patch evidence or code: {exc}")
         row = {"site": site, "passed": not problems, "violations": problems}
+        if warnings:
+            row["safety_warnings"] = warnings
         if edit.get("mode") in ("wrapper", "leaf"):
             row["mode"] = edit["mode"]
         for key in ("redirect_vaddr", "redirect_span", "implant_vaddr", "entry_vaddr"):
@@ -445,18 +464,17 @@ def _check_syntax(kind: _TextKind, path: Path, data: bytes, suffix: str) -> bool
             return False
         if not ok:
             raise ValueError(reason)
-    elif kind == "lua":
-        return False
     else:
-        raise ValueError("Shell syntax checker unavailable")
+        return False
     return True
 
 
 def verify_text_preservation(
     *, baseline_file: Path, candidate_file: Path, artifact_kind: _TextKind | None = None,
     max_changed_lines: int = 200, syntax_checker: _SyntaxChecker | None = None,
+    patch_record: Mapping[str, object] | None = None,
 ) -> LocalPreservationVerdict:
-    """Bind a bounded line edit and syntax verdict to the exact file contents."""
+    """Check syntax and bind optional declared replacements to the exact file contents."""
     baseline_sha = candidate_sha = ""
     kind = artifact_kind
     changed_lines = 0
@@ -480,30 +498,37 @@ def verify_text_preservation(
         if b"\x00" in before or b"\x00" in after:
             raise ValueError("Binary NUL in text artifact")
 
-        # Unified diffs count both deleted and inserted lines. Count each original
-        # line only once when deciding whether the file was replaced wholesale.
-        old, new = before.splitlines(keepends=True), after.splitlines(keepends=True)
-        matches = SequenceMatcher(None, old, new, autojunk=False).get_matching_blocks()
-        retained = sum(block.size for block in matches)
-        changed_lines = len(old) + len(new) - 2 * retained
-        if changed_lines > max_changed_lines:
-            raise ValueError(f"Changed {changed_lines} lines, limit {max_changed_lines}")
-        if len(old) > 20 and len(old) - retained > 0.8 * len(old):
-            raise ValueError("Wholesale replacement of over 80% of original lines")
+        if patch_record is not None:
+            _check_digests(patch_record, baseline_sha, candidate_sha, violations)
+            if patch_record.get("artifact_kind", kind) != kind:
+                raise ValueError("Text artifact kind mismatch")
+            if "edits" in patch_record:
+                replayed = replay_text_edits(before.decode(errors="surrogateescape"), patch_record["edits"])
+                if replayed.encode(errors="surrogateescape") != after:
+                    raise ValueError("Candidate does not match declared text edits")
 
-        syntax_checked = True
+        changed_lines, deleted = changed_line_count(before, after)
+        if changed_lines > max_changed_lines:
+            safety_warnings.append(f"Changed line count {changed_lines} exceeds limit {max_changed_lines}")
+        original_lines = len(before.splitlines())
+        if original_lines > 20 and deleted > 0.8 * original_lines:
+            safety_warnings.append("Wholesale replacement of over 80% of original lines")
+
         if syntax_checker is None:
             suffix = (baseline_file.suffix or candidate_file.suffix).lower()
             syntax_checked = _check_syntax(kind, candidate_file, after, suffix)
+            if not syntax_checked and kind != "config":
+                raise ValueError(f"{kind} syntax checker unavailable")
         else:
             ok, reason = syntax_checker(kind, candidate_file)
+            syntax_checked = True
             require_bool(ok, "syntax result")
             if not ok:
                 raise ValueError(reason or "Syntax check failed")
         if kind in ("php", "shell"):
             analyze = analyze_php_safety if kind == "php" else analyze_shell_safety
             safety = analyze(before.decode(errors="surrogateescape"), after.decode(errors="surrogateescape"))
-            violations.extend(safety.violations)
+            safety_warnings.extend(safety.violations)
             safety_warnings.extend(safety.warnings)
         if candidate_file.read_bytes() != after or baseline_file.read_bytes() != before:
             raise ValueError("Text artifact changed during verification")
@@ -511,7 +536,7 @@ def verify_text_preservation(
         violations.append(f"Text verification failed: {exc}")
     row = {"artifact_kind": kind, "changed_lines": changed_lines,
            "syntax_checked": syntax_checked, "passed": not violations}
-    if kind in ("php", "shell"):
+    if safety_warnings or kind in ("php", "shell"):
         row["safety_warnings"] = safety_warnings
     return LocalPreservationVerdict(not violations, "FAIL_LOCAL_EQUIV" if violations else None,
                                     baseline_sha, candidate_sha, (row,), tuple(violations))
@@ -538,4 +563,4 @@ def verify_artifact_preservation(
         )
     return verify_text_preservation(baseline_file=baseline_file, candidate_file=candidate_file,
                                     artifact_kind=kind, max_changed_lines=max_changed_lines,
-                                    syntax_checker=syntax_checker)
+                                    syntax_checker=syntax_checker, patch_record=patch_record)

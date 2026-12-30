@@ -1,6 +1,8 @@
 """Tests for P0 prompt/seeding upgrades and P1 generic text_patcher workflows."""
 from __future__ import annotations
 
+import sys
+
 import yaml
 from pathlib import Path
 
@@ -69,7 +71,8 @@ def test_p1_text_policy_edit_doctor_and_verify_roundtrip(tmp_path: Path, monkeyp
 
     from repair_tool.firmware.case import firmware_doctor
     doc = firmware_doctor(cfg)
-    assert doc["status"] == "ready"
+    assert doc["status"] == ("ready" if sys.platform.startswith("linux") else "not_ready")
+    assert doc["api_key_present"] and doc["software_lineage"]["source_mode"] == "installed"
     assert doc["firmware"]["target_text_valid"] is True
 
     class _FakeModel:

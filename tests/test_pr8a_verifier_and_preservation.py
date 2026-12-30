@@ -154,6 +154,10 @@ def test_text_dispatch(tmp_path: Path, suffix: str, kind: ArtifactKind, text: st
     original.write_bytes(text.encode())
     patched.write_bytes(text.replace("1", "2").encode())
     result = verify_artifact_preservation(baseline_file=original, candidate_file=patched)
+    if kind == "lua" and not shutil.which("luac"):
+        assert not result.passed and "unavailable" in result.violations[0]
+        assert not result.per_site[0]["syntax_checked"]
+        return
     assert result.passed and result.baseline_sha256 == hashlib.sha256(original.read_bytes()).hexdigest()
     assert result.candidate_sha256 == hashlib.sha256(patched.read_bytes()).hexdigest()
     assert result.per_site == ({"artifact_kind": kind, "changed_lines": 2,
@@ -190,7 +194,7 @@ def test_optional_syntax_tools(tmp_path: Path, suffix: str, program: str, flag: 
         assert run.call_args.args[0] == [program, *options, flag, str(patched)]
     with patch.object(shutil, "which", return_value=None):
         result = verify_text_preservation(baseline_file=original, candidate_file=patched)
-        assert result.passed and result.per_site[0]["syntax_checked"] == (suffix == "php")
+        assert result.passed == result.per_site[0]["syntax_checked"] == (suffix == "php")
         if suffix == "php":
             patched.write_text("<?php }{")
             assert not verify_text_preservation(baseline_file=original, candidate_file=patched).passed
@@ -202,8 +206,10 @@ def test_diff_limits_and_callback(tmp_path: Path) -> None:
     lines = [f"x={n}\n" for n in range(25)]
     original.write_text("".join(lines))
     patched.write_text("".join(lines[:5]))
-    assert not verify_text_preservation(baseline_file=original, candidate_file=patched,
-                                        max_changed_lines=19).passed
+    result = verify_text_preservation(baseline_file=original, candidate_file=patched,
+                                      max_changed_lines=19, syntax_checker=lambda *_: (True, ""))
+    assert result.passed and len(result.safety_warnings) == 1
+    assert "limit 19" in result.safety_warnings[0]
 
     def check(kind: str, path: Path) -> tuple[bool, str]:
         assert kind == "lua" and path == patched
@@ -213,8 +219,9 @@ def test_diff_limits_and_callback(tmp_path: Path) -> None:
                                           max_changed_lines=20, syntax_checker=check)
     assert "invalid syntax" in result.violations[0]
     patched.write_text("".join(lines[:4]))
-    result = verify_text_preservation(baseline_file=original, candidate_file=patched)
-    assert "80%" in result.violations[0] and not result.per_site[0]["syntax_checked"]
+    result = verify_text_preservation(baseline_file=original, candidate_file=patched,
+                                      syntax_checker=lambda *_: (True, ""))
+    assert result.passed and "80%" in result.safety_warnings[0] and result.per_site[0]["syntax_checked"]
 
 
 def _safety(trial: SafetyTrialRecord, kind: str = "access_control") -> CheckResult:
@@ -231,7 +238,7 @@ def test_policy_and_denial() -> None:
     assert _safety(trial).fail_tag == "FAIL_SAFETY"
     assert _safety(replace(trial, policy_satisfied=True)).fail_tag == "FAIL_SAFETY"
     for status in (400, 401, 403, 404, 405, 301, 302, 303, 307, 308):
-        assert _safety(replace(trial, http=replace(_HTTP, http_status=status))).passed
+        assert _safety(replace(trial, http=replace(_HTTP, http_status=status))).passed == (status in (401, 403))
     closed = replace(_HTTP, http_status=None, receive="eof_empty", body_bytes=0,
                      body_text="", transport_ok=False)
     assert _safety(replace(trial, http=closed)).fail_tag == "FAIL_SAFETY"
@@ -309,3 +316,18 @@ def test_legacy_json_and_validation() -> None:
         SafetyTrialRecord.from_dict({**_SAFETY.to_dict(), "policy_satisfied": "false"})
     with pytest.raises(TypeError):
         NormalTrialRecord.from_dict({**_NORMAL.to_dict(), "baseline_postcondition_ok": 0})
+
+
+def test_text_record_binding(tmp_path):
+    original, patched = tmp_path / "settings.conf", tmp_path / "candidate"
+    original.write_bytes(b"x=1\n")
+    patched.write_bytes(b"x=2\n")
+    record = dict(target_sha256=hashlib.sha256(original.read_bytes()).hexdigest(),
+                  candidate_sha256=hashlib.sha256(patched.read_bytes()).hexdigest(),
+                  edits=[dict(old="1", new="2")], artifact_kind="config")
+    args = dict(baseline_file=original, candidate_file=patched)
+    assert verify_artifact_preservation(**args, patch_record=record).passed
+    for change in (dict(target_sha256="0"*64), dict(candidate_sha256="0"*64),
+                   dict(edits=[dict(old="1", new="3")]), dict(artifact_kind="shell")):
+        result = verify_artifact_preservation(**args, patch_record=record | change)
+        assert not result.passed and result.fail_tag == "FAIL_LOCAL_EQUIV"

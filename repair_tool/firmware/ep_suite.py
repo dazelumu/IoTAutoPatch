@@ -13,7 +13,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, Self, TypedDict, TypeVar, Unpack
 
-from .ep_suite_preflight import validate_suite_code as _validate_suite_code
+from .ep_suite_preflight import MAX_SUITE_BYTES, is_case_decorator, validate_suite_code as validate_suite_code
 from .handler_obligations import (
     INVALID_ROLES, VALID_ROLES, HandlerObligations, parse_handler_obligations,
     validate_handler_obligations,
@@ -346,6 +346,8 @@ def _discover_suite(source: str) -> tuple[SuiteInventory, dict[str, str]]:
 def _parse_declarations(source: str) -> tuple[
     tuple[CaseSpec, ...], dict[str, str], HandlerObligations | None, dict[str, str],
 ]:
+    if len(source.encode("utf-8")) > MAX_SUITE_BYTES:
+        raise ValueError(f"Suite source exceeds {MAX_SUITE_BYTES} UTF-8 bytes")
     try:
         tree = ast.parse(source)
     except SyntaxError as exc:
@@ -386,9 +388,7 @@ def _parse_declarations(source: str) -> tuple[
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
         for dec in node.decorator_list:
-            target = dec.func if isinstance(dec, ast.Call) else dec
-            if not ((isinstance(target, ast.Name) and target.id == "case") or
-                    (isinstance(target, ast.Attribute) and target.attr == "case")):
+            if not is_case_decorator(dec):
                 continue
             if not isinstance(node, ast.FunctionDef) or node not in tree.body or not isinstance(dec, ast.Call):
                 raise ValueError("Expected @case(...) on a top-level synchronous function")
@@ -433,9 +433,12 @@ def _expected_partition(inventory: SuiteInventory) -> tuple[tuple[str, ...], tup
 
 def validate_inventory(
     inventory: SuiteInventory, *, require_full_roles: bool = True, require_handler_obligations: bool = False,
+    require_nonempty_holdout: bool = False,
 ) -> tuple[bool, tuple[str, ...]]:
     """Check mandatory coverage, documented exceptions and the feedback partition."""
     issues: list[str] = []
+    if require_nonempty_holdout and not inventory.holdout_case_ids:
+        issues.append("A non-empty holdout is required")
     if inventory.handler_obligations is not None:
         _, coverage_issues = validate_handler_obligations(inventory.handler_obligations, inventory.cases)
         issues.extend(coverage_issues)
@@ -458,24 +461,26 @@ def validate_inventory(
     return not issues, tuple(issues)
 
 
-def _require_valid_inventory(inventory: SuiteInventory, require_full_roles: bool) -> None:
-    ok, issues = validate_inventory(inventory, require_full_roles=require_full_roles)
+def _require_valid_inventory(inventory: SuiteInventory, require_full_roles: bool,
+                             require_nonempty_holdout: bool = False) -> None:
+    ok, issues = validate_inventory(inventory, require_full_roles=require_full_roles,
+                                    require_nonempty_holdout=require_nonempty_holdout)
     if not ok:
         raise ValueError("; ".join(issues))
 
 
 def freeze_suite(source_path: Path, dest_dir: Path, *, provenance: str = "independent_qa_phase0b",
-                 require_full_roles: bool = True,
+                 require_full_roles: bool = True, require_nonempty_holdout: bool = False,
                  extension_of: FrozenSuiteRecord | None = None) -> FrozenSuiteRecord:
     """Validate and exclusively create a read-only suite and its digest manifest."""
     data = source_path.read_bytes()
     source = data.decode("utf-8")
     if extension_of is None:
         inventory = discover_suite_source(source)
-        _require_valid_inventory(inventory, require_full_roles)
     else:
         inventory, _ = verify_append_only_dev_extension(
             extension_of, source, require_full_roles=require_full_roles)
+    _require_valid_inventory(inventory, require_full_roles, require_nonempty_holdout)
     dest_dir.mkdir(parents=True, exist_ok=True)
     path = dest_dir.resolve() / "ep_suite.py"
     record = FrozenSuiteRecord(str(path), hashlib.sha256(data).hexdigest(), inventory, provenance)
@@ -595,20 +600,3 @@ def authenticate_frozen_suite(frozen: FrozenSuiteRecord, *, require_full_roles: 
     canonical, _ = verify_append_only_dev_extension(parent, source, require_full_roles=require_full_roles)
     if frozen.provenance != parent.provenance or inventory != canonical:
         raise ValueError("Extension disagrees with frozen parent")
-
-
-_TARGET_CLIENT_PUBLIC = frozenset(name for name in dir(TargetClient) if not name.startswith("_"))
-_CLIENT_RESPONSE_PUBLIC = frozenset(name for name in dir(ClientResponse) if not name.startswith("_"))
-_TARGET_CLIENT_ATTRS = frozenset(dir(TargetClient)) | frozenset({"_host", "_rpc", "_cookies"})
-_CLIENT_RESPONSE_ATTRS = frozenset(dir(ClientResponse))
-
-
-def validate_suite_code(source: str) -> tuple[bool, tuple[str, ...]]:
-    """Statically validate QA suite code at submission time before calibration."""
-    return _validate_suite_code(
-        source,
-        target_client_public=_TARGET_CLIENT_PUBLIC,
-        client_response_public=_CLIENT_RESPONSE_PUBLIC,
-        target_client_attrs=_TARGET_CLIENT_ATTRS,
-        client_response_attrs=_CLIENT_RESPONSE_ATTRS,
-    )

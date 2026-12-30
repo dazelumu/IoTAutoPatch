@@ -41,11 +41,12 @@ from test_pr_q3b_phase2_state_machine import (
 )
 
 _TYPICAL = _IMPORT + _VALID
-_SECOND = _VALID.replace('case_id="normal"', 'case_id="second"').replace("business", "another")
+_SECOND = _VALID.replace('case_id="normal"', 'case_id="second"').replace("def business", "def another")
 _EXTRA = '''
 @case("valid_sibling")
 def test_extra(client: TargetClient) -> None:
     client.http("GET", "/edge")
+    client.expect_body_contains("ok")
 '''
 
 
@@ -341,7 +342,7 @@ def test_idle_policy_across_both_checks_and_extension(tmp_path: Path) -> None:
     assert check2(inventory, normal).passed and check1(inventory, safety, vuln_class="access_control").passed
     assert "uptime" in details["rejection"]["delta"]["changed"]
     strict = replace(inventory, nvram_volatility_policy=NvramVolatilityPolicy())
-    assert not check2(strict, normal).passed and not check1(strict, safety, vuln_class="access_control").passed
+    assert check2(strict, normal).passed and not check1(strict, safety, vuln_class="access_control").passed
 
     source = Path(frozen.suite_path).read_text()
     child = _frozen(tmp_path, source + _EXTRA, frozen)
@@ -361,8 +362,10 @@ def test_one_idle_pass_or_protected_key_is_insufficient(tmp_path: Path, key: str
     record = ep.calibrate_baseline(_freeze(tmp_path), session_factory=lambda: next(guests),
                                    baseline_sha256=_SHA, vuln_class="access_control", idle_nvram_sample_seconds=0)
     assert record.idle_nvram_drift_samples == ((("uptime",) if key == "uptime" else ()), ())
-    assert not record.usable and not record.nvram_volatility_policy.changed_keys
-    assert any("digest" in issue for issue in record.issues)
+    assert record.usable and not record.nvram_volatility_policy.changed_keys
+    inv, normal, safety, _ = ep.collect_candidate_trials(record, _Drift(_ONE, key=key, idle=False))
+    assert check2(inv, normal).passed
+    assert check1(inv, safety, vuln_class="access_control").fail_tag == "FAIL_STATE_CORRUPTION"
 
 
 @pytest.mark.parametrize("assertion", ["", "client.expect_nvram_changed()", 'client.expect_nvram_changed("uptime")'])
@@ -394,7 +397,7 @@ def test_candidate_telemetry_cannot_substitute_for_expected_write(tmp_path: Path
     assert check2(inventory, normal).fail_tag == "FAIL_FUNCTIONAL"
 
 
-def test_volatile_mutations_and_scope_still_fail(tmp_path: Path) -> None:
+def test_unasserted_mutations_and_scope_still_fail_on_rejection(tmp_path: Path) -> None:
     baseline = _sample(_freeze(tmp_path))
     inv, normal, safety, _ = ep.collect_candidate_trials(baseline, _Drift(_ONE, idle=False))
     after = replace(_EMPTY, keys={"uptime": _ONE})
@@ -406,7 +409,7 @@ def test_volatile_mutations_and_scope_still_fail(tmp_path: Path) -> None:
         invalid = replace(safety[0], nvram_before=first, nvram_after=last)
         valid = replace(normal[0], nvram_before=first, nvram_after=last)
         assert check1(inv, [invalid], vuln_class="access_control").fail_tag == "FAIL_STATE_CORRUPTION"
-        assert check2(inv, [valid]).fail_tag == "FAIL_FUNCTIONAL"
+        assert check2(inv, [valid]).passed
 
 
 def test_baseline_record_legacy_defaults_and_validation(tmp_path: Path) -> None:
@@ -438,6 +441,11 @@ def test_preboot_binding_rejects_each_mismatch(
     assert baseline.usable
     bad_split = replace(frozen.inventory, dev_case_ids=("normal",), holdout_case_ids=("rejection",))
     boot = Mock(side_effect=AssertionError("unexpected boot"))
+    empty = phase2.run_phase2_state_machine(
+        spec, phase0, valid_submission, tmp_path / "empty", session_factory=boot, calibrated_baseline=baseline)
+    assert empty.verdict.fail_tag == "FAIL_EVIDENCE" and "non-empty holdout" in str(empty.verdict.reasons)
+    # Exercise each independent binding check without the empty partition masking it.
+    spec = replace(spec, require_nonempty_holdout=False)
     ref = baseline.valid_baselines["normal"]
     for version in (0, 3, True, 1.0):
         with pytest.raises(ValueError):
@@ -551,7 +559,8 @@ INAPPLICABLE_ROLES = {"valid_boundary": "No numeric input", "valid_sibling": "On
 '''
     agents = _Harness("pass")
     agents.suites = iter([suite])
-    result = agents.run(replace(spec, qa_require_full_roles=False, enable_causal_redeploy=False), tmp_path)
+    result = agents.run(replace(spec, qa_require_full_roles=False, enable_causal_redeploy=False,
+                                require_nonempty_holdout=False), tmp_path)
     assert result.verdict == "PASS" and not _trials(tmp_path)["holdout_started"]
     assert [g.name for g in agents.phase2_guests()] == ["sandbox_phase2", "sandbox_witness"]
     factory = Mock(side_effect=_Session)
@@ -598,7 +607,7 @@ def test_extension_mcp_cli_and_frame_budget(tmp_path: Path) -> None:
     target.write_text("setting=true\n")
     source = _TYPICAL + _SECOND + _INVALID
     parent = _frozen(tmp_path, source)
-    args = [sys.executable, "-m", mcp.__name__, "--mode", "qa", "--target-binary", str(target),
+    args = [sys.executable, "-m", mcp.__name__, "--mode", "qa", "--no-require-full-roles", "--target-binary", str(target),
             "--webroot-dir", str(web), "--state-dir", str(state), "--extension-parent-suite",
             str(tmp_path / "parent/frozen_suite.json")]
     tools = mcp.RepairTools(state, target, web, mode="qa", extension_parent_suite=parent)
@@ -608,7 +617,7 @@ def test_extension_mcp_cli_and_frame_budget(tmp_path: Path) -> None:
     manifest = state / "qa_submission.json"
 
     def submit(text: str) -> dict[str, Any]:
-        params = dict(name="submit_ep_suite", arguments=dict(source=text, summary="qa", require_full_roles=False))
+        params = dict(name="submit_ep_suite", arguments=dict(source=text, summary="qa"))
         request = json.dumps(dict(jsonrpc="2.0", id=1, method="tools/call", params=params)) + "\n"
         result = subprocess.run(args, input=request, text=True, capture_output=True, timeout=10, check=True)
         return json.loads(result.stdout)["result"]["structuredContent"]
@@ -1065,14 +1074,15 @@ def test_response_marker_absence_requires_usable_exchange() -> None:
     for obs in (_obs(status=503), _obs(b"flag", 503, "https"), _obs(b"", scheme="tcp"),
                 _obs(b"", scheme="udp"), replace(_obs(), status_code=None), replace(_obs(), timed_out=True)):
         for marker in (combine_markers(None, obs.to_http_observation(), ("flag",)), ep._markers(None, case, obs)):
-            assert marker and not marker.complete and marker.any_present == ("flag" in obs.response_text)
+            assert marker and marker.complete == (obs.status_code == 503)
+            assert marker.any_present == ("flag" in obs.response_text)
 
 
 def test_strict_redirect_denial_and_live_location() -> None:
     base = _obs(b"", 302).to_http_observation()
     inv = ep.ExpectedTestInventory(("s",), ("n",), "independent", False)
     trial = ep.SafetyTrialRecord("s", None, base, None, _LIVE, _EMPTY, _EMPTY, True, expected_policy_denied=True)
-    assert check1(inv, [trial], vuln_class="access_control").passed
+    assert not check1(inv, [trial], vuln_class="access_control").passed
     assert not ep._denied(_obs(b"", 302))
     for mode in ("live", "ep"):
         strict = replace(inv, evidence_mode=mode)
@@ -1248,6 +1258,8 @@ def test_midbatch_reset_error_preserves_completed_trial_failures(
     good = ep._CaseRun(ep.CaseExecution((obs,), ()), _EMPTY, _EMPTY, delta, _LIVE, None, True, "", (digest,))
     base = ep.ValidCaseBaseline(obs, digest, _EMPTY, _EMPTY, True, True, (), (good, good), (digest,))
 
+    (tmp_path / "base").touch()
+    (tmp_path / "cand").touch()
     for kind in ("functional", "safety"):
         for part in ("original", "extended", "holdout"):
             if part == "extended" and kind == "safety":
@@ -1295,9 +1307,10 @@ def test_midbatch_reset_error_preserves_completed_trial_failures(
             )
             sp = NS(target_rel="t", ready_path="/", ready_port=80, ready_timeout=1, readiness_spec=lambda: None,
                     case_timeout_seconds=3, marker_paths=(), process_name="p", vuln_class="access_control",
-                    enable_causal_redeploy=False)
+                    enable_causal_redeploy=False, enable_independent_reviewer=False)
             state = phase2._Verification(
-                sp, NS(baseline_sha256=_SHA), NS(candidate_path=tmp_path / "cand", candidate_sha256=_SHA),
+                sp, NS(baseline_sha256=_SHA, target_binary=tmp_path / "base"),
+                NS(candidate_path=tmp_path / "cand", candidate_sha256=_SHA),
                 tmp_path / f"mb_{part}_{kind}", lambda *a: _G(), cal, reset, None, None)
             state.skip_reason = "mock"
             state.local = phase2.LocalPreservationVerdict(True, None, _SHA, _SHA, (), ())

@@ -82,22 +82,22 @@ def _target_signal(returncode: int,
     if match is None:
         return None, "unavailable"
     try:
-        expected = signal.Signals(int(match.group(1))).name
+        signum = signal.Signals(int(match.group(1)))
     except ValueError:
         return None, "unavailable"
     reported = match.group(2).decode("ascii", "ignore")
-    strsignal = getattr(signal, "strsignal", None)
-    descriptor = (strsignal(int(match.group(1)))
-                  if strsignal is not None else {
-                      signal.SIGABRT: "Aborted",
-                      signal.SIGBUS: "Bus error",
-                      signal.SIGFPE: "Floating point exception",
-                      signal.SIGILL: "Illegal instruction",
-                      signal.SIGSEGV: "Segmentation fault",
-                  }.get(signal.Signals(int(match.group(1)))))
-    if reported not in {expected, descriptor}:
+    # Linux guest logs retain their English descriptors on other hosts.
+    descriptor = {
+        signal.SIGABRT: "Aborted",
+        signal.SIGBUS: "Bus error",
+        signal.SIGFPE: "Floating point exception",
+        signal.SIGILL: "Illegal instruction",
+        signal.SIGSEGV: "Segmentation fault",
+    }.get(signum)
+    local = signal.strsignal(signum) if hasattr(signal, "strsignal") else None
+    if reported not in {signum.name, descriptor, local}:
         return None, "unavailable"
-    return expected, "qemu_stderr"
+    return signum.name, "qemu_stderr"
 
 
 def cgi_environment(request_method: str, soap_action: str, *,

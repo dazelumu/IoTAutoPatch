@@ -30,6 +30,7 @@ _TCP_CASE = """
 @case("invalid_repro")
 def restricted(client):
     client.tcp(9000, b"read")
+    client.expect_body_contains("Access DENIED")
     client.expect_policy_denied()
 """
 
@@ -169,15 +170,18 @@ from repair_tool.firmware.ep_suite import case
 @case("valid_typical")
 def typical(client):
     client.http("GET", "/normal")
+    client.expect_body_contains("ok")
 
 @case("valid_sibling")
 def sibling(client):
     client.http("GET", "/related")
+    client.expect_body_contains("ok")
 """
 _BOUNDARY = """
 @case("valid_boundary", holdout=True)
 def private_edge_73(client):
     client.http("GET", "/limit-91")
+    client.expect_body_contains("ok")
 """
 # Only the second and third invalid cases reproduce. Replay must select the second.
 _BINARY = _VALID + _BOUNDARY + """
@@ -224,7 +228,8 @@ class _Guest(_FakeSession):
         if path in ("/trigger", "/variant") and original:
             return replace(EOF_HTTP, path=path)
         if path == "/wall" or (path == "/protected" and not original):
-            return replace(OK_HTTP, path=path, http_status=302, headers={"Location": "/login"})
+            return replace(OK_HTTP, path=path, http_status=302, headers={"Location": "/login"},
+                           body_text="login", body_bytes=5)
         if path == "/blocked" or (path == "/limit-91" and self._current_sha == self.narrow_sha):
             return replace(OK_HTTP, path=path, http_status=403, body_text="denied", body_bytes=6)
         return replace(OK_HTTP, path=path)
@@ -257,7 +262,8 @@ class _Agents:
         mode = option("--mode")
         self.calls.append((mode, cmd[cmd.index("--model") + 1]))
         tools = RepairTools(option("--state-dir"), option("--target-binary"),
-                            option("--webroot-dir"), mode=mode)
+                            option("--webroot-dir"), mode=mode,
+                            require_full_roles="--no-require-full-roles" not in args)
         if mode == "qa":
             self.qa_prompts.append(prompt)
             result = tools.submit_ep_suite(next(self.suites), "Independent regression suite")
@@ -274,10 +280,9 @@ class _Agents:
                     self.narrow_sha = built["candidate_sha256"]
             else:
                 assert mode == "text_repair"
-                sites = []
                 built = tools.propose_text_patch([dict(old="allow", new="deny")])
             assert built["check3_passed"], built
-            assert tools.submit_candidate(built["candidate_id"], sites, "Update behavior")["submitted"]
+            assert tools.submit_candidate(built["candidate_id"], "Update behavior")["submitted"]
         stdout = "{}"
         if mode == "qa":
             index = len(self.qa_prompts)
@@ -373,6 +378,15 @@ def test_text_targets_and_http_redirect_refusal(tmp_path, qa_case, name, kind, o
         evidence = json.loads(result.phase0b.calibrated_baseline_path.read_bytes())
         inventory = evidence["frozen_suite"]["inventory"]
         assert set(inventory["inapplicable_roles"]) == {"valid_boundary"}
+
+
+def test_empty_holdout_stops_phase0b_before_calibration(tmp_path, qa_case):
+    agents = _Agents(_VALID.split('@case("valid_sibling")')[0]
+                     + '@case("invalid_repro")\ndef trigger(client): client.http("GET", "/trigger")\n')
+    result = _run(replace(qa_case, qa_require_full_roles=False), tmp_path, agents, qa_max_rounds=1)
+    assert result.fail_tag == "FAIL_EVIDENCE" and result.rounds_used == 0
+    assert result.phase0b.issues == ("A non-empty holdout is required",)
+    assert result.phase0b.calibrated_baseline_path is None
 
 
 def test_unusable_phase0b_never_starts_repair(tmp_path, qa_case):

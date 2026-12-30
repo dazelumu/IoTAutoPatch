@@ -184,8 +184,6 @@ def test_invalid_branch_or_payload(tmp_path):
             _build(target, dict(edit, **change), helper_code_hex=RET["arm"])
     with pytest.raises(ValueError, match="mutually exclusive"):
         _build(target, edit, helper_c_source="int x;", helper_code_hex="00")
-    with pytest.raises(ValueError, match="strncpy"):
-        _build(target, edit, helper_c_source="strncpy(d,s,9);")
 
 
 @pytest.mark.parametrize("machine,branch,limit", [
@@ -214,7 +212,8 @@ def test_manifest_sources_and_record_binding(tmp_path):
     assert not _verify(target, built, manifest=freeze(target, B)).passed
     assert not _verify(target, built, manifest=replace(
         manifest, binary_sha256="a"*64, manifest_sha256="")).passed
-    assert not _verify(target, built, c_sources_by_site={0: "strncpy(d,s,8);"}).passed
+    check = _verify(target, built, c_sources_by_site={0: "strncpy(d,s,8);"})
+    assert check.passed and "strncpy" in check.safety_warnings[0]
     record = built["record"]
     assert not verify_general_elf_candidate(target, built["candidate"], patch_record=record,
                                              declared_edits=[]).passed
@@ -233,8 +232,9 @@ def test_compiled_leaf_relocated_at_final_address(tmp_path, monkeypatch):
     def relocate(code, addr, **kwargs):
         code[:] = struct.pack("<I", addr)
     backend.relocate_implant.side_effect = relocate
-    source = "int repair_entry(void) { return 0; }"
+    source = "int repair_entry(int ret, int cap) { return ret >= cap ? cap - 1 : ret; }"
     built = _build(target, _edit(target, A - BASE, branch="arm_bl"), helper_c_source=source, deadline=123)
+    assert "clamp" in built["safety_warnings"][0]
     backend.compile_repair.assert_called_once()
     assert backend.compile_repair.call_args.kwargs["deadline"] == 123
     backend.validate_repair_object.assert_called_once_with(backend.compile_repair.return_value, mode="leaf")
@@ -280,9 +280,9 @@ def test_mcp_submission(tmp_path, kind):
     assert result["implanted_sites"] == [base + SITE]
     assert bool(result["helper_vaddr"]) == bool(branch)
     submit = dict(candidate_id=result["candidate_id"], summary="Bound the operation")
-    with pytest.raises(ValueError, match="exactly"):
+    with pytest.raises(ValueError, match="Unexpected field"):
         server.call("submit_candidate", dict(submit, covered_sites=[base + SITE + 4]))
-    assert server.call("submit_candidate", dict(submit, covered_sites=[edit["vaddr"]]))["submitted"]
+    assert server.call("submit_candidate", submit)["submitted"]
     submission = json.loads((server.state / "submission.json").read_bytes())
     assert json.loads(Path(submission["c_sources_path"]).read_bytes()) == sources
     record = json.loads(Path(submission["patch_record_path"]).read_bytes())
@@ -338,10 +338,10 @@ def test_mcp_rejected_source_and_failed_submission(tmp_path):
     edit["vaddr"] = str(edit["vaddr"])
     result = server.call("apply_custom_elf_patch", {
         "byte_edits": [edit], "helper_c_source": "int repair_entry(void) { strncpy(d,s,4); }"})
-    assert not result["built_ok"] and result["check3_fail_tag"] == "FAIL_LOCAL_EQUIV"
-    assert "strncpy" in str(result["check3_violations"])
+    assert not result["built_ok"] and result["check3_fail_tag"] == "FAIL_GENERATION"
+    assert "strncpy" in str(result["safety_warnings"]) and not result["check3_violations"]
     with pytest.raises(ValueError, match="Fix Check 3"):
         server.call("submit_candidate", dict(candidate_id=result["candidate_id"],
-                                             covered_sites=[BASE + SITE], summary="Rejected"))
+                                             summary="Rejected"))
     with pytest.raises(ValueError, match="branch_to_helper"):
         server.call("apply_custom_elf_patch", {"byte_edits": [dict(edit, branch_to_helper="invalid")]})

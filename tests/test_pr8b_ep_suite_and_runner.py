@@ -40,11 +40,13 @@ _VALID = """
 @case(role="valid_typical", case_id="normal")
 def business(client: TargetClient):
     client.http("GET", "/normal")
+    client.expect_body_regex("business|ok")
 """
 _BOUNDARY = """
 @case("valid_boundary", holdout=True, expected_status_codes=[200])
 def edge(client):
     client.http("GET", "/edge")
+    client.expect_body_contains("ok")
 """
 _WRITES = """
 @case("valid_typical")
@@ -116,7 +118,7 @@ def test_inventory_coverage_and_decorator() -> None:
 @pytest.mark.parametrize("source", [
     "def f(", _VALID + _VALID.replace("business", "another"),
     _VALID.replace("valid_typical", "unknown"), _VALID.replace('"normal"', "compute()"),
-    _VALID.replace('case_id="normal"', "unknown=True"), _VALID.replace('client.http("GET", "/normal")', "pass"),
+    _VALID.replace('case_id="normal"', "unknown=True"), _VALID.split("    client.http")[0] + "    pass",
     'def nested():\n    @case("valid_typical")\n    def f(c): return True',
     '@case("valid_typical")\nasync def f(c): return True',
     _VALID + "INAPPLICABLE_ROLES = dict()",
@@ -376,8 +378,9 @@ def test_expectation_binding_and_legacy_fallback() -> None:
     assert not evaluate_non_vacuity(steps, None, [replace(first, value="Done")])[0]
     assert evaluate_non_vacuity(steps, None, [Expectation("body_regex", "^Welcome$", 0),
                                                replace(legacy, value=(200,))])[0]
-    for index in (None, -1, len(steps)):
-        assert evaluate_non_vacuity(steps, None, [Expectation("body_contains", "Done", index)])[0]
+    assert evaluate_non_vacuity(steps, None, [Expectation("body_contains", "Done")])[0]
+    for index in (-1, len(steps)):
+        assert not evaluate_non_vacuity(steps, None, [Expectation("body_contains", "Done", index)])[0]
 
 
 def test_action_before_logout(tmp_path: Path) -> None:
@@ -388,7 +391,7 @@ def flow(client):
     client.http("POST", "/login")
     client.http("POST", "/apply")
     client.expect_status_in([200])
-    client.expect_body_contains("Saved")
+    client.expect_body_regex("^Saved$")
     client.http("GET", "/logout")
 """)
 
@@ -416,7 +419,7 @@ def flow(client):
         inv, normal, safety, _ = collect_candidate_trials(baseline, Guest(deny=True, replies=(body,)))
         trial, = normal
         assert trial.patched_http.body_text == body.decode() and trial.patched_http.http_status == 200
-        assert trial.candidate_postcondition_ok == (b"Saved" in body)
+        assert trial.candidate_postcondition_ok == (body == b"Saved")
         assert evaluate_check2_functional_equivalence(inv, normal).passed == (body == b"Saved")
         assert evaluate_check1_safety_and_state(inv, safety, vuln_class="access_control").passed
 
@@ -454,13 +457,13 @@ def test_auth_wall_requires_business_evidence(reply: ProtocolObservation) -> Non
     ((b"2025-05-01T10:00:01Z csrf_token=alpha", b"2025-05-02T10:00:02Z csrf_token=beta"), True, True),
     ((b"time=0.281 ms min/avg/max/mdev = 0.21/0.25/0.29/0.04 ms uptime: 0 days 00:02:15",
       b"time=1.2 ms min/avg/max/mdev = 1.0/1.2/1.5/0.1 ms uptime: 2 days 10:15:42"), True, True),
-    ((b'{"value": 42}', b'{"value": 43}'), False, True),
+    ((b'{"value": 42}', b'{"value": 43}'), True, True),
     ((b'<input type="password">',), False, False),
 ])
 def test_two_pass_calibration(tmp_path: Path, replies: tuple[bytes, ...],
                               usable: bool, postcondition: bool) -> None:
-    """Unexplained business changes and stable login forms both block calibration."""
-    frozen = _freeze(tmp_path)
+    """Allow dynamic replies only when both runs satisfy the business contract."""
+    frozen = _freeze(tmp_path, _VALID.replace("business|ok", "csrf_token=|uptime:|value"))
     baseline = calibrate_baseline(frozen, _Session(replies=replies), baseline_sha256=_SHA,
                                   vuln_class="access_control", reset_state_fn=_Session.reset)
     valid = baseline.valid_baselines["normal"]
@@ -639,7 +642,7 @@ def test_policy_and_explicit_safety_expectations(tmp_path: Path) -> None:
 
 
 def test_multistep_business_state_and_intermediate_drift(tmp_path: Path) -> None:
-    """An identical final write cannot hide unexplained intermediate business changes."""
+    """Keep both intermediate responses available for audit when the asserted write is stable."""
     frozen = _freeze(tmp_path, _WRITES.replace('    client.http("POST"', '''    client.http("GET", "/normal")
     client.http("POST"'''))
     for i, replies in enumerate(((b'<input type="password">',), (b'{"value": 42}', b'{"value": 43}'))):
@@ -647,4 +650,6 @@ def test_multistep_business_state_and_intermediate_drift(tmp_path: Path) -> None
                                   vuln_class="access_control", reset_state_fn=_Session.reset,
                                   dest_dir=tmp_path / str(i))
         assert base.valid_baselines["write"].postcondition_ok
-        assert base.usable == (i == 0)
+        assert base.usable
+        a, b = base.valid_baselines["write"].runs
+        assert (a.normalized_digests == b.normalized_digests) == (i == 0)

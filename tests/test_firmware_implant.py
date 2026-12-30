@@ -406,7 +406,7 @@ def build_le_runner(workdir: Path) -> Path:
 
 
 def build_no_padding_runner(workdir: Path) -> Path:
-    """Build the same fixture without its executable .space padding."""
+    """Omit executable padding and the linker's optional reusable PT_NOTE."""
     workdir.mkdir(parents=True, exist_ok=True)
     source = workdir / "no-padding-runner.s"
     source.write_text(RUNNER_ASM.replace("    .space 0x400\n", "")
@@ -416,7 +416,7 @@ def build_no_padding_runner(workdir: Path) -> Path:
         result = subprocess.run(
             ["clang", "--target=mips-linux-gnu", "-march=mips32", "-mabi=32",
              "-EB", "-fuse-ld=lld", "-nostdlib", "-no-pie", "-static",
-             "-Wl,-e,__start", str(source), "-o", str(binary)],
+             "-Wl,--build-id=none,-e,__start", str(source), "-o", str(binary)],
             capture_output=True, text=True)
     except FileNotFoundError:
         pytest.skip("clang not available for no-padding runner")
@@ -2204,8 +2204,10 @@ def test_direct_jal_diagnostic_marker_restores_original_target(tmp_path):
     assert diagnostic["mode"] == "wrapper"
     assert "direct-JAL" in diagnostic["contract"]["abi"]
     assert "original direct helper" in diagnostic["contract"]["preserve"]
+    with pytest.raises(RepairError, match="Forbidden MIPS syscall"):
+        build_candidate(target, marker["edits"], tmp_path / "production-build")
     built = build_candidate(target, marker["edits"],
-                            tmp_path / "marker-build")
+                            tmp_path / "marker-build", allow_witness_trace=True)
     record = built["record"]
     callee = record["wrapper_original_callees"][0]
     assert callee["original_call_kind"] == "direct_jal"

@@ -29,7 +29,7 @@ _AFTER = replace(_EMPTY, keys={"uptime": _B})
 _POLICY = NvramVolatilityPolicy(("uptime",))
 _INVENTORY = ExpectedTestInventory(("s",), ("n",), "independent", True)
 _SAFETY = SafetyTrialRecord("s", None, _HTTP, None, _LIVE, _BEFORE, _BEFORE, True)
-_NORMAL = NormalTrialRecord("n", _HTTP, _HTTP, _LIVE)
+_NORMAL = NormalTrialRecord("n", _HTTP, _HTTP, _LIVE, baseline_postcondition_ok=True, candidate_postcondition_ok=True)
 
 
 @pytest.mark.parametrize("protocol", ["http", "https"])
@@ -109,7 +109,7 @@ def test_policy_and_marker_evidence(mode):
     assert check("command_injection").fail_tag == "FAIL_INFRA"
     assert check("buffer_overflow", marker=MarkerObservation(False, False, False, {})).fail_tag == "FAIL_INFRA"
     assert check("unrestricted_command", marker=MarkerObservation(True, True, False, {})).passed
-    assert check("access_control").passed == (mode == "legacy")
+    assert check("access_control").fail_tag == "FAIL_SAFETY"
     assert check("access_control", expected_policy_denied=True).fail_tag == "FAIL_SAFETY"
     assert check("access_control", expected_policy_denied=True, policy_satisfied=True).fail_tag == "FAIL_SAFETY"
     assert check("access_control", http=replace(_HTTP, http_status=403)).passed
@@ -147,8 +147,8 @@ def test_normal_pair_requirements_and_equivalence(mode):
     assert check(**baseline, nvram_before=_BEFORE, nvram_after=parse_nvram_dump("")).fail_tag == "FAIL_INFRA"
     assert check(**candidate, **baseline).passed
     candidate["nvram_after"] = replace(_AFTER, override_keys={"uptime": _B})
-    assert check(**candidate, **baseline).fail_tag == "FAIL_FUNCTIONAL"
-    assert check(**candidate, **baseline, ignored_nvram_keys=("uptime",)).passed == (mode == "legacy")
+    assert check(**candidate, **baseline).passed == (mode == "ep")
+    assert check(**candidate, **baseline, ignored_nvram_keys=("uptime",)).passed == (mode != "live")
 
 
 _SUITE = """from repair_tool.firmware.ep_suite import TargetClient, case
@@ -246,8 +246,8 @@ def test_required_process_cannot_be_revived_by_recurrent_signals() -> None:
 
 @pytest.mark.parametrize("location,denied", [
     ("/dashboard", False), ("/home?next=/login", False), ("/success", False),
-    ("/auth/login.cgi?next=/dashboard", True), ("/denied", True), ("/error.html", True),
-    ("/", True), ("https://example.test/login", True),
+    ("/auth/login.cgi?next=/dashboard", True), ("/denied", False), ("/error.html", False),
+    ("/", False), ("https://example.test/login", True),
 ])
 def test_redirect_denial_agrees_across_transports(location: str, denied: bool) -> None:
     from repair_tool.firmware import ep_runner, v3_verifier
@@ -284,4 +284,4 @@ def test_persistent_live_scope_and_strict_ignore_boundaries() -> None:
                               (override, replace(override, override_keys={"uptime": _B})), (_BEFORE, _AFTER)):
             normal = replace(_NORMAL, baseline_nvram_before=_EMPTY, baseline_nvram_after=_EMPTY,
                              nvram_before=before, nvram_after=after, ignored_nvram_keys=("uptime",))
-            assert evaluate_check2_functional_equivalence(inventory, [normal]).passed == (after is _AFTER)
+            assert evaluate_check2_functional_equivalence(inventory, [normal]).passed == (mode == "ep" or after is _AFTER)

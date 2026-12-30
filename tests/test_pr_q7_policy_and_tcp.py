@@ -47,10 +47,12 @@ def test_tcp_metadata_round_trip_and_read_ahead_is_excluded():
     restored = ProtocolObservation.from_dict(obs.to_dict())
     assert restored == obs
     assert restored.to_http_observation().first_send_readahead_offset == 20
-    assert ep_runner._denied(restored)
+    assert not ep_runner._denied(restored)
+    assertion = (Expectation("body_contains", "Access denied", 0),)
+    assert ep_runner._denied(restored, assertions=assertion)
     stale_banner = _obs(raw=b"Access denied>bannerWelcome", first=14, readahead=20,
                         headers={"X-Post-Send-Offset": "14"})
-    assert not ep_runner._denied(stale_banner)
+    assert not ep_runner._denied(stale_banner, assertions=assertion)
 
 
 def _legacy_data():
@@ -66,7 +68,7 @@ def _legacy_data():
 def test_tcp_bad_legacy_offsets_fail_closed(header):
     data = _legacy_data()
     data["headers"] = {"X-Post-Send-Offset": "3"}
-    assert ep_runner._denied(ProtocolObservation.from_dict(data))
+    assert ep_runner._denied(ProtocolObservation.from_dict(data), assertions=(Expectation("body_contains", "denied", 0),))
     data["headers"]["X-Post-Send-Offset"] = header
     with pytest.raises(ValueError, match="X-Post-Send-Offset"):
         ProtocolObservation.from_dict(data)
@@ -80,10 +82,10 @@ def test_receive_only_tcp_cannot_prove_denial_even_on_eof():
         replace(obs, peer_closed=True)
 
 
-def test_only_observed_orderly_eof_can_replace_raw_denial_text():
+def test_unasserted_orderly_eof_is_not_a_denial():
     sent = _obs(raw=b"", peer_closed=True, receive="eof_empty", transport_ok=False)
     closed_label = replace(sent, peer_closed=False, receive="closed")
-    assert ep_runner._access_candidate_decision(_run((sent,), (0,)), marker_backed=False)[0]
+    assert not ep_runner._access_candidate_decision(_run((sent,), (0,)), marker_backed=False)[0]
     assert not ep_runner._access_candidate_decision(_run((closed_label,), (0,)), marker_backed=False)[0]
 
 
@@ -256,7 +258,7 @@ def _suite(tmp_path, body, options="", *, parent=None):
     else:
         source.write_text(
             'from repair_tool.firmware.ep_suite import case\n'
-            '@case("valid_typical")\ndef normal(c):\n    c.http("GET", "/normal")\n'
+            '@case("valid_typical")\ndef normal(c):\n    c.http("GET", "/normal")\n    c.expect_body_contains("normal")\n'
             f'@case("invalid_repro"{options})\ndef protected(c):\n    ' + body.replace("\n", "\n    ") + "\n")
     return freeze_suite(source, tmp_path / ("extra" if parent else "base"),
                         require_full_roles=False, extension_of=parent)
@@ -390,7 +392,8 @@ def test_bof_replay_rechecks_explicit_index_against_trace():
 
 @pytest.fixture
 def tcp_baseline(tmp_path):
-    base = _baseline(_suite(tmp_path, _TCP_POLICY), lambda: _Session(_obs(raw=b"reply")))
+    suite = _suite(tmp_path, _TCP_POLICY + '\nc.expect_body_regex("^Access denied$")')
+    base = _baseline(suite, lambda: _Session(_obs(raw=b"reply")))
     assert base.usable, base.issues
     return base
 
@@ -411,7 +414,10 @@ def test_partial_denials_fail_collection_check1_and_causal_replay(tcp_baseline, 
 
 
 @pytest.mark.parametrize("raw,receive", [(b"", "eof_empty"), (b"Access denied", "delimiter_not_found")])
-def test_explicit_orderly_eof_uses_controller_decision(tcp_baseline, raw, receive):
+def test_explicit_orderly_eof_uses_controller_decision(tmp_path, raw, receive):
+    assertion = 'c.expect_body_contains("Access denied")' if raw else 'c.expect_body_regex("^$")'
+    suite = _suite(tmp_path, _TCP_POLICY + "\n" + assertion)
+    tcp_baseline = _baseline(suite, lambda: _Session(_obs(raw=b"reply")))
     obs = _obs(raw=raw, peer_closed=True, transport_ok=False, receive=receive)
     inv, _, trials, details = ep_runner.collect_candidate_trials(tcp_baseline, _Session(obs))
     assert details["protected"]["postcondition_ok"] and trials[0].policy_satisfied
@@ -488,13 +494,13 @@ def test_final_delimiter_read_ahead_is_retained_for_denial_and_markers(monkeypat
     restored = ProtocolObservation.from_dict(obs.to_dict())
     http = HttpObservation.from_dict(restored.to_http_observation().to_dict())
     assert ProtocolObservation.from_http_observation(http) == obs
-    assert not ep_runner._denied(http, marker_backed=True)
+    assert not ep_runner._denied(http, assertions=(Expectation("body_contains", "denied", 0),))
     inventory, trial = _safety_trial(restored, expected_policy_denied=True, policy_satisfied=True)
     assert not _check(inventory, trial)
     spec = CaseSpec("case", "invalid_repro", response_marker_substrings=("Welcome", ">Wel"))
     marker = ep_runner._markers(None, spec, restored)
     assert marker.complete and all(item["present"] for item in marker.markers.values())
-    assert ep_runner._denied(replace(obs, unconsumed_tail_b64=""))
+    assert ep_runner._denied(replace(obs, unconsumed_tail_b64=""), assertions=(Expectation("body_contains", "denied", 0),))
 
 
 def test_buffered_step_limits_keep_the_unconsumed_tail_out_of_the_body(monkeypatch):
@@ -523,16 +529,12 @@ def test_tcp_tail_is_optional_and_shares_the_exchange_byte_limit():
                 replace(record, unconsumed_tail_b64=invalid)
 
 
-@pytest.mark.parametrize("middle,final,accepted", [
-    (b"", b"touch /tmp/m\r\n", True),
-    (b"", b"", True),
-    (b"Welcome\r\n", b"touch /tmp/m\r\n", False),
-    (b"uid=0(root)\r\n", b"", False),
-    (b"", b"touch /tmp/m\r\nWelcome\r\n", False),
-    (b"", b"uid=0(root)\r\nLogin incorrect\r\nlogin: ", False),
-    (b"", b"touch /tmp/m extra\r\n", False),
+@pytest.mark.parametrize("middle,final", [
+    (b"", b"touch /tmp/m\r\n"), (b"", b""), (b"Welcome\r\n", b"touch /tmp/m\r\n"),
+    (b"uid=0(root)\r\n", b""), (b"", b"touch /tmp/m\r\nWelcome\r\n"),
+    (b"", b"uid=0(root)\r\nLogin incorrect\r\nlogin: "), (b"", b"touch /tmp/m extra\r\n"),
 ])
-def test_tcp_pty_echo_and_open_retry(monkeypatch, middle, final, accepted):
+def test_tcp_marker_proof_independent_of_pty_wording(monkeypatch, middle, final):
     steps = [
         {"op": "recv_until", "delim": "login:"},
         {"op": "send", "data": "user\r\n"}, {"op": "recv_until", "delim": "Password:"},
@@ -550,30 +552,28 @@ def test_tcp_pty_echo_and_open_retry(monkeypatch, middle, final, accepted):
     paths = ("/tmp/m",)
     clean = _markers(paths)
     run = _run((obs,), (0,), before=clean, after=clean)
-    assert ep_runner._access_candidate_decision(run, marker_backed=True)[0] is accepted
+    assert ep_runner._access_candidate_decision(run, marker_backed=True)[0]
     assert not ep_runner._access_candidate_decision(run, marker_backed=False)[0]
     restored = HttpObservation.from_dict(obs.to_http_observation().to_dict())
     assert ProtocolObservation.from_http_observation(restored) == obs
-    assert ep_runner._denied(restored, marker_backed=True) is accepted
-    if accepted:
-        assert not ep_runner._denied(replace(restored, sent_lines=()), marker_backed=True)
-        assert not ep_runner._access_candidate_decision(
-            replace(run, liveness=_live(False)), marker_backed=True)[0]
-        assert not ep_runner._access_candidate_decision(
-            replace(run, marker=_markers(paths, paths)), marker_backed=True)[0]
+    assert ep_runner._denied(restored, marker_backed=True)
+    assert not ep_runner._access_candidate_decision(
+        replace(run, liveness=_live(False)), marker_backed=True)[0]
+    assert not ep_runner._access_candidate_decision(
+        replace(run, marker=_markers(paths, paths)), marker_backed=True)[0]
 
 
 def test_silent_open_reply_needs_completed_tcp_send_and_marker_proof():
     obs = _obs()
     assert ep_runner._denied(obs, marker_backed=True)
     assert not ep_runner._denied(obs)
-    for invalid in (_obs("udp"), _obs(has_send=False), _obs("http", status=200),
+    for invalid in (_obs("udp", has_send=False), _obs(has_send=False), _obs("http", status=500),
                     _obs(receive="timeout", timed_out=True, transport_ok=False)):
         assert not ep_runner._denied(invalid, marker_backed=True)
 
 
-@pytest.mark.parametrize("buffered,accepted", [(b"login: ", True), (b"Welcome", False)])
-def test_buffered_reply_after_first_send_is_checked_on_silent_retry(monkeypatch, buffered, accepted):
+@pytest.mark.parametrize("buffered", [b"login: ", b"Welcome"])
+def test_buffered_reply_after_first_send_is_checked_on_silent_retry(monkeypatch, buffered):
     prefix = b"login: Login incorrect\r\n"
     obs = _worker_exchange(monkeypatch, [b"login: ", b"Login incorrect\r\n" + buffered], [
         {"op": "recv_until", "delim": "login:"}, {"op": "send", "data": "pass\r\n"},
@@ -582,16 +582,17 @@ def test_buffered_reply_after_first_send_is_checked_on_silent_retry(monkeypatch,
     assert obs.headers == {"X-Steps-Completed": "4", "X-Steps-Total": "4",
                            "X-Post-Send-Offset": str(len(prefix)), "X-Handshake-Status": "complete"}
     assert obs.sent_lines == ()
-    assert ep_runner._denied(obs, marker_backed=True) is accepted
+    assert ep_runner._denied(obs, marker_backed=True)
     assert not ep_runner._denied(obs)
 
 
-def test_echo_requires_an_exact_line_and_cannot_be_reused():
+def test_client_echo_cannot_prove_an_asserted_denial():
     obs = replace(_obs(raw=b"probe\r\nLogin incorrect\r\n"), sent_lines=("probe",))
-    assert ep_runner._denied(obs)
+    assertion = (Expectation("body_regex", "^Login incorrect", 0),)
+    assert ep_runner._denied(obs, assertions=assertion)
     for text in (b"Probe\r\n", b"probe extra\r\n", b"probe\r\nprobe\r\n"):
         extra = replace(_obs(raw=text + b"Login incorrect\r\n"), sent_lines=obs.sent_lines)
-        assert not ep_runner._denied(extra, marker_backed=True)
+        assert not ep_runner._denied(extra, assertions=(Expectation("body_regex", r"(?m)^probe\r?$", 0),))
     for record in (obs, obs.to_http_observation()):
         data = record.to_dict()
         assert data.pop("sent_lines") == ["probe"]
@@ -617,7 +618,7 @@ def test_echo_only_reply_cannot_hide_unconsumed_read_ahead(monkeypatch):
         {"op": "recv_some"}])
     assert obs.peer_closed and obs.sent_lines == ("last",)
     assert not ep_runner._denied(obs)
-    assert not ep_runner._denied(obs, marker_backed=True)
+    assert not ep_runner._denied(obs, assertions=(Expectation("body_contains", "denied", 0),))
 
 
 def test_pre_send_eof_cannot_be_reused(monkeypatch):
@@ -632,7 +633,8 @@ def test_early_server_close_after_a_completed_send(monkeypatch, response, expect
         {"op": "send", "data": "request"}, {"op": "recv_until", "delim": ">"},
         {"op": "send", "data": "later"}])
     assert obs.peer_closed and obs.send_count == 1
-    assert ep_runner._denied(obs) is expected
+    monkeypatch.undo()  # The assertion regex runs in its own subprocess.
+    assert ep_runner._denied(obs, assertions=(Expectation("body_regex", "^(denied)?$", 0),)) is expected
 
 
 @pytest.mark.parametrize("chunks", [[b"hi>", b"denied>", b"Welcome", b""],
@@ -649,7 +651,7 @@ def test_intermediate_denial_never_hides_final_reply(monkeypatch, chunks):
     assert obs.raw_bytes() == b"hi>denied>Welcome"
     assert obs.send_count == 2 and obs.post_send_offset == 10
     assert not ep_runner._denied(obs)
-    assert not ep_runner._denied(obs, marker_backed=True)
+    assert not ep_runner._denied(obs, assertions=(Expectation("body_contains", "denied", 0),))
     assert not v3_verifier._denied(HttpObservation.from_dict(obs.to_http_observation().to_dict()))
     legacy = replace(obs, post_send_offset=None, post_send_readahead_offset=None)
     assert not ep_runner._denied(legacy)
@@ -689,7 +691,7 @@ def test_raw_text_and_lossless_bytes_must_agree():
 
 def test_udp_cannot_claim_tcp_eof():
     obs = _obs("udp", b"denied")
-    assert ep_runner._denied(obs)
+    assert ep_runner._denied(obs, assertions=(Expectation("body_contains", "denied", 0),))
     with pytest.raises(ValueError, match="TCP"):
         replace(obs, peer_closed=True)
     with pytest.raises(ValueError, match="TCP"):
@@ -709,7 +711,7 @@ def test_legacy_response_markers_require_a_usable_reply_at_every_step():
         replace(clean, headers={"X-Handshake-Status": "incomplete"}),
         replace(clean, receive="eof_empty", peer_closed=True),
         _obs(receive="response"), _obs(receive="eof_empty", transport_ok=False, peer_closed=True),
-        _obs("http", status=503, receive="upstream_error"),
+        _obs("http", status=503, receive="upstream_error", transport_ok=False),
         *(replace(clean, receive=cause) for cause in ("reset", "connect_error", "handshake_incomplete")),
     ):
         partial = ep_runner._markers(None, spec, (legacy, failed))
@@ -800,8 +802,8 @@ def test_unbound_policy_rpc_and_invalid_assertion_indices_are_rejected(tmp_path)
 
 
 @pytest.mark.parametrize("text", [b"login:", b" Password: \n", b"username:\npassword:"])
-def test_prompt_alone_is_not_baseline_action_evidence(text):
-    assert not ep_runner._access_baseline_decision(_run((_obs(raw=text),), (0,)))[0]
+def test_pre_send_banner_is_not_baseline_action_evidence(text):
+    assert not ep_runner._access_baseline_decision(_run((_obs(raw=text, first=len(text), readahead=len(text)),), (0,)))[0]
 
 
 @pytest.mark.parametrize("bad_pass", [1, 2])
@@ -830,7 +832,7 @@ def test_safety_checks_cover_every_exchange(tmp_path, kind, failure):
     inv, _, trials, _ = ep_runner.collect_candidate_trials(base, _Session(*responses))
     if kind != "access_control":
         assert trials[0].business_observation is None and not trials[0].protected_observation_indices
-    assert not _check(inv, trials[0], kind)
+    assert _check(inv, trials[0], kind) == (kind == "command_injection" and failure != "reset")
 
 
 def test_extension_preserves_protected_steps_and_marker_provenance(tmp_path):
@@ -840,7 +842,7 @@ def test_extension_preserves_protected_steps_and_marker_provenance(tmp_path):
     ok = _obs("http", b"ok", status=200)
     paths = ("/state",)
     baseline = _baseline(parent, lambda: _Session(ok, ok, after=paths), paths=paths)
-    child = _suite(tmp_path, '\n@case("valid_typical")\ndef extra(c):\n    c.http("GET", "/normal")\n',
+    child = _suite(tmp_path, '\n@case("valid_typical")\ndef extra(c):\n    c.http("GET", "/normal")\n    c.expect_body_contains("normal")\n',
                    parent=parent)
     extension = ep_runner.calibrate_appended_dev_cases(
         baseline, child, ("extra",), session_factory=_Session, dest_dir=tmp_path / "extended")
@@ -916,7 +918,7 @@ def test_access_control_non_reproducing_invalid_variant_does_not_fail_calibratio
         'from repair_tool.firmware.ep_suite import case\n'
         '@case("valid_typical")\n'
         'def normal(c):\n'
-        '    c.http("GET", "/normal")\n'
+        '    c.http("GET", "/normal")\n    c.expect_body_contains("normal")\n'
         '@case("invalid_repro")\n'
         'def protected(c):\n'
         '    c.http("GET", "/protected")\n'

@@ -206,7 +206,7 @@ def baseline_case(tmp_path):
     image.write_bytes(call_elf())
     return PipelineCaseSpec(
         case_id="baseline", vuln_class="buffer_overflow", endpoint="/apply",
-        require_execution_witness=False,
+        require_execution_witness=False, enable_independent_reviewer=False,
         target_rel="bin/service", firmware_sha256="1" * 64,
         firmae_config=FirmAECaseConfig(ARM32LE, "raw_scratch", image, tmp_path, "192.0.2.1"),
         case_brief="Check service availability.",
@@ -228,6 +228,12 @@ def valid_submission(tmp_path, baseline_case, monkeypatch):
     monkeypatch.setattr("repair_tool.firmware.phase2_verification.verify_final_elf_preservation",
                         lambda **kwargs: local)
     return SubmissionRecord("test", candidate, sha(candidate), patch, tmp_path / "sources", (), "")
+
+
+def test_production_requires_a_holdout_by_default(baseline_case):
+    assert baseline_case.require_nonempty_holdout is True
+    with pytest.raises(TypeError, match="require_nonempty_holdout"):
+        replace(baseline_case, require_nonempty_holdout="false")
 
 
 @pytest.mark.parametrize("delay", [-0.01, float("nan"), float("inf"), -float("inf"), True, "1", None])
@@ -478,7 +484,7 @@ def test_two_round_pipeline_non_leaky_feedback_and_causal_pass(tmp_path: Path, m
         ])
         assert built["check3_passed"], built
         built_hashes[round_no] = built["candidate_sha256"]
-        tools.submit_candidate(built["candidate_id"], [A, B], f"round {round_no} patch")
+        tools.submit_candidate(built["candidate_id"], f"round {round_no} patch")
         payload = json.dumps({"num_turns": 4, "total_cost_usd": 0.02, "is_error": False, "result": "ok"})
         return subprocess.CompletedProcess(cmd, 0, stdout=payload, stderr="")
 

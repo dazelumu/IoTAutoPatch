@@ -394,17 +394,18 @@ def build_server(server, monkeypatch):
 
 
 @pytest.mark.parametrize(("source", "violation"), [
-    ("char *repair_entry(char *d, const char *s) { return strncpy(d, s, 64); }", "strncpy"),
+    ("int repair_entry(int d) { if (0) { int strncpy(int); return strncpy(d); } return d; }", "strncpy"),
     ("int repair_entry(int ret, int cap) { return ret >= cap ? cap - 1 : ret; }", "clamp"),
 ])
-def test_rejected_build_cannot_be_submitted(build_server, source, violation):
+def test_semantic_warnings_allow_submission(build_server, source, violation):
     """Check both the diagnosis and the persisted submission gate."""
     result = _call(build_server, "compile_and_implant", edits=[dict(site=A, mode="leaf", source=source)])
-    assert result["check3_passed"] is False and result["check3_fail_tag"] == "FAIL_LOCAL_EQUIV"
-    assert any(violation in message for message in result["check3_violations"])
-    _call(build_server, "submit_candidate", candidate_id=result["candidate_id"],
-          covered_sites=[A], summary="Rejected edit", error="Fix Check 3")
-    assert not (build_server.state / "submission.json").exists()
+    assert result["check3_passed"] and not result["check3_violations"]
+    assert any(violation in message for message in result["safety_warnings"])
+    saved = build_server.state / "candidates" / result["candidate_id"] / "check3.json"
+    assert json.loads(saved.read_text())["safety_warnings"] == result["warnings"]
+    assert _call(build_server, "submit_candidate", candidate_id=result["candidate_id"],
+                 summary="Reviewed edit")["submitted"]
 
 
 def test_clean_build_and_submission(build_server):
@@ -421,8 +422,15 @@ def test_clean_build_and_submission(build_server):
     assert not result["check3_violations"] and result["implanted_sites"] == [A]
     candidate = result["candidate_id"]
     submit = dict(candidate_id=candidate, summary="Check for termination before copying")
-    _call(server, "submit_candidate", covered_sites=[B], error="exactly the implanted sites", **submit)
-    accepted = _call(server, "submit_candidate", covered_sites=[hex(A)], **submit)
+    _call(server, "submit_candidate", covered_sites=[B], error="Unexpected field", **submit)
+    patch = server.state / "candidates" / candidate / "patch_record.json"
+    original = patch.read_bytes()
+    forged = json.loads(original)
+    forged["edits"][0]["site"] = B
+    patch.write_text(json.dumps(forged))
+    _call(server, "submit_candidate", error="disagrees with Check 3", **submit)
+    patch.write_bytes(original)
+    accepted = _call(server, "submit_candidate", **submit)
     assert accepted == dict(submitted=True, candidate_id=candidate,
                             candidate_sha256=result["candidate_sha256"])
     record = json.loads((server.state / "submission.json").read_text())
@@ -430,7 +438,7 @@ def test_clean_build_and_submission(build_server):
     path = Path(record["candidate_path"])
     assert hashlib.sha256(path.read_bytes()).hexdigest() == result["candidate_sha256"]
     path.write_bytes(b"changed")
-    _call(server, "submit_candidate", covered_sites=[A], error="identity changed", **submit)
+    _call(server, "submit_candidate", error="identity changed", **submit)
 
 
 def test_skill_is_case_independent():
@@ -566,3 +574,23 @@ def test_rq_markdown_tables():
             header, divider, *rows = table.splitlines()
             assert re.fullmatch(r"\|(?: --- \|)+", divider)
             assert all(len(re.findall(r"(?<!\\)\|", row)) == divider.count("|") for row in [header, *rows])
+
+
+@pytest.mark.parametrize("tag", ["FAIL_INFRA", "FAIL_EVIDENCE"])
+@pytest.mark.parametrize("expected", [False, True])
+def test_inconclusive_is_never_a_kill(tag, expected):
+    trial = dict(expected_pass=expected, observed_verdict="FAIL", observed_fail_tag=tag)
+    result = aggregate_rq_metrics([], controlled_rq3=[trial])["rq3"]
+    assert result["inconclusive_count"] == 1
+    assert result["mutation_score"] == 0.0
+    for metrics in (result, result["by_defect"]["unknown"]):
+        assert all(metrics[key] == 0 for key in ("tn", "tp", "fp", "fn"))
+
+
+def test_source_guard_stays_blocking(build_server):
+    result = _call(build_server, "compile_and_implant", edits=[
+        dict(site=A, mode="leaf", source="#include <stdio.h>\nint repair_entry(void){return 0;}")])
+    assert not result["built_ok"] and not result["check3_passed"]
+    assert "freestanding" in result["diagnostics"]
+    _call(build_server, "submit_candidate", candidate_id=result["candidate_id"],
+          summary="Rejected edit", error="Fix Check 3")

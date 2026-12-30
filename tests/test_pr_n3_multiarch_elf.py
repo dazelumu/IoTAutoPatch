@@ -288,7 +288,7 @@ def test_elf64_mcp_modes_and_submission(tmp_path, machine):
                        helper_code_hex=RET[machine])
         assert result["built_ok"] and result["check3_passed"], result
         assert result["helper_vaddr"] > 2**32
-        submission = dict(candidate_id=result["candidate_id"], covered_sites=[addr], summary="Checked")
+        submission = dict(candidate_id=result["candidate_id"], summary="Checked")
         assert _call(server, "submit_candidate", **submission)["submitted"]
         saved = json.loads((server.state / "submission.json").read_text())
         assert saved["covered_sites"] == [edit["vaddr"]]
@@ -403,7 +403,8 @@ def test_live_compiler_and_checked_candidate(tmp_path, machine):
     assert built["candidate"].read_bytes()[off:off + helper["length"]] == code
     verdict = _verify(target, built, {0: SOURCE})
     assert verdict.passed, verdict.violations
-    assert not _verify(target, built, {0: "strncpy(d,s,4);"}).passed
+    check = _verify(target, built, {0: "strncpy(d,s,4);"})
+    assert check.passed and "strncpy" in check.safety_warnings[0]
 
 
 @pytest.mark.parametrize("machine", [ARM, A64, X64])
@@ -437,10 +438,12 @@ def test_source_guard_deadline_and_unavailable_toolchain(tmp_path, monkeypatch):
         general.compile_general_helper("aarch64", SOURCE, tmp_path, deadline=0)
     assert exc.value.status == "repair_invalid"
     monkeypatch.setattr(shutil, "which", lambda name: None)
-    for source, reason in [(SOURCE, "compiler"), ("strncpy(x,y,n);", "strncpy")]:
-        with pytest.raises(RepairError, match=reason) as exc:
-            general.compile_general_helper("arm32le", source, tmp_path, thumb=True)
+    for source in (SOURCE, "strncpy(x,y,n);"):
+        warnings = []
+        with pytest.raises(RepairError, match="compiler") as exc:
+            general.compile_general_helper("arm32le", source, tmp_path, thumb=True, safety_warnings=warnings)
         assert exc.value.status == "repair_invalid"
+        assert bool(warnings) == ("strncpy" in source)
 
 
 def test_mcp_thumb_disassembly_and_explicit_mode(tmp_path, monkeypatch):
@@ -453,7 +456,7 @@ def test_mcp_thumb_disassembly_and_explicit_mode(tmp_path, monkeypatch):
     assert result["byte_length"] == 2 and result["disassembly"]
     calls = []
 
-    def compile_helper(arch, source, workdir, *, thumb, deadline):
+    def compile_helper(arch, source, workdir, *, thumb, deadline, safety_warnings):
         calls.append((arch, thumb, source))
         return bytes.fromhex(RET[ARM])
 

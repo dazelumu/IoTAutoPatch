@@ -162,11 +162,11 @@ def test_equivalents_and_inconclusive_trials() -> None:
         dict(rejected, expected_pass=True, observed_fail_tag="FAIL_FUNCTIONAL"),
     ]
     rq3 = aggregate_rq_metrics([], controlled_rq3=trials)["rq3"]
-    assert (rq3["total"], rq3["equivalent_mutants"], rq3["tn"], rq3["fp"]) == (8, 2, 3, 1)
-    assert rq3["mutation_score"] == 3 / 4
+    assert (rq3["total"], rq3["equivalent_mutants"], rq3["tn"], rq3["fp"]) == (8, 2, 2, 1)
+    assert rq3["mutation_score"] == 2 / 3
     assert rq3["inconclusive_count"] == 2
     assert (rq3["dynamic_killed"], rq3["structural_killed"]) == (0, 2)
-    assert rq3["structural_rejection_rate"] == 0.5
+    assert rq3["structural_rejection_rate"] == 2 / 3
 
 
 @pytest.mark.parametrize("equivalent", [1, "false", None])

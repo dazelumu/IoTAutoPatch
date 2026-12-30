@@ -238,8 +238,11 @@ def test_calibrate_tcp_only(tmp_path, monkeypatch, session):
         str(tmp_path / "suite.py"), "a" * 64,
         dict(cases=cases, inapplicable_roles={}, dev_case_ids=("normal", "negative"),
              holdout_case_ids=()), "test")
-    execution = ep_runner.CaseExecution((_reply(),), (ep_runner.Expectation("body_contains", "ready"),))
-    monkeypatch.setattr(ep_runner, "execute_case_isolated", Mock(return_value=execution))
+    def execution(_suite, spec, *_args, **_kwargs):
+        expected = "ready" if spec.role == "valid_typical" else "denied"
+        return ep_runner.CaseExecution((_reply(),), (ep_runner.Expectation("body_contains", expected, 0),))
+
+    monkeypatch.setattr(ep_runner, "execute_case_isolated", execution)
     monkeypatch.setattr(session, "snapshot_nvram", lambda: ep_runner._UNAVAILABLE)
     monkeypatch.setattr(session, "serial_offset", lambda: 0)
     record = ep_runner.calibrate_baseline(

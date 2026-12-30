@@ -20,6 +20,13 @@ def release(tmp_path, monkeypatch):
     (tmp_path / "pyproject.toml").write_text('[project]\nversion = "0.2.1"\n')
     for name in ("repair_tool", "tests", "scripts"):
         (tmp_path / name).mkdir()
+    for name in ("repair_tool/firmware/profiles/builtin_profiles.toml",
+                 "repair_tool/firmware/ghidra_scripts/ExportIotPatchIndex.java",
+                 "skills/iot-patch-qa/SKILL.md", "skills/iot-patch-repair/SKILL.md",
+                 "skills/iot-patch-reviewer/SKILL.md"):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("fixture\n")
     (tmp_path / "repair_tool/__init__.py").write_text('__version__ = "0.2.1"\n')
     script = tmp_path / "scripts/package.py"
     script.write_bytes(script_source)

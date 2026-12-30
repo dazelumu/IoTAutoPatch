@@ -30,8 +30,10 @@ Use only the provided MCP tools. Keep verification independent.
    parameters (such as CGI/env/kv-table setters) into all downstream consumers
    on the same request path (e.g., query-reconstruction, redirect, auth-check,
    or error-page `sprintf`/`strcpy`/`strcat` formatters) as well as upstream
-   unbounded copies before later sinks (`system`/`popen`). Either validate or
-   bound the parsed input once at its earliest upstream choke point (using
+   unbounded copies before later sinks (`system`/`popen`). Never skip a known
+   unbounded downstream `sprintf`, `strcpy` or `strcat` on the same parameter
+   because typical inputs are small. Either reject or bound the parsed input
+   at the earliest common validation point before storage (using
    `apply_custom_elf_patch` with a clean validation helper and branch to the
    handler's error path) OR guard every co-located and downstream unsafe sink
    along that input's path together in one build. Leave unrelated handlers
@@ -116,7 +118,7 @@ input. Reject ambiguous contexts without modifying the original operand.
 
 ## Build and submit
 
-- Review `warnings` from `compile_and_implant` or `propose_text_patch` before
+- Review advisory `safety_warnings` from each build or text edit before
   submitting, even when Check 3 passes.
 
 Test parser loops with valid inputs. An identifier loop that accepts `.` can
@@ -134,5 +136,6 @@ branch edits or function-entry detours), you may use `apply_custom_elf_patch`
 with verified `byte_edits` and optionally `helper_c_source` or `helper_code_hex` with `branch_to_helper`.
 Check 3 still strictly audits every modified byte and the ELF structure.
 If available, use `sandbox_smoke_test` for ordinary valid requests of your own.
-Call `submit_candidate` with the passing candidate ID, every implanted address,
-a concise summary and a rationale grounded in the observed bounds and ABI.
+Call `submit_candidate(candidate_id, summary, rationale="")` with the passing
+candidate ID and a concise summary. The controller records the verified sites.
+Use the optional rationale to explain relevant bounds or ABI decisions.

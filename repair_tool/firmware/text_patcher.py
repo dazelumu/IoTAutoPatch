@@ -7,7 +7,6 @@ Supports two verification backends under the unified repair/verify contract:
 """
 from __future__ import annotations
 
-import difflib
 import hashlib
 import json
 import os
@@ -31,6 +30,7 @@ from .rehost import SessionControl, SessionSupervisor
 from .reporting import render_html, software_lineage
 from .reproduce import reproduce_and_report
 from .session.filesystem import remove_session_tree
+from .text_edits import apply_text_edits
 from .verify import replay_plan, run_fixed_checks
 
 
@@ -44,39 +44,6 @@ def evaluate_text_policy(text: str, policy: dict) -> dict:
         if not re.search(pattern, text):
             violations.append({"rule": "must_match", "pattern": pattern})
     return {"passed": not violations, "violations": violations}
-
-
-def apply_text_edits(original: str, edits: object, *, max_changed_lines: int = 200) -> str:
-    """Apply validated unique-match search/replace edits and bound line diff."""
-    if not isinstance(edits, list) or not edits:
-        raise RepairError("model_output_invalid", "Proposal must provide 1..8 non-empty edits")
-    if len(edits) > 8:
-        raise RepairError("model_output_invalid", "At most 8 edits allowed per proposal")
-    updated = original
-    for idx, item in enumerate(edits):
-        if not isinstance(item, dict) or set(item) - {"old", "new", "reason"}:
-            raise RepairError("model_output_invalid", f"Edit {idx + 1} has unsupported keys")
-        old, new = item.get("old"), item.get("new")
-        if not isinstance(old, str) or not old or not isinstance(new, str):
-            raise RepairError("model_output_invalid", f"Edit {idx + 1} needs nonempty 'old' and str 'new'")
-        count = updated.count(old)
-        if count != 1:
-            raise RepairError(
-                "model_output_invalid",
-                f"Edit {idx + 1} matched {count} times; 'old' must match exactly once")
-        updated = updated.replace(old, new, 1)
-    if updated == original:
-        raise RepairError("model_output_invalid", "Proposed edits made no textual changes")
-    diff_lines = sum(
-        1 for line in difflib.unified_diff(
-            original.splitlines(), updated.splitlines(), n=0, lineterm="")
-        if line.startswith(("+", "-")) and not line.startswith(("+++", "---"))
-    )
-    if diff_lines > max_changed_lines:
-        raise RepairError(
-            "model_output_invalid",
-            f"Changed line count {diff_lines} exceeds limit {max_changed_lines}")
-    return updated
 
 
 def _sha256_text(text: str) -> str:

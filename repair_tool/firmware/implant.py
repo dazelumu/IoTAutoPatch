@@ -27,7 +27,7 @@ from ..arch.compiler import CLANG, compile_c_object
 from ..arch.names import MIPS32BE, MIPS32LE
 from ..arch.registry import (ARCHITECTURE_BACKENDS, ArchitectureBackend, AnalysisView as ElfAnalysis,
                              architecture_backend, backend_for_target_bytes)
-from ..config import RepairError
+from ..errors import RepairError
 from ..storage import sha
 
 # -O0 keeps every branch PC-relative: clang emits absolute jumps for

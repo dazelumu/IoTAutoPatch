@@ -103,7 +103,7 @@ def test_vacuous_expectation_rejected_before_matching(pattern: str) -> None:
 @pytest.mark.parametrize(("pattern", "body"), [
     ("Update Success!|Rebooting", "Update Success!"), ("OK|Rebooting", "OK"),
     ("PING|bytes from", "bytes from"), ("<Result>OK</Result>", "<Result>OK</Result>"),
-    ("200|302", "302"), ("^$", ""), (r"OK\|Error", "OK|Error"),
+    ("200|302", "302"), (r"OK\|Error", "OK|Error"),
     ("OK[|]Error", "OK|Error"), ("(?:OK|Rebooting)", "OK"), ("OK|Badger", "OK"),
 ])
 def test_specific_expectations_still_match(pattern: str, body: str) -> None:
@@ -130,7 +130,7 @@ class _Session:
 @pytest.mark.parametrize("assert_action", [True, False])
 def test_two_step_calibration_and_candidate_replay(tmp_path: Path, assert_action: bool) -> None:
     source = tmp_path / "cases.py"
-    action_check = "client.expect_status_in([200])" if assert_action else ""
+    action_check = 'client.expect_body_contains("Saved")' if assert_action else "client.expect_status_in([200])"
     source.write_text(f"""from repair_tool.firmware.ep_suite import case
 
 @case("valid_typical")
@@ -149,6 +149,9 @@ def restricted(client):
     baseline = calibrate_baseline(
         frozen, _Session("Saved"), baseline_sha256="a" * 64, vuln_class="access_control",
         require_persistent_nvram_check=False, dest_dir=tmp_path)
+    if not assert_action:
+        assert not baseline.usable and any("positive business assertion" in issue for issue in baseline.issues)
+        return
     assert baseline.usable, baseline.issues
     data = json.loads((tmp_path / "baseline_evidence.json").read_text(encoding="utf-8"))
     restored = CalibratedBaselineRecord.from_dict(data)
@@ -156,13 +159,13 @@ def restricted(client):
     base = restored.valid_baselines["update"]
     logout = normalized_observation_digest(_reply("/logout.php", "Logged out"))
     assert base.normalized_digests == (normalized_observation_digest(_reply("/action", "Saved")), logout)
-    primary = 0 if assert_action else 1
+    primary = 0
     assert base.normalized_digest == base.normalized_digests[primary]
 
     for body in ("Saved", "Error"):
         inventory, normal, _, _ = collect_candidate_trials(restored, _Session(body))
         trial, = normal
-        assert trial.candidate_postcondition_ok
+        assert trial.candidate_postcondition_ok == (body == "Saved")
         assert trial.baseline_step_digests == base.normalized_digests
         assert trial.candidate_step_digests == (normalized_observation_digest(_reply("/action", body)), logout)
         assert trial.normalized_candidate_digest == trial.candidate_step_digests[primary]
@@ -170,7 +173,7 @@ def restricted(client):
         assert result.passed == (body == "Saved")
         if body == "Error":
             assert result.fail_tag == "FAIL_FUNCTIONAL"
-            assert "update: multi-step response digest mismatch" in result.reasons
+            assert "update: candidate postcondition failed" in result.reasons
 
     # Old runners selected the last asserted response even when it was logout.
     saved = data["valid_baselines"]["update"]

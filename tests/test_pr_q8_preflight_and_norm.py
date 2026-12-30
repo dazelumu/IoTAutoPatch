@@ -4,10 +4,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import struct
-import sys
 from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import Mock
 
 import pytest
 
@@ -20,7 +18,6 @@ from repair_tool.firmware.ep_suite import (
     CaseSpec,
     FrozenSuiteRecord,
     SuiteInventory,
-    case as suite_case,
     discover_suite_source,
     validate_suite_code,
 )
@@ -52,15 +49,8 @@ def _minimal_valid_suite(body: str) -> str:
     )
 
 
-def _status_suite(arguments: str) -> str:
-    return _minimal_valid_suite(
-        "    resp = client.http('GET', '/')\n    s = resp.status_code\n    options = {}\n    key = 'codes'\n"
-        f"    client.expect_status_in({arguments})"
-    )
-
-
 class TestValidateSuiteCode:
-    """Verify static preflight catches runtime errors while accepting valid Python suites."""
+    """Only check syntax and the case invocation contract at submission."""
 
     def test_accepts_helpers_comprehensions_walrus_local_annotations_and_classes(self) -> None:
         """Accept valid Python 3.11+ suites including walrus, PEP 526 annotations, properties, lambdas and globals."""
@@ -97,337 +87,6 @@ class TestValidateSuiteCode:
         ok, issues = validate_suite_code(src)
         assert ok and issues == ()
 
-    @pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 695 generic syntax requires Python 3.12+")
-    def test_accepts_pep695_generics_and_rejects_type_param_in_default(self) -> None:
-        """Accept PEP 695 generic annotations/bodies while rejecting type parameters in argument defaults."""
-        good = (
-            "from repair_tool.firmware.ep_suite import case, TargetClient\n\n"
-            "def _generic[T](x: T) -> T:\n"
-            "    return x\n\n"
-            "@case('valid_typical')\n"
-            "def typical(client: TargetClient) -> None:\n"
-            "    client.http('GET', _generic('/ok'))\n"
-        )
-        assert validate_suite_code(good) == (True, ())
-
-        bad_default = (
-            "from repair_tool.firmware.ep_suite import case, TargetClient\n\n"
-            "def _bad[T](x=T):\n"
-            "    return x\n\n"
-            "@case('valid_typical')\n"
-            "def typical(client: TargetClient) -> None:\n"
-            "    client.http('GET', '/ok')\n"
-        )
-        ok, issues = validate_suite_code(bad_default)
-        assert not ok and any("Undefined name 'T'" in msg for msg in issues)
-
-        bad_generic_gen = (
-            "from repair_tool.firmware.ep_suite import case, TargetClient\n\n"
-            "@case('valid_typical')\n"
-            "def ok_case[T](client: TargetClient):\n"
-            "    yield client.http('GET', '/')\n"
-        )
-        ok_gen, gen_issues = validate_suite_code(bad_generic_gen)
-        assert not ok_gen and any("cannot be a generator" in msg for msg in gen_issues)
-
-        lazy_cls_alias = (
-            "from repair_tool.firmware.ep_suite import case, TargetClient\n\n"
-            "class C:\n"
-            "    type A = T\n"
-            "    type B[S] = tuple[T, S]\n"
-            "    T = str\n\n"
-            "@case('valid_typical')\n"
-            "def ok_case(client: TargetClient) -> None:\n"
-            "    assert C.A.__value__ is str\n"
-            "    client.http('GET', '/')\n"
-        )
-        assert validate_suite_code(lazy_cls_alias) == (True, ())
-
-    def test_accepts_valid_python_without_false_positives(self) -> None:
-        """Never reject valid Python constructs (closures, shadowing, dict overrides, dunders, annotations)."""
-        valid_cases = [
-            _minimal_valid_suite(
-                '    def helper():\n        return lambda: client.http("GET", "/")\n    helper()()'
-            ),
-            _minimal_valid_suite(
-                '    r = client.http("GET", "/")\n    paths = [(s := r) for r in ["a"]]\n'
-                '    client.http("GET", "/" + s.upper() + paths[0])'
-            ),
-            _minimal_valid_suite(
-                '    url = (lambda: (client := "x") and client.upper())()\n    client.http("GET", "/" + url)'
-            ),
-            _minimal_valid_suite(
-                '    s = client.http("GET", "/").status_code\n'
-                '    client.expect_status_in(**{"codes": [600], **{"codes": [s]}})\n'
-                '    client.expect_status_in(**{"codes": [s], "codes": [200]})'
-            ),
-            _minimal_valid_suite(
-                '    class Choices:\n        def __pos__(self):\n            return [200]\n'
-                '    client.http("GET", "/")\n    client.expect_status_in(+Choices())'
-            ),
-            _minimal_valid_suite(
-                '    _ = client.__class__\n    x: client.NoSuchType = 1\n    client.http("GET", f"/{x}")'
-            ),
-            'class Types:\n    TargetClient = str\n'
-            'def _str_helper(s: Types.TargetClient) -> str:\n    return s.upper()\n'
-            + _minimal_valid_suite('    client.http("GET", "/" + _str_helper("a"))'),
-            _minimal_valid_suite('    d, d["x"] = {}, "/"\n    client.http("GET", d["x"])'),
-            'str = 1\ndel str\nVAL = str(4)\n' + _minimal_valid_suite('    client.http("GET", "/" + VAL)'),
-            _minimal_valid_suite('    client.http("GET", "/")') + '\ndel TargetClient\ndel __package__\n',
-            _minimal_valid_suite(
-                '    while True:\n        if False:\n            break\n        path = "/"\n        break\n'
-                '    client.http("GET", path)'
-            ),
-            _minimal_valid_suite('    for path in ["/a", "/b"]:\n        pass\n    client.http("GET", path)'),
-            _minimal_valid_suite(
-                '    global PATH\n    PATH = "/"\n    get_path = lambda: PATH\n    client.http("GET", get_path())'
-            ),
-            _minimal_valid_suite('    d = {"a": (p := "/"), p: 1}\n    client.http("GET", d["a"])'),
-            _minimal_valid_suite('    paths = [p for s in ["/"] if (p := s.strip())]\n    client.http("GET", paths[0])'),
-            _minimal_valid_suite('    paths = [(lambda: p)() for p in ["/"]]\n    client.http("GET", paths[0])'),
-            _minimal_valid_suite(
-                '    r = client.http("GET", "/")\n    r = {}\n    client.http("GET", r.get("k", "/"))'
-            ),
-            _minimal_valid_suite(
-                '    r = client.http("GET", "/")\n    xs = [r.upper() for r in ["a"]]\n    client.http("GET", "/" + xs[0])'
-            ),
-            'class C:\n    g = (path for _ in range(1))\npath = "/"\n'
-            + _minimal_valid_suite('    client.http("GET", next(C.g))'),
-            _minimal_valid_suite('    client.http("GET", "/")') + '\nbackup = ok_case\ndel backup\n',
-        ]
-        for src in valid_cases:
-            assert validate_suite_code(src) == (True, ()), src
-
-    def test_rejects_never_assigned_locals_annotations_and_scope_errors(self) -> None:
-        """Catch bare-annotation-only locals, undefined delete targets, nested global shadowing and class comprehension leaks."""
-        cases = [
-            (
-                'path = "/"\n' + _minimal_valid_suite('    path: str\n    client.http("GET", path)'),
-                "Undefined name 'path'",
-            ),
-            (_minimal_valid_suite('    del ghost\n    client.http("GET", "/")'), "Undefined name 'ghost'"),
-            ('del str\n' + _minimal_valid_suite('    client.http("GET", "/")'), "Undefined name 'str'"),
-            (
-                _minimal_valid_suite('    p = "/"\n    def helper():\n        global p\n        return p\n    client.http("GET", helper())'),
-                "Undefined name 'p'",
-            ),
-            (
-                _minimal_valid_suite("    class C:\n        x = 1\n        y = [x for _ in range(1)]\n    client.http('GET', '/')"),
-                "Undefined name 'x'",
-            ),
-            (
-                "class Outer:\n    x = 1\n    class Inner:\n        y = [x for _ in range(1)]\n"
-                + _minimal_valid_suite("    client.http('GET', '/')"),
-                "Undefined name 'x'",
-            ),
-        ]
-        for src, expected in cases:
-            ok, issues = validate_suite_code(src)
-            assert not ok and any(expected in msg for msg in issues), (expected, issues)
-
-    def test_rejects_undefined_globals_and_isolated_worker_site_builtins(self) -> None:
-        """Catch annotation-only globals, star imports, match classes, missing site builtins and bare client methods."""
-        cases = [
-            ("PATH: str\n" + _minimal_valid_suite('    client.http("GET", PATH)'), "Undefined name 'PATH'"),
-            (
-                "PATH = MISSING_BASE + '/x'\n" + _minimal_valid_suite('    client.http("GET", PATH)'),
-                "Undefined name 'MISSING_BASE'",
-            ),
-            (
-                "from math import *\n" + _minimal_valid_suite('    client.http("GET", missing)'),
-                "Wildcard import",
-            ),
-            (
-                _minimal_valid_suite("    match 1:\n        case MissingType():\n            pass"),
-                "Undefined name 'MissingType'",
-            ),
-            (
-                _minimal_valid_suite('    help(client)\n    client.http("GET", "/ok")'),
-                "Undefined name 'help'",
-            ),
-            (
-                _minimal_valid_suite('    client.http("GET", "/ok")\n    expect_status_in([200])'),
-                "Undefined name 'expect_status_in'",
-            ),
-        ]
-        for src, expected in cases:
-            ok, issues = validate_suite_code(src)
-            assert not ok and any(expected in msg for msg in issues), (expected, issues)
-
-    def test_rejects_client_response_alias_chained_and_walrus_receiver_misuse(self) -> None:
-        """Catch TargetClient and ClientResponse attribute errors across aliases, chains and direct walrus receivers."""
-        cases = [
-            ('    resp = client.http("GET", "/ok")\n    resp.expect_status_in([200])', "ClientResponse has no attribute 'expect_status_in'"),
-            ('    resp = client.http("GET", "/ok")\n    alias = resp\n    alias.expect_status_in([200])', "ClientResponse has no attribute 'expect_status_in'"),
-            ('    a = b = client.http("GET", "/ok")\n    a.expect_status_in([200])', "ClientResponse has no attribute 'expect_status_in'"),
-            ('    if (resp := client.http("GET", "/ok")):\n        resp.expect_status_in([200])', "ClientResponse has no attribute 'expect_status_in'"),
-            ('    (resp := client.http("GET", "/ok")).expect_status_in([200])', "ClientResponse has no attribute 'expect_status_in'"),
-            ('    (c := client).get("/ok")', "TargetClient has no attribute 'get'"),
-            ('    r = client.http("GET", "/ok")\n    (x := r).expect_status_in([200])', "ClientResponse has no attribute 'expect_status_in'"),
-            ('    d = {}\n    r = d["response"] = client.http("GET", "/ok")\n    r.expect_status_in([200])', "ClientResponse has no attribute 'expect_status_in'"),
-            ('    client.http("GET", "/ok").expect_body_contains("ok")', "ClientResponse has no attribute 'expect_body_contains'"),
-            ('    alias = client\n    alias.get("/ok")', "TargetClient has no attribute 'get'"),
-        ]
-        for body, expected in cases:
-            ok, issues = validate_suite_code(_minimal_valid_suite(body))
-            assert not ok and any(expected in msg for msg in issues), (expected, issues)
-
-    def test_rejects_invalid_expect_status_in_bindings_and_literal_elements(self) -> None:
-        """Validate argument binding (including with **kwargs), scalars, empty lists and invalid literal codes."""
-        for arguments in [
-            "", "[200], codes=[301]", "[200], codes=[201], **{}", "status=[200]", "200", "+200", "200, 302",
-            "[]", '["200"]', "[True]", "[600]", "[+600]", "[-1.0]", "[[200]]", "[*[]]", 'b""', "*(200,)",
-            '[200], **{"codes": [300]}', "**{}", '**{"codes": [s, 600]}', '[200], **{"codes": [s]}',
-            "*([s], [200])", "[*[s, 600]]", "*([s], *([200],))", '**{**{"codes": [s, 600]}}',
-            "{600: s}", "[*{600: s}]", "resp.status_code",
-        ]:
-            ok, issues = validate_suite_code(_status_suite(arguments))
-            assert not ok and any("expect_status_in" in msg for msg in issues), (arguments, issues)
-
-    def test_rejects_generators_nested_yield_default_and_class_scope_leak(self) -> None:
-        """Catch compiled generator @case functions (including yield in defaults/comprehensions) and class leakage."""
-        bad_nonlocal = _minimal_valid_suite("    nonlocal ghost\n    client.http('GET', '/ok')")
-        assert not validate_suite_code(bad_nonlocal)[0]
-
-        user_ann = 'def __annotate__():\n    return MISSING\n' + _minimal_valid_suite('    client.http("GET", "/ok")')
-        ok_u, issues_u = validate_suite_code(user_ann)
-        assert not ok_u and any("Undefined name 'MISSING'" in msg for msg in issues_u)
-
-        uninit_ann = _minimal_valid_suite('    _ = __annotations__\n    client.http("GET", "/ok")')
-        ok_ua, issues_ua = validate_suite_code(uninit_ann)
-        assert not ok_ua and any("Undefined name '__annotations__'" in msg for msg in issues_ua)
-
-        for gen_body in (
-            "    yield client.http('GET', '/ok')",
-            "    def helper(path=(yield '/')):\n        return path\n    client.http('GET', helper())",
-            "    xs = [x for x in (yield '/')]\n    client.http('GET', str(xs))",
-        ):
-            ok, issues = validate_suite_code(_minimal_valid_suite(gen_body))
-            assert not ok and any("cannot be a generator" in msg for msg in issues), (gen_body, issues)
-
-        bad_cls = _minimal_valid_suite(
-            "    class Box:\n"
-            "        secret_attr = 1\n"
-            "        def method(self):\n"
-            "            return secret_attr\n"
-            '    client.http("GET", "/ok")\n'
-        )
-        ok, issues = validate_suite_code(bad_cls)
-        assert not ok and any("Undefined name 'secret_attr'" in msg for msg in issues)
-
-    @pytest.mark.parametrize("rebinding", [
-        "def convert():\n        nonlocal r\n        r = r.text\n    convert()",
-        "class C:\n        def convert(self):\n            nonlocal r\n            r = r.text\n    C().convert()",
-        "class C:\n        nonlocal r\n        r = r.text",
-        "f = lambda x=(r := r.text): x",
-        "f = lambda *, x=(r := r.text): x",
-        "def f(x=(r := r.text)): pass",
-        "async def f(*, x=(r := r.text)): pass",
-        "@(lambda f, x=(r := r.text): f)\n    def f(): pass",
-        "@(lambda f, x=(r := r.text): f)\n    async def f(): pass",
-        "@(lambda c, x=(r := r.text): c)\n    class C: pass",
-        "class C(type(r := r.text)): pass",
-        "class C(metaclass=type(type(r := r.text))): pass",
-        "d = {}\n    d[(r := 'hi')]: int",
-    ])
-    def test_receiver_rebound_outside_nested_bodies(self, rebinding: str) -> None:
-        src = _minimal_valid_suite(
-            '    r = client.http("GET", "/")\n    ' + rebinding + "\n    r.upper()"
-        )
-        assert validate_suite_code(src) == (True, ())
-
-    @pytest.mark.skipif(sys.version_info >= (3, 14), reason="PEP 649 forbids annotation walruses")
-    @pytest.mark.parametrize("header", [
-        "def f(x: (r := r.text))", "async def f() -> (r := r.text)",
-        "def f(*args: (r := r.text))", "def f(**kw: (r := r.text))",
-    ])
-    def test_eager_annotations_can_rebind(self, header: str) -> None:
-        src = _minimal_valid_suite(
-            '    r = client.http("GET", "/")\n    ' + header + ":\n        pass\n    r.upper()"
-        )
-        assert validate_suite_code(src) == (True, ())
-
-    @pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 695 requires Python 3.12+")
-    @pytest.mark.parametrize("nested", [
-        "def f[client](): return client.__bound__",
-        "async def f[r](): return r.__bound__",
-        "class C[client](list[client.__bound__]):\n        value = client.__bound__",
-        "class C[r](metaclass=type(r.__bound__) or type):\n        def f(self): return r.__bound__",
-        "def f[TargetClient](c: TargetClient): return c.upper()",
-        "class C[TargetClient]:\n        def f(self, c: TargetClient): return c.upper()",
-        "type Path[client: str] = client.__bound__",
-        "type Path[r: str, T: r.__bound__] = T",
-    ])
-    def test_generic_parameters_shadow_outer_receivers(self, nested: str) -> None:
-        src = _minimal_valid_suite('    r = client.http("GET", "/")\n    ' + nested)
-        assert validate_suite_code(src) == (True, ())
-
-    @pytest.mark.skipif(sys.version_info < (3, 13), reason="Type parameter defaults require Python 3.13+")
-    def test_type_alias_default_shadows_client(self) -> None:
-        src = _minimal_valid_suite("    type Path[client: str, T = client.__bound__] = T")
-        assert validate_suite_code(src) == (True, ())
-
-    @pytest.mark.parametrize("declaration", ["global r", "r: str", "if True:\n            r: str"])
-    def test_class_declaration_hides_enclosing_response(self, declaration: str) -> None:
-        src = "r = 'ok'\n" + _minimal_valid_suite(
-            "    r = client.http('GET', '/')\n    class Code:\n"
-            f"        {declaration}\n        upper = r.upper()"
-        )
-        assert validate_suite_code(src) == (True, ())
-
-    def test_parenthesized_class_annotation_preserves_response(self) -> None:
-        src = _minimal_valid_suite("    r = client.http('GET', '/')\n    class C:\n        (r): str\n        v = r.upper()")
-        ok, issues = validate_suite_code(src)
-        assert not ok and any("ClientResponse has no attribute 'upper'" in msg for msg in issues)
-
-    @pytest.mark.parametrize("body", [
-        'class C:\n        value = client.get("/ok")',
-        'class C:\n        def f(self, x=client.get("/")): pass',
-        'class C:\n        client = {}\n        def f(self): return client.get("/")',
-        'class C:\n        def f(self, client): pass\n        value = client.get("/")',
-        'class C:\n        client = {}\n        values = [client.get("/") for _ in [1]]',
-        'def nested():\n        client = {}\n    client.get("/")',
-        'client: TargetClient\n    client.get("/")',
-        'class C(client.get("/")): pass',
-    ])
-    def test_class_and_function_scopes_preserve_outer_client(self, body: str) -> None:
-        ok, issues = validate_suite_code(_minimal_valid_suite("    " + body))
-        assert not ok and any("TargetClient has no attribute 'get'" in msg for msg in issues)
-
-    @pytest.mark.parametrize("assignment", ["client = {}", "client: dict = {}", "client, x = {}, 0"])
-    def test_class_attribute_shadows_client_in_body_and_defaults(self, assignment: str) -> None:
-        src = _minimal_valid_suite(
-            "    class C:\n        " + assignment + "\n        v = client.get('k')\n"
-            "        def f(self, x=client.get('k')): return x"
-        )
-        assert validate_suite_code(src) == (True, ())
-
-    def test_only_sole_case_establishes_final_callable(self) -> None:
-        decorators = (
-            "import functools\n"
-            "def with_path(fn): return functools.wraps(fn)(lambda client: fn(client, '/'))\n"
-            "def consume(fn): return functools.wraps(fn)(lambda client: list(fn(client)))\n"
-            "def respond(fn): return functools.wraps(fn)(lambda client: fn(client.http('GET', '/')))\n"
-        )
-        case = "@case('valid_typical')\n"
-        for wrapper, definition, error in [
-            ("with_path", "def normal(client, path): client.http('GET', path)", "one positional"),
-            ("consume", "def stream(client): yield client.http('GET', '/')", "cannot be a generator"),
-            ("respond", "def read(response): return response.text", "TargetClient has no attribute 'text'"),
-        ]:
-            other = f"@{wrapper}\n"
-            for prefix in (case + other, other + case):
-                src = decorators + prefix + definition
-                assert validate_suite_code(src) == (True, ())
-                spec, = discover_suite_source(src).cases
-                namespace = {"case": suite_case}
-                exec(src, namespace)
-                fn = namespace[spec.case_id]
-                assert fn.__ep_case_spec__ == spec
-                fn(Mock())
-            ok, issues = validate_suite_code(case + definition)
-            assert not ok and any(error in msg for msg in issues)
-
     @pytest.mark.parametrize("decorators", [
         "@case('valid_typical')\n@sync", "@sync\n@case('valid_typical')",
         "@ep_suite.case('valid_typical')\n@sync", "@case('valid_typical')",
@@ -443,189 +102,34 @@ class TestValidateSuiteCode:
         with pytest.raises(ValueError, match="top-level synchronous"):
             discover_suite_source(src)
 
-    def test_module_annotations_follow_compiler_setup(self) -> None:
-        body = _minimal_valid_suite('    _ = __annotations__\n    client.http("GET", "/")')
-        src = "foo: str\n" + body
-        if sys.version_info < (3, 14):
-            assert validate_suite_code(src) == (True, ())
-        else:
-            ok, issues = validate_suite_code(src)
-            assert not ok and any("Undefined name '__annotations__'" in msg for msg in issues)
-        assert validate_suite_code("__annotations__ = {}\n" + body) == (True, ())
-        assert validate_suite_code("from __future__ import annotations\n" + src) == (True, ())
-        for name in ("__conditional_annotations__", "__annotate__"):
-            assert not validate_suite_code(f"{name} = None\n" + body)[0]
-
-    def test_deferred_annotations_do_not_execute_client_expressions(self) -> None:
-        body = _minimal_valid_suite("    def f(arg: client.get('/')): pass")
-        assert validate_suite_code("from __future__ import annotations\n" + body) == (True, ())
-        if sys.version_info >= (3, 14):
-            assert validate_suite_code(body) == (True, ())
-        else:
-            ok, issues = validate_suite_code(body)
-            assert not ok and any("TargetClient has no attribute 'get'" in msg for msg in issues)
-
-    @pytest.mark.skipif(sys.version_info < (3, 14), reason="PEP 649 requires Python 3.14+")
-    def test_lazy_annotate_and_user_function_have_distinct_code(self) -> None:
-        user = "def __annotate__(x: MissingType): return x\n"
-        for src in (
-            user, user + "foo: MissingType\n", "foo: MissingType\n" + user,
-            "def __annotate__(format): return x\nfoo: MissingType\nx = 1\n",
-            "class C:\n    foo: MissingType\n    " + user,
-            "def outer(t):\n    def __annotate__(x: (t, MissingType)): return x, t\n",
-        ):
-            assert validate_suite_code(src) == (True, ())
-            ok, issues = validate_suite_code(src.replace("return x", "return MISSING"))
-            assert not ok and any("Undefined name 'MISSING'" in msg for msg in issues)
-            assert all("MissingType" not in msg for msg in issues)
-        for params in ("", "[T]"):
-            src = (
-                "@case('valid_typical')\n"
-                f"def __annotate__{params}(client: MissingType): yield client.http('GET', '/')"
-            )
-            ok, issues = validate_suite_code(src)
-            assert not ok and len(issues) == 1 and "cannot be a generator" in issues[0]
-
-    @pytest.mark.parametrize("src", [
-        "def outer(TargetClient):\n    def f(x: TargetClient): return x.upper()",
-        "def outer():\n    TargetClient = str\n    def f(x: 'TargetClient'): return x.upper()",
-        "class C:\n    TargetClient = str\n    def f(self, x: TargetClient): return x.upper()",
-        "from ep_suite import TargetClient\n"
-        "def outer():\n    def swap():\n        global TargetClient\n        TargetClient = str\n"
-        "def f(x: TargetClient): return x.upper()",
-        "def f(x: 'ep_suite.TargetClient'): return x.upper()",
-        "import unrelated as ep_suite\ndef f(x: ep_suite.TargetClient): return x.upper()",
-        "class ep_suite:\n    TargetClient = str\ndef f(x: ep_suite.TargetClient): return x.upper()",
-        "import ep_suite\nep_suite = type('T', (), {'TargetClient': str})\n"
-        "def f(x: 'ep_suite.TargetClient'): return x.upper()",
-        "import ep_suite\ndef swap():\n    global ep_suite\n    ep_suite = str\n"
-        "def f(x: ep_suite.TargetClient): return x.upper()",
-        "import ep_suite\ndef outer(ep_suite):\n    def f(x: ep_suite.TargetClient): return x.upper()",
-        "import ep_suite\nclass C:\n    ep_suite = str\n"
-        "    def f(self, x: 'ep_suite.TargetClient'): return x.upper()",
-        "TargetClient = str\nclass C:\n    from ep_suite import TargetClient\n"
-        "    def method(self):\n        def inner(x: TargetClient): return x.upper()",
-        "class C:\n    import ep_suite\n"
-        "    def method(self):\n        def inner(x: 'ep_suite.TargetClient'): return x.upper()",
-    ])
-    def test_untrusted_client_annotations(self, src: str) -> None:
-        assert validate_suite_code(src) == (True, ())
-
-    @pytest.mark.parametrize("src", [
-        "def f(x: TargetClient): return x.get('/')",
-        "from ep_suite import TargetClient\ndef f(x: 'TargetClient'): return x.get('/')",
-        "import ep_suite\ndef f(x: ep_suite.TargetClient): return x.get('/')",
-        "import repair_tool.firmware.ep_suite as ep_suite\n"
-        "def f(x: 'ep_suite.TargetClient'): return x.get('/')",
-        "from repair_tool.firmware import ep_suite\ndef f(x: ep_suite.TargetClient): return x.get('/')",
-        "def outer():\n    import ep_suite\n    def f(x: ep_suite.TargetClient): return x.get('/')",
-        "def shadow(TargetClient): pass\ndef f(x: TargetClient): return x.get('/')",
-        "import ep_suite\ndef shadow(ep_suite): pass\ndef f(x: ep_suite.TargetClient): return x.get('/')",
-        "class C:\n    TargetClient = str\n"
-        "    def method(self):\n        def inner(x: TargetClient): return x.get('/')",
-        "TargetClient = str\nclass C:\n    from ep_suite import TargetClient\n"
-        "    def method(self, x: TargetClient): return x.get('/')",
-    ])
-    def test_real_client_annotations_remain_checked(self, src: str) -> None:
-        ok, issues = validate_suite_code(src)
-        assert not ok and any("TargetClient has no attribute 'get'" in msg for msg in issues)
-
-    @pytest.mark.parametrize(("outer", "binding", "annotation"), [
-        ("TargetClient = str", "from ep_suite import TargetClient", "TargetClient"),
-        ("class ep_suite: TargetClient = str", "import ep_suite", "ep_suite.TargetClient"),
-    ])
-    def test_class_import_only_affects_later_methods(self, outer: str, binding: str, annotation: str) -> None:
-        src = f"{outer}\nclass C:\n    def before(self, x: {annotation}): return x.upper()\n    {binding}\n"
-        assert validate_suite_code(src) == (True, ())
-        ok, issues = validate_suite_code(src + f"    def after(self, x: {annotation}): return x.upper()")
-        assert not ok and any("TargetClient has no attribute 'upper' in after" in msg for msg in issues)
-
     @pytest.mark.parametrize("body", [
-        "class Info:\n        client.last_response = client.http('GET', '/')\n        text = client.last_response.text",
-        "def init(): client.last_response = client.http('GET', '/')\n    init()",
-        "async def init(): client.last_response = client.http('GET', '/')\n    import asyncio\n    asyncio.run(init())",
-        "def read(): return client.last_response.text\n    def init():\n        alias = client\n"
-        "        alias.last_response = client.http('GET', '/')\n    init()\n    read()",
+        "yield 1", "yield from ()", "def nested(x=(yield 1)): pass",
+        "xs = [x for x in (yield 1)]", "nonlocal missing", "break", "if",
     ])
-    def test_nested_client_writes_reach_outer_scope(self, body: str) -> None:
-        src = _minimal_valid_suite("    " + body + "\n    _ = client.last_response.text")
+    def test_invalid_code_or_generator(self, body):
+        assert not validate_suite_code(_minimal_valid_suite("    " + body))[0]
+
+    @pytest.mark.parametrize("definition", [
+        "async def f(client): pass", "def f(): pass", "def f(client, x): pass",
+        "def f(*, client): pass", "def f(*args): pass", "def f(client, **kw): pass",
+        "def f(client, x=0): pass", "class F: pass",
+    ])
+    def test_case_shape(self, definition):
+        assert not validate_suite_code('@suite.case("valid_typical")\n' + definition)[0]
+
+    def test_nested_case_and_wildcard(self):
+        nested = 'def outer():\n    @case("valid_typical")\n    def inner(client): pass'
+        assert not validate_suite_code(nested)[0]
+        with pytest.raises(ValueError, match="top-level"):
+            discover_suite_source(nested)
+        assert not validate_suite_code("from somewhere import *\n" + _minimal_valid_suite("    pass"))[0]
+
+    def test_no_execution_or_receiver_inference(self):
+        src = "raise RuntimeError()\n" + _minimal_valid_suite(
+            "    def items(): yield from ()\n    alias = client\n"
+            "    alias.unknown(MISSING)\n    client.expect_status_in(200)")
         assert validate_suite_code(src) == (True, ())
-
-    def test_dynamic_client_attributes_are_function_local(self) -> None:
-        good = _minimal_valid_suite(
-            "    alias = client\n    alias.last_response = client.http('GET', '/')\n"
-            "    _ = client.last_response\n    client.name = 'n'\n    _ = alias.name\n"
-            "    if hasattr(client, 'cache'):\n        _ = client.cache\n        del alias.cache"
-        )
-        assert validate_suite_code(good) == (True, ())
-        for src in [
-            good + "\ndef f(c: TargetClient): return c.last_response",
-            _minimal_valid_suite("    def f(client): client.last_response = 1\n    _ = client.last_response"),
-            _minimal_valid_suite("    def f(): client = object(); client.last_response = 1\n    _ = client.last_response"),
-            _minimal_valid_suite("    class C: client = object(); client.last_response = 1\n    _ = client.last_response"),
-            _minimal_valid_suite("    other = object()\n    other.last_response = 1\n    _ = client.last_response"),
-            _minimal_valid_suite("    client.last_response = 1\n    _ = client.http('GET', '/').last_response"),
-            _minimal_valid_suite(
-                "    client.last_response = 1\n    def f(client: TargetClient): return client.last_response"
-            ),
-            _minimal_valid_suite(
-                "    client.last_response = 1\n    def f(other: TargetClient):\n"
-                "        client = other\n        return client.last_response"
-            ),
-        ]:
-            ok, issues = validate_suite_code(src)
-            assert not ok and any("has no attribute 'last_response'" in msg for msg in issues)
-
-    @pytest.mark.parametrize("nested", [
-        "def read(): return client.last_response",
-        "async def read(): return client.last_response",
-        "read = lambda: client.last_response",
-        "class C:\n        value = client.last_response",
-        "class C:\n        client = None\n        def read(self): return client.last_response",
-        "def read():\n        alias = client\n        return lambda: alias.last_response",
-    ])
-    def test_dynamic_client_attributes_follow_closures(self, nested: str) -> None:
-        src = _minimal_valid_suite("    client.last_response = client.http('GET', '/')\n    " + nested)
-        assert validate_suite_code(src) == (True, ())
-
-    @pytest.mark.parametrize("arguments", [
-        "{200: s, 200.0: s}", "{200: s, **{200.0: s}}", "{**{200: s}, 200.0: s}",
-        "{s: 1, 200.0: 2}", "{**options, 200.0: s}", "{**{s: 1}, **{200.0: 2}}",
-        "{s, 200.0}", "{200, 200.0, s}", "{*[s], 200.0}", "{s, *[200.0]}", "{s, 200+0j}",
-        "[*{200: s, 200.0: s}]", "*{(200,): s, (200.0,): s}",
-        "*{(s,): 1, (s,): 2}", "*{(s,): 1, (200,): 2}",
-        "*{(200,): s, **{(200.0,): s}}", "*{s: s}", "*{**options}",
-        "**{**{'codes': [600], **options}}", "**{'codes': [600], **{**options}}",
-        "**{**{'codes': [600], key: [200]}}", "**{**options, 'codes': [200]}",
-        "**{'codes': [600], **{**options, 'codes': [200]}}",
-        "**{**{**options, 'codes': [600]}, **options}", "**{**{**options}}",
-    ])
-    def test_valid_or_dynamic_status_arguments(self, arguments: str) -> None:
-        src = _status_suite(arguments)
-        assert validate_suite_code(src) == (True, ())
-
-    @pytest.mark.parametrize(("arguments", "expected"), [
-        ("{200.0: s, 200: s}", "not 200.0"), ("{**{200.0: s}, 200: s}", "not 200.0"),
-        ("{200.0: s, **options}", "not 200.0"), ("{200.0, s}", "not 200.0"),
-        ("{200+0j, s}", "not (200+0j)"), ("{s, True}", "not True"), ("{s: 1, 600.0: s}", "not 600.0"),
-        ("{s, 200.5}", "not 200.5"), ("[s, 200.0]", "not 200.0"),
-        ("{f'{s}': s}", "not str"), ("{**{not s: s}}", "not bool"),
-        ("*{200: s}", "scalar int"), ("*{200: s, 200.0: s}", "scalar int"),
-        ("*{f'{s}': 1}", "scalar str"), ("*{not s: 1}", "scalar bool"), ("*{(s, 600): 1}", "not 600"),
-        ("*{200: s, 201: s}", "exactly one"), ("*{(600,): s}", "not 600"),
-        ("*{**{200: s}}", "scalar int"), ("*{**options, 200: s}", "scalar int"),
-        ("**{**{**options, 'codes': [600]}}", "not 600"),
-        ("**{'codes': [200], **{**options, 'codes': [600]}}", "not 600"),
-        ("**{**{key: [200], 'codes': [s, 600]}}", "not 600"),
-        ("**{**{**options}, 'codes': [600], **{}}", "not 600"),
-        ("[200], **{'codes': [600], **options}", "exactly one"),
-        ("f'{s}'", "scalar str"), ("[s, f'{s}']", "not str"), ("(not s,)", "not bool"),
-        ("[s, *[not s]]", "not bool"), ("**{'codes': [f'{s}']}", "not str"),
-    ])
-    def test_invalid_status_arguments(self, arguments: str, expected: str) -> None:
-        src = _status_suite(arguments)
-        ok, issues = validate_suite_code(src)
-        assert not ok and any("expect_status_in" in msg and expected in msg for msg in issues)
+        assert not validate_suite_code(src + "#" + "字" * 45000)[0]
 
     def test_mcp_submit_ep_suite_blocks_before_saving(self, tmp_path: Path) -> None:
         """Ensure submit_ep_suite rejects invalid code before staging ep_suite.py."""
@@ -639,10 +143,10 @@ class TestValidateSuiteCode:
         state.mkdir()
         tools = RepairTools(state, target, web, mode="qa")
 
-        bad_src = _minimal_valid_suite('    resp = client.http("GET", "/ok")\n    resp.expect_status_in([200])')
-        res = tools.submit_ep_suite(bad_src, "bad suite", require_full_roles=False)
+        bad_src = _minimal_valid_suite("    yield from ()")
+        res = tools.submit_ep_suite(bad_src, "bad suite")
         assert res["submitted"] is False and res["valid"] is False
-        assert any("ClientResponse has no attribute 'expect_status_in'" in msg for msg in res["issues"])
+        assert any("cannot be a generator" in msg for msg in res["issues"])
         assert not (state / "ep_suite.py").exists()
 
         good_src = _minimal_valid_suite(
@@ -650,7 +154,7 @@ class TestValidateSuiteCode:
             "    client.expect_status_in([200])\n"
             '    client.expect_body_contains("ok")\n'
         )
-        res_ok = tools.submit_ep_suite(good_src, "good suite", require_full_roles=False)
+        res_ok = tools.submit_ep_suite(good_src, "good suite")
         assert res_ok["submitted"] is True and res_ok["valid"] is True
         assert (state / "ep_suite.py").is_file()
 

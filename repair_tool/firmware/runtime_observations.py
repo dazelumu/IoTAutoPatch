@@ -21,10 +21,10 @@ MAX_TCP_SENT_LINE_BYTES = 4096
 KERNEL_SIGNALS = frozenset({"Kernel panic", "Unhandled kernel", "do_page_fault"})
 
 
-def http_denied(status: int, headers: Mapping[str, str], *, allow_headerless: bool = False) -> bool:
+def http_denied(status: int, headers: Mapping[str, str]) -> bool:
     """Accept explicit denials and redirects to a recognizable denial destination."""
     if status not in (301, 302, 303, 307, 308):
-        return status in (400, 401, 403, 404, 405)
+        return status in (401, 403)
     for name, value in headers.items():
         if name.lower() != "location":
             continue
@@ -36,11 +36,19 @@ def http_denied(status: int, headers: Mapping[str, str], *, allow_headerless: bo
             return False
         path = target.path.rstrip("/").lower()
         if not path:
-            return target.path == "/" or bool(target.netloc)
+            return False
         leaf = path.rsplit("/", 1)[-1].split(".", 1)[0]
-        return leaf in {"auth", "login", "logon", "signin", "error", "denied", "forbidden",
-                        "access_denied", "access-denied", "unauthorized", "401", "403"}
-    return allow_headerless
+        return leaf in {"auth", "login", "logon", "signin"}
+    return False
+
+
+def http_exchange_completed(obs: HttpObservation | ProtocolObservation) -> bool:
+    """Recognize fully received HTTP responses, including upstream server errors."""
+    status = obs.status_code if isinstance(obs, ProtocolObservation) else obs.http_status
+    protocol = obs.transport if isinstance(obs, ProtocolObservation) else obs.protocol.lower()
+    return (protocol in ("http", "https") and status is not None and obs.transport_ok and not obs.timed_out
+            and (obs.receive in ("complete", "response") or (status >= 500 and obs.receive == "upstream_error"))
+            and all(k.lower() != "x-handshake-status" or v.lower() == "complete" for k, v in obs.headers.items()))
 
 
 def _plain(value):
@@ -345,6 +353,25 @@ def validate_send_metadata(obs: HttpObservation | ProtocolObservation) -> tuple[
         return None
     consumed = post if post is not None else first or 0
     return consumed, max(consumed, ahead or 0, buffered or 0)
+
+
+def raw_reply(obs: HttpObservation) -> str | None:
+    """Return server text after the final send, excluding buffered bytes and exact echoes."""
+    offsets = validate_send_metadata(obs)
+    if offsets is None or obs.http_status is not None:
+        return None
+    raw = (base64.b64decode(obs.response_bytes_b64, validate=True)
+           if obs.response_bytes_b64 is not None else obs.body_text.encode("utf-8", "replace"))
+    if len(raw) != obs.body_bytes or raw.decode("utf-8", "replace") != obs.body_text:
+        return None
+    start = offsets[1]
+    reply = raw[start:].decode("utf-8", "replace")
+    if not obs.sent_lines:
+        return reply
+    prefix = raw[:start].decode("utf-8", "replace").splitlines()
+    prompt = prefix[-1] if prefix else ""
+    return "".join(line for line in reply.splitlines(keepends=True)
+                   if line.removeprefix(prompt).rstrip("\r\n") not in (*obs.sent_lines, ""))
 
 
 def usable_response(obs: HttpObservation | ProtocolObservation) -> bool:
@@ -725,14 +752,23 @@ def nvram_semantic_delta(before: NvramSnapshot, after: NvramSnapshot) -> NvramSe
 def nvram_deltas_match(
     baseline: NvramSemanticDelta, candidate: NvramSemanticDelta, *,
     ignored_keys: Collection[str] = (), changed_only: bool = False,
+    asserted_keys: Collection[str] | None = None,
 ) -> tuple[bool, tuple[str, ...]]:
-    """Compare mutation types, persistence and complete resulting value metadata."""
+    """Compare mutations, persistence and resulting values, optionally only for asserted keys.
+
+    A named assertion must produce a mutation, even when the key is also listed as ignored.
+    An empty projection requires comparable snapshots but makes no value or scope claims.
+    """
     reasons = [f"{label} incomparable: {delta.incomparable_reason}"
                for label, delta in (("baseline", baseline), ("candidate", candidate))
                if not delta.comparable]
     if reasons:
         return False, tuple(reasons)
-    ignored = set(ignored_keys)
+    asserted = None if asserted_keys is None else set(asserted_keys)
+    if asserted is not None and not asserted:
+        return True, ()
+    ignored = set(ignored_keys) if asserted is None else set()
+    observed = set()
     for scope in ("persistence_scope_before", "persistence_scope_after"):
         if getattr(baseline, scope) != getattr(candidate, scope):
             reasons.append(f"{scope} mismatch")
@@ -741,12 +777,18 @@ def nvram_deltas_match(
         expected, actual = getattr(baseline, group), getattr(candidate, group)
         exempt = ignored if not changed_only or group == "changed" else set()
         wanted, found = set(expected) - exempt, set(actual) - exempt
+        if asserted is not None:
+            wanted &= asserted
+            found &= asserted
+            observed.update(wanted | found)
         reasons.extend(f"missing expected {group} key {k}" for k in sorted(wanted - found))
         reasons.extend(f"unexpected {group} key {k}" for k in sorted(found - wanted))
         if isinstance(expected, Mapping):
             for key in sorted(wanted & found):
                 if expected[key] != actual[key]:
                     reasons.append(f"{group} key {key}: size, digest algorithm or digest mismatch")
+    if asserted:
+        reasons.extend(f"missing asserted mutation for key {k}" for k in sorted(asserted - observed))
     return not reasons, tuple(reasons)
 
 

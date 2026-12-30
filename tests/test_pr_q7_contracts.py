@@ -209,6 +209,7 @@ from repair_tool.firmware.ep_suite import case
 @case("valid_typical")
 def normal(client):
     client.http("GET", "/normal")
+    client.expect_body_contains("x")
 @case("invalid_repro")
 def crash(client):
     client.http("GET", "/crash")
