@@ -335,7 +335,7 @@ def build_cli_command(cfg: CliAgentConfig, mcp_config_path: Path) -> list[str]:
 
 def build_phase0b_prompt(
     case_spec: PipelineCaseSpec, skill_text: str, *, artifact_kind: str,
-    round_index: int, prior_issues: Sequence[str] = (),
+    round_index: int, prior_issues: Sequence[str] = (), prior_suite_source: str = "",
 ) -> str:
     """Describe the known regression to independent QA before repair begins."""
     sections = [
@@ -354,6 +354,10 @@ def build_phase0b_prompt(
                         f"ready_port={case_spec.ready_port} and ready_path={case_spec.ready_path}.")
     if prior_issues:
         sections.extend(["", "## Previous calibration issues", *prior_issues])
+    if prior_suite_source.strip():
+        fence = "`" * max(3, max((len(m.group(0)) for m in re.finditer(r"`+", prior_suite_source)), default=0) + 1)
+        sections.extend(["", "## Previous ep_suite.py (revise to resolve the issues above)",
+                         f"{fence}python", prior_suite_source.rstrip(), fence])
     return "\n".join(sections) + "\n"
 
 
@@ -859,6 +863,7 @@ def run_phase0b_qa_synthesis(
     skill_text = skill_path.read_text(encoding="utf-8") if skill_path.is_file() else ""
     kind = _artifact_kind(case_spec, phase0)
     issues: tuple[str, ...] = ()
+    prior_suite_source = ""
     calibrated: CalibratedBaselineRecord | None = None
     qa_num_turns: int | None = None
     qa_total_cost_usd: float | None = None
@@ -867,7 +872,8 @@ def run_phase0b_qa_synthesis(
         round_dir = qa_dir / f"round_{round_index:02d}"
         frozen_dir = round_dir / "frozen"
         prompt = build_phase0b_prompt(
-            case_spec, skill_text, artifact_kind=kind, round_index=round_index, prior_issues=issues,
+            case_spec, skill_text, artifact_kind=kind, round_index=round_index,
+            prior_issues=issues, prior_suite_source=prior_suite_source,
         )
         _, stdout, _ = _run_agent(case_spec, phase0, round_dir, qa_cfg, cli_runner,
                                   mode="qa", artifact_kind=kind, prompt=prompt)
@@ -884,7 +890,10 @@ def run_phase0b_qa_synthesis(
 
         try:
             sub = json.loads(manifest.read_text(encoding="utf-8"))
-            frozen = freeze_suite(Path(sub["suite_path"]), frozen_dir,
+            submitted_path = Path(sub["suite_path"])
+            if submitted_path.is_file():
+                prior_suite_source = submitted_path.read_text(encoding="utf-8")
+            frozen = freeze_suite(submitted_path, frozen_dir,
                                   require_full_roles=case_spec.qa_require_full_roles,
                                   require_nonempty_holdout=case_spec.require_nonempty_holdout)
             if sub.get("suite_sha256", frozen.suite_sha256) != frozen.suite_sha256:
