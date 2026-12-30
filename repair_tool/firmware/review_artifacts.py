@@ -233,6 +233,17 @@ def _fence(language, text):
     return f"{fence}{language}\n{text}\n{fence}\n"
 
 
+def bounded_fence(language: str, text: str, limit: int) -> str:
+    """Fit a complete fenced block and any truncation notice into a character budget."""
+    sample = text[:limit]
+    block = _fence(language, sample)
+    if len(block) <= limit:
+        return block
+    overhead = len(block) - len(sample.removesuffix("\n"))
+    room = limit - overhead - len(_TRUNCATED)
+    return _fence(language, text[:room]) + _TRUNCATED if room > 0 else _TRUNCATED[:limit]
+
+
 def format_patch_diff_markdown(before: bytes, after: bytes, baseline_sha256: str, candidate_sha256: str,
                                *, offset=0, overview=None, disassemble=None) -> str:
     """Show the pinned text diff or a page of ELF edits with both disassembly windows."""

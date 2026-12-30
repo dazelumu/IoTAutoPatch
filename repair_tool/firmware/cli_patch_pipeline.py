@@ -49,6 +49,7 @@ from .pipeline_inputs import (
     SessionFactory as _SessionFactory,
     ResetState as _ResetState,
 )
+from .review_artifacts import bounded_fence, text_diff
 from .runtime_observations import HttpObservation, NvramSnapshot, usable_response as _usable
 from .runtimes.firmae_live import FirmAELiveSession
 from .v3_contracts import validate_sha256, validate_site_vaddr
@@ -361,12 +362,54 @@ def build_phase0b_prompt(
     return "\n".join(sections) + "\n"
 
 
+def _render_prior_attempt_markdown(
+    submission: SubmissionRecord, phase0: Phase0Artifacts, round_index: int,
+) -> str:
+    """Show only the repair agent's own submitted changes and the target baseline."""
+    budget = 12_000
+    sites = ", ".join(map(hex, submission.covered_sites[:32])) or "none"
+    summary = " ".join(submission.summary[:600].split())
+    markdown = (f"## Prior submitted candidate (Round {round_index})\n\n"
+                f"- Covered sites: {sites}\n- Summary: {summary}\n\n")
+    try:
+        if submission.artifact_kind != "elf":
+            diff = text_diff(phase0.target_binary.read_bytes(), submission.candidate_path.read_bytes())
+            return markdown + bounded_fence("diff", diff["diff"], budget - len(markdown))
+
+        path = submission.c_sources_path
+        raw = json.loads(path.read_bytes()) if path and path.is_file() else {}
+        sources = {int(site, 0): code for site, code in raw.items() if isinstance(code, str)}
+        if not sources or 0 in sources:  # Custom ELF helpers are stored under site zero.
+            path = submission.patch_record_path
+            record = json.loads(path.read_bytes()) if path.is_file() else {}
+            edits = record.get("byte_edits", record.get("declared_edits", []))
+            for edit in edits[:32]:
+                locations = [f"{key} {int(str(edit[key]), 0):#x}"
+                             for key in ("offset", "file_offset", "vaddr", "site") if key in edit]
+                if locations:
+                    markdown += "- Edited " + ", ".join(locations)[:100] + "\n"
+            if not sources and isinstance(record.get("helper_c_source"), str):
+                sources[0] = record["helper_c_source"]
+
+        for index, (site, code) in enumerate(sources.items()):
+            title = f"Site {site:#x}" if site else "Helper"
+            heading = f"\n### {title}\n\n"
+            room = (budget - len(markdown)) // (len(sources) - index) - len(heading)
+            if room < 64:
+                break
+            markdown += heading + bounded_fence("c", code, room)
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+        markdown += "\nPrior changes unavailable.\n"
+    return markdown
+
+
 def build_phase1_prompt(
     case_spec: PipelineCaseSpec,
     skill_text: str,
     *,
     round_index: int,
     prior_feedback: str = "",
+    prior_attempt_markdown: str = "",
     artifact_kind: str | None = None,
 ) -> str:
     """Build the Phase 1 repair prompt without exposing hidden Phase 2 corpora."""
@@ -413,10 +456,12 @@ def build_phase1_prompt(
         '3. Resolve any Check 3 failures, review advisory safety_warnings, and optionally run '
         'sandbox_smoke_test if available. When check3_passed is true, call '
         'submit_candidate(candidate_id, summary, rationale=""). The controller records verified sites.')
+    if prior_attempt_markdown.strip():
+        sections.extend(["", prior_attempt_markdown])
     if prior_feedback.strip():
         sections.extend([
             "",
-            "## Independent Verification Feedback From Previous Round",
+            "## Independent Verification Feedback",
             prior_feedback,
         ])
     return "\n".join(sections) + "\n"
@@ -938,6 +983,7 @@ def run_phase1_repair_round(
     *,
     round_index: int,
     prior_feedback: str = "",
+    prior_attempt_markdown: str = "",
     cli_runner: _CliRunner | None = None,
 ) -> Phase1RoundArtifacts:
     """Run one headless CLI repair round bound exclusively to iotpatch_mcp."""
@@ -951,7 +997,8 @@ def run_phase1_repair_round(
     skill_path = cli_cfg.skill_path or (_REPO_SKILL if prompt_kind == "elf" else None)
     skill_text = skill_path.read_text(encoding="utf-8") if skill_path and skill_path.is_file() else ""
     prompt = build_phase1_prompt(
-        case_spec, skill_text, round_index=round_index, prior_feedback=prior_feedback, artifact_kind=prompt_kind,
+        case_spec, skill_text, round_index=round_index, prior_feedback=prior_feedback,
+        prior_attempt_markdown=prior_attempt_markdown, artifact_kind=prompt_kind,
     )
     exit_code, stdout_text, duration = _run_agent(
         case_spec, phase0, round_dir, cli_cfg, cli_runner, prompt=prompt,
@@ -1124,7 +1171,8 @@ def run_end_to_end_pipeline(
             case_spec, phase0, directory, cli_cfg, candidate_path=candidate, candidate_sha256=digest,
             dev_summary_path=summary, cli_runner=cli_runner)
 
-    prior_feedback = ""
+    prior_attempt_markdown = submitted_feedback = ""
+    feedback = None
     for round_index in range(1, cli_cfg.max_rounds + 1):
         round_dir = output_dir / f"round_{round_index:02d}"
         phase1 = run_phase1_repair_round(
@@ -1133,7 +1181,8 @@ def run_end_to_end_pipeline(
             round_dir / "phase1",
             cli_cfg,
             round_index=round_index,
-            prior_feedback=prior_feedback,
+            prior_feedback=feedback or "",
+            prior_attempt_markdown=prior_attempt_markdown,
             cli_runner=cli_runner,
         )
         for attempt in ("phase2", "phase2_retry"):
@@ -1166,11 +1215,17 @@ def run_end_to_end_pipeline(
                 or (decision is not None and decision.decision == "INCONCLUSIVE"))
         feedback = None
         if not stop:
-            if decision is not None and decision.decision == "REVISE" and not outcome.holdout_started:
+            if phase1.submission is None and prior_attempt_markdown:
+                feedback = (f"{submitted_feedback}\n\nRound {round_index} exited without submitting a candidate. "
+                            "Keep inspection focused. Build and submit earlier while fixing the prior issues.")
+            elif decision is not None and decision.decision == "REVISE" and not outcome.holdout_started:
                 feedback = decision.feedback
             else:
                 feedback = format_dev_non_leaky_feedback(
                     verdict, outcome.dev_verdict, holdout_started=outcome.holdout_started)
+            if phase1.submission is not None and round_index < cli_cfg.max_rounds:
+                prior_attempt_markdown = _render_prior_attempt_markdown(phase1.submission, phase0, round_index)
+                submitted_feedback = feedback
         rounds.append(
             RoundResult(
                 round_index=round_index,
@@ -1186,7 +1241,6 @@ def run_end_to_end_pipeline(
         )
         if stop:
             break
-        prior_feedback = feedback or ""
 
     final = rounds[-1].verdict
     return finish(final.verdict, final.fail_tag, final.fail_tags)

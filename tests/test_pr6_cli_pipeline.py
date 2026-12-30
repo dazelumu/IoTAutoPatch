@@ -17,6 +17,7 @@ from repair_tool.firmware.cli_patch_pipeline import (
     PipelineCaseSpec,
     SubmissionRecord,
     _apply_baseline_liveness,
+    _render_prior_attempt_markdown,
     build_cli_command,
     build_phase1_prompt,
     execute_probe_sequence,
@@ -228,6 +229,76 @@ def valid_submission(tmp_path, baseline_case, monkeypatch):
     monkeypatch.setattr("repair_tool.firmware.phase2_verification.verify_final_elf_preservation",
                         lambda **kwargs: local)
     return SubmissionRecord("test", candidate, sha(candidate), patch, tmp_path / "sources", (), "")
+
+
+def test_prior_elf_sources_share_budget_and_close_fences(valid_submission):
+    sub = replace(valid_submission, covered_sites=(A, B), summary="first pass " + "x" * 15000)
+    sub.c_sources_path.write_text(json.dumps({
+        str(A): "/* ```` */\n" + "a" * 15000, hex(B): "int second(void);",
+    }))
+    markdown = _render_prior_attempt_markdown(sub, Mock(), 2)
+    assert len(markdown) <= 12000
+    assert "Round 2" in markdown and "first pass" in markdown
+    assert f"{A:#x}, {B:#x}" in markdown
+    assert "`````c\n/* ```` */" in markdown and "\n`````\n" in markdown
+    assert "truncated" in markdown and "```c\nint second(void);\n```" in markdown
+
+
+@pytest.mark.parametrize("current_format", [False, True])
+def test_prior_custom_elf_shows_only_locations_and_helper(valid_submission, current_format):
+    helper = "int helper(void);"
+    sub = valid_submission
+    if current_format:
+        sub.c_sources_path.write_text(json.dumps({0: helper}))
+        record = {"declared_edits": [{"file_offset": 24, "site": A, "replacement_hex": "feedface"}]}
+    else:
+        sub = replace(sub, c_sources_path=None)
+        record = {"byte_edits": [{"offset": 24, "vaddr": hex(A), "expected_hex": "feedface"}],
+                  "helper_c_source": helper}
+    sub.patch_record_path.write_text(json.dumps({**record, "private": "do not share"}))
+    markdown = _render_prior_attempt_markdown(sub, Mock(), 1)
+    assert "0x18" in markdown and hex(A) in markdown and f"```c\n{helper}\n```" in markdown
+    assert "feedface" not in markdown and "do not share" not in markdown
+
+
+def test_prior_text_diff_is_bounded_and_fenced(tmp_path, valid_submission):
+    baseline = tmp_path / "original"
+    baseline.write_text("old\n")
+    sub = replace(valid_submission, artifact_kind="shell", c_sources_path=None)
+    sub.candidate_path.write_text("new ```\n" + "y" * 20000)
+    markdown = _render_prior_attempt_markdown(sub, Mock(target_binary=baseline), 1)
+    assert "````diff\n--- baseline\n+++ candidate" in markdown
+    assert "-old\n+new ```\n" in markdown and "\n````\n" in markdown
+    assert "truncated" in markdown and len(markdown) <= 12000
+
+
+@pytest.mark.parametrize("submitted", [True, False])
+def test_timeout_preserves_last_submitted_attempt(
+    tmp_path, baseline_case, valid_submission, monkeypatch, submitted,
+):
+    sub = replace(valid_submission, summary="first candidate", covered_sites=(A,))
+    sub.c_sources_path.write_text(json.dumps({A: _source(8)}))
+    monkeypatch.setattr("repair_tool.firmware.cli_patch_pipeline._load_submission",
+                        Mock(side_effect=[sub if submitted else None, None, None]))
+    done = subprocess.CompletedProcess([], 0, stdout="{}", stderr="")
+    runner = Mock(side_effect=[done, subprocess.TimeoutExpired("cli", 1), done])
+    result = run_end_to_end_pipeline(
+        baseline_case, tmp_path / "run", CliAgentConfig(max_rounds=3), cli_runner=runner,
+        session_factory=lambda *_: _FakeSession(call_elf(), "good", sub.candidate_sha256),
+    )
+    first, second, third = (call.args[1] for call in runner.call_args_list)
+    assert "first candidate" not in first
+    assert result.rounds[1].verdict.fail_tag == "FAIL_GENERATION"
+    if submitted:
+        assert result.rounds[0].verdict.fail_tag == "FAIL_FUNCTIONAL"
+        attempt = _render_prior_attempt_markdown(sub, result.phase0, 1)
+        for prompt in (second, third):
+            assert result.rounds[0].feedback_for_next_round in prompt
+            assert attempt in prompt and _source(8) in prompt
+        assert "Round 2 exited without submitting" in third and "submit earlier" in third
+    else:
+        assert "FAIL_GENERATION" in second and "FAIL_GENERATION" in third
+        assert "first candidate" not in third
 
 
 def test_production_requires_a_holdout_by_default(baseline_case):
