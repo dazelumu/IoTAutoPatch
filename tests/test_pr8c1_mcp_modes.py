@@ -101,7 +101,8 @@ def test_elf_qa(tmp_path: Path) -> None:
         assert _rpc(server, "tools/call", name=name)["error"]["code"] == -32602
         with pytest.raises(ValueError, match="Unknown tool"):
             server.call(name, {})
-    for source in ("def broken(", _SUITE.split('@case("invalid_variant")')[0]):
+    for source in ("def broken(", _SUITE.split('@case("invalid_variant")')[0],
+                   _SUITE.replace('@case("invalid_repro")', '@case("invalid_repro", marker_paths=("/apply.cgi",))')):
         result = server.call("submit_ep_suite", dict(source=source, summary="Incomplete"))
         assert result["submitted"] is result["valid"] is False and result["issues"]
         assert not (server.state / "qa_submission.json").exists()

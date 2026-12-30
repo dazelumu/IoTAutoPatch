@@ -61,6 +61,11 @@ Handler coverage metadata is optional. If you include a literal
 ## Authoring API
 
 Pass all decorator options after `role` by keyword. Use bytes for UDP and TCP payloads.
+`marker_paths` are guest filesystem marker files under `/tmp/`, `/var/`, `/htdocs/`,
+`/boaroot/`, or `/www/` (never HTTP URL routes); leave `marker_paths=()` unless the
+defect creates a guest file (such as `command_injection` or marker-backed `access_control`).
+Set `expected_policy_denied=True` only for `access_control` cases; leave it `False` for
+`buffer_overflow` and `command_injection`.
 
 ```text
 @case(role, holdout=False, description="", expect_rejected_cleanly=True,

@@ -668,8 +668,17 @@ class RepairTools:
                                                require_handler_obligations=False)
         except (ValueError, TypeError, OverflowError, RecursionError, OSError) as exc:
             return dict(submitted=False, valid=False, issues=[str(exc)])
-        if not valid:
-            return dict(submitted=False, valid=False, issues=list(issues))
+        marker_issues = [
+            f"{c.case_id}: invalid marker_paths entry {mp!r} — marker_paths are guest filesystem "
+            "marker files under /tmp/, /var/, /htdocs/, /boaroot/, or /www/ (not HTTP routes); "
+            "leave marker_paths=() when no guest marker file is created."
+            for c in inventory.cases for mp in c.marker_paths
+            if (len(mp) > 240 or ".." in mp
+                or not re.fullmatch(r"/(?:tmp|var|htdocs|boaroot|www)/[A-Za-z0-9._/-]+", mp)
+                or any(part in ("", ".") for part in mp[1:].split("/")))
+        ]
+        if not valid or marker_issues:
+            return dict(submitted=False, valid=False, issues=[*issues, *marker_issues])
         path = resolve_under(self.state, "ep_suite.py")
         manifest = resolve_under(self.state, "qa_submission.json")
         if self.target in (path, manifest):
