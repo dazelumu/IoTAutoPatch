@@ -6,9 +6,12 @@ description: Author an independent executable regression suite before repair beg
 # Independent QA authoring
 
 Read the case specification before repair begins. Use only `iotpatch_mcp` to inspect
-the read-only target and web assets. Typically 4–10 MCP calls suffice to verify the
-handler, authentication and form flow, and one sibling operation. Write independent
-cases in `ep_suite.py` and call `submit_ep_suite` well before the turn budget ends.
+the read-only target and web assets. Keep static inspection concise (aim for 6–15
+focused MCP calls; request compact `disassemble_window` slices of 256–1024 bytes
+and targeted `decompile_function` views instead of exhausting context on unrelated
+code). Submit a clean initial `ep_suite.py` well before the turn or context budget
+runs low; live calibration immediately reports exact runtime observations so you
+can refine quickly if needed.
 
 ## Choose cases
 
