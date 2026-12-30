@@ -79,8 +79,16 @@ def parse_handler_obligations(raw: Mapping[str, Any]) -> HandlerObligations:
         if not isinstance(group, Mapping):
             raise ValueError(f"Expected a {field} dictionary")
         for name, spec in group.items():
-            if not isinstance(spec, Mapping) or set(spec) - allowed:
-                raise ValueError(f"Invalid {field} declaration for {name!r}")
+            if not isinstance(spec, Mapping):
+                raise ValueError(
+                    f"Invalid {field} declaration for {name!r}: expected dictionary with keys {sorted(allowed)}"
+                )
+            unexpected = sorted(set(spec) - allowed)
+            if unexpected:
+                raise ValueError(
+                    f"Invalid {field} declaration for {name!r}: unexpected keys {unexpected} "
+                    f"(allowed: {sorted(allowed)})"
+                )
             yield {"name": name, "valid_cases": (), **spec}
 
     try:

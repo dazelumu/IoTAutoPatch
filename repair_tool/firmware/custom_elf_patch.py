@@ -62,7 +62,7 @@ class _Layout:
         self.phdr = struct.Struct(self.endian + ("8I" if self.bits == 32 else "II6Q"))
         if len(data) < header.size:
             raise ValueError("Truncated ELF header")
-        (_, kind, self.machine, _, _, self.phoff, self.shoff, _, self.ehsize, stride,
+        (_, kind, self.machine, _, _, self.phoff, self.shoff, self.e_flags, self.ehsize, stride,
          count, self.shstride, self.shcount, _) = header.unpack_from(data)
         self.table = self.phoff, self.phoff + count * stride
         if (self.ehsize != header.size or stride != self.phdr.size or self.table[1] > len(data)
@@ -380,7 +380,8 @@ def build_custom_elf_candidate(
                 if problems:
                     raise ValueError(", ".join(problems))
                 backend = backend_for_target_bytes(before)
-                obj = backend.compile_repair(helper_c_source, Path(work), deadline=deadline)
+                obj = backend.compile_repair(
+                    helper_c_source, Path(work), deadline=deadline, target_e_flags=image.e_flags)
                 validated = backend.validate_repair_object(obj, mode="leaf")
                 code.extend(_decode(validated["code_hex"], "helper_code_hex", 65536))
     elif helper_code_hex:

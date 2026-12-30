@@ -507,7 +507,7 @@ def test_mips_o32_stack_argument_recovery_and_forwarding(tmp_path: Path) -> None
     for src in (direct_src, indirect_src):
         assert '"addiu $sp, $sp, -56\\n\\t"' in src
         assert '"lw $t0, 72($sp)\\n\\t"' in src and '"sw $t0, 16($sp)\\n\\t"' in src
-        assert '"lw $t0, 76($sp)\\n\\t"' in src and '"sw $t0, 20($sp)\\n\\t"' in src
+        assert '"lw $t1, 76($sp)\\n\\t"' in src and '"sw $t1, 20($sp)\\n\\t"' in src
 
 
 def test_ssdp_st_equivalence_generation_encodes_all_cases() -> None:

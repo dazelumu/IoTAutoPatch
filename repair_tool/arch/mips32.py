@@ -206,12 +206,15 @@ class Mips32Backend:
         return build_patch_trampoline(site, operation, implant_address,
                                       byte_order=self.byte_order, **kwargs)
 
-    def validate_wrapper_abi(self, tail: bytes, entry: int, repair: int, site: dict) -> None:
+    def validate_wrapper_abi(
+        self, tail: bytes, entry: int, repair: int, site: dict, *,
+        e_flags: int | None = None,
+    ) -> None:
         """Verify both exits of a placed wrapper against the original call site."""
         from .wrapper_abi import check_mips_wrapper
         original = site.get("got_load_hex", site["bytes_hex"])
         check_mips_wrapper(tail, entry, repair, {**site, "bytes_hex": original},
-                           self.byte_order)
+                           self.byte_order, e_flags=e_flags)
 
     def validate_trampoline_code(self, code: bytes, implant_vaddr: int) -> None:
         """Prove injected machine code satisfies the trampoline contract."""
@@ -271,8 +274,14 @@ class Mips32Backend:
         """Return a padding record fitting size bytes, or raise ValueError if none fits."""
         return analysis.padding_region(size)
 
+    def compiler_flags_for_elf(self, e_flags: int | None) -> tuple[str, ...]:
+        """Adapt this backend's MIPS -march flag to MIPS-I/MIPS-II when required by target e_flags."""
+        from .platforms import adapt_mips_compiler_flags
+        return adapt_mips_compiler_flags(self.compiler_flags, e_flags)
+
     def compile_repair(self, source: str, workdir: Path,
-                       deadline: float | None = None) -> Path:
+                       deadline: float | None = None, *,
+                       target_e_flags: int | None = None) -> Path:
         # Compile execution remains in the arch compiler helper; the backend
         # owns its target and flags without importing the firmware implant stage.
         """Compile repair source for this architecture in the given work directory."""
@@ -280,7 +289,7 @@ class Mips32Backend:
         return compile_c_object(
             source, workdir,
             compiler_target=self.compiler_target,
-            compiler_flags=self.compiler_flags,
+            compiler_flags=self.compiler_flags_for_elf(target_e_flags),
             deadline=deadline)
 
 

@@ -26,7 +26,7 @@ from ..runtime_observations import (
     HttpObservation, MarkerObservation, NvramSnapshot, ProtocolObservation,
     ServiceLivenessObservation, parse_serial_crash_signals,
 )
-from ..webroots import WEBROOT_DIRS
+from ..webroots import WEBROOT_DIRS, resolve_in_rootfs
 from .firmae_authoritative import (
     FirmAECaseConfig, MountBackend, SandboxImageManager, derive_host_cidr,
     firmae_boot_artifacts, write_guest_text,
@@ -329,7 +329,8 @@ def _copy_out(source: Path, output: Path, relative: str, limit: int, use_sudo: b
 
 def _extract(root: Path, target_rel: str, output: Path, count: int, limit: int,
              use_sudo: bool) -> dict:
-    target = resolve_under(root, target_rel)
+    resolved_root = root.resolve(strict=True)
+    target = resolve_under(resolved_root, target_rel)
     try:
         target_info = target.lstat()
     except OSError as exc:
@@ -337,45 +338,103 @@ def _extract(root: Path, target_rel: str, output: Path, count: int, limit: int,
     if not stat.S_ISREG(target_info.st_mode) or target_info.st_size > 128 << 20:
         raise ValueError("Invalid target or target too large")
     resolved_output = output.resolve()
-    if output.is_symlink() or resolved_output.is_relative_to(root.resolve()):
+    if output.is_symlink() or resolved_output.is_relative_to(resolved_root):
         raise ValueError("Expected a separate output directory")
     output = resolved_output
     output.mkdir(mode=0o700, exist_ok=True, parents=True)
     binary = _copy_out(target, output, target_rel, 128 << 20, use_sudo)
-    files = []
-    seen: set[str] = set()
+    files: list[str] = []
+    seen_files: set[tuple[int, int]] = set()
+    seen_rels: set[str] = set()
+    seen_roots: set[tuple[int, int]] = set()
+    total_dirs_walked = 0
+    max_dirs_per_root = 512
+    max_total_dirs = 4096
     for web in WEBROOT_DIRS:
+        if len(files) >= count or total_dirs_walked >= max_total_dirs:
+            break
+        directory = resolve_in_rootfs(resolved_root, web)
+        if directory is None:
+            continue
         try:
-            directory = resolve_under(root, web)
-        except (RepairError, RuntimeError, OSError):
+            dinfo = directory.lstat()
+        except OSError:
             continue
-        if not directory.is_dir():
+        if not stat.S_ISDIR(dinfo.st_mode):
             continue
-        for current, dirs, names in os.walk(directory, followlinks=False):
-            dirs[:] = sorted(name for name in dirs if not (Path(current) / name).is_symlink())
-            for name in sorted(names):
+        root_key = (dinfo.st_dev, dinfo.st_ino)
+        if root_key in seen_roots:
+            continue
+        seen_roots.add(root_key)
+        root_visited: set[tuple[int, int]] = {root_key}
+        total_dirs_walked += 1
+        pending = [directory]
+        while pending and len(files) < count:
+            current = pending.pop()
+            try:
+                entries = sorted(os.listdir(current))
+            except OSError:
+                continue
+            sub_dirs: list[Path] = []
+            for name in entries:
                 if len(files) >= count:
                     break
-                path = Path(current) / name
+                child = current / name
                 try:
-                    rel = path.relative_to(root).as_posix()
-                    contained = resolve_under(root, rel)
-                except (RepairError, RuntimeError, OSError, ValueError):
-                    continue
-                if rel in seen or path == target or path.suffix.lower() not in _WEB_SUFFIXES:
-                    continue
-                try:
-                    info = contained.lstat()
+                    cinfo = child.lstat()
                 except OSError:
                     continue
-                if stat.S_ISREG(info.st_mode) and info.st_size <= limit:
-                    _copy_out(contained, output, rel, limit, use_sudo)
-                    seen.add(rel)
-                    files.append(rel)
-            if len(files) >= count:
-                break
-        if len(files) >= count:
-            break
+                is_link = stat.S_ISLNK(cinfo.st_mode)
+                try:
+                    child_rel = child.relative_to(resolved_root).as_posix()
+                except ValueError:
+                    continue
+                if is_link:
+                    resolved = resolve_in_rootfs(resolved_root, child_rel)
+                    if resolved is None:
+                        continue
+                    try:
+                        cinfo = resolved.lstat()
+                    except OSError:
+                        continue
+                else:
+                    resolved = child
+                if stat.S_ISDIR(cinfo.st_mode):
+                    dkey = (cinfo.st_dev, cinfo.st_ino)
+                    if (dkey not in root_visited and len(root_visited) < max_dirs_per_root
+                            and total_dirs_walked < max_total_dirs):
+                        root_visited.add(dkey)
+                        total_dirs_walked += 1
+                        sub_dirs.append(resolved)
+                    continue
+                if not stat.S_ISREG(cinfo.st_mode):
+                    continue
+                try:
+                    canonical_rel = resolved.relative_to(resolved_root).as_posix()
+                    contained = resolve_under(resolved_root, canonical_rel)
+                except (RepairError, RuntimeError, OSError, ValueError):
+                    continue
+                if contained == target:
+                    continue
+                if contained.suffix.lower() in _WEB_SUFFIXES:
+                    export_rel = canonical_rel
+                elif is_link and child.suffix.lower() in _WEB_SUFFIXES:
+                    export_rel = child_rel
+                else:
+                    continue
+                try:
+                    resolve_under(output, export_rel)
+                except (RepairError, RuntimeError, OSError, ValueError):
+                    continue
+                fkey = (cinfo.st_dev, cinfo.st_ino)
+                if fkey in seen_files or export_rel in seen_rels:
+                    continue
+                if cinfo.st_size <= limit:
+                    _copy_out(contained, output, export_rel, limit, use_sudo)
+                    seen_files.add(fkey)
+                    seen_rels.add(export_rel)
+                    files.append(export_rel)
+            pending.extend(reversed(sub_dirs))
     return {"target": str(binary), "target_sha256": sha(binary), "web_files": files,
             "web_file_count": len(files)}
 
@@ -703,7 +762,7 @@ class FirmAELiveSession:
 
     def extract_target_and_webroot(self, target_rel: str, out_dir: Path, *,
                                    max_web_files: int = 400, max_file_bytes: int = 262144) -> dict:
-        """Copy an offline target and bounded regular web assets without following links."""
+        """Copy an offline target and bounded web assets, resolving guest symlinks strictly inside rootfs."""
         if max_web_files < 0 or max_file_bytes < 0:
             raise ValueError("Invalid extraction bound")
         _guest_target(target_rel)

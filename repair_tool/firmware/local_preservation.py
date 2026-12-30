@@ -204,7 +204,9 @@ def _verify_site(backend, original, final, edit, implant, artifact, directory, r
     if mode == "wrapper":
         tail = code[entry - base:]
         backend.validate_trampoline_code(tail, entry)
-        backend.validate_wrapper_abi(tail, entry, base, span)
+        backend.validate_wrapper_abi(
+            tail, entry, base, span, e_flags=original.elf.header["e_flags"],
+        )
     if any(code.hex() != implant[key] for key in ("hex", "final_hex") if key in implant):
         raise ValueError("Final implant bytes disagree with record")
     _verify_object(backend, directory, artifact, span, mode, code, base, entry)

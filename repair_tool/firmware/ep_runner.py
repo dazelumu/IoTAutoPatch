@@ -353,10 +353,20 @@ suite = types.ModuleType("frozen_cases")
 sys.modules[suite.__name__] = suite
 suite.case = ep_suite.case
 suite.TargetClient = ep_suite.TargetClient
-exec(compile(source, "ep_suite.py", "exec"), vars(suite))
-fn, = [f for f in vars(suite).values()
-       if getattr(getattr(f, "__ep_case_spec__", None), "case_id", None) == case_id]
-fn(ep_suite.TargetClient(host, rpc))
+try:
+    exec(compile(source, "ep_suite.py", "exec"), vars(suite))
+    fn, = [f for f in vars(suite).values()
+           if getattr(getattr(f, "__ep_case_spec__", None), "case_id", None) == case_id]
+    fn(ep_suite.TargetClient(host, rpc))
+except BaseException as exc:
+    try:
+        raw_msg = str(exc)
+    except Exception:
+        raw_msg = ""
+    lines = [ln.strip() for ln in raw_msg.splitlines() if ln.strip()]
+    msg = lines[0][:200] if lines else ""
+    print(json.dumps(["error", {"type": type(exc).__name__, "message": msg}]), file=pipe, flush=True)
+    raise
 print(json.dumps(["done", {}]), file=pipe, flush=True)
 """
 
@@ -510,6 +520,24 @@ def execute_case_isolated(
                         op, args = json.loads(line)
                         if not isinstance(op, str) or not isinstance(args, dict):
                             raise ValueError("Invalid RPC")
+                        if op == "error":
+                            err_type = args.get("type")
+                            err_msg = args.get("message")
+                            if worker.poll() is None:
+                                try:
+                                    worker.wait(timeout=min(1.0, max(0.0, deadline - time.monotonic())))
+                                except subprocess.TimeoutExpired:
+                                    _stop_worker(worker)
+                            if isinstance(err_type, str) and err_type.isidentifier():
+                                clean_lines = [
+                                    ln.strip() for ln in (err_msg.splitlines() if isinstance(err_msg, str) else ())
+                                    if ln.strip()
+                                ]
+                                detail = f"{err_type}: {clean_lines[0][:200]}" if clean_lines else err_type
+                            else:
+                                detail = "UnclassifiedWorkerError"
+                            msg = "Worker exited or exceeded the message limit"
+                            raise RuntimeError(f"{msg}: {detail}")
                         if op == "done":
                             if worker.wait(timeout=max(0, deadline - time.monotonic())):
                                 detail = _worker_stderr_tail(stderr_path)
@@ -1180,6 +1208,20 @@ def _diagnostic_value(value: bool | int | None) -> str:
     return str(value)
 
 
+_SAFE_WORKER_EXCEPTION = re.compile(
+    r"^RuntimeError:\s*Worker exited or exceeded the message limit:\s*"
+    r"(AssertionError|AttributeError|ImportError|IndexError|KeyError|LookupError|"
+    r"NameError|SyntaxError|TypeError|UnboundLocalError|ValueError|ZeroDivisionError)(?:\s*:|$)"
+)
+
+
+def _worker_error_type(error: str | None) -> str | None:
+    if not error:
+        return None
+    match = _SAFE_WORKER_EXCEPTION.search(error)
+    return match.group(1) if match else None
+
+
 def _failure_code(run: _CaseRun) -> str:
     if run.execution.timed_out:
         return "worker_timeout"
@@ -1187,13 +1229,17 @@ def _failure_code(run: _CaseRun) -> str:
         return "worker_failed"
     if not run.execution.observations:
         return "no_exchange"
+    if run.reason == "Response matched generic auth-wall or error fallback without business postcondition":
+        obs = run.execution.business_observation
+        if obs is not None and obs.status_code == 404 and not _PASSWORD.search(obs.response_text):
+            return "error_fallback"
+        return "auth-wall"
     return {
         "Unexpected status code": "unexpected_status",
         "Unexpected protected status code": "unexpected_protected_status",
         "Vacuous regex expectation": "vacuous_regex",
         "Missing or unusable final observation": "unusable_final_response",
         "Unusable business observation": "unusable_business_response",
-        "Response matched generic auth-wall or error fallback without business postcondition": "auth-wall",
         "Unsatisfied status_in expectation": "unsatisfied_status_in",
         "Unsatisfied body_contains expectation": "unsatisfied_body_contains",
         "Unsatisfied body_regex expectation": "unsatisfied_body_regex",
@@ -1219,6 +1265,9 @@ def _valid_pass_diagnostic(case_id: str, pass_idx: int, run: _CaseRun) -> str:
         f"service_alive_after={_diagnostic_value(live.service_alive_after)} "
         f"serial_crash_signals={json.dumps(sorted(CRASH_SIGNAL_NAMES.intersection(live.serial_crash_signals)), separators=(',', ':'))}"
     )
+    err_type = _worker_error_type(run.execution.error)
+    if err_type is not None:
+        values += f" worker_error_type={err_type}"
     if live.probe_protocol != "http":
         protocol = live.probe_protocol if live.probe_protocol in {"tcp", "udp", "https"} else "unknown"
         values += (f" probe_protocol={protocol} "
@@ -1572,6 +1621,9 @@ def _calibrate(
             for run in runs:
                 if run.execution.error or not run.execution.observations:
                     issues.append(f"{key}: {_failure_code(run)}")
+                    err_type = _worker_error_type(run.execution.error)
+                    if err_type is not None:
+                        issues.append(f"{key}: worker_error_type={err_type}")
                 elif _asserts_marker_presence(run, marker_names):
                     issues.append(
                         f"{key}: invalid-case expectation asserts exploit marker presence on baseline; "

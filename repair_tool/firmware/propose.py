@@ -373,9 +373,12 @@ def proposal_prompt(localization: dict, fault: dict, *, rounds_left: int,
     """Prompt for one repair round using only model-selected code sites."""
     candidates = localization.get("model_code_sites", [])
     backend = architecture_backend(architecture)
+    target_e_flags = localization.get("target_e_flags")
+    if type(target_e_flags) is not int:
+        target_e_flags = None
     compiler = " ".join((
         "clang", f"--target={backend.compiler_target}",
-        *backend.compiler_flags,
+        *backend.compiler_flags_for_elf(target_e_flags),
     ))
     target_description = (
         f"Target: {platform(architecture).label} {backend.endianness}-endian ELF "

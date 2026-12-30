@@ -7,6 +7,7 @@ import re
 import time
 from pathlib import Path
 
+from ..arch.platforms import elf_e_flags
 from ..errors import RepairError
 from ..storage import save_json, sha
 from .capacity import wrapper_source_memory_writes
@@ -1457,6 +1458,11 @@ class RepairStageMixin:
                 "Localization selected no registered model_code_site")
         proposal_view = {"target_sha256": view["target_sha256"],
                          "model_code_sites": selected_sites}
+        baseline = getattr(self, "baseline_bytes", None)
+        if isinstance(baseline, Path) and baseline.is_file():
+            target_e_flags = elf_e_flags(baseline.read_bytes()[:64])
+            if target_e_flags is not None:
+                proposal_view["target_e_flags"] = target_e_flags
         anomalous_fields = self._anomalous_request_fields()
         if anomalous_fields:
             proposal_view["anomalous_request_fields"] = anomalous_fields

@@ -49,6 +49,7 @@ REG_GP = 28
 REG_V0 = 2
 REG_V1 = 3
 REG_T0 = 8
+REG_T1 = 9
 REG_T9 = 25
 REG_SP = 29
 REG_RA = 31
@@ -405,7 +406,7 @@ def build_patch_trampoline(site: dict, operation: str,
                 words = _direct_jal_wrapper_words(
                     implant_vaddr + entry_offset, target,
                     implant_entry_vaddr=implant_vaddr)
-                allowed_writes = {1, 2, 3, 4, 5, 6, 7, REG_T0, 25, 28, 29, 31}
+                allowed_writes = {1, 2, 3, 4, 5, 6, 7, REG_T0, REG_T1, 25, 28, 29, 31}
             elif operation == "return_normalization_gate":
                 return_intent = _return_normalization_intent(intent)
                 words = _direct_return_normalization_words(
@@ -739,9 +740,13 @@ def _direct_jal_wrapper_words(base_vaddr: int, target: int, *,
              (4, 40), (5, 44), (6, 48), (7, 52)]
     words = [encode_addiu(REG_SP, REG_SP, -frame)]
     words.extend(encode_sw(reg, REG_SP, off) for reg, off in state)
-    for offset in (16, 20):
-        words.extend([encode_lw(REG_T0, REG_SP, frame + offset),
-                      encode_sw(REG_T0, REG_SP, offset)])
+    # Interleave loads across $t0/$t1 to satisfy MIPS-I load delay slots.
+    words.extend([
+        encode_lw(REG_T0, REG_SP, frame + 16),
+        encode_lw(REG_T1, REG_SP, frame + 20),
+        encode_sw(REG_T0, REG_SP, 16),
+        encode_sw(REG_T1, REG_SP, 20),
+    ])
     words.extend([encode_jal(base_vaddr + 4 * len(words), implant_entry_vaddr),
                   NOP, encode_or(1, REG_V0, 0)])
     words.extend(encode_lw(reg, REG_SP, off) for reg, off in state)

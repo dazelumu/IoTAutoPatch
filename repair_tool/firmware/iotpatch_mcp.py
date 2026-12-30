@@ -25,7 +25,8 @@ from ..storage import save_json, sha
 from .custom_elf_patch import BRANCH_NAMES, build_custom_elf_candidate
 from .elf_structural_audit import audit_elf_pair
 from .ep_suite import (
-    FrozenSuiteRecord, discover_suite_source, validate_inventory, verify_append_only_dev_extension,
+    FrozenSuiteRecord, discover_suite_source, validate_inventory, validate_suite_code,
+    verify_append_only_dev_extension,
 )
 from .ghidra_index import GhidraIndex
 from .implant import build_candidate
@@ -533,6 +534,9 @@ class RepairTools:
                 inventory, _ = verify_append_only_dev_extension(
                     self.extension_parent_suite, source, require_full_roles=require_full_roles)
             valid, issues = validate_inventory(inventory, require_full_roles=require_full_roles)
+            code_ok, code_issues = validate_suite_code(source)
+            valid = valid and code_ok
+            issues = (*issues, *code_issues)
         except (ValueError, TypeError, OverflowError, RecursionError, OSError) as exc:
             return dict(submitted=False, valid=False, issues=[str(exc)])
         if not valid:

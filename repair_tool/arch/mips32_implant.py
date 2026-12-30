@@ -292,9 +292,9 @@ def wrapper_source(source: str, replayed_gap_hex: str = "",
             + "".join(f'        "sw {reg}, {off}($sp)\\n\\t"\n'
                       for reg, off in state)
             + '        "lw $t0, 72($sp)\\n\\t"\n'
+              '        "lw $t1, 76($sp)\\n\\t"\n'
               '        "sw $t0, 16($sp)\\n\\t"\n'
-              '        "lw $t0, 76($sp)\\n\\t"\n'
-              '        "sw $t0, 20($sp)\\n\\t"\n'
+              '        "sw $t1, 20($sp)\\n\\t"\n'
               '        "jal repair_entry\\n\\t"\n'
               '        "nop\\n\\t"\n'
               '        "move $at, $v0\\n\\t"\n'
@@ -344,9 +344,9 @@ __attribute__((naked, used)) void repair_trampoline(void) {
         "sw $a2, 48($sp)\n\t"
         "sw $a3, 52($sp)\n\t"
         "lw $t0, 72($sp)\n\t"
+        "lw $t1, 76($sp)\n\t"
         "sw $t0, 16($sp)\n\t"
-        "lw $t0, 76($sp)\n\t"
-        "sw $t0, 20($sp)\n\t"
+        "sw $t1, 20($sp)\n\t"
 """ + internal_call_asm + r"""        "lw $ra, 24($sp)\n\t"
         "lw $gp, 28($sp)\n\t"
         "lw $a0, 40($sp)\n\t"

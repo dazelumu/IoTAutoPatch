@@ -26,15 +26,16 @@ Use only the provided MCP tools. Keep verification independent.
    and later uses of the return value. Record the argument roles and the
    evidence for each bound. Distinguish subobjects from enclosing allocations.
 5. Trace the complete intra-handler dataflow of every untrusted input reaching
-   this endpoint, not only the single reported terminal sink. When the same
-   untrusted input flows through upstream unbounded copies or formatters (such
-   as `sprintf`, `strcpy`, `strcat`, or `sscanf`) before reaching a later sink
-   (such as `system` or `popen`), either validate the parsed input once at its
-   earliest upstream choke point (using `apply_custom_elf_patch` with a clean
-   validation helper and branch to the handler's error path) OR guard every
-   co-located unsafe sink along that input's path together in one build. Leave
-   unrelated handlers unchanged. If the evidence is insufficient, report what
-   is missing.
+   this endpoint, not only the single reported terminal sink. Follow stored
+   parameters (such as CGI/env/kv-table setters) into all downstream consumers
+   on the same request path (e.g., query-reconstruction, redirect, auth-check,
+   or error-page `sprintf`/`strcpy`/`strcat` formatters) as well as upstream
+   unbounded copies before later sinks (`system`/`popen`). Either validate or
+   bound the parsed input once at its earliest upstream choke point (using
+   `apply_custom_elf_patch` with a clean validation helper and branch to the
+   handler's error path) OR guard every co-located and downstream unsafe sink
+   along that input's path together in one build. Leave unrelated handlers
+   unchanged. If the evidence is insufficient, report what is missing.
 
 ## Choose the repair strategy
 

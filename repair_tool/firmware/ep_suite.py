@@ -13,6 +13,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, Self, TypedDict, TypeVar, Unpack
 
+from .ep_suite_preflight import validate_suite_code as _validate_suite_code
 from .handler_obligations import (
     INVALID_ROLES, VALID_ROLES, HandlerObligations, parse_handler_obligations,
     validate_handler_obligations,
@@ -594,3 +595,20 @@ def authenticate_frozen_suite(frozen: FrozenSuiteRecord, *, require_full_roles: 
     canonical, _ = verify_append_only_dev_extension(parent, source, require_full_roles=require_full_roles)
     if frozen.provenance != parent.provenance or inventory != canonical:
         raise ValueError("Extension disagrees with frozen parent")
+
+
+_TARGET_CLIENT_PUBLIC = frozenset(name for name in dir(TargetClient) if not name.startswith("_"))
+_CLIENT_RESPONSE_PUBLIC = frozenset(name for name in dir(ClientResponse) if not name.startswith("_"))
+_TARGET_CLIENT_ATTRS = frozenset(dir(TargetClient)) | frozenset({"_host", "_rpc", "_cookies"})
+_CLIENT_RESPONSE_ATTRS = frozenset(dir(ClientResponse))
+
+
+def validate_suite_code(source: str) -> tuple[bool, tuple[str, ...]]:
+    """Statically validate QA suite code at submission time before calibration."""
+    return _validate_suite_code(
+        source,
+        target_client_public=_TARGET_CLIENT_PUBLIC,
+        client_response_public=_CLIENT_RESPONSE_PUBLIC,
+        target_client_attrs=_TARGET_CLIENT_ATTRS,
+        client_response_attrs=_CLIENT_RESPONSE_ATTRS,
+    )

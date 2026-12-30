@@ -5,6 +5,7 @@ import struct
 
 from .arm32_encoding import ARM_BX_LR, decode_branch_target
 from .mips32_effects import split_replay_delay_hazard
+from .platforms import EF_MIPS_ARCH_1, EF_MIPS_ARCH_MASK
 
 
 def check_arm_wrapper(tail: bytes, entry: int, repair: int, site: dict) -> None:
@@ -79,7 +80,10 @@ def check_mips_replay(site: dict, order: str) -> bytes:
     return gap + delay
 
 
-def check_mips_wrapper(tail: bytes, entry: int, repair: int, site: dict, order: str) -> None:
+def check_mips_wrapper(
+    tail: bytes, entry: int, repair: int, site: dict, order: str, *,
+    e_flags: int | None = None,
+) -> None:
     """Verify the direct JAL and GOT wrapper paths, including link and delay slots."""
     direct = site["sequence"] == "direct_jal"
     pic = site.get("position_independent", False)
@@ -102,9 +106,12 @@ def check_mips_wrapper(tail: bytes, entry: int, repair: int, site: dict, order: 
     saved = _stack_slots(words[1:9], 0x2b, frame)
     if set(saved) != {31, 28, 2, 3, 4, 5, 6, 7}:
         raise ValueError("MIPS must save ra, gp, v0-v1 and a0-a3")
-    for i, off in ((9, 16), (11, 20)):
-        if words[i:i + 2] != (0x8fa80000 + frame + off, 0xafa80000 + off):
-            raise ValueError("MIPS stack arguments five and six not forwarded")
+    fwd_legacy = (0x8fa80000 + frame + 16, 0xafa80010, 0x8fa80000 + frame + 20, 0xafa80014)
+    fwd_mips1 = (0x8fa80000 + frame + 16, 0x8fa90000 + frame + 20, 0xafa80010, 0xafa90014)
+    mips1_strict = e_flags is not None and (e_flags & EF_MIPS_ARCH_MASK) == EF_MIPS_ARCH_1
+    accepted = (fwd_mips1,) if mips1_strict else (fwd_mips1, fwd_legacy)
+    if words[9:13] not in accepted:
+        raise ValueError("MIPS stack arguments five and six not forwarded")
     call, pc = words[13], entry + 52
     if pic:
         call_ok = call >> 16 == 0x0411 and pc + 4 + 4 * _offset(call) == repair

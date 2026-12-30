@@ -52,13 +52,14 @@ def compile_repair_object(source: str, workdir: Path,
                           deadline: float | None = None, *,
                           flags: list[str] | None = None,
                           architecture: str = "mips32be",
-                          position_independent: bool = False) -> Path:
+                          position_independent: bool = False,
+                          target_e_flags: int | None = None) -> Path:
     """Cross-compile repair C for a registered architecture backend."""
     backend = architecture_backend(architecture)
     return compile_c_object(
         source, workdir,
         compiler_target=backend.compiler_target,
-        compiler_flags=backend.compiler_flags,
+        compiler_flags=backend.compiler_flags_for_elf(target_e_flags),
         deadline=deadline,
         flags=flags,
         position_independent=position_independent,
@@ -452,11 +453,13 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                         raise RepairError(
                             "repair_invalid",
                             "Return capacity probe observer source is missing")
+                    target_e_flags = analysis.elf.header["e_flags"]
                     observer_path = compile_repair_object(
                         edit["source"], workdir, deadline=deadline,
                         flags=[f"--target={backend.compiler_target}",
-                               *backend.compiler_flags, "-O1", "-c"],
-                        architecture=architecture)
+                               *backend.compiler_flags_for_elf(target_e_flags), "-O1", "-c"],
+                        architecture=architecture,
+                        target_e_flags=target_e_flags)
                     observer = validate_repair_object(
                         observer_path, mode="leaf", architecture=architecture)
                     observer_code = bytes.fromhex(observer["code_hex"])
@@ -521,10 +524,12 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                     original_target = None
                 # Prefer PIC for standalone traces. Embedded trampolines must
                 # retain the target's relocation model for their internal call.
+                target_e_flags = analysis.elf.header["e_flags"]
                 if direct_jal_wrapper:
                     object_path = compile_repair_object(
                         source, workdir, deadline=deadline, architecture=architecture,
-                        position_independent=allow_witness_trace is True)
+                        position_independent=allow_witness_trace is True,
+                        target_e_flags=target_e_flags)
                     verdict = validate_repair_object(
                         object_path, mode="leaf", architecture=architecture,
                         allow_witness_trace=allow_witness_trace)
@@ -532,7 +537,8 @@ def build_candidate(target: Path, edits: list[dict], out_dir: Path, *,
                     object_path = compile_repair_object(
                         source, workdir, deadline=deadline, architecture=architecture,
                         position_independent=(analysis.elf.header["e_type"] == "ET_DYN"
-                                              or (mode == "leaf" and allow_witness_trace is True)))
+                                              or (mode == "leaf" and allow_witness_trace is True)),
+                        target_e_flags=target_e_flags)
                     verdict = validate_repair_object(
                         object_path, mode=mode, architecture=architecture,
                         allow_witness_trace=allow_witness_trace,

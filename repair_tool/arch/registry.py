@@ -57,7 +57,12 @@ class ArchitectureBackend(Protocol):
         """Return the backend-specific instruction bytes for an approved redirect."""
         ...
 
-    def compile_repair(self, source: str, workdir, deadline: float | None = None):
+    def compiler_flags_for_elf(self, e_flags: int | None) -> tuple[str, ...]:
+        """Return repair compiler flags compatible with the target ELF e_flags."""
+        ...
+
+    def compile_repair(self, source: str, workdir, deadline: float | None = None, *,
+                       target_e_flags: int | None = None):
         """Build the supplied repair source in the specified working directory."""
         ...
 
@@ -93,7 +98,10 @@ class ArchitectureBackend(Protocol):
         """Emit a controller-proven structured patch gate."""
         ...
 
-    def validate_wrapper_abi(self, tail: bytes, entry: int, repair: int, site: dict) -> None:
+    def validate_wrapper_abi(
+        self, tail: bytes, entry: int, repair: int, site: dict, *,
+        e_flags: int | None = None,
+    ) -> None:
         """Verify both exits of a placed wrapper against the original call site."""
         ...
 

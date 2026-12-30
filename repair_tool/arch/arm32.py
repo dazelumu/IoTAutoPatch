@@ -104,8 +104,12 @@ class Arm32LittleEndianBackend:
             entry_offset=int(kwargs.get("entry_offset", 0)),
         )
 
-    def validate_wrapper_abi(self, tail: bytes, entry: int, repair: int, site: dict) -> None:
+    def validate_wrapper_abi(
+        self, tail: bytes, entry: int, repair: int, site: dict, *,
+        e_flags: int | None = None,
+    ) -> None:
         """Verify both exits of a placed wrapper against the original call site."""
+        del e_flags
         from .wrapper_abi import check_arm_wrapper
         check_arm_wrapper(tail, entry, repair, site)
 
@@ -155,13 +159,19 @@ class Arm32LittleEndianBackend:
         """Locate an executable padding block large enough for ``size`` bytes."""
         return analysis.padding_region(size)
 
+    def compiler_flags_for_elf(self, e_flags: int | None) -> tuple[str, ...]:
+        """Return this backend's ARM32 repair compiler flags for the target ELF."""
+        del e_flags
+        return self.compiler_flags
+
     def compile_repair(self, source: str, workdir: Path,
-                       deadline: float | None = None) -> Path:
+                       deadline: float | None = None, *,
+                       target_e_flags: int | None = None) -> Path:
         """Compile freestanding ARMv5TE ARM-state repair C to an object file."""
         return compile_c_object(
             source, workdir,
             compiler_target=self.compiler_target,
-            compiler_flags=self.compiler_flags,
+            compiler_flags=self.compiler_flags_for_elf(target_e_flags),
             deadline=deadline,
             clang=CLANG,
         )

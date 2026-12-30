@@ -22,6 +22,42 @@ from .names import (ARM32LE, ARM_E_FLAGS_ABI_MASK, ARM_E_FLAGS_BE8,
 ELF_MACHINE_NAMES = MappingProxyType({8: "MIPS", 40: "ARM", 183: "AArch64"})
 EM_MIPS = 8
 EM_ARM = 40
+EF_MIPS_ARCH_MASK = 0xF0000000
+EF_MIPS_ARCH_1 = 0x00000000
+EF_MIPS_ARCH_2 = 0x10000000
+EF_MIPS_ARCH_3 = 0x20000000
+EF_MIPS_ARCH_4 = 0x30000000
+EF_MIPS_ARCH_5 = 0x40000000
+
+
+def elf_e_flags(data: bytes) -> int | None:
+    """Extract the ELF header e_flags field from raw ELF bytes, or return None."""
+    if len(data) < 40 or data[:4] != b"\x7fELF":
+        return None
+    elf_class = data[4]
+    endianness = data[5]
+    if elf_class not in (1, 2) or endianness not in (1, 2):
+        return None
+    flags_offset = 36 if elf_class == 1 else 48
+    if len(data) < flags_offset + 4:
+        return None
+    order = "little" if endianness == 1 else "big"
+    return int.from_bytes(data[flags_offset:flags_offset + 4], order)
+
+
+def adapt_mips_compiler_flags(flags: tuple[str, ...], e_flags: int | None) -> tuple[str, ...]:
+    """Adapt MIPS -march flags to MIPS-I or MIPS-II when required by target ELF e_flags."""
+    if e_flags is None:
+        return flags
+    arch_bits = e_flags & EF_MIPS_ARCH_MASK
+    if arch_bits == EF_MIPS_ARCH_1:
+        override = "-march=mips1"
+    elif arch_bits in (EF_MIPS_ARCH_2, EF_MIPS_ARCH_3, EF_MIPS_ARCH_4, EF_MIPS_ARCH_5):
+        # Use the shared 32-bit o32 subset, avoiding MIPS32-only SPECIAL2 instructions.
+        override = "-march=mips2"
+    else:
+        return flags
+    return tuple(override if flag.startswith("-march=") else flag for flag in flags)
 
 
 @dataclass(frozen=True)
@@ -53,6 +89,12 @@ class ArchitecturePlatform:
         """Static musl helper compile flags (shims, wrappers) for this platform."""
         return [f"--target={self.helper_triple}",
                 f"-march={self.wrapper_march if wrapper else self.helper_march}"]
+
+    def repair_flags_for_elf_flags(self, e_flags: int | None) -> tuple[str, ...]:
+        """Select ISA-compatible repair compiler flags from the target ELF's e_flags."""
+        if self.elf_machine_code != EM_MIPS:
+            return self.repair_compiler_flags
+        return adapt_mips_compiler_flags(self.repair_compiler_flags, e_flags)
 
 
 ARCHITECTURE_PLATFORMS: MappingProxyType[str, ArchitecturePlatform] = MappingProxyType({

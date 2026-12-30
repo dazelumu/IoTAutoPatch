@@ -31,10 +31,16 @@ parameter that reaches the sink.
   code units. Count UTF-8 bytes separately when the protocol specifies a byte limit.
   Respect the parameter's domain (boolean, enum, integer, IPv4) and the smallest buffer
   along the handler's data path so no earlier buffer overflows on the unpatched binary.
+  Never derive `valid_boundary` from a PoC's saved return-address or frame-pointer
+  crash distance; an input that already overflows the actual destination buffer
+  capacity into stack padding or adjacent locals is NOT a valid boundary.
 - `valid_sibling` checks an adjacent operation or parameter on the same service to
   catch collateral regressions.
 - `invalid_repro` repeats the previously observed defect from the case specification.
 - `invalid_variant` checks an additional negative boundary or a different invalid category.
+  For `buffer_overflow`, also inspect downstream consumers of stored parameters (such as
+  redirect/query/response `sprintf` formatters) and include an oversized payload exceeding
+  their stack buffer capacity when the same endpoint/parameter reaches larger downstream sinks.
 
 Cover all five roles. Only omit a technique when it genuinely does not apply.
 Explain each omission in a literal module-level dictionary, for example
@@ -90,7 +96,9 @@ requires a single unambiguous protected exchange after excluding receive-only
 TCP probes and logout cleanup.
 
 Read-only `ClientResponse` attributes include `status_code`, `headers`, `text`,
-`raw_bytes`, `transport_ok` and `timed_out`.
+`raw_bytes`, `transport_ok` and `timed_out`. All `expect_*` assertions are methods
+on the `TargetClient` parameter (for example `client.expect_status_in([200])`),
+never bare globals or methods on `ClientResponse`.
 
 Use top-level synchronous functions with unique names and literal decorator arguments.
 Adapt this example to the documented workflow and its observable result.
