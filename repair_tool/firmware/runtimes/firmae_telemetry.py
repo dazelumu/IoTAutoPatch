@@ -82,10 +82,18 @@ for s in NVRAM OVERRIDE; do
     fi
     [ -d "$d" ] && [ -r "$d" ] && [ -x "$d" ] || exit
     [ ! -L "$d" ] || exit
-    set --
-    for f in "$d"/* "$d"/.[!.]* "$d"/..?*; do
-        [ -f "$f" ] && [ ! -L "$f" ] && set -- "$@" "$f"
+    set -- "$d"/*
+    ok=1
+    for f; do [ -f "$f" ] && [ ! -L "$f" ] || { ok=0; break; }; done
+    for f in "$d"/.[!.]* "$d"/..?*; do
+        [ -e "$f" ] || [ -L "$f" ] && ok=0
     done
+    if [ "$ok" = 0 ]; then
+        set --
+        for f in "$d"/* "$d"/.[!.]* "$d"/..?*; do
+            [ -f "$f" ] && [ ! -L "$f" ] && set -- "$@" "$f"
+        done
+    fi
     [ "$#" = 0 ] && continue
     echo COUNT:$#
     sizes "$@"
@@ -95,10 +103,18 @@ for s in NVRAM OVERRIDE; do
         a=md5
         $BB md5sum "$@" || exit
     }
-    set --
-    for f in "$d"/* "$d"/.[!.]* "$d"/..?*; do
-        [ -f "$f" ] && [ ! -L "$f" ] && set -- "$@" "$f"
+    set -- "$d"/*
+    ok=1
+    for f; do [ -f "$f" ] && [ ! -L "$f" ] || { ok=0; break; }; done
+    for f in "$d"/.[!.]* "$d"/..?*; do
+        [ -e "$f" ] || [ -L "$f" ] && ok=0
     done
+    if [ "$ok" = 0 ]; then
+        set --
+        for f in "$d"/* "$d"/.[!.]* "$d"/..?*; do
+            [ -f "$f" ] && [ ! -L "$f" ] && set -- "$@" "$f"
+        done
+    fi
     [ "$#" -gt 0 ] || exit
     sizes "$@"
     [ "$pre" = "$z" ] || exit
