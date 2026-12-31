@@ -115,7 +115,10 @@ Use `expect_body_contains`, a non-vacuous `expect_body_regex`, or `expect_nvram_
 with the affected key. A status alone or a match on an empty body cannot establish success.
 Pair `client.expect_status_in(codes)` with `client.expect_body_contains(text)` or
 `client.expect_body_regex(pattern)` to check the business result. A login page can also
-return a success status. Use `client.expect_nvram_changed(key=None)` for a persisted
+return a success status. Apply that pairing to every non-logout step where you call
+`expect_status_in` (including restore/cleanup requests whose response renders a settings
+page containing `<input type="password">`), or omit `expect_status_in` on pure cleanup
+calls; otherwise a status-only step returning a password field is flagged as `auth-wall`. Use `client.expect_nvram_changed(key=None)` for a persisted
 change and `client.expect_policy_denied()` for an expected denial.
 Never rely on `assert True` or a function return value.
 For a protected action, call `client.expect_policy_denied()` immediately after
