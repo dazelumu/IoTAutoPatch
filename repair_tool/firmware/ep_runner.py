@@ -169,9 +169,21 @@ def evaluate_non_vacuity(
             or (item.kind == "body_regex" and bool(obs.response_text))
             or (item.kind == "policy_denied" and expected_policy_denied is True))
         for item in expectations)
+    checked_positive = {
+        item._index(len(observations)) for item in expectations
+        if ok and (
+            item.kind == "body_contains"
+            or (item.kind == "nvram_changed" and isinstance(item.value, str) and bool(item.value.strip()))
+            or (item.kind == "body_regex" and bool(observations[item._index(len(observations))].response_text))
+            or (item.kind == "policy_denied" and expected_policy_denied is True)
+        )
+    }
     # An earlier assertion must not excuse a later status-only login or error page.
     unchecked = {item._index(len(observations)) for item in expectations if item.kind == "status_in"}
-    unchecked = {i for i in unchecked if i > primary and not _LOGOUT.search(observations[i].target)}
+    unchecked = {
+        i for i in unchecked
+        if i > primary and i not in checked_positive and not _LOGOUT.search(observations[i].target)
+    }
     if not positive:
         unchecked.add(primary)
     for index in unchecked:

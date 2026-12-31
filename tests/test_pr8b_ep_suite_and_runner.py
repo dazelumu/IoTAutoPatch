@@ -381,6 +381,30 @@ def test_expectation_binding_and_legacy_fallback() -> None:
     assert evaluate_non_vacuity(steps, None, [Expectation("body_contains", "Done")])[0]
     for index in (-1, len(steps)):
         assert not evaluate_non_vacuity(steps, None, [Expectation("body_contains", "Done", index)])[0]
+    # A later authenticated admin-password settings page with its own passing body assertion
+    # is not a status-only auth wall.
+    admin_steps = [
+        _obs(b"ConfigSystemAdmin applied"),
+        _obs(b'<form action="/setSystemAdmin"><input type="password" name="NewPassword">ConfigSystemAdmin</form>'),
+    ]
+    assert evaluate_non_vacuity(
+        admin_steps, None,
+        [
+            Expectation("status_in", (200,), 0),
+            Expectation("body_contains", "ConfigSystemAdmin", 0),
+            Expectation("status_in", (200,), 1),
+            Expectation("body_contains", "ConfigSystemAdmin", 1),
+        ],
+    ) == (True, "")
+    # Without a body assertion on the later password page, it is still rejected as status-only auth-wall.
+    assert evaluate_non_vacuity(
+        admin_steps, None,
+        [
+            Expectation("status_in", (200,), 0),
+            Expectation("body_contains", "ConfigSystemAdmin", 0),
+            Expectation("status_in", (200,), 1),
+        ],
+    ) == (False, "Response matched generic auth-wall or error fallback without business postcondition")
 
 
 def test_action_before_logout(tmp_path: Path) -> None:
