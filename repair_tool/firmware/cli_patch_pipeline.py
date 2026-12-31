@@ -109,7 +109,9 @@ class CliAgentConfig:
     qa_max_turns: int = 50
     qa_max_rounds: int = 3
     qa_model: str | None = None
+    qa_env_file: Path | None = None
     reviewer_model: str | None = None
+    reviewer_env_file: Path | None = None
     reviewer_max_turns: int = 40
     reviewer_skill_path: Path | None = None
 
@@ -844,7 +846,8 @@ def run_phase0b_witness_extension(
     original = calibrated_baseline.frozen_suite
     source = Path(original.suite_path)
     qa_dir = qa_dir.resolve()
-    qa_cfg = replace(cli_cfg, model=cli_cfg.qa_model or cli_cfg.model, max_turns=cli_cfg.qa_max_turns)
+    qa_cfg = replace(cli_cfg, model=cli_cfg.qa_model or cli_cfg.model, max_turns=cli_cfg.qa_max_turns,
+                     env_file=cli_cfg.qa_env_file or cli_cfg.env_file)
     try:
         if (not unexercised_sites or sha(source) != original.suite_sha256
                 or sha(phase0.target_binary) != calibrated_baseline.baseline_sha256):
@@ -903,7 +906,8 @@ def run_phase0b_qa_synthesis(
     """Freeze and calibrate independent QA submissions before spending repair rounds."""
     qa_dir = qa_dir.resolve()
     factory = session_factory or _default_session_factory
-    qa_cfg = replace(cli_cfg, model=cli_cfg.qa_model or cli_cfg.model, max_turns=cli_cfg.qa_max_turns)
+    qa_cfg = replace(cli_cfg, model=cli_cfg.qa_model or cli_cfg.model, max_turns=cli_cfg.qa_max_turns,
+                     env_file=cli_cfg.qa_env_file or cli_cfg.env_file)
     skill_path = qa_cfg.qa_skill_path or _QA_SKILL
     skill_text = skill_path.read_text(encoding="utf-8") if skill_path.is_file() else ""
     kind = _artifact_kind(case_spec, phase0)
@@ -1030,7 +1034,8 @@ def run_independent_review(
     cli_runner: _CliRunner | None = None,
 ) -> ReviewVerdict:
     """Run a fresh read-only session and authenticate its single MCP submission against both files."""
-    cfg = replace(cli_cfg, model=cli_cfg.reviewer_model or cli_cfg.model, max_turns=cli_cfg.reviewer_max_turns)
+    cfg = replace(cli_cfg, model=cli_cfg.reviewer_model or cli_cfg.model, max_turns=cli_cfg.reviewer_max_turns,
+                  env_file=cli_cfg.reviewer_env_file or cli_cfg.env_file)
     skill = (cfg.reviewer_skill_path or _REVIEWER_SKILL).read_text(encoding="utf-8")
     kind = _artifact_kind(case_spec, phase0)
     prompt = "\n".join((

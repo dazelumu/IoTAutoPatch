@@ -628,3 +628,60 @@ def test_two_round_pipeline_non_leaky_feedback_and_causal_pass(tmp_path: Path, m
     assert verdict.fail_tag == "FAIL_INFRA"
     partial = json.loads((interrupted / "phase2_trials.json").read_text(encoding="utf-8"))
     assert partial == {**trials, "causal_redeploy": None}
+
+
+def test_role_specific_env_files(tmp_path: Path, baseline_case) -> None:
+    """Allow QA and reviewer sessions to use independent API env files."""
+    from repair_tool.firmware.cli_patch_pipeline import Phase0Artifacts, run_independent_review, run_phase0b_qa_synthesis
+
+    repair_env = tmp_path / "repair.env"
+    qa_env = tmp_path / "qa.env"
+    rev_env = tmp_path / "rev.env"
+    repair_env.write_text("ANTHROPIC_BASE_URL=https://repair.invalid\n", encoding="utf-8")
+    qa_env.write_text("ANTHROPIC_BASE_URL=https://qa.invalid\n", encoding="utf-8")
+    rev_env.write_text("ANTHROPIC_BASE_URL=https://reviewer.invalid\n", encoding="utf-8")
+
+    spec = baseline_case
+    target = tmp_path / "target.sh"
+    cand = tmp_path / "cand.sh"
+    web = tmp_path / "web"
+    web.mkdir()
+    target.write_text("echo old\n", encoding="utf-8")
+    cand.write_text("echo new\n", encoding="utf-8")
+    b_sha = sha_bytes(target.read_bytes())
+    c_sha = sha_bytes(cand.read_bytes())
+    phase0 = Phase0Artifacts(target, web, b_sha, {}, {}, CLEAN_NVRAM, True, 0)
+    summary_md = tmp_path / "dev_summary.md"
+    summary_md.write_text(
+        f"# Dev Verification Summary\n\n- Baseline SHA-256: `{b_sha}`\n- Candidate SHA-256: `{c_sha}`\n",
+        encoding="utf-8",
+    )
+
+    seen: list[tuple[str, str]] = []
+
+    def fake_runner(cmd, prompt, env, timeout, cwd):
+        seen.append((cmd[cmd.index("--model") + 1], env.get("ANTHROPIC_BASE_URL", "")))
+        if "review" in cwd.name:
+            state = cwd / "mcp_state"
+            state.mkdir(parents=True, exist_ok=True)
+            (state / "review_submission.json").write_text(json.dumps({
+                "decision": "ACCEPT", "feedback": "ok",
+                "baseline_sha256": b_sha, "candidate_sha256": c_sha,
+            }), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"is_error": False, "result": "ok"}), "")
+
+    cfg = CliAgentConfig(
+        model="repair-m", qa_model="qa-m", reviewer_model="rev-m",
+        env_file=repair_env, qa_env_file=qa_env, reviewer_env_file=rev_env,
+        qa_max_rounds=1,
+    )
+    run_phase0b_qa_synthesis(spec, phase0, tmp_path / "qa_out", cfg, cli_runner=fake_runner)
+    run_independent_review(
+        spec, phase0, tmp_path / "review_out", cfg,
+        candidate_path=cand, candidate_sha256=c_sha, dev_summary_path=summary_md,
+        cli_runner=fake_runner,
+    )
+    assert seen == [
+        ("qa-m", "https://qa.invalid"),
+        ("rev-m", "https://reviewer.invalid"),
+    ]
