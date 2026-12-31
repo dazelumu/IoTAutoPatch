@@ -54,7 +54,8 @@ def build_live_qemu_command(config: FirmAECaseConfig, work_image: Path, serial0_
     binary, kernel = firmae_boot_artifacts(config.arch)
     arm = config.arch == ARM32LE
     root = "vda1" if arm else "sda1"
-    init = "init" if arm or has_wrapper_init or use_init_flag else "rdinit"
+    init_flag = config.use_init_flag if use_init_flag is None else use_init_flag
+    init = "init" if arm or has_wrapper_init or init_flag else "rdinit"
     image = str(work_image.absolute()).replace(",", ",,")
     drive = (["-drive", f"if=none,file={image},format={image_format},id=rootfs",
               "-device", "virtio-blk-device,drive=rootfs"] if arm else

@@ -134,6 +134,7 @@ class FirmAECaseConfig:
     net_bridge: str | None = None
     net_interface: str | None = None
     nvram_prereqs: tuple[str, ...] = ()
+    use_init_flag: bool | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "arch", normalize_firmae_arch(self.arch))
@@ -528,7 +529,8 @@ def build_qemu_command(config: FirmAECaseConfig, work_image: Path, serial_log: P
         raise ValueError("Unsupported disk format")
     binary, kernel = _KERNELS[config.arch]
     arm = config.arch == ARM32LE
-    init = "init" if arm or has_wrapper_init or use_init_flag else "rdinit"
+    init_flag = config.use_init_flag if use_init_flag is None else use_init_flag
+    init = "init" if arm or has_wrapper_init or init_flag else "rdinit"
     root, console = ("vda1", "ttyAMA0") if arm else ("sda1", "ttyS0")
     image = str(work_image.absolute()).replace(",", ",,")
     drive = f"file={image},format={image_format}"
