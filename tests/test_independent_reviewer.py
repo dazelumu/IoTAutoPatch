@@ -66,9 +66,9 @@ class _ReviewAgents(_Harness):
                             mode="reviewer", candidate_binary=option("--candidate"), dev_summary_path=summary)
         assert set(tools.active_tools()) <= {
             "inspect_webroot", "read_artifact_bytes", "read_target_text", "read_candidate_text",
-            "read_patch_diff", "disassemble_window", "inspect_elf_overview", "search_strings",
-            "list_functions", "find_xrefs", "decompile_function", "list_call_sites",
-            "read_dev_summary", "submit_review"}
+            "read_patch_diff", "disassemble_window", "read_memory", "inspect_elf_overview",
+            "search_strings", "list_functions", "find_xrefs", "decompile_function",
+            "list_call_sites", "read_dev_summary", "submit_review"}
         assert set(tools.active_tools()["submit_review"][1]["properties"]) == {
             "decision", "candidate_sha256", "feedback"}
         for name in ("submit_candidate", "shell", "compile_and_implant", "propose_text_patch",

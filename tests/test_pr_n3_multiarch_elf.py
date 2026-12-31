@@ -250,7 +250,8 @@ def test_elf64_mcp_modes_and_submission(tmp_path, machine):
     target = _target(tmp_path, machine)
     web = tmp_path / "web"
     web.mkdir()
-    readers = {"inspect_elf_overview", "search_strings", "disassemble_window", "inspect_webroot"}
+    readers = {"inspect_elf_overview", "search_strings", "disassemble_window", "read_memory",
+               "inspect_webroot"}
     edit = _edit(target, machine)
     addr = hex(edit["vaddr"])
     for mode in ("qa", "repair"):
@@ -278,6 +279,9 @@ def test_elf64_mcp_modes_and_submission(tmp_path, machine):
         window = _call(server, "disassemble_window", start_vaddr=addr, byte_length=8)
         assert window["start_vaddr"] == edit["vaddr"] and window["byte_length"] == 8
         assert window["tool"] and window["disassembly"]
+        mem = _call(server, "read_memory", start_vaddr=hex(BASE[machine] + 0x2330), byte_length=16)
+        assert mem["start_vaddr"] == BASE[machine] + 0x2330 and mem["word_size"] == 8
+        assert "rw" in mem["segment_flags"] and "Device" in mem["dump"]
         if mode == "qa":
             with pytest.raises(ValueError, match="Unknown tool"):
                 server.call("apply_custom_elf_patch", {})

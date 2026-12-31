@@ -209,6 +209,39 @@ def disassemble_general_elf_window(path: Path, start_vaddr: int, byte_length: in
     raise ValueError("Expected a file-backed executable address")
 
 
+def read_general_elf_memory(path: Path, start_vaddr: int, byte_length: int = 256) -> dict:
+    """Read raw bytes and endian-decoded words from any file-backed PT_LOAD segment."""
+    if not 1 <= byte_length <= 4096:
+        raise ValueError("Invalid memory read length")
+    data, elf, loads = _read(path)
+    endian = "little" if elf.little_endian else "big"
+    word_size = 8 if elf.elfclass == 64 else 4
+    for seg in loads:
+        delta = start_vaddr - seg["vaddr"]
+        if 0 <= delta < seg["filesz"]:
+            off = seg["offset"] + delta
+            raw = data[off:off + min(byte_length, seg["filesz"] - delta)]
+            lines = []
+            for i in range(0, len(raw), 16):
+                chunk = raw[i:i + 16]
+                full = len(chunk) - (len(chunk) % word_size)
+                words = " ".join(
+                    f"{int.from_bytes(chunk[j:j + word_size], endian):0{word_size * 2}x}"
+                    for j in range(0, full, word_size)
+                )
+                if full < len(chunk):
+                    words = (words + " " if words else "") + chunk[full:].hex()
+                ascii_s = "".join(chr(b) if 32 <= b < 127 else "." for b in chunk)
+                lines.append(f"{start_vaddr + i:#010x}: {words}  |{ascii_s}|")
+            flags = (("r" if seg["flags"] & 4 else "-")
+                     + ("w" if seg["flags"] & 2 else "-")
+                     + ("x" if seg["flags"] & 1 else "-"))
+            return dict(start_vaddr=start_vaddr, byte_length=len(raw), endianness=endian,
+                        word_size=word_size, segment_flags=flags, hex=raw.hex(),
+                        dump="\n".join(lines))
+    raise ValueError("Expected a file-backed PT_LOAD address")
+
+
 def _flat_text(data, arch, thumb):
     elf = ELFFile(io.BytesIO(data))
     if elf["e_type"] != "ET_REL" or detect_general_elf_arch(data)["name"] != arch:

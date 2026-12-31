@@ -16,7 +16,8 @@ from pathlib import Path
 from typing import Literal
 
 from ..arch.general_elf_arch import (
-    disassemble_general_elf_window, inspect_general_elf_overview, search_general_elf_strings,
+    disassemble_general_elf_window, inspect_general_elf_overview, read_general_elf_memory,
+    search_general_elf_strings,
 )
 from ..arch.registry import backend_for_target_bytes
 from ..errors import RepairError
@@ -97,12 +98,15 @@ _ELF_READ = {
                        _obj("query", query=_string(), min_len=_int(1024), limit=_int(200))),
     "disassemble_window": ("Read executable bytes. Default 1024 bytes, max 4096 bytes.",
                            _obj("start_vaddr", start_vaddr=_ADDRESS, byte_length=_int(4096))),
+    "read_memory": ("Read bytes and decoded words from any loaded segment (.data/.rodata/.got/.text). Default 256, max 4096.",
+                    _obj("start_vaddr", start_vaddr=_ELF_ADDRESS, byte_length=_int(4096))),
     "inspect_webroot": ("List, read or search static assets by relative path.",
                         _obj("action", action=_string(enum=["list", "read", "search"]),
                              path=_string(1024, 0), query=_string(256, 0), max_bytes=_int(65536))),
 }
 _GENERAL_READ = {name: _ELF_READ[name] for name in
-                 ("inspect_elf_overview", "search_strings", "disassemble_window", "inspect_webroot")}
+                 ("inspect_elf_overview", "search_strings", "disassemble_window", "read_memory",
+                  "inspect_webroot")}
 _GENERAL_READ["disassemble_window"] = (
     _ELF_READ["disassemble_window"][0],
     _obj("start_vaddr", start_vaddr=_ELF_ADDRESS, byte_length=_int(4096)))
@@ -169,6 +173,9 @@ _REVIEW_ELF = _REVIEW | {
     "disassemble_window": (_ELF_READ["disassemble_window"][0],
                            _obj("start_vaddr", start_vaddr=_ELF_ADDRESS, byte_length=_int(4096),
                                 thumb={"type": "boolean"}, artifact=_ARTIFACT)),
+    "read_memory": (_ELF_READ["read_memory"][0],
+                    _obj("start_vaddr", start_vaddr=_ELF_ADDRESS, byte_length=_int(4096),
+                         artifact=_ARTIFACT)),
 }
 
 
@@ -622,6 +629,11 @@ class RepairTools:
                     tool, text = _disassemble(target, self.backend, start, data, annotations)
                     return dict(start_vaddr=start, byte_length=len(data), tool=tool, disassembly=text)
         raise ValueError("Expected a file-backed executable address")
+
+    def read_memory(self, start_vaddr, byte_length=256, artifact="baseline"):
+        """Read bytes and endian-decoded words from any file-backed PT_LOAD segment."""
+        target, _ = self._artifact(artifact)
+        return read_general_elf_memory(target, _elf_addr(start_vaddr), byte_length)
 
     def read_target_text(self, start_line: int = 1, max_lines: int = 400) -> dict[str, object]:
         """Read a one-based window while counting lines in the original file."""

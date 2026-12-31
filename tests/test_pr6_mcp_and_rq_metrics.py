@@ -24,8 +24,8 @@ from test_pr4_endpoint_coverage import A, B, BASE, call_elf
 
 TOOLS = {
     "inspect_elf_overview", "list_call_sites", "search_strings", "disassemble_window",
-    "inspect_webroot", "emit_reference_primitive", "compile_and_implant", "apply_custom_elf_patch",
-    "submit_candidate",
+    "read_memory", "inspect_webroot", "emit_reference_primitive", "compile_and_implant",
+    "apply_custom_elf_patch", "submit_candidate",
     "list_functions", "find_xrefs", "decompile_function",
 }
 

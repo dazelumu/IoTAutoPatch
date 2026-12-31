@@ -16,7 +16,8 @@ check and submit well before exhausting context or turns.
 
 1. Start with `inspect_elf_overview` to establish the architecture, byte order,
    mappings, imports and placement budget.
-2. Use `inspect_webroot` and `search_strings` to match routes, field names,
+2. Use `inspect_webroot`, `search_strings` and `read_memory` (for `.data`/`.rodata`
+   dispatch/pointer tables and constants) to match routes, field names,
    defaults, encodings and client constraints to the supplied case. Client-side
    `maxlength` describes intended use and cannot establish object capacity.
 3. When the optional index is available, use `find_xrefs` on a matching string,

@@ -19,7 +19,7 @@ from test_pr4_endpoint_coverage import call_elf
 
 _ELF_READ = {
     "inspect_elf_overview", "list_functions", "find_xrefs", "decompile_function",
-    "list_call_sites", "search_strings", "disassemble_window", "inspect_webroot",
+    "list_call_sites", "search_strings", "disassemble_window", "read_memory", "inspect_webroot",
 }
 _TEXT_READ = {"read_target_text", "inspect_webroot"}
 _ROLES = dict(normal="valid_typical", edge="valid_boundary", adjacent="valid_sibling",
@@ -339,7 +339,7 @@ def test_review_elf_windows(tmp_path):
     after[0x290:0x297] = b"patched"
     server = _reviewer(tmp_path, before, after)
     assert _tools(server) == _REVIEW_COMMON | {
-        "inspect_elf_overview", "search_strings", "disassemble_window",
+        "inspect_elf_overview", "search_strings", "disassemble_window", "read_memory",
         "list_functions", "find_xrefs", "decompile_function", "list_call_sites"}
     assert not server.call("decompile_function", dict(vaddr=A))["available"]
     assert isinstance(server.call("list_call_sites", {})["sites"], list)
