@@ -359,11 +359,22 @@ def default_session_factory(
     case_spec: PipelineCaseSpec, sandbox_dir: Path
 ) -> FirmAELiveSession:
     """Create a disposable session for the supplied sandbox."""
+    # A separate CGI/helper can run under any symlink basename. Only scope
+    # serial faults to the service itself, subject to the offline ELF check.
+    name = Path(case_spec.target_rel).name
+    lower = name.lower()
+    monitor = (case_spec.process_name and case_spec.process_name == name
+               and case_spec.artifact_kind in ("elf", "auto")
+               and ".so." not in lower
+               and not lower.endswith((".so", ".sh", ".php", ".lua", ".py", ".conf",
+                                       ".ini", ".cfg", ".xml", ".json")))
     return FirmAELiveSession(
         case_spec.firmae_config,
         sandbox_dir,
         mount_backend=case_spec.mount_backend,
         cleanup=True,
+        monitored_comms=(case_spec.process_name, name) if monitor else None,
+        monitored_target_rel=case_spec.target_rel if monitor else None,
     )
 
 

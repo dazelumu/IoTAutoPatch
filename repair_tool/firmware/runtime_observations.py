@@ -802,21 +802,49 @@ _FATAL = {
     "Unhandled kernel": r"Unhandled kernel",
     "Kernel panic": r"Kernel panic",
 }
-CRASH_SIGNAL_NAMES = frozenset(_FATAL)
+_PID_FAULTS = {"segfault": "SIGSEGV", "unhandled": "unhandled",
+               "general protection": "general protection", "traps:": "traps"}
+CRASH_SIGNAL_NAMES = frozenset(_FATAL).union(_PID_FAULTS.values())
 """Canonical crash signal names safe to include in public diagnostics."""
 _FATAL_PATTERNS = [(name, re.compile(rf"\b(?:{pattern})\b", re.I))
                    for name, pattern in _FATAL.items()]
 
 
-def parse_serial_crash_signals(serial_text: str, *, start_offset: int = 0) -> list[dict]:
-    """Identify fatal lines after a character offset without inferring a target PID."""
+_PRINTK = r"^\s*(?:<\d+>\s*)?(?:\[\s*\d+(?:\.\d+)?\]\s*)?(?:kernel:\s*)?"
+_COMM = r"([A-Za-z0-9_][A-Za-z0-9_.+-]*)"
+_SIGNAL = r"SIG(?:SEGV|BUS|ILL|ABRT|FPE)\b"
+_SENT_SIGNAL = re.compile(
+    _PRINTK + rf"(?:do_page_fault\(\):\s*)?sending\s+{_SIGNAL}\s+to\s+{_COMM}(?=\s+for\b|\s*$)",
+    re.I | re.ASCII)
+_PID_FAULT = re.compile(
+    rf"(?:{_PRINTK}{_COMM})?\[\d+\]:\s*(segfault\b|unhandled\b|general protection\b|traps:)"
+    + rf"(?:\s+{_SIGNAL})?", re.I | re.ASCII)
+
+
+def parse_serial_crash_signals(serial_text: str, *, start_offset: int = 0,
+                               target_comms: Collection[str] | None = None) -> list[dict]:
+    """Keep unattributed and kernel faults, optionally excluding other user processes."""
     _size(start_offset)
+    names = {name.rsplit("/", 1)[-1] for name in target_comms or ()} - {""}
+    targets = names | {name[:15] for name in names}  # TASK_COMM_LEN includes the terminator.
     result = []
     offset = start_offset
     for line in serial_text[start_offset:].splitlines(keepends=True):
-        for signal_name, pattern in _FATAL_PATTERNS:
-            if pattern.search(line):
-                result.append({"signal_name": signal_name, "source": "serial",
-                               "offset": offset, "line": line.rstrip("\r\n")})
+        signals = [name for name, pattern in _FATAL_PATTERNS if pattern.search(line)]
+        if targets and "Kernel panic" not in signals and "Unhandled kernel" not in signals:
+            fault = _PID_FAULT.search(line)
+            if fault and not signals:
+                signals.append(_PID_FAULTS[fault[2].lower()])
+            match = fault or _SENT_SIGNAL.match(line)
+            # A saved offset can bisect the first process name.
+            complete_start = not offset or serial_text[offset - 1] in "\r\n"
+            if complete_start and match and match[1] and match[1] not in targets:
+                # A second crash on the same serial line may belong to the target.
+                tail = line[match.end():]
+                if not re.search(r"\[\d+\]:", tail) and not any(p.search(tail) for _, p in _FATAL_PATTERNS):
+                    signals.clear()
+        for signal_name in signals:
+            result.append({"signal_name": signal_name, "source": "serial",
+                           "offset": offset, "line": line.rstrip("\r\n")})
         offset += len(line)
     return result

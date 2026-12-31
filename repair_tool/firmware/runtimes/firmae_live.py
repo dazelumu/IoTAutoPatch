@@ -12,11 +12,14 @@ import subprocess
 import tempfile
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from contextlib import ExitStack
 from pathlib import Path
 from textwrap import indent
 from typing import Any, Literal
+
+from elftools.common.exceptions import ELFError
+from elftools.elf.elffile import ELFFile
 
 from ...arch.names import ARM32LE
 from ...errors import RepairError
@@ -200,14 +203,36 @@ def prepare_arm_hvc0_console(root: Path, *, use_sudo: bool = False) -> bool:
     return True
 
 
+def _executable_elf(root: Path, relative: str) -> bool:
+    """Require an executable ELF or an interpreter-backed PIE on the offline disk."""
+    try:
+        path = resolve_under(root, relative)
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o111 or info.st_nlink != 1:
+            return False
+        with path.open("rb") as stream:
+            elf = ELFFile(stream)
+            if not any(seg["p_flags"] & 1 and seg["p_vaddr"] <= elf["e_entry"] < seg["p_vaddr"] + seg["p_filesz"]
+                       for seg in elf.iter_segments(type="PT_LOAD")):
+                return False
+            return elf["e_type"] == "ET_EXEC" or (
+                elf["e_type"] == "ET_DYN" and any(elf.iter_segments(type="PT_INTERP")))
+    except (RepairError, OSError, ELFError, ValueError):
+        return False
+
+
 class _LiveImages(SandboxImageManager):
     """Perform cold boot preparation during staging, including every rollback."""
 
     has_postfix_done = False
+    monitored_target_rel: str | None = None
+    target_is_executable = False
 
     def prepare_guest_image(self, root: Path) -> bool:
         """Prepare boot hooks and record the final contents for staging verification."""
         wrapper = super().prepare_guest_image(root)
+        if self.monitored_target_rel:
+            self.target_is_executable = _executable_elf(root, self.monitored_target_rel)
         self.has_postfix_done = False
         updated = None
         if wrapper:
@@ -461,15 +486,18 @@ class FirmAELiveSession:
     def __init__(self, config: FirmAECaseConfig, sandbox_dir: Path, *,
                  mount_backend: MountBackend = "auto", prefer_qcow2: bool = False,
                  cleanup: bool = False, memory_mib: int = 1024, use_init_flag: bool | None = None,
-                 disk_mib: int = 1024):
+                 disk_mib: int = 1024, monitored_comms: Collection[str] | None = None,
+                 monitored_target_rel: str | None = None):
         self.config = config
+        self.monitored_comms = frozenset(monitored_comms or ())
+        self._monitored_target_rel = monitored_target_rel
         self.sandbox_dir = sandbox_dir.absolute()
         self.cleanup = cleanup
         self.memory_mib = memory_mib
         self.use_init_flag = use_init_flag
         self._image_options = dict(mount_backend=mount_backend, prefer_qcow2=prefer_qcow2,
                                    disk_mib=disk_mib)
-        self.images: SandboxImageManager | None = None
+        self.images: _LiveImages | None = None
         self.network: PrivateNetnsTap | None = None
         self.serial_log: Path | None = None
         self._socket_dir: tempfile.TemporaryDirectory | None = None
@@ -511,9 +539,10 @@ class FirmAELiveSession:
                 or info.st_mode & 0o077 or info.st_uid != os.geteuid()):
             raise RuntimeError("Unsafe or replaced sandbox")
 
-    def _images(self) -> SandboxImageManager:
+    def _images(self) -> _LiveImages:
         if self.images is None:
             self.images = _LiveImages(self.config, self.sandbox_dir, **self._image_options)
+            self.images.monitored_target_rel = self._monitored_target_rel
             info = self.sandbox_dir.lstat()
             self._identity = info.st_dev, info.st_ino
             self.images.initialize()
@@ -678,9 +707,15 @@ class FirmAELiveSession:
         """Return a character offset compatible with the canonical crash parser."""
         return len(self._log_text())
 
-    def serial_crash_signals(self, start_offset: int = 0) -> list[dict]:
+    def serial_crash_signals(self, start_offset: int = 0, *,
+                             process_name: str | None = None) -> list[dict]:
         """Report fatal serial events from the current boot after a saved offset."""
-        return parse_serial_crash_signals(self._log_text(), start_offset=start_offset)
+        targets = self.monitored_comms
+        if self._monitored_target_rel and not (self.images and self.images.target_is_executable):
+            targets = frozenset()
+        if targets and process_name:
+            targets = targets | {process_name}
+        return parse_serial_crash_signals(self._log_text(), start_offset=start_offset, target_comms=targets)
 
     def check_service_alive(self, *, probe_path: str = "/", port: int = 80,
                             process_name: str | None = None, serial_offset: int = 0,
@@ -693,7 +728,9 @@ class FirmAELiveSession:
         check = self._probe_http if readiness is None else self._probe_service
         _, healthy = check(spec, timeout_seconds)
         http = spec.protocol in ("http", "https") and healthy
-        signals = tuple(row["signal_name"] for row in self.serial_crash_signals(serial_offset))
+        rows = (self.serial_crash_signals(serial_offset, process_name=process_name)
+                if process_name else self.serial_crash_signals(serial_offset))
+        signals = tuple(row["signal_name"] for row in rows)
         alive = healthy and (process_name is None or proc is True) and not signals
         return ServiceLivenessObservation(True, http, proc, signals, alive, spec.protocol, healthy,
                                           process_required=process_name is not None)
@@ -726,6 +763,9 @@ class FirmAELiveSession:
         with images.mount_work_image(read_only=True) as root:
             if images.guest_digest(root, target_rel) != expected:
                 raise OSError("Published target digest mismatch")
+            # Staging checks the original disk before the replacement is copied.
+            if self._monitored_target_rel and images.target_is_executable:
+                images.target_is_executable = _executable_elf(root, self._monitored_target_rel)
             md5 = images.guest_digest(root, target_rel, "md5")
         self.start(wait_ready=False)
         with ExitStack() as cleanup:
