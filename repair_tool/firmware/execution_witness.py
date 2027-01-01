@@ -534,6 +534,14 @@ def run_execution_witness_session(
         recurring = set(baseline_normal_serial_signals) - KERNEL_SIGNALS
         return tuple(s for s in crashes if vuln_class == "buffer_overflow" or s not in recurring)
 
+    # Readiness and reset probes can exercise shared dispatchers. Verify absence independently.
+    clear_markers = getattr(session, "clear_markers", None)
+    if callable(clear_markers):
+        try:
+            if clear_markers(paths) is False:
+                return abort("FAIL_INFRA", "Pre-workload marker cleanup failed")
+        except RUNTIME_ERRORS as exc:
+            return abort("FAIL_INFRA", f"Pre-workload marker cleanup failed: {exc}")
     pre_markers = session.check_markers(paths)
     if type(pre_markers) is not MarkerObservation or not (pre_markers.available and pre_markers.complete):
         return abort("FAIL_INFRA", "Pre-workload marker channel unavailable or incomplete")

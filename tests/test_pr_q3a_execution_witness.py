@@ -5,6 +5,7 @@ import shutil
 import struct
 import subprocess
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from elftools.elf.elffile import ELFFile
@@ -138,6 +139,56 @@ def test_session_deploys_once_and_checks_boot_scoped_crashes(tmp_path, legacy):
     assert report.sites[0].case_ids_allowed == ("valid",)
     assert report.twin_sha256 == sha(twin)
     assert report.fail_tag == ("FAIL_FUNCTIONAL" if legacy else None)
+
+
+@pytest.mark.parametrize("exercised", [True, False])
+def test_witness_requires_fresh_markers_after_readiness_and_reset(tmp_path, exercised):
+    twin = tmp_path / "twin"
+    twin.write_bytes(b"twin")
+    paths = [A.hit_marker, A.allow_marker]
+    present = set()
+    session = Mock()
+    session.replace_target_and_reboot.side_effect = lambda *args, **kwargs: present.add(A.hit_marker)
+    session.clear_markers.side_effect = present.difference_update
+    session.check_markers.side_effect = lambda requested: observation(*present.intersection(requested))
+    session.serial_crash_signals.return_value = []
+
+    def workload(current):
+        assert not present
+        if exercised:
+            present.update(paths)
+        return ["valid"]
+
+    report = run_execution_witness_session(
+        session, "bin/app", twin, (A,), workload, **HASHES,
+        reset_state_fn=lambda current: present.add(A.allow_marker))
+    session.clear_markers.assert_called_once_with(paths)
+    assert session.check_markers.call_count == 2
+    assert report.executed_case_ids == ("valid",)
+    assert report.passed is exercised
+    assert report.fail_tag == (None if exercised else "FAIL_EVIDENCE")
+
+
+@pytest.mark.parametrize("failure", ["exception", "false", "persistent"])
+def test_witness_cleanup_failure_stops_before_workload(tmp_path, failure):
+    twin = tmp_path / "twin"
+    twin.write_bytes(b"twin")
+    session = Mock()
+    session.replace_target_and_reboot.return_value = None
+    session.clear_markers.return_value = False if failure == "false" else None
+    if failure == "exception":
+        session.clear_markers.side_effect = OSError("serial timeout")
+    session.check_markers.return_value = observation(A.hit_marker)
+    workload = Mock()
+    report = run_execution_witness_session(session, "bin/app", twin, (A,), workload, **HASHES)
+    session.clear_markers.assert_called_once_with([A.hit_marker, A.allow_marker])
+    if failure == "persistent":
+        session.check_markers.assert_called_once_with([A.hit_marker, A.allow_marker])
+        assert report.fail_tag == "FAIL_EVIDENCE"
+    else:
+        assert report.fail_tag == "FAIL_INFRA"
+    workload.assert_not_called()
+    assert not report.executed_case_ids
 
 
 def instrument(source, mode):

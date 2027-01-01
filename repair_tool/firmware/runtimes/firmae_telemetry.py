@@ -207,6 +207,12 @@ def _path(value: str, *, marker: bool = False) -> str:
     return value
 
 
+def _marker_paths(paths: Sequence[str]) -> list[str]:
+    if isinstance(paths, str) or len(paths) > 64:
+        raise ValueError("Expected at most 64 marker paths")
+    return list(dict.fromkeys(_path(path, marker=True) for path in paths))
+
+
 def _probe(variable: str, value: str, body: str) -> str:
     """Assign a validated ASCII path or process name in short literal pieces."""
     lines = [_BB, f'{variable}="{value[:48]}"']
@@ -303,7 +309,7 @@ def _attempt_deadlines(deadline: float, attempts: int, pause: float) -> Iterator
 
 
 class Serial1Telemetry:
-    """Read guest metadata from a local serial responder, serializing concurrent probes."""
+    """Serialize guest metadata probes and witness cleanup on the private console."""
 
     def __init__(self, serial1_sock: Path):
         self._path = serial1_sock
@@ -321,11 +327,21 @@ class Serial1Telemetry:
                         return snapshot
         return parse_nvram_dump("")
 
+    def clear_markers(self, paths: Sequence[str], timeout: float = 10.0) -> None:
+        """Remove only twin-generated hit and allow paths, requiring a serial acknowledgement."""
+        checked = _marker_paths(paths)
+        if any(not re.fullmatch(r"/tmp/\.v3_[ha]_[0-9a-fA-F]{8}_[0-9a-f]{8}", path) for path in checked):
+            raise ValueError("Invalid witness marker path")
+        deadline = time.monotonic() + timeout
+        with self._lock:
+            for path in checked:
+                script = _probe("f", path, '[ ! -L "${f%/*}" ] && $BB rm -f "$f" && echo CLEARED')
+                if _frame(self._path, script, deadline) != "CLEARED":
+                    raise OSError("Witness marker removal was not confirmed")
+
     def check_markers(self, paths: Sequence[str], timeout: float = 10.0) -> MarkerObservation:
         """Inspect only allowed marker paths and distinguish absence from failure."""
-        if isinstance(paths, str) or len(paths) > 64:
-            raise ValueError("Expected at most 64 marker paths")
-        checked = list(dict.fromkeys(_path(path, marker=True) for path in paths))
+        checked = _marker_paths(paths)
         markers = {}
         deadline = time.monotonic() + timeout
         with self._lock:

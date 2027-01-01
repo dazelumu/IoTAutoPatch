@@ -594,7 +594,46 @@ def test_serial_read_only_collectors():
         assert request.isascii() and max(map(len, request.splitlines())) <= 72
         subprocess.run(["/bin/sh", "-n"], input=request, check=True)
     assert {name for name in dir(serial) if not name.startswith("_")} == {
-        "snapshot_nvram", "check_markers", "check_process_alive", "measure_file_digest"}
+        "snapshot_nvram", "check_markers", "clear_markers", "check_process_alive", "measure_file_digest"}
+
+
+def test_clear_markers_validates_entire_batch_before_unlink(tmp_path, monkeypatch):
+    serial = live.Serial1Telemetry(tmp_path / "serial1.sock")
+    frame = Mock()
+    monkeypatch.setattr(telemetry, "_frame", frame)
+    hit = "/tmp/.v3_h_12345678_00001000"
+    for bad in ("/etc/passwd", "/var/run/flag", "/htdocs/flag", "/tmp/unrelated",
+                "/tmp/../flag", "/tmp/sub/" + Path(hit).name, hit + ";id", hit + "*"):
+        with pytest.raises(ValueError):
+            serial.clear_markers([hit, bad])
+    for invalid in (hit, [hit] * 65):
+        with pytest.raises(ValueError):
+            serial.clear_markers(invalid)
+    frame.assert_not_called()
+
+
+def test_live_clear_markers_unlinks_only_named_entries(tmp_path, limited_shell):
+    hit = "/tmp/.v3_h_12345678_00001000"
+    allow = "/tmp/.v3_a_12345678_00001000"
+    other = tmp_path / "other"
+    other.touch()
+    marker = tmp_path / Path(hit).name
+    marker.symlink_to(other)
+    session = object.__new__(live.FirmAELiveSession)
+    with serial_server([limited_shell] * 2) as (serial, requests):
+        session.telemetry = serial
+        session.clear_markers([hit, allow, hit])
+    assert not marker.is_symlink() and other.exists()
+    for request, path in zip(requests, (hit, allow), strict=True):
+        assert f'f="{path}"'.encode() in request
+        assert b'$BB rm -f "$f" && echo CLEARED' in request
+
+
+@pytest.mark.parametrize("reply", [None, "", "CLEARED\nFAILED"])
+def test_clear_markers_requires_acknowledgement(tmp_path, monkeypatch, reply):
+    monkeypatch.setattr(telemetry, "_frame", Mock(return_value=reply))
+    with pytest.raises(OSError, match="not confirmed"):
+        live.Serial1Telemetry(tmp_path / "serial1.sock").clear_markers(["/tmp/.v3_h_12345678_00001000"])
 
 
 @pytest.fixture

@@ -695,6 +695,10 @@ class FirmAELiveSession:
         """Read current NVRAM metadata over serial1."""
         return self.telemetry.snapshot_nvram(timeout)
 
+    def clear_markers(self, paths: Sequence[str], timeout: float = 10.0) -> None:
+        """Clear witness markers left by guest startup and reset probes."""
+        self.telemetry.clear_markers(paths, timeout)
+
     def check_markers(self, paths: Sequence[str], timeout: float = 10.0) -> MarkerObservation:
         """Check only the supplied marker paths."""
         return self.telemetry.check_markers(paths, timeout)
