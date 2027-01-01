@@ -16,7 +16,7 @@ import threading
 import time
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, Protocol, Self, TypeVar
@@ -232,6 +232,9 @@ print(json.dumps(["done", {}]), file=pipe, flush=True)
 """
 
 
+_Steps = tuple[tuple[str, str, str, int], ...]
+
+
 @dataclass(frozen=True, slots=True)
 class CaseExecution(VerificationRecord):
     """Controller trace, independent of the worker's return value."""
@@ -259,6 +262,37 @@ class CaseExecution(VerificationRecord):
             return None
         index = _primary_index(len(self.observations), self.expectations, self.observations)
         return self.observations[index]
+
+    def _steps(self) -> _Steps:
+        return tuple((o.transport, o.method, o.target, o.port) for o in self.observations)
+
+    def _matches(self, expected: tuple[Expectation, ...], steps: _Steps | None,
+                 protected: tuple[int, ...]) -> bool:
+        """Ignore only unasserted intermediate HTTP calls, keeping protected steps absolute."""
+        if steps is None:
+            # Saved negative evidence lacks trace lengths. Never guess which assertion was final.
+            return self.expectations == expected
+
+        shifted = len(steps) != len(self.observations)
+
+        def shape(items: tuple[Expectation, ...], trace: _Steps) -> tuple:
+            count = len(trace)
+            if any(e.observation_index is not None and e.observation_index not in range(count) for e in items):
+                raise ValueError("Assertion outside the observed exchange range")
+            indices = [e._index(count) for e in items]
+            pinned = set(protected).union(i for e, i in zip(items, indices) if e.kind == "policy_denied")
+            keep = pinned.union(indices)
+            keep.update(i for i, step in enumerate(trace) if step[0] not in ("http", "https"))
+            groups = {i: n for n, i in enumerate(sorted(keep))}
+            # Require the same request when aligning shifted steps or checking a fixed policy selector.
+            anchors = tuple((trace[i] if shifted or i in pinned else trace[i][0],
+                             i if not shifted or i in pinned else None, i == count - 1) for i in groups)
+            return anchors, tuple((e.kind, e.value, groups[i]) for e, i in zip(items, indices))
+
+        try:
+            return shape(expected, steps) == shape(self.expectations, self._steps())
+        except (IndexError, ValueError):
+            return False
 
 
 def _exchange(session: object, op: str, args: dict[str, Any], remaining: float) -> ProtocolObservation:
@@ -554,14 +588,9 @@ class ValidCaseBaseline(VerificationRecord):
         return record
 
     def _matches_expectations(self, execution: CaseExecution) -> bool:
-        """Compare legacy final-response assertions with explicit indices."""
-        expected, actual = self.expectations, execution.expectations
-        reference_count = len(self.runs[0].execution.observations)
-        actual_count = len(execution.observations)
-        return len(expected) == len(actual) and all(
-            (a.kind, a.value, a._index(reference_count)) == (b.kind, b.value, b._index(actual_count))
-            for a, b in zip(expected, actual)
-        )
+        reference = self.runs[0]
+        return execution._matches(
+            self.expectations, reference.execution._steps(), reference.protected_observation_indices)
 
     def __post_init__(self) -> None:
         self._strings("normalized_digests")
@@ -621,10 +650,19 @@ class CalibratedBaselineRecord(VerificationRecord):
     legacy_policy: bool = False
     raw_denial_expectations: Mapping[str, tuple[Expectation, ...]] | None = None
     negative_expectations: Mapping[str, tuple[Expectation, ...]] | None = None
+    _negative_steps: Mapping[str, _Steps] = field(default_factory=dict, repr=False, compare=False)
+
+    def to_dict(self) -> dict:
+        """Keep negative request metadata local to live calibration and replay."""
+        data = super(CalibratedBaselineRecord, self).to_dict()
+        del data["_negative_steps"]
+        return data
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> Self:
         """Keep shared execution and exact state comparison for older baselines."""
+        if "_negative_steps" in data:
+            raise ValueError("Unexpected negative request metadata")
         backed_paths = data.get("marker_backed_access_control_marker_paths", {})
         return super(CalibratedBaselineRecord, cls).from_dict({
             "execution_isolation": "shared", "dev_extension_case_ids": (),
@@ -638,11 +676,12 @@ class CalibratedBaselineRecord(VerificationRecord):
             "marker_backed_access_control_case_ids": (),
             "marker_backed_access_control_marker_paths": {},
             "access_control_marker_paths": backed_paths, "raw_denial_expectations": {},
-            "negative_expectations": None, **data,
+            "negative_expectations": None, "_negative_steps": {}, **data,
         })
 
     def __post_init__(self) -> None:
         validate_sha256(self.baseline_sha256, "baseline_sha256")
+        object.__setattr__(self, "_negative_steps", MappingProxyType(dict(self._negative_steps)))
         self._nested("frozen_suite", FrozenSuiteRecord)
         require_bool(self.usable, "usable")
         require_bool(self.require_persistent_nvram_check, "require_persistent_nvram_check")
@@ -799,6 +838,7 @@ class CalibratedBaselineRecord(VerificationRecord):
         """Compare original policy evidence exactly, excluding only newly appended cases."""
         keys = {case.case_id for case in original.frozen_suite.inventory.cases}
         return (self.legacy_policy == original.legacy_policy
+                and self._negative_steps == original._negative_steps
                 and self.negative_expectations == original.negative_expectations
                 and tuple(k for k in self.marker_backed_access_control_case_ids if k in keys)
                 == original.marker_backed_access_control_case_ids
@@ -1642,6 +1682,8 @@ def _calibrate(
         protected_observation_transports=protected_transports,
         raw_denial_expectations=raw_expectations,
         negative_expectations=original.negative_expectations if original else negative_expectations,
+        _negative_steps=original._negative_steps if original else {
+            spec.case_id: run.execution._steps() for spec, run in first.items() if spec.role not in VALID_ROLES},
         marker_backed_access_control_case_ids=tuple(sorted(marker_backed_ids)),
         marker_backed_access_control_marker_paths=marker_path_provenance,
         access_control_marker_paths=ac_marker_paths,
@@ -1761,11 +1803,17 @@ def _safety_record(spec: CaseSpec, run: _CaseRun, http: HttpObservation, vuln_cl
             run.protected_observation_indices) for e in group))
 
 
-def _frozen_expectations(baseline: CalibratedBaselineRecord, key: str) -> tuple[Expectation, ...] | None:
+def _check_negative_expectations(
+    baseline: CalibratedBaselineRecord, key: str, execution: CaseExecution,
+) -> tuple[tuple[Expectation, ...] | None, bool]:
+    """Return frozen assertions for Check 1 and the same drift verdict for causal replay."""
     frozen = getattr(baseline, "negative_expectations", None)
     if frozen is None:
         frozen = getattr(baseline, "raw_denial_expectations", {})
-    return frozen.get(key)
+    expected = frozen.get(key)
+    changed = expected is not None and not execution._matches(
+        expected, baseline._negative_steps.get(key), baseline.protected_observation_indices.get(key, ()))
+    return expected, changed
 
 
 def _trial_records(
@@ -1801,8 +1849,7 @@ def _trial_records(
             run = replace(run, liveness=apply_baseline_liveness(
                 run.liveness, vuln_class=baseline.vuln_class, baseline_normal_signals=signals,
             ))
-        frozen_expectations = _frozen_expectations(baseline, key)
-        expectations_changed = frozen_expectations is not None and execution.expectations != frozen_expectations
+        frozen_expectations, expectations_changed = _check_negative_expectations(baseline, key, execution)
         if expectations_changed:
             run = replace(run, postcondition_ok=False, policy_decision=False,
                           reason="Negative expectations changed since calibration")
@@ -1916,8 +1963,8 @@ def replay_causal_cases(
         ).passed is True
     run = next(run for case, run in runs.items() if case.case_id == fault)
     fault_spec = next(case for case in frozen.inventory.cases if case.case_id == fault)
-    expected = _frozen_expectations(baseline, fault)
-    if expected is not None and run.execution.expectations != expected:
+    _, changed = _check_negative_expectations(baseline, fault, run.execution)
+    if changed:
         return False, control_ok
     reproduced = _reproduced(run, baseline.vuln_class, fault_spec)
     if not candidate:

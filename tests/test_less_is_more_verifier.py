@@ -459,6 +459,108 @@ def test_mixed_raw_denial_assertions_fail_calibration(tmp_path, paths):
     assert not base.usable and any("protected: raw TCP/UDP" in issue for issue in base.issues)
 
 
+@pytest.mark.parametrize("extra_on_baseline", [False, True])
+def test_unasserted_http_retry_preserves_both_verdicts(tmp_path, extra_on_baseline):
+    read = """
+    if client.http("GET", "/challenge").status_code == 401:
+        client.http("GET", "/retry")
+    client.http("GET", "/normal")
+    client.expect_status_in([200])
+    client.expect_body_contains("business")
+"""
+    valid = '@case("valid_typical")\ndef normal(client):' + read
+    invalid = _INVALID + "    client.expect_status_in([401, 403])\n" + read
+
+    class Guest(_Session):
+        def deliver_protocol(self, *, path, **kwargs):
+            if path in ("/challenge", "/retry"):
+                return _obs(status=401 if self.deny != extra_on_baseline else 200)
+            return super().deliver_protocol(path=path, **kwargs)
+
+    base = _baseline(_freeze(tmp_path, valid, invalid), Guest)
+    assert base.usable, base.issues
+    assert "_negative_steps" not in base.to_dict()
+    restored = ep.CalibratedBaselineRecord.from_dict(base.to_dict())
+    # Only the valid trace retains its final observation in saved evidence.
+    assert ep.replay_causal_cases(restored, Guest(deny=True), candidate=True) == (False, True)
+    for body, passed in ((b"business", True), (b"wrong", False)):
+        inv, normal, safety, details = ep.collect_candidate_trials(base, Guest(deny=True, replies=(body,)))
+        assert safety[0].protected_observation_indices == (0,)
+        assert details["rejection"]["postcondition_ok"] is passed
+        assert check1(inv, safety, vuln_class="access_control").passed is passed
+        assert check2(inv, normal).passed is passed
+        assert ep.replay_causal_cases(base, Guest(deny=True, replies=(body,)), candidate=True) == (passed, passed)
+
+
+def test_fixed_policy_index_cannot_select_an_inserted_challenge(tmp_path):
+    suite = _suite(tmp_path, 'if c.http("GET", "/mode").status_code == 401:\n'
+                   '    c.http("GET", "/challenge")\nc.http("GET", "/action")\nc.http("GET", "/health")',
+                   ", policy_observation_index=1")
+    ok = raw("http", status=200, target="/action")
+    challenge = raw("http", status=401, target="/challenge")
+    base = _baseline(suite, lambda: AccessSession(ok, ok, ok))
+    assert base.usable, base.issues
+    inv, _, trials, _ = ep.collect_candidate_trials(base, AccessSession(challenge, challenge, ok, ok))
+    assert not check1(inv, trials, vuln_class="access_control").passed
+
+
+def test_passing_assertions_cannot_change_groups_or_content(tmp_path):
+    read = """
+    client.http("GET", "/normal")
+    client.expect_body_contains("bus")
+    client.http("GET", "/normal")
+    client.http("GET", "/normal")
+    client.expect_status_in([200])
+    client.expect_body_contains("business")
+"""
+    valid = '@case("valid_typical")\ndef normal(client):' + read
+    frozen = _freeze(tmp_path, valid, _INVALID + read)
+    base = _baseline(frozen, _Session)
+    assert base.usable, base.issues
+    runs = ep._run_suite(frozen, _Session(deny=True), None, 10, None, policy_required=True, baseline=base)
+    for spec, run in runs.items():
+        trace = run.execution
+        *prefix, first, status, body = trace.expectations
+        earlier = status.observation_index - 1
+        for changed in (
+            (first, body), (first, status, status, body), (first, body, status),
+            (first, status, replace(body, value="bus")),
+            (first, replace(status, value=(200, 401)), body),
+            (first, status, replace(body, kind="body_regex")),
+            (replace(first, observation_index=earlier), status, body),
+            (first, replace(status, observation_index=earlier), body),
+            (replace(first, observation_index=earlier), replace(status, observation_index=earlier), body),
+            (first, replace(status, observation_index=earlier), replace(body, observation_index=earlier)),
+        ):
+            candidate = replace(trace, expectations=(*prefix, *changed))
+            assert ep._check_expectations(candidate.observations, None, candidate.expectations)[0]
+            _, normal, safety, details = ep._trial_records(base, {spec: replace(run, execution=candidate)})
+            if prefix:
+                assert details[spec.case_id]["reason"] == "Negative expectations changed since calibration"
+                assert safety[0].policy_satisfied is False
+            else:
+                assert normal[0].candidate_postcondition_ok is False
+
+
+def test_retry_alignment_preserves_earlier_groups_and_final_binding():
+    ok = _obs(b"business")
+    first = ep.Expectation("body_contains", "bus", 0)
+    status = ep.Expectation("status_in", (200,), 0)
+    last = ep.Expectation("body_contains", "business", 1)
+    base = ep.CaseExecution((ok, ok), (first, status, last))
+    shifted = tuple(replace(e, observation_index=e.observation_index + 1) for e in base.expectations)
+    candidate = ep.CaseExecution((_obs(status=401), ok, ok), shifted)
+    assert candidate._matches(base.expectations, base._steps(), ())
+    for bad in (
+        replace(candidate, observations=(raw("tcp", b"retry"), ok, ok)),
+        replace(candidate, observations=(*candidate.observations, ok)),
+        replace(candidate, expectations=(shifted[0], replace(status, observation_index=2), shifted[2])),
+        replace(candidate, expectations=(shifted[0], shifted[1], replace(last, observation_index=1))),
+    ):
+        assert ep._check_expectations(bad.observations, None, bad.expectations)[0]
+        assert not bad._matches(base.expectations, base._steps(), ())
+
+
 def test_shifted_policy_expectation_is_a_safety_failure(tmp_path):
     suite = _suite(tmp_path, 'mode = c.http("GET", "/mode")\nif mode.text == "original":\n'
                    '    c.http("GET", "/action")\nc.expect_policy_denied()')

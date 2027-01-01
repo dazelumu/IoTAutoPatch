@@ -91,6 +91,8 @@ or an out-of-range index fails the case. If neither is supplied, the controller
 requires a single unambiguous protected exchange after excluding receive-only
 TCP probes and logout cleanup.
 
+Fetch authentication challenges from a fixed protected endpoint such as `/` instead of probing the target first to keep HTTP request counts consistent across baseline and candidate runs.
+
 Read-only `ClientResponse` attributes include `status_code`, `headers`, `text`,
 `raw_bytes`, `transport_ok` and `timed_out`. All `expect_*` assertions are methods
 on the `TargetClient` parameter (for example `client.expect_status_in([200])`),
